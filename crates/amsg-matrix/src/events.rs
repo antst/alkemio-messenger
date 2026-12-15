@@ -13,6 +13,16 @@ pub fn decode_timeline_event(
     ev: &Value,
 ) -> Option<TimelineItem> {
     let event_type = ev.get("type")?.as_str()?;
+    // Only room messages and call notifications are standalone timeline items.
+    // Non-message events (such as `m.reaction`, `m.room.member`, etc.) must return `None`
+    // even when redacted so they never appear as phantom redacted bubbles or mask
+    // redacted-reaction fallback reconciliation.
+    if !matches!(
+        event_type,
+        "m.room.message" | "m.call.notify" | "org.matrix.msc4075.call.notify"
+    ) {
+        return None;
+    }
     let event_id_str = ev.get("event_id")?.as_str()?;
     let sender_str = ev.get("sender")?.as_str()?;
     let ts_ms = ev.get("origin_server_ts")?.as_i64()?;
@@ -273,6 +283,20 @@ pub struct FetchedEventInfo {
     pub is_redacted_reaction: bool,
 }
 
+/// Returns true when `ev` is a redacted `m.reaction` (which `alkem-io/server-go` renders
+/// with `content: {}` and `unsigned.redacted_because`).
+pub fn is_redacted_reaction_event(ev: &Value) -> bool {
+    ev.get("type").and_then(Value::as_str) == Some("m.reaction")
+        && (ev
+            .get("unsigned")
+            .and_then(|u| u.get("redacted_because"))
+            .is_some()
+            || ev
+                .get("content")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.is_empty()))
+}
+
 /// Decodes a raw event returned by `/event/{id}` into a `FetchedEventInfo`.
 pub fn decode_fetched_event_info(
     codec: &MatrixIdCodec,
@@ -283,15 +307,7 @@ pub fn decode_fetched_event_info(
 ) -> FetchedEventInfo {
     let item = decode_timeline_event(codec, room_id, my_actor_id, raw);
     let parent_target = extract_relation_parent_event(codec, raw).filter(|&p| p != event_id);
-    let is_redacted_reaction = raw.get("type").and_then(Value::as_str) == Some("m.reaction")
-        && (raw
-            .get("unsigned")
-            .and_then(|u| u.get("redacted_because"))
-            .is_some()
-            || raw
-                .get("content")
-                .and_then(Value::as_object)
-                .is_some_and(|m| m.is_empty()));
+    let is_redacted_reaction = is_redacted_reaction_event(raw);
     FetchedEventInfo {
         item,
         parent_target,

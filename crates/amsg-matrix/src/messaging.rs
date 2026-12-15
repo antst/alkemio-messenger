@@ -8,17 +8,19 @@ use uuid::Uuid;
 
 use crate::events::{
     FetchedEventInfo, decode_fetched_event_info, decode_timeline_event,
-    extract_mutated_target_event, extract_relation_link,
+    extract_mutated_target_event, extract_relation_link, is_redacted_reaction_event,
 };
 use crate::http::MatrixHttp;
 
 /// Result of a `/messages` catch-up backfill page, carrying decoded timeline messages,
-/// mutated target IDs (edits/reactions/redactions), and observed `(relation_id, target_id)` links.
+/// mutated target IDs (edits/reactions/redactions), observed `(relation_id, target_id)` links,
+/// and any redacted `m.reaction` event IDs included directly in the history chunk.
 #[derive(Debug, Clone)]
 pub struct MessagesBackfillPage {
     pub page: TimelinePage,
     pub mutated_targets: Vec<MessageId>,
     pub relation_links: Vec<(MessageId, MessageId)>,
+    pub redacted_reactions: Vec<MessageId>,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +251,7 @@ impl<'a> MessagingOps<'a> {
         let resp: MessagesResp = self.http.get_json(&path).await?;
         let mut mutated_targets = Vec::new();
         let mut relation_links = Vec::new();
+        let mut redacted_reactions = Vec::new();
         let mut items: Vec<TimelineItem> = Vec::with_capacity(resp.chunk.len());
         for ev in &resp.chunk {
             if let Some(link) = extract_relation_link(self.codec, ev) {
@@ -256,6 +259,12 @@ impl<'a> MessagingOps<'a> {
             }
             if let Some(target_id) = extract_mutated_target_event(self.codec, ev) {
                 mutated_targets.push(target_id);
+            }
+            if is_redacted_reaction_event(ev)
+                && let Some(raw_id) = ev.get("event_id").and_then(Value::as_str)
+                && let Ok(rxn_id) = self.codec.parse_event(raw_id)
+            {
+                redacted_reactions.push(rxn_id);
             }
             if let Some(item) = decode_timeline_event(self.codec, room_id, self.my_actor_id, ev) {
                 items.push(item);
@@ -270,6 +279,7 @@ impl<'a> MessagingOps<'a> {
             },
             mutated_targets,
             relation_links,
+            redacted_reactions,
         })
     }
 

@@ -378,6 +378,7 @@ impl MessengerEngine {
         let join = tokio::spawn(async move {
             let matrix_for_cb = matrix.clone();
             let events_status = events.clone();
+            let stop_rx_for_cb = stop_rx.clone();
             matrix
                 .run_sliding_sync_loop(
                     stop_rx,
@@ -388,8 +389,10 @@ impl MessengerEngine {
                         let matrix_inner = matrix_for_cb.clone();
                         let store_inner = store.clone();
                         let events_inner = events.clone();
+                        let mut shutdown_cb = stop_rx_for_cb.clone();
                         async move {
-                            // Atomically upsert joined rooms AND delete departed rooms.
+                            // Persist room state, relation links, and dirty markers synchronously
+                            // FIRST so aborting reconciliation on shutdown preserves all pending work.
                             if let Err(err) = store_inner.sync_rooms(&batch.rooms) {
                                 warn!(error = %err, "failed to reconcile synced rooms");
                             }
@@ -409,7 +412,12 @@ impl MessengerEngine {
                             if let Err(err) = store_inner.mark_dirty_targets(&batch.dirty_targets) {
                                 warn!(error = %err, "failed to mark mutated target events dirty");
                             }
-                            reconcile_dirty_rooms(&matrix_inner, &store_inner, &events_inner).await;
+                            tokio::select! {
+                                _ = reconcile_dirty_rooms(&matrix_inner, &store_inner, &events_inner) => {}
+                                _ = wait_for_shutdown(&mut shutdown_cb) => {
+                                    debug!("aborting in-flight room reconciliation on sync shutdown; dirty markers preserved");
+                                }
+                            }
                         }
                     },
                 )
@@ -1192,19 +1200,33 @@ async fn spawn_outbox_worker(
 
     let join = tokio::spawn(async move {
         loop {
-            drain_outbox_once(&rt, &events).await;
+            tokio::select! {
+                _ = drain_outbox_once(&rt, &events) => {}
+                _ = wait_for_shutdown(&mut stop_rx) => {
+                    break;
+                }
+            }
             tokio::select! {
                 _ = notify.notified() => {}
-                changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
-                        break;
-                    }
+                _ = wait_for_shutdown(&mut stop_rx) => {
+                    break;
                 }
             }
         }
     });
 
     *outbox_worker.write().await = Some(WorkerHandle { stop_tx, join });
+}
+
+async fn wait_for_shutdown(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    while stop_rx.changed().await.is_ok() {
+        if *stop_rx.borrow() {
+            return;
+        }
+    }
 }
 
 /// Gap-free timeline reconciliation for every room marked dirty in SQLite.
@@ -1232,6 +1254,7 @@ async fn reconcile_dirty_rooms(
         let mut collected: Vec<TimelineItem> = Vec::new();
         let mut backfill_targets: Vec<MessageId> = Vec::new();
         let mut backfill_links: Vec<(RoomId, MessageId, MessageId)> = Vec::new();
+        let mut backfill_redacted_reactions: Vec<MessageId> = Vec::new();
         let mut from_token: Option<String> = None;
         let mut newest_event_id: Option<MessageId> = None;
         let mut failed = false;
@@ -1256,6 +1279,7 @@ async fn reconcile_dirty_rooms(
                             .into_iter()
                             .map(|(rel_id, target_id)| (room_id, rel_id, target_id)),
                     );
+                    backfill_redacted_reactions.extend(backfill.redacted_reactions);
 
                     if reached_anchor || backfill.page.next_batch.is_none() {
                         break;
@@ -1291,7 +1315,7 @@ async fn reconcile_dirty_rooms(
 
         // Refresh every older cached message mutated by edits, reactions, or redactions
         // discovered either via Sliding Sync (`room_dirty_targets`) OR during catch-up
-        // `/messages` backfill (`backfill_targets`).
+        // `/messages` backfill (`backfill_targets` & `backfill_redacted_reactions`).
         // For redacted reactions (where `server-go` returns `content: {}`), recover the
         // parent message from `room_relation_targets`, or fall back to refreshing cached
         // reacted messages in the room when the reaction was never individually observed.
@@ -1305,6 +1329,23 @@ async fn reconcile_dirty_rooms(
         {
             if queued_or_seen.insert(tid) {
                 queue.push_back(tid);
+            }
+        }
+        for rxn_id in backfill_redacted_reactions {
+            if let Some(parent_id) = store
+                .resolve_relation_target(room_id, rxn_id)
+                .ok()
+                .flatten()
+            {
+                if queued_or_seen.insert(parent_id) {
+                    queue.push_back(parent_id);
+                }
+            } else {
+                for reacted_id in store.list_reacted_message_ids(room_id).unwrap_or_default() {
+                    if queued_or_seen.insert(reacted_id) {
+                        queue.push_back(reacted_id);
+                    }
+                }
             }
         }
 

@@ -351,51 +351,80 @@ impl MatrixAdapter {
             }
 
             on_status(SyncStatus::Connecting);
-            let active_token = match self.tokens.access_token().await {
-                Ok(t) => t,
-                Err(err) => {
-                    warn!(error = %err, backoff_ms, "sliding sync token acquisition failed");
-                    on_status(SyncStatus::Backoff {
-                        retry_in_ms: backoff_ms,
-                    });
-                    if wait_or_shutdown(&mut shutdown, backoff_ms).await {
+            let active_token = tokio::select! {
+                res = self.tokens.access_token() => match res {
+                    Ok(t) => t,
+                    Err(err) => {
+                        warn!(error = %err, backoff_ms, "sliding sync token acquisition failed");
+                        on_status(SyncStatus::Backoff {
+                            retry_in_ms: backoff_ms,
+                        });
+                        if wait_or_shutdown(&mut shutdown, backoff_ms).await {
+                            on_status(SyncStatus::Disconnected);
+                            return;
+                        }
+                        backoff_ms = (backoff_ms * 2).min(30_000);
+                        continue;
+                    }
+                },
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         on_status(SyncStatus::Disconnected);
                         return;
                     }
-                    backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
                 }
             };
 
-            let client = match self.build_sdk_client(&active_token).await {
-                Ok(c) => c,
-                Err(err) => {
-                    warn!(error = %err, backoff_ms, "sliding sync client init failed");
-                    on_status(SyncStatus::Backoff {
-                        retry_in_ms: backoff_ms,
-                    });
-                    if wait_or_shutdown(&mut shutdown, backoff_ms).await {
+            let client = tokio::select! {
+                res = self.build_sdk_client(&active_token) => match res {
+                    Ok(c) => c,
+                    Err(err) => {
+                        warn!(error = %err, backoff_ms, "sliding sync client init failed");
+                        on_status(SyncStatus::Backoff {
+                            retry_in_ms: backoff_ms,
+                        });
+                        if wait_or_shutdown(&mut shutdown, backoff_ms).await {
+                            on_status(SyncStatus::Disconnected);
+                            return;
+                        }
+                        backoff_ms = (backoff_ms * 2).min(30_000);
+                        continue;
+                    }
+                },
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         on_status(SyncStatus::Disconnected);
                         return;
                     }
-                    backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
                 }
             };
 
-            let sync = match Self::build_sliding_sync(&client, "amsg-main").await {
-                Ok(s) => s,
-                Err(err) => {
-                    warn!(error = %err, backoff_ms, "failed to build sliding sync");
+            let sync = tokio::select! {
+                res = Self::build_sliding_sync(&client, "amsg-main") => match res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(error = %err, backoff_ms, "failed to build sliding sync");
+                        drop(client);
+                        on_status(SyncStatus::Backoff {
+                            retry_in_ms: backoff_ms,
+                        });
+                        if wait_or_shutdown(&mut shutdown, backoff_ms).await {
+                            on_status(SyncStatus::Disconnected);
+                            return;
+                        }
+                        backoff_ms = (backoff_ms * 2).min(30_000);
+                        continue;
+                    }
+                },
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        drop(client);
+                        on_status(SyncStatus::Disconnected);
+                        return;
+                    }
                     drop(client);
-                    on_status(SyncStatus::Backoff {
-                        retry_in_ms: backoff_ms,
-                    });
-                    if wait_or_shutdown(&mut shutdown, backoff_ms).await {
-                        on_status(SyncStatus::Disconnected);
-                        return;
-                    }
-                    backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
                 }
             };
@@ -450,6 +479,10 @@ impl MatrixAdapter {
                                         relation_links,
                                     })
                                     .await;
+                                    if *shutdown.borrow() {
+                                        on_status(SyncStatus::Disconnected);
+                                        return;
+                                    }
                                 }
                                 Some(Err(err)) => {
                                     let msg = err.to_string();
@@ -471,13 +504,21 @@ impl MatrixAdapter {
             drop(client);
 
             if needs_token_refresh {
-                match self.tokens.refresh_rejected(&active_token).await {
-                    Ok(_) => {
-                        backoff_ms = 1_000;
-                        continue;
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "sliding sync token refresh failed");
+                tokio::select! {
+                    res = self.tokens.refresh_rejected(&active_token) => match res {
+                        Ok(_) => {
+                            backoff_ms = 1_000;
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "sliding sync token refresh failed");
+                        }
+                    },
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            on_status(SyncStatus::Disconnected);
+                            return;
+                        }
                     }
                 }
             }

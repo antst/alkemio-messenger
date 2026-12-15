@@ -988,8 +988,11 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
 
     let (base, _) = spawn_mock(move |req| {
         if req.method == "GET" && req.path.contains("/messages?") {
-            // Simulate a multi-event catch-up chunk containing a newer message plus an
-            // edit event (`m.replace`) targeting an older cached message outside the window.
+            // Simulate a multi-event catch-up chunk matching pinned `server-go` (`native_sync.sql#L89`):
+            // - a newer normal message,
+            // - an `m.replace` edit event targeting an older cached message outside the window,
+            // - an unmapped redacted `m.reaction` (`content: {}`, `unsigned.redacted_because`)
+            //   included directly inside `/messages`!
             let body = serde_json::to_vec(&json!({
                 "chunk": [
                     {
@@ -1012,6 +1015,16 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
                                 "rel_type": "m.replace",
                                 "event_id": edited_str
                             }
+                        }
+                    },
+                    {
+                        "type": "m.reaction",
+                        "event_id": other_rxn_str,
+                        "sender": sender_str,
+                        "origin_server_ts": 4200,
+                        "content": {},
+                        "unsigned": {
+                            "redacted_because": { "type": "m.room.redaction" }
                         }
                     }
                 ]
@@ -1241,18 +1254,17 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             send_state: SendState::Sent,
         })
         .unwrap();
-    acct_store
-        .mark_dirty_targets(&[(room_id, rxn_ev), (room_id, other_rxn_ev)])
-        .unwrap();
+    // Only `rxn_ev` is pre-marked in `room_dirty_targets`; `other_rxn_ev` arrives ONLY inside
+    // `/messages` catch-up backfill (proving backfill-only redacted reactions trigger fallback!).
+    acct_store.mark_dirty_targets(&[(room_id, rxn_ev)]).unwrap();
 
     // Manual `fetch_room_history` MUST NOT clear `needs_reconcile` or `room_dirty_targets`!
     let _ = engine.fetch_room_history(room_id, None, 10).await.unwrap();
     assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
-    let mut dirty = acct_store.list_dirty_targets(room_id).unwrap();
-    dirty.sort_by_key(|m| m.0);
-    let mut expected = vec![rxn_ev, other_rxn_ev];
-    expected.sort_by_key(|m| m.0);
-    assert_eq!(dirty, expected);
+    assert_eq!(
+        acct_store.list_dirty_targets(room_id).unwrap(),
+        vec![rxn_ev]
+    );
 
     // Reconcile must:
     // 1) discover `edited_msg` from the `/messages` catch-up chunk and refresh it via `/event`,
@@ -1267,6 +1279,10 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
     assert!(
         !tl.iter().any(|m| m.id == edit_ev),
         "m.replace event must not appear as a standalone timeline bubble"
+    );
+    assert!(
+        !tl.iter().any(|m| m.id == other_rxn_ev),
+        "redacted m.reaction in /messages must not appear as a phantom redacted timeline bubble"
     );
     let refreshed_edited = tl.iter().find(|m| m.id == edited_msg).unwrap();
     assert!(refreshed_edited.is_edited);
@@ -1611,9 +1627,10 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
             && r.body == "{}"
     }));
 
-    // 3) Cancel `login_with_session(actor2)` AFTER `SecureStore` commits while `stop_workers`
-    //    is awaiting actor1's blocked sync worker -> post-commit switchover MUST STILL FINISH
-    //    so the engine never strands actor1's runtime with invalidated credentials!
+    // 3) Cancel `login_with_session(actor2)` AFTER `SecureStore` commits while actor1's sync
+    //    worker is STILL STALLED in `/messages` -> shutdown MUST interrupt the stalled `/messages`
+    //    immediately (WITHOUT ever releasing `release_messages`!), preserving actor1's dirty room
+    //    for retry while the detached post-commit task finishes switching to actor2!
     engine.start_sync().await.unwrap();
     messages_started.notified().await;
 
@@ -1636,13 +1653,11 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
             .await
     });
     keychain_written.notified().await;
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    // Cancel caller during `stop_workers` wait!
+    // Cancel caller immediately after keychain commit (while `/messages` is STILL stalled!).
     switch_task.abort();
     let _ = switch_task.await;
 
-    // Release actor1's blocked sync worker -> detached post-commit task finishes switching to actor2.
-    release_messages.notify_waiters();
+    // WITHOUT releasing `release_messages`, post-commit activation MUST complete promptly!
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Ok(CoreEvent::SessionChanged {
@@ -1654,7 +1669,16 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
         }
     })
     .await
-    .expect("detached post-commit activation did not finish after caller cancellation");
+    .expect("detached post-commit activation froze on stalled /messages request");
+
+    // Actor1's room remained dirty in actor1's store because the stalled `/messages` was aborted
+    // cleanly before `complete_room_reconcile` could clear it!
+    let actor1_store = amsg_store::LocalStore::open(
+        &tmp.path().join("accounts").join(actor1.0.to_string()),
+        1024 * 1024,
+    )
+    .unwrap();
+    assert_eq!(actor1_store.list_dirty_rooms().unwrap(), vec![room_id]);
 
     // Engine now serves actor2 with valid `tok-actor-2` bearer (never stranded on actor1)!
     engine.set_typing(room_id, false).await.unwrap();
@@ -1665,4 +1689,6 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
             .iter()
             .any(|r| r.path.contains("/typing/") && r.auth.as_deref() == Some("Bearer tok-actor-2"))
     );
+
+    release_messages.notify_waiters();
 }
