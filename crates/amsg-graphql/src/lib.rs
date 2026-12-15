@@ -33,8 +33,14 @@ struct GraphqlEnvelope<T> {
 }
 
 #[derive(Deserialize)]
+struct GraphqlErrorExtensions {
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct GraphqlError {
     message: String,
+    extensions: Option<GraphqlErrorExtensions>,
 }
 
 impl AlkemioGraphqlClient {
@@ -351,12 +357,21 @@ impl AlkemioGraphqlClient {
             if let Some(errors) = envelope.errors
                 && !errors.is_empty()
             {
+                let first_code = errors
+                    .iter()
+                    .find_map(|e| e.extensions.as_ref().and_then(|ext| ext.code.as_deref()));
                 let msg = errors
-                    .into_iter()
-                    .map(|e| e.message)
+                    .iter()
+                    .map(|e| e.message.as_str())
                     .collect::<Vec<_>>()
                     .join("; ");
-                return Err(DomainError::Protocol(format!("graphql error: {msg}")));
+                return Err(match first_code {
+                    Some("NOT_FOUND") => DomainError::NotFound(msg),
+                    Some("FORBIDDEN") => DomainError::Forbidden(msg),
+                    Some("UNAVAILABLE") => DomainError::Unavailable(msg),
+                    _ if msg.eq_ignore_ascii_case("not found") => DomainError::NotFound(msg),
+                    _ => DomainError::Protocol(format!("graphql error: {msg}")),
+                });
             }
 
             let data = envelope

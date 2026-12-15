@@ -2424,6 +2424,14 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
     let block_dup_sub_clone = block_dup_sub.clone();
     let fail_orphan_unsub = Arc::new(AtomicBool::new(false));
     let fail_orphan_unsub_clone = fail_orphan_unsub.clone();
+    let orphan_not_found = Arc::new(AtomicBool::new(false));
+    let orphan_not_found_clone = orphan_not_found.clone();
+    let block_orphan_unsub = Arc::new(AtomicBool::new(false));
+    let block_orphan_unsub_clone = block_orphan_unsub.clone();
+    let orphan_unsub_started = Arc::new(tokio::sync::Notify::new());
+    let orphan_unsub_started_clone = orphan_unsub_started.clone();
+    let release_orphan_unsub = Arc::new(tokio::sync::Notify::new());
+    let release_orphan_unsub_clone = release_orphan_unsub.clone();
     let matrix_revoked = Arc::new(AtomicBool::new(false));
     let matrix_revoked_clone = matrix_revoked.clone();
     let deleted_subs = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
@@ -2451,6 +2459,10 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
             let block_logout = block_logout_clone.clone();
             let block_dup_sub = block_dup_sub_clone.clone();
             let fail_orphan_unsub = fail_orphan_unsub_clone.clone();
+            let orphan_not_found = orphan_not_found_clone.clone();
+            let block_orphan_unsub = block_orphan_unsub_clone.clone();
+            let orphan_unsub_started = orphan_unsub_started_clone.clone();
+            let release_orphan_unsub = release_orphan_unsub_clone.clone();
             let matrix_revoked = matrix_revoked_clone.clone();
             let deleted_subs = deleted_subs_clone.clone();
             tokio::spawn(async move {
@@ -2558,9 +2570,29 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
                 } else if r.path == "/graphql" {
                     if r.body.contains("unsubscribePush") {
                         if r.body.contains(&sub_orphan.to_string())
+                            && block_orphan_unsub.swap(false, Ordering::SeqCst)
+                        {
+                            orphan_unsub_started.notify_waiters();
+                            release_orphan_unsub.notified().await;
+                        }
+                        if r.body.contains(&sub_orphan.to_string())
                             && fail_orphan_unsub.load(Ordering::SeqCst)
                         {
                             (503, b"{\"error\":\"unavailable\"}".to_vec())
+                        } else if r.body.contains(&sub_orphan.to_string())
+                            && orphan_not_found.load(Ordering::SeqCst)
+                        {
+                            // Exact `server-go` GraphQL NOT_FOUND shape when row was already deleted.
+                            (
+                                200,
+                                serde_json::to_vec(&json!({
+                                    "errors": [{
+                                        "message": "not found",
+                                        "extensions": { "code": "NOT_FOUND" }
+                                    }]
+                                }))
+                                .unwrap(),
+                            )
                         } else if r.body.contains(&sub_dup.to_string()) {
                             // Match pinned `server-go`: deleting a missing row returns an error!
                             let first = deleted_subs.lock().unwrap().insert(sub_dup.to_string());
@@ -2722,14 +2754,27 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
         Err(DomainError::Unavailable(_))
     ));
 
-    // Recover 503 -> follow-up `logout()` drains retained orphan and succeeds!
+    // Cancel a retry `logout()` mid-flight while `unsubscribePush(sub_orphan)` is pending ->
+    // `sub_orphan` MUST remain queued (never drained/dropped before completion)!
     fail_orphan_unsub.store(false, Ordering::SeqCst);
+    block_orphan_unsub.store(true, Ordering::SeqCst);
+    let eng_cancel_lo = engine.clone();
+    let cancel_lo_task = tokio::spawn(async move { eng_cancel_lo.logout().await });
+    orphan_unsub_started.notified().await;
+    cancel_lo_task.abort();
+    let _ = cancel_lo_task.await;
+    release_orphan_unsub.notify_waiters();
+
+    // Now simulate that the previous deletion committed on server before response was lost
+    // -> server returns `NOT_FOUND` -> next `logout()` treats `NOT_FOUND` as cleaned up and succeeds!
+    orphan_not_found.store(true, Ordering::SeqCst);
     engine.logout().await.unwrap();
     assert!(recorded.lock().unwrap().iter().any(|r| {
         r.path == "/graphql"
             && r.body.contains("unsubscribePush")
             && r.body.contains(&sub_orphan.to_string())
     }));
+    orphan_not_found.store(false, Ordering::SeqCst);
 
     // 2) Re-registering the SAME endpoint (`ep-dup` -> `sub_dup`) while `logout()` runs ->
     //    orphan cleanup deletes `sub_dup` ONCE; `logout()` MUST NOT double-delete it!
@@ -2874,8 +2919,8 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
             && r.auth.as_deref() == Some("Bearer tok-short-life")
     }));
 
-    // 5) Direct account switch without `logout()` drains `active_calls` so Account B's
-    //    `leave_call` can NEVER send Account A's call handle with Account B's bearer!
+    // 5) Direct account switch without `logout()` drains `active_calls` AND unsubscribes
+    //    Account A's displaced push subscription with Account A's bearer!
     engine
         .login_with_session(AuthSession {
             homeserver_url: base.clone(),
@@ -2891,6 +2936,10 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
         .await
         .unwrap();
     engine.join_call(room_id, "call-a").await.unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-a", None)
+        .await
+        .unwrap();
 
     engine
         .login_with_session(AuthSession {
@@ -2914,5 +2963,22 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
             .iter()
             .any(|r| r.auth.as_deref() == Some("Bearer tok-call-b")),
         "Account B's bearer was used to leave Account A's call after direct account switch!"
+    );
+    let mut saw_displaced_unsub = false;
+    for _ in 0..40 {
+        if recorded.lock().unwrap().iter().any(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_a.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-call-a")
+        }) {
+            saw_displaced_unsub = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_displaced_unsub,
+        "direct account switch abandoned Account A's push subscription without unsubscribing!"
     );
 }
