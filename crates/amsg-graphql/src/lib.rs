@@ -201,6 +201,57 @@ impl AlkemioGraphqlClient {
         ))
     }
 
+    /// Lists the authenticated viewer's active push subscriptions (read-only; matches
+    /// `server-go/internal/adapter/graphql/schema/notifications.graphql`: `viewer.pushSubscriptions`).
+    pub async fn list_push_subscriptions(&self) -> DomainResult<Vec<PushSubscriptionInfo>> {
+        const QUERY: &str = r#"
+            query AmsgPushSubscriptions {
+                viewer {
+                    pushSubscriptions {
+                        id
+                        transport
+                        status
+                        userAgent
+                    }
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        struct Data {
+            viewer: Option<ViewerNode>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ViewerNode {
+            push_subscriptions: Vec<SubNode>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SubNode {
+            id: Uuid,
+            transport: String,
+            status: String,
+            user_agent: Option<String>,
+        }
+
+        let data: Data = self.execute(QUERY, json!({})).await?;
+        Ok(data
+            .viewer
+            .map(|v| {
+                v.push_subscriptions
+                    .into_iter()
+                    .map(|s| PushSubscriptionInfo {
+                        id: s.id.to_string(),
+                        transport: s.transport,
+                        status: s.status,
+                        user_agent: s.user_agent,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     pub async fn unsubscribe_push(&self, subscription_id: Uuid) -> DomainResult<bool> {
         const MUTATION: &str = r#"
             mutation AmsgUnsubscribePush($id: UUID!) {
@@ -350,9 +401,16 @@ impl AlkemioGraphqlClient {
                 .send()
                 .await
                 .map_err(|e| {
+                    // Connection-refused / TCP connect errors happen strictly BEFORE any HTTP
+                    // bytes reach the server, so return `None` for the sent bearer.
+                    let maybe_sent = if e.is_connect() {
+                        None
+                    } else {
+                        Some(token.clone())
+                    };
                     (
                         DomainError::Network(format!("graphql request failed: {e}")),
-                        Some(token.clone()),
+                        maybe_sent,
                     )
                 })?;
 

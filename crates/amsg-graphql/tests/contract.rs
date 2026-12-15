@@ -134,6 +134,22 @@ async fn graphql_client_sends_bearer_and_maps_viewer_push_and_room_can() {
                     }
                 }),
             )
+        } else if query.contains("AmsgPushSubscriptions") {
+            (
+                200,
+                json!({
+                    "data": {
+                        "viewer": {
+                            "pushSubscriptions": [{
+                                "id": sub_uuid,
+                                "transport": "apns",
+                                "status": "active",
+                                "userAgent": "amsg-macos/0.1"
+                            }]
+                        }
+                    }
+                }),
+            )
         } else if query.contains("AmsgRoomCan") {
             (
                 200,
@@ -177,6 +193,11 @@ async fn graphql_client_sends_bearer_and_maps_viewer_push_and_room_can() {
     assert_eq!(sub.id, sub_uuid.to_string());
     assert_eq!(sub.transport, "apns");
 
+    let listed = client.list_push_subscriptions().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, sub_uuid.to_string());
+    assert_eq!(listed[0].user_agent.as_deref(), Some("amsg-macos/0.1"));
+
     let can = client.room_capabilities(RoomId(room_uuid)).await.unwrap();
     assert!(can.can_send_message);
     assert!(can.can_react);
@@ -185,7 +206,7 @@ async fn graphql_client_sends_bearer_and_maps_viewer_push_and_room_can() {
     assert!(client.reset_push_badge_count().await.unwrap());
 
     let reqs = recorded.lock().unwrap();
-    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs.len(), 5);
     assert!(
         reqs.iter()
             .all(|r| r.auth.as_deref() == Some("Bearer gql-jwt-1"))

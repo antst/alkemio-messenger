@@ -4793,6 +4793,12 @@ async fn logout_round21_per_endpoint_orphan_stall_lost_sub_response_and_multi_en
 
     let drop_lost_sub_once = Arc::new(AtomicBool::new(false));
     let drop_lost_sub_once_c = drop_lost_sub_once.clone();
+    // Faithful server-go `push_subscription` table: endpoint -> (id, user_agent).
+    let push_table = Arc::new(Mutex::new(std::collections::HashMap::<
+        String,
+        (Uuid, Option<String>),
+    >::new()));
+    let push_table_c = push_table.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -4813,6 +4819,7 @@ async fn logout_round21_per_endpoint_orphan_stall_lost_sub_response_and_multi_en
             let o_a_hit = orphan_a_hit_c.clone();
             let rel_o_a = release_orphan_a_c.clone();
             let drop_lost = drop_lost_sub_once_c.clone();
+            let ptable = push_table_c.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16 * 1024];
                 let Ok(n) = socket.read(&mut buf).await else {
@@ -4848,12 +4855,41 @@ async fn logout_round21_per_endpoint_orphan_stall_lost_sub_response_and_multi_en
                 let (status, resp_body) = if r.path == "/_matrix/client/v3/logout" {
                     (200, b"{}".to_vec())
                 } else if r.path == "/graphql" {
-                    if r.body.contains("unsubscribePush") {
+                    if r.body.contains("AmsgPushSubscriptions") {
+                        let subs: Vec<serde_json::Value> = ptable
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .map(|(id, ua)| {
+                                json!({
+                                    "id": id.to_string(),
+                                    "transport": "apns",
+                                    "status": "ACTIVE",
+                                    "userAgent": ua
+                                })
+                            })
+                            .collect();
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "data": { "viewer": { "pushSubscriptions": subs } }
+                            }))
+                            .unwrap(),
+                        )
+                    } else if r.body.contains("unsubscribePush") {
                         if r.body.contains(&sub_a.to_string())
                             && st_orph_a.swap(false, Ordering::SeqCst)
                         {
                             o_a_hit.notify_waiters();
                             rel_o_a.notified().await;
+                        }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&r.body)
+                            && let Some(id_s) = v["variables"]["id"].as_str()
+                        {
+                            ptable
+                                .lock()
+                                .unwrap()
+                                .retain(|_, (id, _)| id.to_string() != id_s);
                         }
                         (
                             200,
@@ -4865,12 +4901,16 @@ async fn logout_round21_per_endpoint_orphan_stall_lost_sub_response_and_multi_en
                             s_a_hit.notify_waiters();
                             rel_s_a.notified().await;
                         }
-                        if r.body.contains("ep-lost-sub") && drop_lost.swap(false, Ordering::SeqCst)
-                        {
-                            // Server committed `sub_lost`, then TCP connection dropped!
-                            drop(socket);
-                            return;
-                        }
+                        let parsed_v = serde_json::from_str::<serde_json::Value>(&r.body).ok();
+                        let ep = parsed_v
+                            .as_ref()
+                            .and_then(|v| v["variables"]["endpoint"].as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let ua = parsed_v
+                            .as_ref()
+                            .and_then(|v| v["variables"]["userAgent"].as_str())
+                            .map(ToOwned::to_owned);
                         let id = if r.body.contains("ep-lost-sub") {
                             sub_lost
                         } else if r.body.contains("ep-one") {
@@ -4882,6 +4922,13 @@ async fn logout_round21_per_endpoint_orphan_stall_lost_sub_response_and_multi_en
                         } else {
                             sub_a
                         };
+                        ptable.lock().unwrap().insert(ep, (id, ua.clone()));
+                        if r.body.contains("ep-lost-sub") && drop_lost.swap(false, Ordering::SeqCst)
+                        {
+                            // Server committed `sub_lost`, then TCP connection dropped!
+                            drop(socket);
+                            return;
+                        }
                         (
                             200,
                             serde_json::to_vec(&json!({
@@ -4890,7 +4937,7 @@ async fn logout_round21_per_endpoint_orphan_stall_lost_sub_response_and_multi_en
                                         "id": id.to_string(),
                                         "transport": "apns",
                                         "status": "ACTIVE",
-                                        "userAgent": null
+                                        "userAgent": ua
                                     }
                                 }
                             }))
@@ -5096,6 +5143,14 @@ async fn logout_round22_token_err_no_recovery_unconfirmed_handover_and_indirect_
 
     let drop_handover_sub = Arc::new(AtomicBool::new(false));
     let drop_handover_sub_c = drop_handover_sub.clone();
+    let fail_precommit_sub = Arc::new(AtomicBool::new(false));
+    let fail_precommit_sub_c = fail_precommit_sub.clone();
+    // Faithful server-go `push_subscription` table: endpoint -> (owner_tag, id, user_agent).
+    let push_table = Arc::new(Mutex::new(std::collections::HashMap::<
+        String,
+        (&'static str, Uuid, Option<String>),
+    >::new()));
+    let push_table_c = push_table.clone();
 
     let stall_sub_a = Arc::new(AtomicBool::new(false));
     let stall_sub_a_c = stall_sub_a.clone();
@@ -5123,6 +5178,8 @@ async fn logout_round22_token_err_no_recovery_unconfirmed_handover_and_indirect_
             let tok_hit = token_hit_c.clone();
             let rel_tok = release_token_c.clone();
             let drop_ho = drop_handover_sub_c.clone();
+            let fail_pre = fail_precommit_sub_c.clone();
+            let ptable = push_table_c.clone();
             let st_sub_a = stall_sub_a_c.clone();
             let s_a_hit = sub_a_hit_c.clone();
             let rel_s_a = release_sub_a_c.clone();
@@ -5195,42 +5252,99 @@ async fn logout_round22_token_err_no_recovery_unconfirmed_handover_and_indirect_
                 } else if r.path == "/_matrix/client/v3/logout" {
                     (200, b"{}".to_vec())
                 } else if r.path == "/graphql" {
-                    if r.body.contains("unsubscribePush") {
+                    let owner = if r
+                        .auth
+                        .as_deref()
+                        .is_some_and(|a| a.contains("-b") || a.contains("tok-ho-b"))
+                    {
+                        "B"
+                    } else {
+                        "A"
+                    };
+                    if r.body.contains("AmsgPushSubscriptions") {
+                        let subs: Vec<serde_json::Value> = ptable
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .filter(|(o, _, _)| *o == owner)
+                            .map(|(_, id, ua)| {
+                                json!({
+                                    "id": id.to_string(),
+                                    "transport": "apns",
+                                    "status": "ACTIVE",
+                                    "userAgent": ua
+                                })
+                            })
+                            .collect();
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "data": { "viewer": { "pushSubscriptions": subs } }
+                            }))
+                            .unwrap(),
+                        )
+                    } else if r.body.contains("unsubscribePush") {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&r.body)
+                            && let Some(id_s) = v["variables"]["id"].as_str()
+                        {
+                            ptable
+                                .lock()
+                                .unwrap()
+                                .retain(|_, (o, id, _)| !(*o == owner && id.to_string() == id_s));
+                        }
                         (
                             200,
                             serde_json::to_vec(&json!({ "data": { "unsubscribePush": true } }))
                                 .unwrap(),
                         )
                     } else {
-                        if r.body.contains("ep-handover") && drop_ho.swap(false, Ordering::SeqCst) {
-                            drop(socket);
-                            return;
-                        }
-                        if r.body.contains("ep-a") && st_sub_a.swap(false, Ordering::SeqCst) {
-                            s_a_hit.notify_waiters();
-                            rel_s_a.notified().await;
-                        }
-                        let id = if r.body.contains("ep-handover") {
-                            sub_handover
-                        } else if r.body.contains("ep-b") {
-                            sub_b
+                        // Simulate a pre-commit 503 failure (NO row written to `push_table`!).
+                        if fail_pre.swap(false, Ordering::SeqCst) {
+                            (503, b"{\"error\":\"unavailable before commit\"}".to_vec())
                         } else {
-                            sub_a
-                        };
-                        (
-                            200,
-                            serde_json::to_vec(&json!({
-                                "data": {
-                                    "subscribePush": {
-                                        "id": id.to_string(),
-                                        "transport": "apns",
-                                        "status": "ACTIVE",
-                                        "userAgent": null
+                            if r.body.contains("ep-a") && st_sub_a.swap(false, Ordering::SeqCst) {
+                                s_a_hit.notify_waiters();
+                                rel_s_a.notified().await;
+                            }
+                            let parsed_v = serde_json::from_str::<serde_json::Value>(&r.body).ok();
+                            let ep = parsed_v
+                                .as_ref()
+                                .and_then(|v| v["variables"]["endpoint"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let ua = parsed_v
+                                .as_ref()
+                                .and_then(|v| v["variables"]["userAgent"].as_str())
+                                .map(ToOwned::to_owned);
+                            let id = if r.body.contains("ep-handover") {
+                                sub_handover
+                            } else if r.body.contains("ep-b") {
+                                sub_b
+                            } else {
+                                sub_a
+                            };
+                            ptable.lock().unwrap().insert(ep, (owner, id, ua.clone()));
+                            if r.body.contains("ep-handover")
+                                && drop_ho.swap(false, Ordering::SeqCst)
+                            {
+                                drop(socket);
+                                return;
+                            }
+                            (
+                                200,
+                                serde_json::to_vec(&json!({
+                                    "data": {
+                                        "subscribePush": {
+                                            "id": id.to_string(),
+                                            "transport": "apns",
+                                            "status": "ACTIVE",
+                                            "userAgent": ua
+                                        }
                                     }
-                                }
-                            }))
-                            .unwrap(),
-                        )
+                                }))
+                                .unwrap(),
+                            )
+                        }
                     }
                 } else {
                     (404, b"{}".to_vec())
@@ -5357,17 +5471,21 @@ async fn logout_round22_token_err_no_recovery_unconfirmed_handover_and_indirect_
         Err(DomainError::Network(_))
     ));
 
-    // Release Account A's OAuth refresh -> A's delayed cleanup MUST NOT call subscribePush/unsubscribePush!
+    // Release Account A's OAuth refresh -> A's read-only `pushSubscriptions` sees B owns
+    // `ep-handover` now, so A MUST send ZERO `subscribePush` and ZERO `unsubscribePush`!
     stall_token.store(false, Ordering::SeqCst);
     release_token.notify_waiters();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
         !recorded.lock().unwrap().iter().any(|r| {
-            r.path == "/graphql" && r.auth.as_deref() == Some("Bearer tok-handover-a-refreshed")
+            r.path == "/graphql"
+                && r.auth.as_deref() == Some("Bearer tok-handover-a-refreshed")
+                && (r.body.contains("subscribePush") || r.body.contains("unsubscribePush"))
         }),
-        "Account A's delayed recovery overwrote/deleted Account B's unconfirmed registration!"
+        "Account A's delayed recovery mutated/deleted Account B's unconfirmed registration!"
     );
-    // Account B logs out -> Account B cleanly recovers and unsubscribes `sub_handover`.
+    // Account B logs out -> Account B cleanly discovers `sub_handover` via read-only
+    // `pushSubscriptions` and unsubscribes it (NEVER replaying `subscribePush`!).
     engine.logout().await.unwrap();
     assert!(
         recorded.lock().unwrap().iter().any(|r| {
@@ -5377,6 +5495,119 @@ async fn logout_round22_token_err_no_recovery_unconfirmed_handover_and_indirect_
                 && r.auth.as_deref() == Some("Bearer tok-ho-b")
         }),
         "Account B did not recover and unsubscribe its own unconfirmed endpoint on logout!"
+    );
+    assert!(
+        push_table.lock().unwrap().is_empty(),
+        "push_table still had active rows after Account B logout!"
+    );
+
+    // 2b) Round-23 Findings #1 & #2:
+    //     - Account A commits `ep-handover` and loses response (row owned by A in `push_table`!).
+    //     - Switch to Account B; Account B's `register_push_token("ep-handover")` FAILS BEFORE
+    //       COMMIT (`503`, so A STILL owns `ep-handover` in `push_table`!).
+    //     - Account A's read-only recovery MUST NOT be discarded by B's failed attempt — A MUST
+    //       discover its own committed row via `pushSubscriptions` and delete it!
+    //     - Account B's logout MUST send ZERO `subscribePush` and ZERO `unsubscribePush` for
+    //       its pre-commit failed attempt (never creating a row that could evict another device!).
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-r23-a".into()),
+            access_token: "tok-r23-a".into(),
+            refresh_token: Some("rt-handover-a".into()),
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    drop_handover_sub.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        engine
+            .register_push_token(amsg_domain::PushTransport::Apns, "ep-handover", None)
+            .await,
+        Err(DomainError::Network(_))
+    ));
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-r23-a".into()),
+            access_token: "tok-r23-a-exp".into(),
+            refresh_token: Some("rt-handover-a".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    stall_token.store(true, Ordering::SeqCst);
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: codec.format_user(actor_b),
+            device_id: DeviceId("dev-r23-b".into()),
+            access_token: "tok-r23-b".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    token_hit.notified().await;
+
+    // Account B's registration fails BEFORE commit (503, NO write to `push_table`!).
+    fail_precommit_sub.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        engine
+            .register_push_token(amsg_domain::PushTransport::Apns, "ep-handover", None)
+            .await,
+        Err(DomainError::Unavailable(_))
+    ));
+    // Release Account A's OAuth -> A MUST still clean up its committed row in `push_table`!
+    stall_token.store(false, Ordering::SeqCst);
+    release_token.notify_waiters();
+    let mut a_cleaned = false;
+    for _ in 0..40 {
+        if push_table.lock().unwrap().is_empty() {
+            a_cleaned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        a_cleaned,
+        "Account B's pre-commit failure discarded Account A's cleanup record and left A's subscription active!"
+    );
+    let b_sub_count_before_logout = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.path == "/graphql"
+                && r.auth.as_deref() == Some("Bearer tok-r23-b")
+                && (r.body.contains("subscribePush") || r.body.contains("unsubscribePush"))
+        })
+        .count();
+    engine.logout().await.unwrap();
+    let b_sub_count_after_logout = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.path == "/graphql"
+                && r.auth.as_deref() == Some("Bearer tok-r23-b")
+                && (r.body.contains("subscribePush") || r.body.contains("unsubscribePush"))
+        })
+        .count();
+    assert_eq!(
+        b_sub_count_after_logout, b_sub_count_before_logout,
+        "Account B's pre-commit failure triggered a mutating subscribePush/unsubscribePush during logout!"
     );
 
     // 3) Indirect endpoint isolation: Account A holds `push_endpoint_locks["ep-a"]`, Account B
