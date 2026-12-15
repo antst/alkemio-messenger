@@ -2,7 +2,7 @@ use thiserror::Error;
 
 pub type DomainResult<T> = Result<T, DomainError>;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum DomainError {
     #[error("invalid identifier: {0}")]
     InvalidId(String),

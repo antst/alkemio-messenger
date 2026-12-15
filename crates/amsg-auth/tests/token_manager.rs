@@ -280,3 +280,180 @@ async fn scoped_provider_coalesces_401s_and_never_crosses_account_sessions() {
     ));
     assert!(mgr.restore_session().await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn stalled_refresh_does_not_block_switch_and_cancelled_caller_persists_rotation() {
+    let seen_tokens = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    let seen_clone = seen_tokens.clone();
+    let accepted_notify = Arc::new(tokio::sync::Notify::new());
+    let accepted_clone = accepted_notify.clone();
+    let release_notify = Arc::new(tokio::sync::Notify::new());
+    let release_clone = release_notify.clone();
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let call_clone = call_num.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = seen_clone.clone();
+            let accepted = accepted_clone.clone();
+            let release = release_clone.clone();
+            let calls = call_clone.clone();
+            let base_url = base_str.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let req_line = head.lines().next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let (status, resp_bytes) =
+                    if method == "GET" && path == "/_matrix/client/v1/auth_metadata" {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "issuer": format!("{base_url}/"),
+                                "authorization_endpoint": format!("{base_url}/oauth2/auth"),
+                                "token_endpoint": format!("{base_url}/oauth2/token")
+                            }))
+                            .unwrap(),
+                        )
+                    } else if method == "POST" && path == "/oauth2/token" {
+                        let form: HashMap<String, String> =
+                            url::form_urlencoded::parse(body_part.as_bytes())
+                                .into_owned()
+                                .collect();
+                        let rt = form.get("refresh_token").cloned().unwrap_or_default();
+                        // Enforce Hydra rotating-token rule: reusing a spent refresh token fails 400!
+                        let first_use = seen.lock().unwrap().insert(rt);
+                        if !first_use {
+                            (
+                            400,
+                            b"{\"error\":\"invalid_grant\",\"error_description\":\"token reused\"}"
+                                .to_vec(),
+                        )
+                        } else {
+                            let idx = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            accepted.notify_waiters();
+                            release.notified().await;
+                            (
+                                200,
+                                serde_json::to_vec(&json!({
+                                    "access_token": format!("rot-access-{idx}"),
+                                    "token_type": "Bearer",
+                                    "expires_in": 600,
+                                    "refresh_token": format!("rot-refresh-{idx}")
+                                }))
+                                .unwrap(),
+                            )
+                        }
+                    } else {
+                        (404, b"{}".to_vec())
+                    };
+
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_bytes.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&resp_bytes).await;
+            });
+        }
+    });
+
+    let store = Arc::new(InMemorySecureStore::default());
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        store,
+    ));
+
+    let actor_a = ActorId(Uuid::new_v4());
+    let gen_a = mgr
+        .set_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: format!("@{}:alkem.io", actor_a.0),
+            device_id: DeviceId("dev-a".into()),
+            access_token: "expired-a".into(),
+            refresh_token: Some("refresh-1".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    let provider_a = mgr.scoped_provider(gen_a);
+
+    // Part A: Provider accepts `refresh-1`, caller is cancelled BEFORE response arrives ->
+    // detached task MUST still persist `rot-access-1` + `rot-refresh-1`!
+    let p_cancel = provider_a.clone();
+    let caller = tokio::spawn(async move { p_cancel.access_token().await });
+    accepted_notify.notified().await;
+    caller.abort();
+    let _ = caller.await;
+    release_notify.notify_waiters();
+
+    // Wait for the detached rotation to persist; `access_token()` must NEVER reuse `refresh-1`.
+    let tok = provider_a.access_token().await.unwrap();
+    assert_eq!(tok, "rot-access-1");
+    assert_eq!(
+        mgr.read_stored_session()
+            .unwrap()
+            .unwrap()
+            .refresh_token
+            .as_deref(),
+        Some("rot-refresh-1")
+    );
+    assert_eq!(call_num.load(Ordering::SeqCst), 1);
+
+    // Part B: Account A triggers a second refresh (`rot-refresh-1`) that STALLS on the wire ->
+    // switching to Account B MUST succeed immediately without waiting on Account A's refresh,
+    // and Account A's late response MUST NOT overwrite Account B in SecureStore!
+    let p_stall = provider_a.clone();
+    let _stalled = tokio::spawn(async move { p_stall.refresh_rejected("rot-access-1").await });
+    accepted_notify.notified().await;
+
+    let actor_b = ActorId(Uuid::new_v4());
+    let gen_b = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        mgr.set_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: format!("@{}:alkem.io", actor_b.0),
+            device_id: DeviceId("dev-b".into()),
+            access_token: "tok-b".into(),
+            refresh_token: Some("refresh-b".into()),
+            expires_at_unix_secs: None,
+        }),
+    )
+    .await
+    .expect("set_session blocked on stalled old-session refresh")
+    .unwrap();
+    let provider_b = mgr.scoped_provider(gen_b);
+    assert_eq!(provider_b.access_token().await.unwrap(), "tok-b");
+
+    // Release Account A's stalled refresh and confirm Account B's stored session is untouched.
+    release_notify.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let stored = mgr.read_stored_session().unwrap().unwrap();
+    assert_eq!(stored.actor_id, actor_b);
+    assert_eq!(stored.access_token, "tok-b");
+    assert_eq!(stored.refresh_token.as_deref(), Some("refresh-b"));
+}
