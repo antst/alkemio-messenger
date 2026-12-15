@@ -6,12 +6,19 @@ use reqwest::redirect::Policy;
 use serde::Deserialize;
 use url::Url;
 
-/// Minimal domain/path-scoped cookie jar for driving Kratos + Hydra browser flows
-/// without requiring extra external HTTP cookie crates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CookieEntry {
+    value: String,
+    secure: bool,
+    host_only: bool,
+}
+
+/// RFC 6265-compatible cookie jar enforcing `Domain` vs host-only matching,
+/// `Path` prefix matching, and the `Secure` attribute.
 #[derive(Default, Debug)]
 struct SimpleCookieJar {
-    /// Keyed by `(host, cookie_name)` -> `cookie_value`.
-    cookies: BTreeMap<(String, String), String>,
+    /// Keyed by `(domain, path, cookie_name)` -> `CookieEntry`.
+    cookies: BTreeMap<(String, String, String), CookieEntry>,
 }
 
 impl SimpleCookieJar {
@@ -19,7 +26,9 @@ impl SimpleCookieJar {
         let Some(host) = url.host_str() else {
             return;
         };
-        let host = host.to_ascii_lowercase();
+        let req_host = host.to_ascii_lowercase();
+        let default_path = default_cookie_path(url.path());
+
         for val in headers.get_all(SET_COOKIE) {
             let Ok(raw) = val.to_str() else {
                 continue;
@@ -33,41 +42,140 @@ impl SimpleCookieJar {
             };
             let name = name.trim().to_string();
             let value = value.trim().to_string();
-            let mut domain = host.clone();
+            if name.is_empty() {
+                continue;
+            }
+
+            let mut domain = req_host.clone();
+            let mut host_only = true;
+            let mut path = default_path.clone();
+            let mut secure = false;
             let mut expired = false;
+
             for attr in parts {
                 let attr = attr.trim();
-                if let Some((k, v)) = attr.split_once('=') {
+                if attr.eq_ignore_ascii_case("secure") {
+                    secure = true;
+                } else if let Some((k, v)) = attr.split_once('=') {
                     let k_low = k.trim().to_ascii_lowercase();
-                    if k_low == "domain" {
-                        domain = v.trim().trim_start_matches('.').to_ascii_lowercase();
-                    } else if k_low == "max-age" && v.trim().parse::<i64>().is_ok_and(|n| n <= 0) {
+                    let v_trimmed = v.trim();
+                    if k_low == "domain" && !v_trimmed.is_empty() {
+                        let candidate = v_trimmed.trim_start_matches('.').to_ascii_lowercase();
+                        // RFC 6265 §5.3: reject Domain attributes that do not domain-match the request host.
+                        if domain_matches(&req_host, &candidate) {
+                            domain = candidate;
+                            host_only = false;
+                        }
+                    } else if k_low == "path" && v_trimmed.starts_with('/') {
+                        path = v_trimmed.to_string();
+                    } else if k_low == "max-age" && v_trimmed.parse::<i64>().is_ok_and(|n| n <= 0) {
                         expired = true;
                     }
                 }
             }
+
+            let key = (domain, path, name);
             if expired || value.is_empty() {
-                self.cookies.remove(&(domain, name));
+                self.cookies.remove(&key);
             } else {
-                self.cookies.insert((domain, name), value);
+                self.cookies.insert(
+                    key,
+                    CookieEntry {
+                        value,
+                        secure,
+                        host_only,
+                    },
+                );
             }
         }
     }
 
     fn header_for(&self, url: &Url) -> Option<String> {
         let host = url.host_str()?.to_ascii_lowercase();
-        let pairs: Vec<String> = self
+        let req_path = url.path();
+        let is_https = url.scheme().eq_ignore_ascii_case("https");
+
+        let mut matched: Vec<(&str, &str, usize)> = self
             .cookies
             .iter()
-            .filter(|((domain, _), _)| host == *domain || host.ends_with(&format!(".{domain}")))
-            .map(|((_, name), val)| format!("{name}={val}"))
+            .filter(|((domain, path, _), entry)| {
+                let host_ok = if entry.host_only {
+                    host == *domain
+                } else {
+                    domain_matches(&host, domain)
+                };
+                let path_ok = path_matches(req_path, path);
+                let secure_ok = !entry.secure || is_https;
+                host_ok && path_ok && secure_ok
+            })
+            .map(|((_, path, name), entry)| (name.as_str(), entry.value.as_str(), path.len()))
             .collect();
-        if pairs.is_empty() {
+
+        // Longer paths have higher precedence per RFC 6265 §5.4.
+        matched.sort_by(|a, b| b.2.cmp(&a.2));
+
+        if matched.is_empty() {
             None
         } else {
-            Some(pairs.join("; "))
+            Some(
+                matched
+                    .into_iter()
+                    .map(|(k, v, _)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
         }
     }
+}
+
+fn default_cookie_path(req_path: &str) -> String {
+    if !req_path.starts_with('/') {
+        return "/".to_string();
+    }
+    match req_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => req_path[..idx].to_string(),
+    }
+}
+
+fn domain_matches(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    if req_path.starts_with(cookie_path) {
+        if cookie_path.ends_with('/') {
+            return true;
+        }
+        if req_path.as_bytes().get(cookie_path.len()) == Some(&b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensures a credential-bearing POST target (`Kratos` login or `Hydra` consent) matches
+/// the configured Alkemio identity origin (same scheme, host, and port) so a hostile or
+/// misconfigured redirect cannot exfiltrate `email`/`password` or downgrade HTTPS to HTTP.
+fn verify_same_identity_origin(target: &Url, allowed_origin: &Url) -> DomainResult<()> {
+    let same = target
+        .scheme()
+        .eq_ignore_ascii_case(allowed_origin.scheme())
+        && target.host_str().map(|h| h.to_ascii_lowercase())
+            == allowed_origin.host_str().map(|h| h.to_ascii_lowercase())
+        && target.port_or_known_default() == allowed_origin.port_or_known_default();
+    if !same {
+        return Err(DomainError::Protocol(format!(
+            "refusing to post credentials/consent to untrusted origin {} (expected {}://{})",
+            redact_url(target),
+            allowed_origin.scheme(),
+            allowed_origin.authority()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -79,11 +187,15 @@ pub struct HeadlessOAuthResult {
 }
 
 /// Drives a real Kratos + Hydra browser authorization flow headlessly using an
-/// isolated cookie jar until Hydra redirects to `redirect_prefix` (e.g.
+/// isolated RFC 6265 cookie jar until Hydra redirects to `redirect_uri` (e.g.
 /// `http://127.0.0.1:<port>/callback`), then delivers that final GET to the
 /// loopback listener so the full loopback path is verified end-to-end.
+///
+/// Only submits credentials and consent forms to `allowed_identity_origin` (exact
+/// scheme + host + port match).
 pub async fn drive_headless_oauth(
     authorize_url: &Url,
+    allowed_identity_origin: &Url,
     redirect_uri: &Url,
     email: &str,
     password: &str,
@@ -111,7 +223,7 @@ pub async fn drive_headless_oauth(
     for step in 0..30 {
         hops.push(format!("#{step} GET {}", redact_url(&current)));
 
-        // Reached the loopback redirect URI: deliver it to the loopback listener and return!
+        // Reached the loopback redirect URI: deliver it to the loopback listener and return.
         if current.as_str().starts_with(&redirect_prefix) {
             let _ = client.get(current.clone()).send().await;
             return Ok(HeadlessOAuthResult {
@@ -126,8 +238,17 @@ pub async fn drive_headless_oauth(
         // Handle via Kratos's public JSON flow API directly so backend-only dev stacks
         // (without a running frontend SPA at `/login`) work seamlessly.
         if !login_submitted && let Some(flow_id) = query_param(&current, "flow") {
-            let next_url =
-                submit_kratos_login(&client, &mut jar, &current, &flow_id, email, password).await?;
+            verify_same_identity_origin(&current, allowed_identity_origin)?;
+            let next_url = submit_kratos_login(
+                &client,
+                &mut jar,
+                &current,
+                allowed_identity_origin,
+                &flow_id,
+                email,
+                password,
+            )
+            .await?;
             login_submitted = true;
             hops.push(format!("#{step} POST kratos-login flow={flow_id}"));
             current = next_url;
@@ -170,17 +291,7 @@ pub async fn drive_headless_oauth(
             )));
         }
 
-        // Case 1: Kratos login flow (query param `?flow=<uuid>` on SPA or HTML login page)
-        if !login_submitted && let Some(flow_id) = query_param(&current, "flow") {
-            let next_url =
-                submit_kratos_login(&client, &mut jar, &current, &flow_id, email, password).await?;
-            login_submitted = true;
-            hops.push(format!("#{step} POST kratos-login flow={flow_id}"));
-            current = next_url;
-            continue;
-        }
-
-        // Case 2: Hydra consent page (HTML form with consent_challenge / Continue)
+        // Case 1: Hydra consent page (HTML form with consent_challenge / Continue)
         if !consent_submitted
             && (current.path().contains("consent")
                 || body.contains("consent_challenge")
@@ -199,6 +310,7 @@ pub async fn drive_headless_oauth(
                     ))
                 })?
             };
+            verify_same_identity_origin(&action_url, allowed_identity_origin)?;
 
             let mut form_fields: Vec<(String, String)> = form.hidden_inputs.clone();
             if let Some((k, v)) = form.accept_submit {
@@ -240,7 +352,7 @@ pub async fn drive_headless_oauth(
             )));
         }
 
-        // Case 3: Pure HTML login form (fallback if server renders HTML login directly)
+        // Case 2: Pure HTML login form (fallback if server renders HTML login directly)
         if !login_submitted
             && let Some(form) = parse_html_form(&body)
             && form.has_password_input
@@ -252,6 +364,8 @@ pub async fn drive_headless_oauth(
                     DomainError::Protocol(format!("invalid login form action {}: {e}", form.action))
                 })?
             };
+            verify_same_identity_origin(&action_url, allowed_identity_origin)?;
+
             let mut fields = form.hidden_inputs;
             fields.push(("identifier".to_string(), email.to_string()));
             fields.push(("password".to_string(), password.to_string()));
@@ -329,12 +443,16 @@ async fn submit_kratos_login(
     client: &reqwest::Client,
     jar: &mut SimpleCookieJar,
     page_url: &Url,
+    allowed_identity_origin: &Url,
     flow_id: &str,
     email: &str,
     password: &str,
 ) -> DomainResult<Url> {
-    // Try standard Alkemio reverse-proxy Kratos paths on the same origin.
-    let origin = format!("{}://{}", page_url.scheme(), page_url.authority());
+    let origin = format!(
+        "{}://{}",
+        allowed_identity_origin.scheme(),
+        allowed_identity_origin.authority()
+    );
     let candidate_paths = [
         format!("{origin}/ory/kratos/public/self-service/login/flows?id={flow_id}"),
         format!("{origin}/kratos/self-service/login/flows?id={flow_id}"),
@@ -389,6 +507,7 @@ async fn submit_kratos_login(
     let action_url = page_url.join(&flow.ui.action).map_err(|e| {
         DomainError::Protocol(format!("invalid Kratos action {}: {e}", flow.ui.action))
     })?;
+    verify_same_identity_origin(&action_url, allowed_identity_origin)?;
 
     let mut form_fields = vec![
         ("method".to_string(), "password".to_string()),
@@ -616,27 +735,75 @@ mod tests {
     }
 
     #[test]
-    fn cookie_jar_matches_exact_and_parent_domain_and_clears_expired() {
+    fn cookie_jar_enforces_secure_path_and_host_only_scoping() {
         let mut jar = SimpleCookieJar::default();
-        let u = Url::parse("http://localhost:3620/kratos/login").unwrap();
+        let https_kratos = Url::parse("https://alkem.io/ory/kratos/login").unwrap();
         let mut h = reqwest::header::HeaderMap::new();
         h.append(
             SET_COOKIE,
-            "ory_kratos_session=abc; Path=/; HttpOnly".parse().unwrap(),
+            "sec_tok=secret; Path=/ory/kratos; Secure; HttpOnly"
+                .parse()
+                .unwrap(),
         );
-        h.append(SET_COOKIE, "csrf_token=xyz; Path=/".parse().unwrap());
-        jar.store_from_response(&u, &h);
+        h.append(SET_COOKIE, "host_only=h1; Path=/ory".parse().unwrap());
+        h.append(
+            SET_COOKIE,
+            "sub_ok=s1; Domain=alkem.io; Path=/".parse().unwrap(),
+        );
+        jar.store_from_response(&https_kratos, &h);
 
-        let header = jar.header_for(&u).unwrap();
-        assert!(header.contains("ory_kratos_session=abc"));
-        assert!(header.contains("csrf_token=xyz"));
+        // HTTPS matching path receives all three
+        let header_https = jar
+            .header_for(&Url::parse("https://alkem.io/ory/kratos/flows").unwrap())
+            .unwrap();
+        assert!(header_https.contains("sec_tok=secret"));
+        assert!(header_https.contains("host_only=h1"));
+        assert!(header_https.contains("sub_ok=s1"));
 
-        let mut h2 = reqwest::header::HeaderMap::new();
-        h2.append(SET_COOKIE, "csrf_token=; Max-Age=0".parse().unwrap());
-        jar.store_from_response(&u, &h2);
-        assert_eq!(
-            jar.header_for(&u).as_deref(),
-            Some("ory_kratos_session=abc")
+        // HTTP downgrade NEVER receives Secure cookie
+        let header_http = jar
+            .header_for(&Url::parse("http://alkem.io/ory/kratos/flows").unwrap())
+            .unwrap();
+        assert!(!header_http.contains("sec_tok=secret"));
+        assert!(header_http.contains("host_only=h1"));
+
+        // Different path (/api/oidc) does NOT receive /ory/kratos or /ory cookies
+        let header_other_path = jar
+            .header_for(&Url::parse("https://alkem.io/api/oidc/consent").unwrap())
+            .unwrap();
+        assert!(!header_other_path.contains("sec_tok"));
+        assert!(!header_other_path.contains("host_only"));
+        assert!(header_other_path.contains("sub_ok=s1"));
+
+        // Subdomain does NOT receive host_only cookie, only explicit Domain cookie
+        let header_sub = jar
+            .header_for(&Url::parse("https://sub.alkem.io/ory/kratos").unwrap())
+            .unwrap();
+        assert!(!header_sub.contains("host_only"));
+        assert!(header_sub.contains("sub_ok=s1"));
+    }
+
+    #[test]
+    fn credential_destination_rejects_cross_origin_and_scheme_downgrade() {
+        let allowed = Url::parse("https://alkem.io").unwrap();
+        verify_same_identity_origin(
+            &Url::parse("https://alkem.io/ory/kratos").unwrap(),
+            &allowed,
+        )
+        .unwrap();
+        assert!(
+            verify_same_identity_origin(
+                &Url::parse("http://alkem.io/ory/kratos").unwrap(),
+                &allowed
+            )
+            .is_err()
+        );
+        assert!(
+            verify_same_identity_origin(
+                &Url::parse("https://evil.example/ory/kratos").unwrap(),
+                &allowed
+            )
+            .is_err()
         );
     }
 }

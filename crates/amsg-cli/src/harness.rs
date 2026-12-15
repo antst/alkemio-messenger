@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use amsg_auth::{OidcClient, OidcConfig};
 use amsg_core::{CoreEvent, EngineConfig, MessengerEngine};
-use amsg_domain::{ChatFilter, DomainError, DomainResult, PushTransport, SyncStatus};
-use serde::Serialize;
+use amsg_domain::{AuthSession, ChatFilter, DomainError, DomainResult, PushTransport, SyncStatus};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::file_store::FileSecureStore;
@@ -131,6 +131,7 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
 
     let oauth_res = drive_headless_oauth(
         &auth_req.authorize_url,
+        &cfg.homeserver_url,
         &redirect_uri,
         &cfg.email,
         &cfg.password,
@@ -140,14 +141,18 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
         .await
         .map_err(|e| DomainError::Protocol(format!("loopback wait task panicked: {e}")))??;
 
+    // #263 D6 requires the consent screen on EVERY sign-in.
+    if !oauth_res.consent_page_seen {
+        return Err(DomainError::Protocol(
+            "expected Hydra consent page ('Continue to Alkemio Messenger?'), but sign-in bypassed consent"
+                .into(),
+        ));
+    }
+
     steps.push(StepReport {
         name: "headless_kratos_hydra_consent".into(),
         status: "PASS".into(),
-        detail: format!(
-            "consent_page_seen={} hops={}",
-            oauth_res.consent_page_seen,
-            oauth_res.hops.len()
-        ),
+        detail: format!("consent_page_seen=true hops={}", oauth_res.hops.len()),
     });
 
     // 5. Complete login (PKCE token exchange + /_matrix/client/v3/account/whoami verification).
@@ -156,6 +161,7 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
         .await?;
     let has_refresh = session.refresh_token.is_some();
     if !has_refresh {
+        let _ = engine.logout().await;
         return Err(DomainError::Protocol(
             "token exchange did not return a refresh_token".into(),
         ));
@@ -164,24 +170,95 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
         name: "complete_login_whoami".into(),
         status: "PASS".into(),
         detail: format!(
-            "actor={} matrix_user={} device={} refresh_token_present={has_refresh}",
+            "actor={} matrix_user={} device={} refresh_token_present=true",
             session.actor_id.0,
             session.matrix_user_id,
             session.device_id.as_str()
         ),
     });
 
+    // Once the server-side device grant is active, run all post-login checks inside a helper
+    // so ANY error still attempts remote `engine.logout()` before returning and before the
+    // caller removes the temporary profile directory.
+    let post_login_res = run_authenticated_steps(&engine, &cfg, &session, &mut steps).await;
+    let rotated = match post_login_res {
+        Ok(rotated) => rotated,
+        Err(err) => {
+            engine.stop_sync().await;
+            let _ = engine.logout().await;
+            return Err(err);
+        }
+    };
+
+    // 10. Clean logout (Matrix /v3/logout + push unsubscribe + local session wipe)
+    //     and verify Matrix token (HTTP 401) + refresh token (HTTP 400 error=invalid_grant).
+    engine.logout().await?;
+    let restored = engine.restore_session().await?;
+    if restored.is_some() {
+        return Err(DomainError::Storage(
+            "restore_session returned Some after logout".into(),
+        ));
+    }
+
+    let http = reqwest::Client::new();
+    let whoami_url = cfg
+        .homeserver_url
+        .join("/_matrix/client/v3/account/whoami")
+        .map_err(|e| DomainError::InvalidConfig(format!("whoami url: {e}")))?;
+    let post_logout_whoami = http
+        .get(whoami_url)
+        .bearer_auth(&rotated.access_token)
+        .send()
+        .await
+        .map_err(|e| DomainError::Network(format!("post-logout whoami: {e}")))?;
+    if post_logout_whoami.status().as_u16() != 401 {
+        return Err(DomainError::Protocol(format!(
+            "expected HTTP 401 on post-logout Matrix whoami, got {}",
+            post_logout_whoami.status().as_u16()
+        )));
+    }
+
+    let oidc = OidcClient::new(http.clone());
+    let metadata = oidc.discover(&cfg.homeserver_url).await?;
+    verify_refresh_revoked_invalid_grant(
+        &http,
+        &metadata.token_endpoint,
+        &cfg.client_id,
+        rotated.refresh_token.as_deref().unwrap_or_default(),
+    )
+    .await?;
+
+    steps.push(StepReport {
+        name: "logout_and_revocation".into(),
+        status: "PASS".into(),
+        detail:
+            "logout 200, local wipe OK, post-logout Matrix whoami=401, refresh=400 invalid_grant"
+                .into(),
+    });
+
+    Ok(LiveE2eReport {
+        passed: true,
+        homeserver_url: cfg.homeserver_url.to_string(),
+        server_name: cfg.server_name,
+        client_id: cfg.client_id,
+        steps,
+    })
+}
+
+async fn run_authenticated_steps(
+    engine: &MessengerEngine,
+    cfg: &LiveE2eConfig,
+    session: &AuthSession,
+    steps: &mut Vec<StepReport>,
+) -> DomainResult<AuthSession> {
     // 6. Verify GraphQL viewer() with the same combined bearer token (#263 D5).
     let viewer = engine.viewer().await?;
     steps.push(StepReport {
         name: "graphql_viewer".into(),
         status: "PASS".into(),
         detail: format!(
-            "actor={} matrix_user={} unread_notifications={} second_factor_required={}",
-            viewer.actor_id.0,
-            viewer.matrix_user_id,
-            viewer.unread_notifications,
-            viewer.second_factor_required
+            "actor={} unread_notifications={} second_factor_required={}",
+            viewer.actor_id.0, viewer.unread_notifications, viewer.second_factor_required
         ),
     });
 
@@ -245,91 +322,64 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
         ),
     });
 
-    // 9. Optional push subscription lifecycle verification.
+    // 9. Push subscription verification (fails strictly when `cfg.test_push == true`).
     if cfg.test_push {
         let synthetic_token = format!("amsg-e2e-apns-{}", uuid::Uuid::new_v4().simple());
-        match engine
+        let info = engine
             .register_push_token(PushTransport::Apns, &synthetic_token, Some("amsg-cli-e2e"))
-            .await
-        {
-            Ok(info) => {
-                steps.push(StepReport {
-                    name: "graphql_subscribe_push".into(),
-                    status: "PASS".into(),
-                    detail: format!("subscription_id={} status={}", info.id, info.status),
-                });
-            }
-            Err(DomainError::Unavailable(msg)) => {
-                steps.push(StepReport {
-                    name: "graphql_subscribe_push".into(),
-                    status: "SKIP".into(),
-                    detail: format!("push disabled on dev stack: {msg}"),
-                });
-            }
-            Err(err) => return Err(err),
-        }
+            .await?;
+        steps.push(StepReport {
+            name: "graphql_subscribe_push".into(),
+            status: "PASS".into(),
+            detail: format!("subscription_id={} status={}", info.id, info.status),
+        });
     }
 
-    // 10. Clean logout (Matrix /v3/logout + push unsubscribe + local session wipe)
-    //     and verify Matrix token + refresh token are revoked server-side.
-    engine.logout().await?;
-    let restored = engine.restore_session().await?;
-    if restored.is_some() {
-        return Err(DomainError::Storage(
-            "restore_session returned Some after logout".into(),
-        ));
-    }
-    let http = reqwest::Client::new();
-    let whoami_url = cfg
-        .homeserver_url
-        .join("/_matrix/client/v3/account/whoami")
-        .map_err(|e| DomainError::InvalidConfig(format!("whoami url: {e}")))?;
-    let post_logout_whoami = http
-        .get(whoami_url)
-        .bearer_auth(&rotated.access_token)
+    Ok(rotated)
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthErrorBody {
+    error: Option<String>,
+}
+
+/// Directly asserts that the OAuth token endpoint rejects the revoked refresh token with
+/// exact HTTP `400` and JSON `{"error": "invalid_grant"}`, without ever logging tokens.
+async fn verify_refresh_revoked_invalid_grant(
+    http: &reqwest::Client,
+    token_endpoint: &str,
+    client_id: &str,
+    refresh_token: &str,
+) -> DomainResult<()> {
+    let resp = http
+        .post(token_endpoint)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("refresh_token", refresh_token),
+        ])
         .send()
         .await
-        .map_err(|e| DomainError::Network(format!("post-logout whoami: {e}")))?;
-    if post_logout_whoami.status().as_u16() != 401 {
-        return Err(DomainError::Protocol(format!(
-            "expected HTTP 401 on post-logout Matrix whoami, got {}",
-            post_logout_whoami.status().as_u16()
-        )));
-    }
-    let oidc = OidcClient::new(http);
-    let metadata = oidc.discover(&cfg.homeserver_url).await?;
-    let oidc_cfg = OidcConfig {
-        client_id: cfg.client_id.clone(),
-        redirect_uri: redirect_uri.clone(),
-        audiences: Vec::new(),
-    };
-    let refresh_after_logout = oidc
-        .refresh(
-            &metadata,
-            &oidc_cfg,
-            rotated.refresh_token.as_deref().unwrap_or_default(),
-        )
-        .await;
-    if !matches!(refresh_after_logout, Err(DomainError::Unauthenticated(_))) {
-        return Err(DomainError::Protocol(format!(
-            "expected Unauthenticated on post-logout refresh, got {refresh_after_logout:?}"
-        )));
-    }
-    steps.push(StepReport {
-        name: "logout_and_revocation".into(),
-        status: "PASS".into(),
-        detail:
-            "logout 200, local wipe OK, post-logout Matrix whoami=401, refresh=400 invalid_grant"
-                .into(),
-    });
+        .map_err(|e| DomainError::Network(format!("post-logout refresh check: {e}")))?;
 
-    Ok(LiveE2eReport {
-        passed: true,
-        homeserver_url: cfg.homeserver_url.to_string(),
-        server_name: cfg.server_name,
-        client_id: cfg.client_id,
-        steps,
-    })
+    let status = resp.status().as_u16();
+    if status != 400 {
+        return Err(DomainError::Protocol(format!(
+            "expected HTTP 400 invalid_grant on post-logout refresh, got HTTP {status} (token response redacted)"
+        )));
+    }
+    let parsed: OAuthErrorBody = resp.json().await.map_err(|_| {
+        DomainError::Protocol(
+            "post-logout refresh returned HTTP 400 with non-JSON error body".into(),
+        )
+    })?;
+    if parsed.error.as_deref() != Some("invalid_grant") {
+        return Err(DomainError::Protocol(format!(
+            "expected OAuth error=invalid_grant on post-logout refresh, got {:?}",
+            parsed.error
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -351,5 +401,61 @@ mod tests {
             default_graphql_url(&prod).unwrap().as_str(),
             "https://alkem.io/graphql"
         );
+    }
+
+    #[tokio::test]
+    async fn verify_refresh_revoked_requires_exact_400_invalid_grant_and_redacts_secrets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_one_shot(response: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+            format!("http://127.0.0.1:{}/token", addr.port())
+        }
+
+        let http = reqwest::Client::new();
+
+        // Exact 400 invalid_grant passes
+        let ok_url = spawn_one_shot(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"error\":\"invalid_grant\"}",
+        )
+        .await;
+        verify_refresh_revoked_invalid_grant(&http, &ok_url, "alkemio-messenger", "rt-1")
+            .await
+            .unwrap();
+
+        // 401 is rejected (not treated as 400 invalid_grant)
+        let err_401_url = spawn_one_shot(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"error\":\"invalid_grant\"}",
+        )
+        .await;
+        assert!(
+            verify_refresh_revoked_invalid_grant(&http, &err_401_url, "alkemio-messenger", "rt-1")
+                .await
+                .is_err()
+        );
+
+        // Unexpected 200 with secret tokens fails AND NEVER leaks tokens in the error string
+        let secret_body = "{\"access_token\":\"TOPSECRET_AT\",\"refresh_token\":\"TOPSECRET_RT\"}";
+        let resp_200 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{secret_body}",
+            secret_body.len()
+        );
+        let leaked_url = spawn_one_shot(Box::leak(resp_200.into_boxed_str())).await;
+        let err =
+            verify_refresh_revoked_invalid_grant(&http, &leaked_url, "alkemio-messenger", "rt-1")
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(!err.contains("TOPSECRET_AT"));
+        assert!(!err.contains("TOPSECRET_RT"));
     }
 }

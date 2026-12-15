@@ -1,11 +1,69 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use amsg_auth::SecureStore;
 use amsg_domain::{DomainError, DomainResult};
+use serde::{Deserialize, Serialize};
+
+const PROFILE_BINDING_KEY: &str = "amsg.cli.profile_binding.v1";
+
+/// Persisted server/client identity bound to a CLI profile so a saved bearer token
+/// can never be sent to a different `--homeserver`, `--graphql`, `--server-name`, or `--client-id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileBinding {
+    pub homeserver_url: String,
+    pub graphql_url: String,
+    pub server_name: String,
+    pub client_id: String,
+}
+
+/// Exclusive OS advisory lock (`flock` / `LockFileEx`) guarding a CLI `--data-dir`
+/// across separate processes so concurrent `amsg-cli` invocations cannot race
+/// single-use OAuth refresh token rotation or `logout()`.
+pub struct ProfileLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl ProfileLock {
+    pub fn acquire(data_dir: &Path) -> DomainResult<Self> {
+        fs::create_dir_all(data_dir).map_err(|e| {
+            DomainError::Storage(format!("create profile dir {}: {e}", data_dir.display()))
+        })?;
+        let lock_path = data_dir.join(".amsg-cli.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                DomainError::Storage(format!("open profile lock {}: {e}", lock_path.display()))
+            })?;
+
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                _file: file,
+                path: lock_path,
+            }),
+            Err(fs::TryLockError::WouldBlock) => Err(DomainError::Unavailable(format!(
+                "profile {} is currently locked by another amsg-cli process; wait for it to finish or use a separate --data-dir",
+                data_dir.display()
+            ))),
+            Err(fs::TryLockError::Error(err)) => Err(DomainError::Storage(format!(
+                "lock profile {}: {err}",
+                lock_path.display()
+            ))),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
 
 /// File-backed `SecureStore` for CLI sessions and dev/QA harnesses.
 ///
@@ -38,6 +96,48 @@ impl FileSecureStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn save_binding(&self, binding: &ProfileBinding) -> DomainResult<()> {
+        let raw = serde_json::to_string(binding)
+            .map_err(|e| DomainError::Storage(format!("serialize profile binding: {e}")))?;
+        self.set(PROFILE_BINDING_KEY, &raw)
+    }
+
+    pub fn load_binding(&self) -> DomainResult<Option<ProfileBinding>> {
+        let Some(raw) = self.get(PROFILE_BINDING_KEY)? else {
+            return Ok(None);
+        };
+        let binding = serde_json::from_str(&raw)
+            .map_err(|e| DomainError::Storage(format!("corrupt profile binding: {e}")))?;
+        Ok(Some(binding))
+    }
+
+    pub fn clear_binding(&self) -> DomainResult<()> {
+        self.delete(PROFILE_BINDING_KEY)
+    }
+
+    /// Rejects restoring a saved session when the caller's target server/client differs
+    /// from the profile's bound server/client.
+    pub fn verify_binding(&self, expected: &ProfileBinding) -> DomainResult<()> {
+        match self.load_binding()? {
+            Some(bound) if bound == *expected => Ok(()),
+            Some(bound) => Err(DomainError::InvalidConfig(format!(
+                "profile server mismatch: saved session is bound to homeserver={} graphql={} server_name={} client_id={}, \
+                 but command requested homeserver={} graphql={} server_name={} client_id={}; use a separate --data-dir or log out first",
+                bound.homeserver_url,
+                bound.graphql_url,
+                bound.server_name,
+                bound.client_id,
+                expected.homeserver_url,
+                expected.graphql_url,
+                expected.server_name,
+                expected.client_id
+            ))),
+            None => Err(DomainError::Unauthenticated(
+                "profile has no server binding — run `amsg-cli login` first".into(),
+            )),
+        }
     }
 
     fn read_map(&self) -> DomainResult<BTreeMap<String, String>> {
@@ -172,7 +272,6 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Re-open in a fresh instance to verify on-disk persistence.
         let store2 = FileSecureStore::new(&secrets_path).unwrap();
         assert_eq!(store2.get("session").unwrap().as_deref(), Some("token-1"));
 
@@ -181,6 +280,39 @@ mod tests {
 
         store2.delete("session").unwrap();
         assert_eq!(store2.get("session").unwrap(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_lock_prevents_concurrent_access_and_binding_rejects_server_mismatch() {
+        let dir = std::env::temp_dir().join(format!("amsg-cli-lock-{}", uuid::Uuid::new_v4()));
+        let lock1 = ProfileLock::acquire(&dir).unwrap();
+        assert!(matches!(
+            ProfileLock::acquire(&dir),
+            Err(DomainError::Unavailable(_))
+        ));
+        drop(lock1);
+        let _lock2 = ProfileLock::acquire(&dir).unwrap();
+
+        let store = FileSecureStore::new(dir.join("secrets.json")).unwrap();
+        let bound = ProfileBinding {
+            homeserver_url: "http://localhost:3620/".into(),
+            graphql_url: "http://localhost:3620/graphql".into(),
+            server_name: "localhost:3620".into(),
+            client_id: "alkemio-messenger".into(),
+        };
+        store.save_binding(&bound).unwrap();
+        store.verify_binding(&bound).unwrap();
+
+        let different_graphql = ProfileBinding {
+            graphql_url: "https://evil.example/graphql".into(),
+            ..bound.clone()
+        };
+        assert!(matches!(
+            store.verify_binding(&different_graphql),
+            Err(DomainError::InvalidConfig(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

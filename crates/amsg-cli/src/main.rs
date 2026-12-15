@@ -3,13 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use amsg_auth::OidcConfig;
-use amsg_cli::file_store::FileSecureStore;
+use amsg_cli::file_store::{FileSecureStore, ProfileBinding, ProfileLock};
 use amsg_cli::harness::{LiveE2eConfig, default_graphql_url, default_server_name, run_live_e2e};
 use amsg_cli::loopback::LoopbackCallbackServer;
 use amsg_core::{CoreEvent, EngineConfig, MessengerEngine};
 use amsg_domain::{
-    ActorId, ChatFilter, DomainError, DomainResult, Mentions, MessageBody, MessageId,
-    PushTransport, RoomId,
+    ActorId, ChatFilter, DomainError, DomainResult, Mentions, MessageBody, MessageId, RoomId,
+    SendState,
 };
 use url::Url;
 use uuid::Uuid;
@@ -21,6 +21,17 @@ struct CliGlobals {
     server_name: String,
     client_id: String,
     data_dir: PathBuf,
+}
+
+impl CliGlobals {
+    fn binding(&self) -> ProfileBinding {
+        ProfileBinding {
+            homeserver_url: self.homeserver_url.to_string(),
+            graphql_url: self.graphql_url.to_string(),
+            server_name: self.server_name.clone(),
+            client_id: self.client_id.clone(),
+        }
+    }
 }
 
 #[tokio::main]
@@ -54,7 +65,6 @@ async fn run() -> DomainResult<()> {
         "create-dm" => cmd_create_dm(globals, cmd_args).await,
         "create-group" => cmd_create_group(globals, cmd_args).await,
         "search" => cmd_search(globals, cmd_args).await,
-        "push-register" => cmd_push_register(globals, cmd_args).await,
         "logout" => cmd_logout(globals).await,
         "e2e-headless" => cmd_e2e_headless(globals, cmd_args).await,
         other => Err(DomainError::InvalidConfig(format!(
@@ -147,9 +157,16 @@ fn require_value(args: &[String], idx: usize, flag: &str) -> DomainResult<String
         .ok_or_else(|| DomainError::InvalidConfig(format!("missing value for {flag}")))
 }
 
-fn build_engine(globals: &CliGlobals, redirect_uri: Url) -> DomainResult<MessengerEngine> {
+struct LockedProfile {
+    _lock: ProfileLock,
+    store: Arc<FileSecureStore>,
+    engine: MessengerEngine,
+}
+
+fn build_locked_engine(globals: &CliGlobals, redirect_uri: Url) -> DomainResult<LockedProfile> {
+    let lock = ProfileLock::acquire(&globals.data_dir)?;
     let store = Arc::new(FileSecureStore::new(globals.data_dir.join("secrets.json"))?);
-    MessengerEngine::new(
+    let engine = MessengerEngine::new(
         EngineConfig::new(
             globals.homeserver_url.clone(),
             globals.graphql_url.clone(),
@@ -161,20 +178,41 @@ fn build_engine(globals: &CliGlobals, redirect_uri: Url) -> DomainResult<Messeng
                 audiences: Vec::new(),
             },
         ),
+        store.clone(),
+    )?;
+    Ok(LockedProfile {
+        _lock: lock,
         store,
-    )
+        engine,
+    })
 }
 
-async fn restore_engine(globals: &CliGlobals) -> DomainResult<MessengerEngine> {
+async fn restore_locked_engine(globals: &CliGlobals) -> DomainResult<LockedProfile> {
     let redirect =
         Url::parse("http://127.0.0.1/callback").expect("valid default loopback redirect");
-    let engine = build_engine(globals, redirect)?;
-    if engine.restore_session().await?.is_none() {
+    let profile = build_locked_engine(globals, redirect)?;
+
+    // Reject cross-server/client mismatches BEFORE restoring or making any HTTP call so a
+    // saved bearer token can never be sent to a different `--homeserver` or `--graphql` URL.
+    profile.store.verify_binding(&globals.binding())?;
+
+    let Some(session) = profile.engine.restore_session().await? else {
         return Err(DomainError::Unauthenticated(
             "no saved session found — run `amsg-cli login` first".into(),
         ));
+    };
+
+    if session.homeserver_url != globals.homeserver_url
+        || session.graphql_url != globals.graphql_url
+        || session.server_name != globals.server_name
+    {
+        return Err(DomainError::InvalidConfig(
+            "saved session server metadata does not match CLI flags; log out or use a separate --data-dir"
+                .into(),
+        ));
     }
-    Ok(engine)
+
+    Ok(profile)
 }
 
 async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
@@ -198,8 +236,8 @@ async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
 
     let loopback = LoopbackCallbackServer::bind().await?;
     let redirect_uri = loopback.redirect_uri().clone();
-    let engine = build_engine(&globals, redirect_uri)?;
-    let auth_req = engine.begin_login().await?;
+    let profile = build_locked_engine(&globals, redirect_uri)?;
+    let auth_req = profile.engine.begin_login().await?;
 
     println!("Open this URL in your browser to sign in:");
     println!("  {}", auth_req.authorize_url);
@@ -212,7 +250,9 @@ async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     let cb = loopback
         .wait_for_callback(&auth_req.state, Duration::from_secs(timeout_secs))
         .await?;
-    let session = engine.complete_login(&cb.code, &cb.state).await?;
+    let session = profile.engine.complete_login(&cb.code, &cb.state).await?;
+    profile.store.save_binding(&globals.binding())?;
+
     println!("Signed in successfully:");
     println!("  actor_id:       {}", session.actor_id.0);
     println!("  matrix_user_id: {}", session.matrix_user_id);
@@ -229,8 +269,8 @@ async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
 }
 
 async fn cmd_whoami(globals: CliGlobals) -> DomainResult<()> {
-    let engine = restore_engine(&globals).await?;
-    let viewer = engine.viewer().await?;
+    let profile = restore_locked_engine(&globals).await?;
+    let viewer = profile.engine.viewer().await?;
     println!("actor_id:               {}", viewer.actor_id.0);
     println!("matrix_user_id:         {}", viewer.matrix_user_id);
     println!("unread_notifications:   {}", viewer.unread_notifications);
@@ -258,9 +298,9 @@ async fn cmd_sync(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         i += 1;
     }
 
-    let engine = restore_engine(&globals).await?;
-    let mut events = engine.subscribe();
-    engine.start_sync().await?;
+    let profile = restore_locked_engine(&globals).await?;
+    let mut events = profile.engine.subscribe();
+    profile.engine.start_sync().await?;
     println!("Sliding Sync started (press Ctrl-C to stop)...");
 
     let deadline = seconds.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
@@ -293,13 +333,15 @@ async fn cmd_sync(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         }
     }
 
-    engine.stop_sync().await;
+    profile.engine.stop_sync().await;
     Ok(())
 }
 
 async fn cmd_rooms(globals: CliGlobals) -> DomainResult<()> {
-    let engine = restore_engine(&globals).await?;
-    let rooms = engine.cached_conversations(&ChatFilter::All, false)?;
+    let profile = restore_locked_engine(&globals).await?;
+    let rooms = profile
+        .engine
+        .cached_conversations(&ChatFilter::All, false)?;
     if rooms.is_empty() {
         println!("No cached rooms. Run `amsg-cli sync --seconds 5` first.");
         return Ok(());
@@ -330,8 +372,11 @@ async fn cmd_timeline(globals: CliGlobals, args: &[String]) -> DomainResult<()> 
             .map_err(|_| DomainError::InvalidConfig("invalid --limit".into()))?;
     }
 
-    let engine = restore_engine(&globals).await?;
-    let page = engine.fetch_room_history(room_id, None, limit).await?;
+    let profile = restore_locked_engine(&globals).await?;
+    let page = profile
+        .engine
+        .fetch_room_history(room_id, None, limit)
+        .await?;
     for item in page.items {
         println!(
             "{} | sender={} | ts={} | {:?}",
@@ -378,22 +423,63 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         i += 1;
     }
 
-    let engine = restore_engine(&globals).await?;
+    let profile = restore_locked_engine(&globals).await?;
+    let mut events = profile.engine.subscribe();
     let body = MessageBody {
         plain: text,
         html: None,
         mentions: Mentions::default(),
     };
-    let item = engine
+    let item = profile
+        .engine
         .enqueue_text_message(room_id, body, reply_to, thread_root)
         .await?;
-    println!(
-        "Enqueued message txn_id={} state={:?}",
-        item.txn_id, item.state
-    );
-    // Allow outbox worker to flush before process exit.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    Ok(())
+
+    // Wait for the outbox worker to report terminal delivery outcome for this room.
+    let wait_res = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(CoreEvent::OutboxUpdated { room_id: ev_room })
+                | Ok(CoreEvent::TimelineUpdated { room_id: ev_room })
+                    if ev_room == room_id =>
+                {
+                    let timeline = profile.engine.cached_timeline(room_id, None, 50)?;
+                    match timeline.iter().find(|m| m.id == item.local_echo_id) {
+                        None => return Ok(SendState::Sent),
+                        Some(echo) if echo.send_state == SendState::Failed => {
+                            return Ok(SendState::Failed);
+                        }
+                        Some(_) => continue,
+                    }
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return Ok(SendState::LocalEcho);
+                }
+            }
+        }
+    })
+    .await;
+
+    match wait_res {
+        Ok(Ok(SendState::Sent)) => {
+            println!("Delivered message txn_id={}", item.txn_id);
+            Ok(())
+        }
+        Ok(Ok(SendState::Failed)) => Err(DomainError::Unavailable(format!(
+            "message txn_id={} failed delivery (persisted in local outbox)",
+            item.txn_id
+        ))),
+        Ok(Ok(SendState::LocalEcho)) | Err(_) => {
+            println!(
+                "Queued durably in local outbox txn_id={} (delivery still pending)",
+                item.txn_id
+            );
+            Ok(())
+        }
+        Ok(Err(err)) => Err(err),
+    }
 }
 
 async fn cmd_create_dm(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
@@ -401,8 +487,8 @@ async fn cmd_create_dm(globals: CliGlobals, args: &[String]) -> DomainResult<()>
         DomainError::InvalidConfig("usage: amsg-cli create-dm <peer-uuid>".into())
     })?;
     let peer = ActorId(parse_uuid(peer_raw, "peer_id")?);
-    let engine = restore_engine(&globals).await?;
-    let room_id = engine.create_direct(peer).await?;
+    let profile = restore_locked_engine(&globals).await?;
+    let room_id = profile.engine.create_direct(peer).await?;
     println!("Created DM room_id={}", room_id.0);
     Ok(())
 }
@@ -415,8 +501,9 @@ async fn cmd_create_group(globals: CliGlobals, args: &[String]) -> DomainResult<
     for raw in &args[1..] {
         members.push(ActorId(parse_uuid(raw, "member_id")?));
     }
-    let engine = restore_engine(&globals).await?;
-    let room_id = engine
+    let profile = restore_locked_engine(&globals).await?;
+    let room_id = profile
+        .engine
         .create_group(Some(name.as_str()), None, &members, None)
         .await?;
     println!("Created group room_id={}", room_id.0);
@@ -427,8 +514,11 @@ async fn cmd_search(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     let query = args
         .first()
         .ok_or_else(|| DomainError::InvalidConfig("usage: amsg-cli search <query>".into()))?;
-    let engine = restore_engine(&globals).await?;
-    let res = engine.search_messages(query, None, 20, None).await?;
+    let profile = restore_locked_engine(&globals).await?;
+    let res = profile
+        .engine
+        .search_messages(query, None, 20, None)
+        .await?;
     for hit in res.hits {
         println!(
             "room={} event={} rank={:.2} | {:?}",
@@ -438,24 +528,10 @@ async fn cmd_search(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     Ok(())
 }
 
-async fn cmd_push_register(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
-    let endpoint = args.first().ok_or_else(|| {
-        DomainError::InvalidConfig("usage: amsg-cli push-register <token>".into())
-    })?;
-    let engine = restore_engine(&globals).await?;
-    let info = engine
-        .register_push_token(PushTransport::Apns, endpoint, Some("amsg-cli"))
-        .await?;
-    println!(
-        "Registered push subscription id={} status={}",
-        info.id, info.status
-    );
-    Ok(())
-}
-
 async fn cmd_logout(globals: CliGlobals) -> DomainResult<()> {
-    let engine = restore_engine(&globals).await?;
-    engine.logout().await?;
+    let profile = restore_locked_engine(&globals).await?;
+    profile.engine.logout().await?;
+    profile.store.clear_binding()?;
     println!("Logged out cleanly.");
     Ok(())
 }
@@ -551,7 +627,6 @@ SUBCOMMANDS:
   create-dm <peer-uuid>
   create-group <name> [member-uuid...]
   search <query>
-  push-register <token>
   logout
   e2e-headless --email <email> --password <password> [--no-push] [--timeout-secs N]"
     );

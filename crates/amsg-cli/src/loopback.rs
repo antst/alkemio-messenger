@@ -6,6 +6,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
+const MAX_REQUEST_BYTES: usize = 8192;
+
 /// RFC 8252 IPv4 loopback OAuth 2.0 callback receiver (`http://127.0.0.1:<port>/callback`).
 ///
 /// Matches `alkem-io/server-go#263` redirect contract: `127.0.0.1` IP literal with
@@ -42,10 +44,12 @@ impl LoopbackCallbackServer {
         &self.redirect_uri
     }
 
-    /// Waits for the browser / headless driver to hit `/callback`, validates `state`,
-    /// writes a clean HTML response, and returns `(code, state)`.
+    /// Waits for the browser / headless driver to hit `/callback`, validates `state`
+    /// BEFORE accepting either `code` or `error`, writes a clean HTML response, and
+    /// returns `(code, state)`.
     ///
-    /// Non-`/callback` requests (e.g. `/favicon.ico`) receive 404 and do not terminate the wait.
+    /// Non-`/callback` requests (e.g. `/favicon.ico`) and stray requests with missing or
+    /// mismatched `state` receive HTTP 400/404 and do NOT abort the pending sign-in.
     pub async fn wait_for_callback(
         self,
         expected_state: &str,
@@ -65,17 +69,10 @@ impl LoopbackCallbackServer {
                     DomainError::Network(format!("accept loopback connection: {e}"))
                 })?;
 
-            let mut buf = vec![0u8; 8192];
-            let n = match socket.read(&mut buf).await {
-                Ok(0) => continue,
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let Some(request_line) = req.lines().next() else {
+            let Some(request_line) = read_request_line(&mut socket).await else {
                 continue;
             };
+
             let mut parts = request_line.split_whitespace();
             let method = parts.next().unwrap_or("");
             let target = parts.next().unwrap_or("");
@@ -109,6 +106,25 @@ impl LoopbackCallbackServer {
                 .map(|(k, v)| (k.into_owned(), v.into_owned()))
                 .collect();
 
+            // Validate `state` FIRST for both success and error callbacks so an unrelated
+            // local request (e.g. `/callback?error=access_denied` without the matching state)
+            // cannot abort an active sign-in flow.
+            let Some(state) = params.get("state").cloned() else {
+                let _ = write_http_response(&mut socket, "400 Bad Request", "Missing OAuth state.")
+                    .await;
+                continue;
+            };
+
+            if state != expected_state {
+                let _ = write_http_response(
+                    &mut socket,
+                    "400 Bad Request",
+                    "OAuth state mismatch. Ignoring unexpected callback.",
+                )
+                .await;
+                continue;
+            }
+
             if let Some(error) = params.get("error") {
                 let desc = params
                     .get("error_description")
@@ -137,26 +153,6 @@ impl LoopbackCallbackServer {
                 ));
             };
 
-            let Some(state) = params.get("state").cloned() else {
-                let _ = write_http_response(&mut socket, "400 Bad Request", "Missing OAuth state.")
-                    .await;
-                return Err(DomainError::Unauthenticated(
-                    "OAuth callback missing state parameter".into(),
-                ));
-            };
-
-            if state != expected_state {
-                let _ = write_http_response(
-                    &mut socket,
-                    "400 Bad Request",
-                    "OAuth state mismatch. Please restart sign-in.",
-                )
-                .await;
-                return Err(DomainError::Unauthenticated(
-                    "OAuth callback state mismatch".into(),
-                ));
-            }
-
             let _ = write_http_response(
                 &mut socket,
                 "200 OK",
@@ -167,6 +163,37 @@ impl LoopbackCallbackServer {
             return Ok(OAuthCallbackResult { code, state });
         }
     }
+}
+
+/// Reads bytes from `socket` across multiple TCP segments until the HTTP request line
+/// (`\r\n` or `\n`) is complete or `MAX_REQUEST_BYTES` is reached.
+async fn read_request_line(socket: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            let remaining = MAX_REQUEST_BYTES.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+            if buf.windows(2).any(|w| w == b"\r\n") || buf.contains(&b'\n') {
+                break;
+            }
+        }
+        Some(())
+    })
+    .await;
+
+    if read_res.is_err() || buf.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    text.lines().next().map(str::to_string)
 }
 
 async fn write_http_response(
@@ -195,9 +222,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ignores_favicon_and_captures_valid_callback() {
+    async fn handles_split_tcp_reads_and_ignores_favicon_and_mismatched_state() {
         let server = LoopbackCallbackServer::bind().await.unwrap();
         let redirect = server.redirect_uri().clone();
+        let port = redirect.port().unwrap();
         assert_eq!(redirect.host_str(), Some("127.0.0.1"));
         assert_eq!(redirect.path(), "/callback");
 
@@ -208,22 +236,53 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let favicon_url = format!("http://127.0.0.1:{}/favicon.ico", redirect.port().unwrap());
-        let fav_resp = client.get(&favicon_url).send().await.unwrap();
+        // 1. /favicon.ico is ignored (404)
+        let fav_resp = client
+            .get(format!("http://127.0.0.1:{port}/favicon.ico"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(fav_resp.status(), 404);
 
-        let cb_url = format!("{redirect}?code=auth-code-xyz&state=state-12345678");
-        let cb_resp = client.get(&cb_url).send().await.unwrap();
-        assert_eq!(cb_resp.status(), 200);
+        // 2. Stray error callback with wrong/missing state MUST NOT abort sign-in
+        let stray_err = client
+            .get(format!("{redirect}?error=access_denied&state=wrong-state"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stray_err.status(), 400);
+
+        let stray_no_state = client
+            .get(format!("{redirect}?error=access_denied"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stray_no_state.status(), 400);
+
+        // 3. Valid callback delivered across multiple split TCP writes
+        let mut raw_stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        raw_stream
+            .write_all(b"GET /callback?code=split")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        raw_stream
+            .write_all(b"-code&state=state-12345678 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_buf = Vec::new();
+        raw_stream.read_to_end(&mut resp_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp_buf).starts_with("HTTP/1.1 200 OK"));
 
         let result = wait_task.await.unwrap().unwrap();
-        assert_eq!(result.code, "auth-code-xyz");
+        assert_eq!(result.code, "split-code");
         assert_eq!(result.state, "state-12345678");
     }
 
     #[tokio::test]
-    async fn surfaces_access_denied_and_state_mismatch() {
-        // Case 1: access_denied (e.g. user clicks Cancel on consent page)
+    async fn surfaces_access_denied_only_when_state_matches() {
         let server = LoopbackCallbackServer::bind().await.unwrap();
         let redirect = server.redirect_uri().clone();
         let wait_task = tokio::spawn(async move {
@@ -233,29 +292,16 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let denied_url = format!("{redirect}?error=access_denied&error_description=user+cancelled");
+        let denied_url = format!(
+            "{redirect}?error=access_denied&error_description=user+cancelled&state=state-12345678"
+        );
         let resp = client.get(&denied_url).send().await.unwrap();
         assert_eq!(resp.status(), 400);
 
         let err = wait_task.await.unwrap().unwrap_err();
-        assert!(matches!(err, DomainError::Unauthenticated(msg) if msg.contains("access_denied")));
-
-        // Case 2: state mismatch
-        let server2 = LoopbackCallbackServer::bind().await.unwrap();
-        let redirect2 = server2.redirect_uri().clone();
-        let wait_task2 = tokio::spawn(async move {
-            server2
-                .wait_for_callback("expected-state", Duration::from_secs(5))
-                .await
-        });
-
-        let bad_url = format!("{redirect2}?code=abc&state=wrong-state");
-        let resp2 = client.get(&bad_url).send().await.unwrap();
-        assert_eq!(resp2.status(), 400);
-
-        let err2 = wait_task2.await.unwrap().unwrap_err();
-        assert!(
-            matches!(err2, DomainError::Unauthenticated(msg) if msg.contains("state mismatch"))
-        );
+        assert!(matches!(
+            err,
+            DomainError::Unauthenticated(msg) if msg.contains("access_denied")
+        ));
     }
 }
