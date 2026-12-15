@@ -108,6 +108,13 @@ CREATE TABLE IF NOT EXISTS room_dirty_targets (
     event_id TEXT NOT NULL,
     PRIMARY KEY (room_id, event_id)
 );
+
+CREATE TABLE IF NOT EXISTS room_relation_targets (
+    room_id TEXT NOT NULL,
+    relation_event_id TEXT NOT NULL,
+    target_event_id TEXT NOT NULL,
+    PRIMARY KEY (room_id, relation_event_id)
+);
 "#;
 
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `amsg-core`.
@@ -393,6 +400,11 @@ impl LocalStore {
                     params![id],
                 )
                 .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM room_relation_targets WHERE room_id = ?1",
+                    params![id],
+                )
+                .map_err(sql_err)?;
                 removed += 1;
             }
         }
@@ -513,8 +525,90 @@ impl LocalStore {
             params![room_id.0.to_string()],
         )
         .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_relation_targets WHERE room_id = ?1",
+            params![room_id.0.to_string()],
+        )
+        .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(())
+    }
+
+    /// Persists `(room_id, relation_event_id -> target_event_id)` mappings observed prior to
+    /// redaction so redacting a reaction whose `/event/{id}` returns `content: {}` still
+    /// resolves and refreshes the parent message.
+    pub fn record_relation_targets(
+        &self,
+        mappings: &[(RoomId, MessageId, MessageId)],
+    ) -> DomainResult<()> {
+        if mappings.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        for (room_id, rel_id, target_id) in mappings {
+            tx.execute(
+                r#"
+                INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
+                    target_event_id = excluded.target_event_id
+                "#,
+                params![
+                    room_id.0.to_string(),
+                    rel_id.0.to_string(),
+                    target_id.0.to_string(),
+                ],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Looks up the parent target message for a previously observed relation event ID.
+    pub fn resolve_relation_target(
+        &self,
+        room_id: RoomId,
+        relation_event_id: MessageId,
+    ) -> DomainResult<Option<MessageId>> {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT target_event_id FROM room_relation_targets WHERE room_id = ?1 AND relation_event_id = ?2",
+                params![room_id.0.to_string(), relation_event_id.0.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        raw.map(|s| {
+            Uuid::parse_str(&s)
+                .map(MessageId)
+                .map_err(|e| DomainError::Storage(format!("bad relation target event_id: {e}")))
+        })
+        .transpose()
+    }
+
+    /// Returns cached message IDs in `room_id` that currently carry non-empty reaction counts.
+    /// Used as a fallback when an unmapped other-user reaction is redacted and the backend
+    /// returns `content: {}` for the redacted reaction event.
+    pub fn list_reacted_message_ids(&self, room_id: RoomId) -> DomainResult<Vec<MessageId>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT item_json FROM messages WHERE room_id = ?1")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![room_id.0.to_string()], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(sql_err)?;
+            let item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
+            if !item.reactions.is_empty() {
+                out.push(item.id);
+            }
+        }
+        Ok(out)
     }
 
     pub fn list_dirty_rooms(&self) -> DomainResult<Vec<RoomId>> {
@@ -1501,6 +1595,24 @@ fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<()>
         ],
     )
     .map_err(sql_err)?;
+    for rxn in &item.reactions {
+        if let Some(rxn_event_id) = rxn.my_reaction_event_id {
+            conn.execute(
+                r#"
+                INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
+                    target_event_id = excluded.target_event_id
+                "#,
+                params![
+                    item.room_id.0.to_string(),
+                    rxn_event_id.0.to_string(),
+                    item.id.0.to_string(),
+                ],
+            )
+            .map_err(sql_err)?;
+        }
+    }
     Ok(())
 }
 

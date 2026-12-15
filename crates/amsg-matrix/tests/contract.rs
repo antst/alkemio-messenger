@@ -741,7 +741,7 @@ async fn sliding_sync_renews_bearer_from_token_provider_after_401() {
                         let _ = stop_on_sync.send(true);
                     }
                 },
-                |_rooms, _changed, _targets| async {},
+                |_batch| async {},
             )
             .await;
     });

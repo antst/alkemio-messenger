@@ -33,8 +33,18 @@ pub mod rooms;
 pub mod search;
 
 pub use calls::PreparedCallJoin;
+pub use events::FetchedEventInfo;
 pub use http::{WhoAmI, fetch_whoami};
-pub use messaging::SendMediaRequest;
+pub use messaging::{MessagesBackfillPage, SendMediaRequest};
+
+/// Snapshot delivered by each Simplified Sliding Sync tick to `amsg-core`.
+#[derive(Debug, Clone)]
+pub struct SyncUpdateBatch {
+    pub rooms: Vec<RoomSummary>,
+    pub changed_rooms: Vec<RoomId>,
+    pub dirty_targets: Vec<(RoomId, MessageId)>,
+    pub relation_links: Vec<(RoomId, MessageId, MessageId)>,
+}
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
 const SLIDING_SYNC_BATCH_SIZE: u32 = 50;
@@ -57,6 +67,9 @@ pub struct MatrixAdapter {
     /// Collects `(RoomId, target MessageId)` for edits, reactions, and redactions observed
     /// in Sliding Sync so reconciliation refreshes older cached target events via `/event/{id}`.
     pending_target_refreshes: Arc<AsyncMutex<HashSet<(RoomId, MessageId)>>>,
+    /// Collects `(RoomId, relation_event_id, target_event_id)` observed in Sliding Sync
+    /// before any future redaction strips the relation event's content to `{}`.
+    pending_relation_links: Arc<AsyncMutex<Vec<(RoomId, MessageId, MessageId)>>>,
 }
 
 impl MatrixAdapter {
@@ -125,6 +138,7 @@ impl MatrixAdapter {
             device_id: session.device_id.clone(),
             typing_by_room: Arc::new(RwLock::new(HashMap::new())),
             pending_target_refreshes: Arc::new(AsyncMutex::new(HashSet::new())),
+            pending_relation_links: Arc::new(AsyncMutex::new(Vec::new())),
         }
     }
 
@@ -193,9 +207,11 @@ impl MatrixAdapter {
         });
 
         let target_refreshes = self.pending_target_refreshes.clone();
+        let relation_links = self.pending_relation_links.clone();
         let codec_targets = self.codec.clone();
         client.add_event_handler(move |raw: Raw<AnySyncTimelineEvent>, room: Room| {
             let target_refreshes = target_refreshes.clone();
+            let relation_links = relation_links.clone();
             let codec = codec_targets.clone();
             async move {
                 let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
@@ -204,6 +220,12 @@ impl MatrixAdapter {
                 let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
                     return;
                 };
+                if let Some((rel_id, target_id)) = events::extract_relation_link(&codec, &val) {
+                    relation_links
+                        .lock()
+                        .await
+                        .push((room_id, rel_id, target_id));
+                }
                 if let Some(target_id) = events::extract_mutated_target_event(&codec, &val) {
                     target_refreshes.lock().await.insert((room_id, target_id));
                 }
@@ -317,7 +339,7 @@ impl MatrixAdapter {
         on_update: FUpdate,
     ) where
         FStatus: Fn(SyncStatus) + Send + Sync,
-        FUpdate: Fn(Vec<RoomSummary>, Vec<RoomId>, Vec<(RoomId, MessageId)>) -> Fut + Send + Sync,
+        FUpdate: Fn(SyncUpdateBatch) -> Fut + Send + Sync,
         Fut: Future<Output = ()> + Send,
     {
         let mut backoff_ms: u64 = 1_000;
@@ -414,7 +436,20 @@ impl MatrixAdapter {
                                             .filter(|(rid, _)| joined_set.contains(rid))
                                             .collect()
                                     };
-                                    on_update(rooms, changed_ids, dirty_targets).await;
+                                    let relation_links: Vec<(RoomId, MessageId, MessageId)> = {
+                                        let mut guard = self.pending_relation_links.lock().await;
+                                        guard
+                                            .drain(..)
+                                            .filter(|(rid, _, _)| joined_set.contains(rid))
+                                            .collect()
+                                    };
+                                    on_update(SyncUpdateBatch {
+                                        rooms,
+                                        changed_rooms: changed_ids,
+                                        dirty_targets,
+                                        relation_links,
+                                    })
+                                    .await;
                                 }
                                 Some(Err(err)) => {
                                     let msg = err.to_string();
@@ -618,14 +653,12 @@ impl MatrixAdapter {
         self.messaging().fetch_event(room_id, event_id).await
     }
 
-    pub async fn fetch_event_with_parent(
+    pub async fn fetch_event_info(
         &self,
         room_id: RoomId,
         event_id: MessageId,
-    ) -> DomainResult<(Option<TimelineItem>, Option<MessageId>)> {
-        self.messaging()
-            .fetch_event_with_parent(room_id, event_id)
-            .await
+    ) -> DomainResult<FetchedEventInfo> {
+        self.messaging().fetch_event_info(room_id, event_id).await
     }
 
     pub async fn fetch_messages(
@@ -642,7 +675,7 @@ impl MatrixAdapter {
         room_id: RoomId,
         from: Option<&str>,
         limit: u32,
-    ) -> DomainResult<(TimelinePage, Vec<MessageId>)> {
+    ) -> DomainResult<MessagesBackfillPage> {
         self.messaging()
             .fetch_messages_with_targets(room_id, from, limit)
             .await

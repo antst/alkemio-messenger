@@ -263,6 +263,51 @@ fn decode_reactions(
         .collect()
 }
 
+/// Result of fetching a single room event via `/_matrix/client/v3/rooms/{room}/event/{id}`.
+#[derive(Debug, Clone)]
+pub struct FetchedEventInfo {
+    pub item: Option<TimelineItem>,
+    pub parent_target: Option<MessageId>,
+    /// True when the fetched event is a redacted `m.reaction` (which `alkem-io/server-go`
+    /// renders with `content: {}` so `parent_target` cannot be recovered from the event body).
+    pub is_redacted_reaction: bool,
+}
+
+/// Decodes a raw event returned by `/event/{id}` into a `FetchedEventInfo`.
+pub fn decode_fetched_event_info(
+    codec: &MatrixIdCodec,
+    room_id: RoomId,
+    my_actor_id: ActorId,
+    event_id: MessageId,
+    raw: &Value,
+) -> FetchedEventInfo {
+    let item = decode_timeline_event(codec, room_id, my_actor_id, raw);
+    let parent_target = extract_relation_parent_event(codec, raw).filter(|&p| p != event_id);
+    let is_redacted_reaction = raw.get("type").and_then(Value::as_str) == Some("m.reaction")
+        && (raw
+            .get("unsigned")
+            .and_then(|u| u.get("redacted_because"))
+            .is_some()
+            || raw
+                .get("content")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.is_empty()));
+    FetchedEventInfo {
+        item,
+        parent_target,
+        is_redacted_reaction,
+    }
+}
+
+/// Extracts `(relation_event_id, target_event_id)` for any relation event (`m.replace`,
+/// `m.annotation`, `m.thread`) so the local store can remember parent associations before
+/// a future redaction strips `content` to `{}`.
+pub fn extract_relation_link(codec: &MatrixIdCodec, ev: &Value) -> Option<(MessageId, MessageId)> {
+    let rel_id = codec.parse_event(ev.get("event_id")?.as_str()?).ok()?;
+    let target_id = extract_relation_parent_event(codec, ev)?;
+    (rel_id != target_id).then_some((rel_id, target_id))
+}
+
 /// Extracts the target `MessageId` mutated by an incoming Matrix event:
 /// - `m.room.redaction`: returns the redacted event ID (`redacts` or `content.redacts`).
 /// - Relation events (`m.replace`, `m.annotation`, `m.thread`): returns `content.m.relates_to.event_id`.
@@ -279,8 +324,7 @@ pub fn extract_mutated_target_event(codec: &MatrixIdCodec, ev: &Value) -> Option
 }
 
 /// Extracts the parent `MessageId` referenced by a relation event (`m.replace`, `m.annotation`,
-/// `m.thread`), including when inspecting a fetched event via `/event/{id}` (for example,
-/// when a reaction event is redacted and we must also refresh the parent message's counts).
+/// `m.thread`).
 pub fn extract_relation_parent_event(codec: &MatrixIdCodec, ev: &Value) -> Option<MessageId> {
     let relates = ev.get("content")?.get("m.relates_to")?;
     let rel_type = relates.get("rel_type")?.as_str()?;

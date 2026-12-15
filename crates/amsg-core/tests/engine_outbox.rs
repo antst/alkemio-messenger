@@ -971,14 +971,18 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
     let sender_str = codec.format_user(sender);
 
     let reacted_msg = MessageId(Uuid::now_v7());
+    let other_reacted_msg = MessageId(Uuid::now_v7());
     let edited_msg = MessageId(Uuid::now_v7());
     let rxn_ev = MessageId(Uuid::now_v7());
+    let other_rxn_ev = MessageId(Uuid::now_v7());
     let edit_ev = MessageId(Uuid::now_v7());
     let new_msg = MessageId(Uuid::now_v7());
 
     let reacted_str = codec.format_event(reacted_msg);
+    let other_reacted_str = codec.format_event(other_reacted_msg);
     let edited_str = codec.format_event(edited_msg);
     let rxn_str = codec.format_event(rxn_ev);
+    let other_rxn_str = codec.format_event(other_rxn_ev);
     let edit_str = codec.format_event(edit_ev);
     let new_str = codec.format_event(new_msg);
 
@@ -1015,18 +1019,29 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             .unwrap();
             (200, body)
         } else if req.method == "GET" && req.path.ends_with(&format!("/event/%24{}", rxn_ev.0)) {
-            // Redacted reaction event referencing `reacted_msg` via `m.relates_to`.
+            // Exact pinned `alkem-io/server-go` redacted reaction shape: `content: {}` (no `m.relates_to`).
             let body = serde_json::to_vec(&json!({
                 "type": "m.reaction",
                 "event_id": rxn_str,
                 "sender": sender_str,
                 "origin_server_ts": 2000,
-                "content": {
-                    "m.relates_to": {
-                        "rel_type": "m.annotation",
-                        "event_id": reacted_str
-                    }
-                },
+                "content": {},
+                "unsigned": {
+                    "redacted_because": { "type": "m.room.redaction" }
+                }
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.method == "GET"
+            && req.path.ends_with(&format!("/event/%24{}", other_rxn_ev.0))
+        {
+            // Exact pinned `alkem-io/server-go` redacted reaction shape for an unmapped other-user reaction.
+            let body = serde_json::to_vec(&json!({
+                "type": "m.reaction",
+                "event_id": other_rxn_str,
+                "sender": sender_str,
+                "origin_server_ts": 2100,
+                "content": {},
                 "unsigned": {
                     "redacted_because": { "type": "m.room.redaction" }
                 }
@@ -1042,6 +1057,28 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
                 "sender": sender_str,
                 "origin_server_ts": 1000,
                 "content": { "msgtype": "m.text", "body": "was reacted" }
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.method == "GET"
+            && req
+                .path
+                .ends_with(&format!("/event/%24{}", other_reacted_msg.0))
+        {
+            // Parent message's other-user reaction count dropped from 2 to 1.
+            let body = serde_json::to_vec(&json!({
+                "type": "m.room.message",
+                "event_id": other_reacted_str,
+                "sender": sender_str,
+                "origin_server_ts": 1200,
+                "content": { "msgtype": "m.text", "body": "other user reacted" },
+                "unsigned": {
+                    "m.relations": {
+                        "m.annotation": {
+                            "chunk": [{ "type": "m.reaction", "key": "🔥", "count": 1 }]
+                        }
+                    }
+                }
             }))
             .unwrap();
             (200, body)
@@ -1124,7 +1161,10 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             capabilities: amsg_domain::RoomCapabilities::default(),
         })
         .unwrap();
-    // Seed both older messages into cache (one with a stale reaction, one unedited).
+    // Seed older messages into cache:
+    // 1. `reacted_msg` has `my_reaction_event_id: Some(rxn_ev)` (automatically indexed in `room_relation_targets`).
+    // 2. `other_reacted_msg` has an aggregated count of 2 from other users (`my_reaction_event_id: None`, never mapped).
+    // 3. `edited_msg` is unedited.
     acct_store
         .upsert_message(&amsg_domain::TimelineItem {
             id: reacted_msg,
@@ -1154,6 +1194,33 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
         .unwrap();
     acct_store
         .upsert_message(&amsg_domain::TimelineItem {
+            id: other_reacted_msg,
+            matrix_event_id: codec.format_event(other_reacted_msg),
+            room_id,
+            sender_id: sender,
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 1200,
+            content: MessageContent::Text(MessageBody {
+                plain: "other user reacted".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![amsg_domain::ReactionGroup {
+                key: "🔥".into(),
+                count: 2,
+                reacted_by_me: false,
+                my_reaction_event_id: None,
+            }],
+            send_state: SendState::Sent,
+        })
+        .unwrap();
+    acct_store
+        .upsert_message(&amsg_domain::TimelineItem {
             id: edited_msg,
             matrix_event_id: codec.format_event(edited_msg),
             room_id,
@@ -1174,20 +1241,24 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             send_state: SendState::Sent,
         })
         .unwrap();
-    acct_store.mark_dirty_targets(&[(room_id, rxn_ev)]).unwrap();
+    acct_store
+        .mark_dirty_targets(&[(room_id, rxn_ev), (room_id, other_rxn_ev)])
+        .unwrap();
 
     // Manual `fetch_room_history` MUST NOT clear `needs_reconcile` or `room_dirty_targets`!
     let _ = engine.fetch_room_history(room_id, None, 10).await.unwrap();
     assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
-    assert_eq!(
-        acct_store.list_dirty_targets(room_id).unwrap(),
-        vec![rxn_ev]
-    );
+    let mut dirty = acct_store.list_dirty_targets(room_id).unwrap();
+    dirty.sort_by_key(|m| m.0);
+    let mut expected = vec![rxn_ev, other_rxn_ev];
+    expected.sort_by_key(|m| m.0);
+    assert_eq!(dirty, expected);
 
     // Reconcile must:
     // 1) discover `edited_msg` from the `/messages` catch-up chunk and refresh it via `/event`,
     // 2) NOT insert the raw `m.replace` event as a duplicate timeline item,
-    // 3) fetch `rxn_ev`, follow `m.relates_to.event_id` -> `reacted_msg`, and clear its stale reaction!
+    // 3) resolve `rxn_ev` via `room_relation_targets` even though `/event/{rxn_ev}` returns `content: {}`,
+    // 4) detect unmapped redacted `other_rxn_ev` (`content: {}`) and refresh `other_reacted_msg` from count 2 -> 1!
     engine.reconcile_pending_rooms().await.unwrap();
     assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
     assert!(acct_store.list_dirty_targets(room_id).unwrap().is_empty());
@@ -1206,13 +1277,20 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
     let refreshed_reacted = tl.iter().find(|m| m.id == reacted_msg).unwrap();
     assert!(
         refreshed_reacted.reactions.is_empty(),
-        "redacted reaction did not cascade refresh to parent message"
+        "known redacted reaction with content:{{}} did not refresh parent message"
+    );
+    let refreshed_other = tl.iter().find(|m| m.id == other_reacted_msg).unwrap();
+    assert_eq!(refreshed_other.reactions.len(), 1);
+    assert_eq!(
+        refreshed_other.reactions[0].count, 1,
+        "unmapped redacted reaction with content:{{}} did not refresh parent reaction count"
     );
 }
 
 struct ToggleFailSecureStore {
     inner: InMemorySecureStore,
     fail_writes: AtomicBool,
+    on_write: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl SecureStore for ToggleFailSecureStore {
@@ -1226,7 +1304,13 @@ impl SecureStore for ToggleFailSecureStore {
                 "simulated keychain write failure".into(),
             ));
         }
-        self.inner.set(key, value)
+        let res = self.inner.set(key, value);
+        if res.is_ok()
+            && let Some(ref notify) = self.on_write
+        {
+            notify.notify_waiters();
+        }
+        res
     }
 
     fn delete(&self, key: &str) -> DomainResult<()> {
@@ -1235,16 +1319,32 @@ impl SecureStore for ToggleFailSecureStore {
 }
 
 #[tokio::test]
-async fn cancelled_call_rejoin_retains_cleanup_handle_and_keychain_failure_preserves_session() {
+async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_both_safe() {
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
     let delay1 = Uuid::new_v4().to_string();
     let d1 = delay1.clone();
-    let publish_started = Arc::new(tokio::sync::Notify::new());
-    let publish_started_clone = publish_started.clone();
-    let release_publish = Arc::new(tokio::sync::Notify::new());
-    let release_publish_clone = release_publish.clone();
-    let block_next_publish = Arc::new(AtomicBool::new(false));
-    let block_next_publish_clone = block_next_publish.clone();
+    let room_id = RoomId(Uuid::new_v4());
+    let room_str = codec.format_room(room_id);
+    let actor1 = ActorId(Uuid::new_v4());
+    let actor1_str = codec.format_user(actor1);
+
+    let heartbeat_started = Arc::new(tokio::sync::Notify::new());
+    let heartbeat_started_clone = heartbeat_started.clone();
+    let release_heartbeat = Arc::new(tokio::sync::Notify::new());
+    let release_heartbeat_clone = release_heartbeat.clone();
+    let cancel_seen = Arc::new(tokio::sync::Notify::new());
+    let cancel_seen_clone = cancel_seen.clone();
+    let block_heartbeat = Arc::new(AtomicBool::new(true));
+    let block_heartbeat_clone = block_heartbeat.clone();
+
+    let messages_started = Arc::new(tokio::sync::Notify::new());
+    let messages_started_clone = messages_started.clone();
+    let release_messages = Arc::new(tokio::sync::Notify::new());
+    let release_messages_clone = release_messages.clone();
+    let block_messages = Arc::new(AtomicBool::new(true));
+    let block_messages_clone = block_messages.clone();
+    let sync_step = Arc::new(AtomicUsize::new(0));
+    let sync_step_clone = sync_step.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1261,9 +1361,16 @@ async fn cancelled_call_rejoin_retains_cleanup_handle_and_keychain_failure_prese
             let rec = rec_clone.clone();
             let base_url = base_str.clone();
             let d1 = d1.clone();
-            let publish_started = publish_started_clone.clone();
-            let release_publish = release_publish_clone.clone();
-            let block_flag = block_next_publish_clone.clone();
+            let room_str = room_str.clone();
+            let actor1_str = actor1_str.clone();
+            let heartbeat_started = heartbeat_started_clone.clone();
+            let release_heartbeat = release_heartbeat_clone.clone();
+            let cancel_seen = cancel_seen_clone.clone();
+            let block_heartbeat = block_heartbeat_clone.clone();
+            let messages_started = messages_started_clone.clone();
+            let release_messages = release_messages_clone.clone();
+            let block_messages = block_messages_clone.clone();
+            let sync_step = sync_step_clone.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16 * 1024];
                 let Ok(n) = socket.read(&mut buf).await else {
@@ -1294,9 +1401,62 @@ async fn cancelled_call_rejoin_retains_cleanup_handle_and_keychain_failure_prese
                 };
                 rec.lock().unwrap().push(r.clone());
 
-                let (status, resp_body) = if r.path
-                    == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports"
+                let (status, resp_body) = if r.path == "/_matrix/client/versions" {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "versions": ["v1.11"],
+                            "unstable_features": { "org.matrix.simplified_msc3575": true }
+                        }))
+                        .unwrap(),
+                    )
+                } else if r
+                    .path
+                    .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
                 {
+                    let step = sync_step.fetch_add(1, Ordering::SeqCst);
+                    if step == 0 {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "pos": "1",
+                                "lists": { "all_conversations": { "count": 1 } },
+                                "rooms": {
+                                    room_str: {
+                                        "name": "Sync Block",
+                                        "initial": true,
+                                        "required_state": [{
+                                            "type": "m.room.create",
+                                            "state_key": "",
+                                            "sender": actor1_str,
+                                            "origin_server_ts": 1000,
+                                            "event_id": "$01960f0c-6c2d-7a2b-8f1e-000000000001",
+                                            "content": {}
+                                        }],
+                                        "timeline": []
+                                    }
+                                }
+                            }))
+                            .unwrap(),
+                        )
+                    } else {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "pos": "2",
+                                "lists": { "all_conversations": { "count": 1 } },
+                                "rooms": {}
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                } else if r.method == "GET" && r.path.contains("/messages?") {
+                    if block_messages.swap(false, Ordering::SeqCst) {
+                        messages_started.notify_one();
+                        release_messages.notified().await;
+                    }
+                    (200, serde_json::to_vec(&json!({ "chunk": [] })).unwrap())
+                } else if r.path == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports" {
                     (
                         200,
                         serde_json::to_vec(&json!({
@@ -1328,15 +1488,22 @@ async fn cancelled_call_rejoin_retains_cleanup_handle_and_keychain_failure_prese
                     (200, serde_json::to_vec(&json!({ "delay_id": d1 })).unwrap())
                 } else if r.path
                     == format!(
+                        "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{d1}/restart"
+                    )
+                {
+                    if block_heartbeat.swap(false, Ordering::SeqCst) {
+                        heartbeat_started.notify_one();
+                        release_heartbeat.notified().await;
+                    }
+                    (200, b"{}".to_vec())
+                } else if r.path
+                    == format!(
                         "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{d1}/cancel"
                     )
                 {
+                    cancel_seen.notify_one();
                     (200, b"{}".to_vec())
                 } else if r.path.contains("/state/org.matrix.msc3401.call.member/") {
-                    if r.body != "{}" && block_flag.swap(false, Ordering::SeqCst) {
-                        publish_started.notify_one();
-                        release_publish.notified().await;
-                    }
                     (
                         200,
                         b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec(),
@@ -1357,19 +1524,21 @@ async fn cancelled_call_rejoin_retains_cleanup_handle_and_keychain_failure_prese
     });
 
     let tmp = tempfile::tempdir().unwrap();
+    let keychain_written = Arc::new(tokio::sync::Notify::new());
     let secure_store = Arc::new(ToggleFailSecureStore {
         inner: InMemorySecureStore::default(),
         fail_writes: AtomicBool::new(false),
+        on_write: Some(keychain_written.clone()),
     });
-    let config = EngineConfig::new(
+    let mut config = EngineConfig::new(
         base.clone(),
         base.join("/graphql").unwrap(),
         "alkem.io",
         tmp.path().to_path_buf(),
         OidcConfig::default(),
     );
+    config.call_heartbeat_interval = std::time::Duration::from_millis(10);
     let engine = Arc::new(MessengerEngine::new(config, secure_store.clone()).unwrap());
-    let actor1 = ActorId(Uuid::new_v4());
     engine
         .login_with_session(AuthSession {
             homeserver_url: base.clone(),
@@ -1385,7 +1554,7 @@ async fn cancelled_call_rejoin_retains_cleanup_handle_and_keychain_failure_prese
         .await
         .unwrap();
 
-    // Simulate keychain failure during account switch -> actor1 session & bearer MUST stay usable!
+    // 1) Simulate keychain failure during account switch -> actor1 session & bearer MUST stay usable!
     secure_store.fail_writes.store(true, Ordering::SeqCst);
     let actor2 = ActorId(Uuid::new_v4());
     assert!(
@@ -1404,7 +1573,6 @@ async fn cancelled_call_rejoin_retains_cleanup_handle_and_keychain_failure_prese
             .await
             .is_err()
     );
-    let room_id = RoomId(Uuid::new_v4());
     engine.set_typing(room_id, true).await.unwrap();
     assert!(
         recorded
@@ -1413,22 +1581,88 @@ async fn cancelled_call_rejoin_retains_cleanup_handle_and_keychain_failure_prese
             .iter()
             .any(|r| r.path.contains("/typing/") && r.auth.as_deref() == Some("Bearer tok-actor-1"))
     );
+    secure_store.fail_writes.store(false, Ordering::SeqCst);
 
-    // Join call-1, then start rejoin and CANCEL its task right after `cancel(delay1)` while
-    // `publish_call_membership` is in-flight -> `leave_call` MUST still send empty `{}` cleanup!
+    // 2) Cancel `join_call` RIGHT DURING heartbeat shutdown (after `cancel(delay1)` succeeds,
+    //    BEFORE `publish_call_membership` starts) -> `leave_call` MUST still send `{}` cleanup!
     engine.join_call(room_id, "call-1").await.unwrap();
-    block_next_publish.store(true, Ordering::SeqCst);
+    heartbeat_started.notified().await;
+
     let engine_rejoin = engine.clone();
     let rejoin_task = tokio::spawn(async move { engine_rejoin.join_call(room_id, "call-2").await });
-    publish_started.notified().await;
+    cancel_seen.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     rejoin_task.abort();
     let _ = rejoin_task.await;
-    release_publish.notify_waiters();
+    release_heartbeat.notify_waiters();
 
+    // `call-2` membership was NEVER published, yet `leave_call` still owns the unguarded handle!
+    assert!(
+        !recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.body.contains("\"call-2\""))
+    );
     engine.leave_call(room_id).await.unwrap();
     assert!(recorded.lock().unwrap().iter().any(|r| {
         r.method == "PUT"
             && r.path.contains("/state/org.matrix.msc3401.call.member/")
             && r.body == "{}"
     }));
+
+    // 3) Cancel `login_with_session(actor2)` AFTER `SecureStore` commits while `stop_workers`
+    //    is awaiting actor1's blocked sync worker -> post-commit switchover MUST STILL FINISH
+    //    so the engine never strands actor1's runtime with invalidated credentials!
+    engine.start_sync().await.unwrap();
+    messages_started.notified().await;
+
+    let mut events = engine.subscribe();
+    let engine_switch = engine.clone();
+    let base_for_switch = base.clone();
+    let switch_task = tokio::spawn(async move {
+        engine_switch
+            .login_with_session(AuthSession {
+                homeserver_url: base_for_switch.clone(),
+                graphql_url: base_for_switch.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor2,
+                matrix_user_id: codec.format_user(actor2),
+                device_id: DeviceId("dev-2".into()),
+                access_token: "tok-actor-2".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+    });
+    keychain_written.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Cancel caller during `stop_workers` wait!
+    switch_task.abort();
+    let _ = switch_task.await;
+
+    // Release actor1's blocked sync worker -> detached post-commit task finishes switching to actor2.
+    release_messages.notify_waiters();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(CoreEvent::SessionChanged {
+                authenticated: true,
+            }) = events.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("detached post-commit activation did not finish after caller cancellation");
+
+    // Engine now serves actor2 with valid `tok-actor-2` bearer (never stranded on actor1)!
+    engine.set_typing(room_id, false).await.unwrap();
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path.contains("/typing/") && r.auth.as_deref() == Some("Bearer tok-actor-2"))
+    );
 }

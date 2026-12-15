@@ -17,7 +17,7 @@ use amsg_domain::{
 use amsg_graphql::AlkemioGraphqlClient;
 use amsg_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
 use amsg_store::LocalStore;
-use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use url::Url;
@@ -60,6 +60,7 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     pub oidc: OidcConfig,
     pub media_cache_max_bytes: u64,
+    pub call_heartbeat_interval: Duration,
 }
 
 impl EngineConfig {
@@ -77,6 +78,7 @@ impl EngineConfig {
             data_dir,
             oidc,
             media_cache_max_bytes: DEFAULT_MEDIA_CACHE_BYTES,
+            call_heartbeat_interval: CALL_HEARTBEAT_INTERVAL,
         }
     }
 }
@@ -109,18 +111,18 @@ pub struct MessengerEngine {
     tokens: Arc<TokenManager>,
     /// Serializes session activation, sync start/stop, and logout so workers and credentials
     /// always transition atomically with no race conditions.
-    lifecycle_lock: Mutex<()>,
+    lifecycle_lock: Arc<Mutex<()>>,
     /// Serializes call join/rejoin/leave operations so concurrent joins cannot arm
     /// duplicate MSC4140 timers for the same device state key.
     call_lock: Mutex<()>,
     /// Account-scoped store mirror for synchronous <16ms cached UI reads.
     /// Populated only after authenticated session activation and cleared on logout.
-    active_store: StdRwLock<Option<Arc<LocalStore>>>,
-    runtime: RwLock<Option<Arc<ActiveRuntime>>>,
+    active_store: Arc<StdRwLock<Option<Arc<LocalStore>>>>,
+    runtime: Arc<RwLock<Option<Arc<ActiveRuntime>>>>,
     pending_auth: RwLock<Option<(AuthMetadata, AuthorizationRequest)>>,
-    sync_worker: RwLock<Option<WorkerHandle>>,
+    sync_worker: Arc<RwLock<Option<WorkerHandle>>>,
     outbox_notify: Arc<Notify>,
-    outbox_worker: RwLock<Option<WorkerHandle>>,
+    outbox_worker: Arc<RwLock<Option<WorkerHandle>>>,
     active_calls: RwLock<HashMap<RoomId, ActiveCall>>,
     push_subscription_id: RwLock<Option<Uuid>>,
     events: broadcast::Sender<CoreEvent>,
@@ -142,14 +144,14 @@ impl MessengerEngine {
             http,
             oidc,
             tokens,
-            lifecycle_lock: Mutex::new(()),
+            lifecycle_lock: Arc::new(Mutex::new(())),
             call_lock: Mutex::new(()),
-            active_store: StdRwLock::new(None),
-            runtime: RwLock::new(None),
+            active_store: Arc::new(StdRwLock::new(None)),
+            runtime: Arc::new(RwLock::new(None)),
             pending_auth: RwLock::new(None),
-            sync_worker: RwLock::new(None),
+            sync_worker: Arc::new(RwLock::new(None)),
             outbox_notify: Arc::new(Notify::new()),
-            outbox_worker: RwLock::new(None),
+            outbox_worker: Arc::new(RwLock::new(None)),
             active_calls: RwLock::new(HashMap::new()),
             push_subscription_id: RwLock::new(None),
             events,
@@ -239,20 +241,25 @@ impl MessengerEngine {
     }
 
     pub async fn restore_session(&self) -> DomainResult<Option<AuthSession>> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
+        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
         let Some(session) = self.tokens.read_stored_session()? else {
             return Ok(None);
         };
-        self.activate_session_locked(session.clone()).await?;
+        self.activate_session_locked(lifecycle_guard, session.clone())
+            .await?;
         Ok(Some(session))
     }
 
     async fn activate_session(&self, session: AuthSession) -> DomainResult<()> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        self.activate_session_locked(session).await
+        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+        self.activate_session_locked(lifecycle_guard, session).await
     }
 
-    async fn activate_session_locked(&self, session: AuthSession) -> DomainResult<()> {
+    async fn activate_session_locked(
+        &self,
+        lifecycle_guard: OwnedMutexGuard<()>,
+        session: AuthSession,
+    ) -> DomainResult<()> {
         // 1. Perform ALL fallible setup BEFORE mutating credentials or stopping the active
         //    session's workers: open account store, tag its owner metadata, run legacy root
         //    migration (which touches only the legacy root DB, never an active account store),
@@ -279,64 +286,79 @@ impl MessengerEngine {
         let matrix_dir = account_dir.join("matrix-store");
         let codec = MatrixAdapter::validate_store(&session, &matrix_dir).await?;
 
-        // 2. Commit point: persist new credentials in SecureStore and atomically advance
-        //    the session generation. If SecureStore fails, the prior session stays 100% intact.
-        let generation = self.tokens.set_session(session.clone()).await?;
-        let scoped_tokens = self.tokens.scoped_provider(generation);
+        // 2+3. Execute the commit (`TokenManager::set_session`) AND the entire post-commit
+        //      switchover inside a detached task that owns `lifecycle_guard`. Even if the
+        //      caller drops/cancels the `activate_session` future while old workers are
+        //      draining, the switchover runs to completion under `lifecycle_lock` so the
+        //      engine can NEVER strand an old runtime paired with invalidated credentials.
+        let tokens = self.tokens.clone();
+        let sync_worker = self.sync_worker.clone();
+        let outbox_worker = self.outbox_worker.clone();
+        let outbox_notify = self.outbox_notify.clone();
+        let runtime = self.runtime.clone();
+        let active_store = self.active_store.clone();
+        let events = self.events.clone();
+        let http = self.http.clone();
+        let graphql_url = self.config.graphql_url.clone();
 
-        // 3. Infallible post-commit switchover (zero fallible `?` returns from here on):
-        //    drain previous workers completely BEFORE best-effort outbox recovery, construct
-        //    the pre-validated MatrixAdapter, publish the runtime, and spawn the outbox worker.
-        self.stop_workers_locked().await;
+        let commit_task = tokio::spawn(async move {
+            let _lifecycle = lifecycle_guard;
 
-        match store.recover_in_flight_outbox() {
-            Ok(recovered) if recovered > 0 => {
-                debug!(
-                    actor = %session.actor_id.0,
-                    recovered,
-                    "recovered in-flight outbox items on session activation"
-                );
+            let generation = tokens.set_session(session.clone()).await?;
+            let scoped_tokens = tokens.scoped_provider(generation);
+
+            // Infallible post-commit switchover (zero `?` returns after `set_session`):
+            stop_workers(&sync_worker, &outbox_worker, &outbox_notify).await;
+
+            match store.recover_in_flight_outbox() {
+                Ok(recovered) if recovered > 0 => {
+                    debug!(
+                        actor = %session.actor_id.0,
+                        recovered,
+                        "recovered in-flight outbox items on session activation"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        actor = %session.actor_id.0,
+                        error = %err,
+                        "best-effort in-flight outbox recovery failed"
+                    );
+                }
             }
-            Ok(_) => {}
-            Err(err) => {
-                warn!(
-                    actor = %session.actor_id.0,
-                    error = %err,
-                    "best-effort in-flight outbox recovery failed"
-                );
+
+            let matrix = Arc::new(MatrixAdapter::from_validated(
+                &session,
+                &matrix_dir,
+                http.clone(),
+                scoped_tokens.clone(),
+                codec,
+            ));
+            let graphql = AlkemioGraphqlClient::new(http, graphql_url, scoped_tokens);
+
+            let rt = Arc::new(ActiveRuntime {
+                matrix,
+                graphql,
+                store: store.clone(),
+                actor_id: session.actor_id,
+            });
+
+            *runtime.write().await = Some(rt.clone());
+            if let Ok(mut guard) = active_store.write() {
+                *guard = Some(store);
             }
-        }
+            spawn_outbox_worker(&outbox_worker, &outbox_notify, &events, rt).await;
 
-        let matrix = Arc::new(MatrixAdapter::from_validated(
-            &session,
-            &matrix_dir,
-            self.http.clone(),
-            scoped_tokens.clone(),
-            codec,
-        ));
-        let graphql = AlkemioGraphqlClient::new(
-            self.http.clone(),
-            self.config.graphql_url.clone(),
-            scoped_tokens,
-        );
-
-        let rt = Arc::new(ActiveRuntime {
-            matrix,
-            graphql,
-            store: store.clone(),
-            actor_id: session.actor_id,
+            let _ = events.send(CoreEvent::SessionChanged {
+                authenticated: true,
+            });
+            Ok(())
         });
 
-        *self.runtime.write().await = Some(rt.clone());
-        if let Ok(mut guard) = self.active_store.write() {
-            *guard = Some(store);
-        }
-        self.spawn_outbox_worker_locked(rt).await;
-
-        let _ = self.events.send(CoreEvent::SessionChanged {
-            authenticated: true,
-        });
-        Ok(())
+        commit_task
+            .await
+            .map_err(|e| DomainError::Protocol(format!("session activation task failed: {e}")))?
     }
 
     // ---- Background Sliding Sync ----
@@ -362,13 +384,13 @@ impl MessengerEngine {
                     move |status| {
                         let _ = events_status.send(CoreEvent::SyncStatusChanged(status));
                     },
-                    move |rooms, changed_rooms, dirty_targets| {
+                    move |batch| {
                         let matrix_inner = matrix_for_cb.clone();
                         let store_inner = store.clone();
                         let events_inner = events.clone();
                         async move {
                             // Atomically upsert joined rooms AND delete departed rooms.
-                            if let Err(err) = store_inner.sync_rooms(&rooms) {
+                            if let Err(err) = store_inner.sync_rooms(&batch.rooms) {
                                 warn!(error = %err, "failed to reconcile synced rooms");
                             }
                             if let Ok(cached) =
@@ -376,10 +398,15 @@ impl MessengerEngine {
                             {
                                 let _ = events_inner.send(CoreEvent::RoomsUpdated(cached));
                             }
-                            if let Err(err) = store_inner.mark_rooms_dirty(&changed_rooms) {
+                            if let Err(err) =
+                                store_inner.record_relation_targets(&batch.relation_links)
+                            {
+                                warn!(error = %err, "failed to record relation target links");
+                            }
+                            if let Err(err) = store_inner.mark_rooms_dirty(&batch.changed_rooms) {
                                 warn!(error = %err, "failed to mark changed rooms dirty");
                             }
-                            if let Err(err) = store_inner.mark_dirty_targets(&dirty_targets) {
+                            if let Err(err) = store_inner.mark_dirty_targets(&batch.dirty_targets) {
                                 warn!(error = %err, "failed to mark mutated target events dirty");
                             }
                             reconcile_dirty_rooms(&matrix_inner, &store_inner, &events_inner).await;
@@ -633,9 +660,14 @@ impl MessengerEngine {
         new_body: MessageBody,
     ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
-        rt.matrix
+        let edit_id = rt
+            .matrix
             .edit_text_with_txn(room_id, Uuid::new_v4(), target, &new_body)
-            .await
+            .await?;
+        let _ = rt
+            .store
+            .record_relation_targets(&[(room_id, edit_id, target)]);
+        Ok(edit_id)
     }
 
     pub async fn send_reaction(
@@ -645,9 +677,14 @@ impl MessengerEngine {
         key: &str,
     ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
-        rt.matrix
+        let rxn_id = rt
+            .matrix
             .send_reaction_with_txn(room_id, Uuid::new_v4(), target, key)
-            .await
+            .await?;
+        let _ = rt
+            .store
+            .record_relation_targets(&[(room_id, rxn_id, target)]);
+        Ok(rxn_id)
     }
 
     pub async fn redact_message(
@@ -920,28 +957,24 @@ impl MessengerEngine {
             }
         }
 
-        let prev_entry = self.active_calls.write().await.remove(&room_id);
-        let unguarded_prev = if let Some(prev) = prev_entry {
-            if let Some(hb) = prev.heartbeat {
-                let _ = hb.stop_tx.send(true);
-                let _ = hb.join.await;
+        // Strip `delayed_leave_id` and extract ONLY the old heartbeat handle IN PLACE while
+        // keeping the `ActiveCall` entry inside `self.active_calls` BEFORE awaiting heartbeat
+        // shutdown or `publish_call_membership`. Cancellation at any point leaves cleanup
+        // ownership intact for `leave_call` / `logout`.
+        let (old_heartbeat, unguarded_prev) = {
+            let mut calls = self.active_calls.write().await;
+            if let Some(entry) = calls.get_mut(&room_id) {
+                let hb = entry.heartbeat.take();
+                entry.creds.delayed_leave_id = None;
+                (hb, Some(entry.creds.clone()))
+            } else {
+                (None, None)
             }
-            let mut creds = prev.creds;
-            creds.delayed_leave_id = None;
-            // Immediately record the now-unguarded membership handle in `active_calls`
-            // BEFORE awaiting `publish_call_membership` so async future cancellation
-            // never drops cleanup ownership.
-            self.active_calls.write().await.insert(
-                room_id,
-                ActiveCall {
-                    creds: creds.clone(),
-                    heartbeat: None,
-                },
-            );
-            Some(creds)
-        } else {
-            None
         };
+        if let Some(hb) = old_heartbeat {
+            let _ = hb.stop_tx.send(true);
+            let _ = hb.join.await;
+        }
 
         // Phase 3: publish replacement membership + schedule new delayed leave.
         // If this fails after cancelling the previous timer, attempt to clear the
@@ -965,10 +998,11 @@ impl MessengerEngine {
         let heartbeat = if let Some(delay_id) = creds.delayed_leave_id.clone() {
             let (stop_tx, mut stop_rx) = watch::channel(false);
             let matrix = rt.matrix.clone();
+            let interval = self.config.call_heartbeat_interval;
             let join = tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        _ = tokio::time::sleep(CALL_HEARTBEAT_INTERVAL) => {
+                        _ = tokio::time::sleep(interval) => {
                             if let Err(err) = matrix.heartbeat_call(&delay_id).await {
                                 warn!(error = %err, delay_id, "MSC4140 call heartbeat failed");
                             }
@@ -1096,47 +1130,11 @@ impl MessengerEngine {
     // ---- Internal Workers (must hold `lifecycle_lock`) ----
 
     async fn stop_sync_locked(&self) {
-        if let Some(worker) = self.sync_worker.write().await.take() {
-            let _ = worker.stop_tx.send(true);
-            let _ = worker.join.await;
-        }
+        stop_sync_worker(&self.sync_worker).await;
     }
 
     async fn stop_workers_locked(&self) {
-        self.stop_sync_locked().await;
-        if let Some(worker) = self.outbox_worker.write().await.take() {
-            let _ = worker.stop_tx.send(true);
-            self.outbox_notify.notify_waiters();
-            let _ = worker.join.await;
-        }
-    }
-
-    async fn spawn_outbox_worker_locked(&self, rt: Arc<ActiveRuntime>) {
-        if let Some(prev) = self.outbox_worker.write().await.take() {
-            let _ = prev.stop_tx.send(true);
-            self.outbox_notify.notify_waiters();
-            let _ = prev.join.await;
-        }
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-
-        let notify = self.outbox_notify.clone();
-        let events = self.events.clone();
-
-        let join = tokio::spawn(async move {
-            loop {
-                drain_outbox_once(&rt, &events).await;
-                tokio::select! {
-                    _ = notify.notified() => {}
-                    changed = stop_rx.changed() => {
-                        if changed.is_err() || *stop_rx.borrow() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        *self.outbox_worker.write().await = Some(WorkerHandle { stop_tx, join });
+        stop_workers(&self.sync_worker, &self.outbox_worker, &self.outbox_notify).await;
     }
 
     async fn require_runtime(&self) -> DomainResult<Arc<ActiveRuntime>> {
@@ -1154,6 +1152,59 @@ impl MessengerEngine {
             .clone()
             .ok_or_else(|| DomainError::Unauthenticated("not signed in".into()))
     }
+}
+
+async fn stop_sync_worker(sync_worker: &RwLock<Option<WorkerHandle>>) {
+    if let Some(worker) = sync_worker.write().await.take() {
+        let _ = worker.stop_tx.send(true);
+        let _ = worker.join.await;
+    }
+}
+
+async fn stop_workers(
+    sync_worker: &RwLock<Option<WorkerHandle>>,
+    outbox_worker: &RwLock<Option<WorkerHandle>>,
+    outbox_notify: &Notify,
+) {
+    stop_sync_worker(sync_worker).await;
+    if let Some(worker) = outbox_worker.write().await.take() {
+        let _ = worker.stop_tx.send(true);
+        outbox_notify.notify_waiters();
+        let _ = worker.join.await;
+    }
+}
+
+async fn spawn_outbox_worker(
+    outbox_worker: &RwLock<Option<WorkerHandle>>,
+    outbox_notify: &Arc<Notify>,
+    events: &broadcast::Sender<CoreEvent>,
+    rt: Arc<ActiveRuntime>,
+) {
+    if let Some(prev) = outbox_worker.write().await.take() {
+        let _ = prev.stop_tx.send(true);
+        outbox_notify.notify_waiters();
+        let _ = prev.join.await;
+    }
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    let notify = outbox_notify.clone();
+    let events = events.clone();
+
+    let join = tokio::spawn(async move {
+        loop {
+            drain_outbox_once(&rt, &events).await;
+            tokio::select! {
+                _ = notify.notified() => {}
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    *outbox_worker.write().await = Some(WorkerHandle { stop_tx, join });
 }
 
 /// Gap-free timeline reconciliation for every room marked dirty in SQLite.
@@ -1180,6 +1231,7 @@ async fn reconcile_dirty_rooms(
         let stop_at = store.get_last_synced_event_id(room_id).ok().flatten();
         let mut collected: Vec<TimelineItem> = Vec::new();
         let mut backfill_targets: Vec<MessageId> = Vec::new();
+        let mut backfill_links: Vec<(RoomId, MessageId, MessageId)> = Vec::new();
         let mut from_token: Option<String> = None;
         let mut newest_event_id: Option<MessageId> = None;
         let mut failed = false;
@@ -1190,19 +1242,25 @@ async fn reconcile_dirty_rooms(
                 .fetch_messages_with_targets(room_id, from_token.as_deref(), RECONCILE_PAGE_LIMIT)
                 .await
             {
-                Ok((page, chunk_targets)) => {
+                Ok(backfill) => {
                     if newest_event_id.is_none() {
-                        newest_event_id = page.items.last().map(|m| m.id);
+                        newest_event_id = backfill.page.items.last().map(|m| m.id);
                     }
-                    let reached_anchor =
-                        stop_at.is_some_and(|anchor| page.items.iter().any(|m| m.id == anchor));
-                    collected.extend(page.items);
-                    backfill_targets.extend(chunk_targets);
+                    let reached_anchor = stop_at
+                        .is_some_and(|anchor| backfill.page.items.iter().any(|m| m.id == anchor));
+                    collected.extend(backfill.page.items);
+                    backfill_targets.extend(backfill.mutated_targets);
+                    backfill_links.extend(
+                        backfill
+                            .relation_links
+                            .into_iter()
+                            .map(|(rel_id, target_id)| (room_id, rel_id, target_id)),
+                    );
 
-                    if reached_anchor || page.next_batch.is_none() {
+                    if reached_anchor || backfill.page.next_batch.is_none() {
                         break;
                     }
-                    from_token = page.next_batch;
+                    from_token = backfill.page.next_batch;
                 }
                 Err(DomainError::Forbidden(_) | DomainError::NotFound(_)) => {
                     departed = true;
@@ -1224,11 +1282,19 @@ async fn reconcile_dirty_rooms(
             continue;
         }
 
+        // Persist relation links observed during catch-up backfill BEFORE resolving
+        // redacted reaction targets (since `server-go` returns `content: {}` for
+        // redacted reactions).
+        if let Err(err) = store.record_relation_targets(&backfill_links) {
+            warn!(room = %room_id.0, error = %err, "failed to record backfill relation links");
+        }
+
         // Refresh every older cached message mutated by edits, reactions, or redactions
         // discovered either via Sliding Sync (`room_dirty_targets`) OR during catch-up
-        // `/messages` backfill (`backfill_targets`). When fetching a relation event
-        // (e.g. a redacted reaction), follow its `m.relates_to.event_id` to also refresh
-        // the parent message's aggregated reaction counts.
+        // `/messages` backfill (`backfill_targets`).
+        // For redacted reactions (where `server-go` returns `content: {}`), recover the
+        // parent message from `room_relation_targets`, or fall back to refreshing cached
+        // reacted messages in the room when the reaction was never individually observed.
         let persisted_dirty_targets = store.list_dirty_targets(room_id).unwrap_or_default();
         let mut queue: VecDeque<MessageId> = VecDeque::new();
         let mut queued_or_seen: HashSet<MessageId> = HashSet::new();
@@ -1243,18 +1309,39 @@ async fn reconcile_dirty_rooms(
         }
 
         while let Some(target_id) = queue.pop_front() {
+            let known_parent = store
+                .resolve_relation_target(room_id, target_id)
+                .ok()
+                .flatten();
+            if let Some(parent_id) = known_parent
+                && queued_or_seen.insert(parent_id)
+            {
+                queue.push_back(parent_id);
+            }
             if collected.iter().any(|m| m.id == target_id) {
                 continue;
             }
-            match matrix.fetch_event_with_parent(room_id, target_id).await {
-                Ok((maybe_item, maybe_parent)) => {
-                    if let Some(item) = maybe_item {
+            match matrix.fetch_event_info(room_id, target_id).await {
+                Ok(info) => {
+                    if let Some(item) = info.item {
                         collected.push(item);
                     }
-                    if let Some(parent_id) = maybe_parent
+                    if let Some(parent_id) = info.parent_target
                         && queued_or_seen.insert(parent_id)
                     {
                         queue.push_back(parent_id);
+                    }
+                    if info.is_redacted_reaction
+                        && known_parent.is_none()
+                        && info.parent_target.is_none()
+                    {
+                        for reacted_id in
+                            store.list_reacted_message_ids(room_id).unwrap_or_default()
+                        {
+                            if queued_or_seen.insert(reacted_id) {
+                                queue.push_back(reacted_id);
+                            }
+                        }
                     }
                 }
                 Err(DomainError::NotFound(_)) => {}
