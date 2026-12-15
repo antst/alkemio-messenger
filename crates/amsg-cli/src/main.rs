@@ -315,7 +315,9 @@ async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
 
 async fn cmd_whoami(globals: CliGlobals) -> DomainResult<()> {
     let (profile, _) = restore_profile(&globals).await?;
-    let viewer = profile.engine.viewer().await?;
+    let res = profile.engine.viewer().await;
+    profile.engine.shutdown().await;
+    let viewer = res?;
     println!("actor_id:               {}", viewer.actor_id.0);
     println!("matrix_user_id:         {}", viewer.matrix_user_id);
     println!("unread_notifications:   {}", viewer.unread_notifications);
@@ -378,15 +380,15 @@ async fn cmd_sync(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         }
     }
 
-    profile.engine.stop_sync().await;
+    profile.engine.shutdown().await;
     Ok(())
 }
 
 async fn cmd_rooms(globals: CliGlobals) -> DomainResult<()> {
     let (profile, _) = restore_profile(&globals).await?;
-    let rooms = profile
-        .engine
-        .cached_conversations(&ChatFilter::All, false)?;
+    let rooms = profile.engine.cached_conversations(&ChatFilter::All, false);
+    profile.engine.shutdown().await;
+    let rooms = rooms?;
     if rooms.is_empty() {
         println!("No cached rooms. Run `amsg-cli sync --seconds 5` first.");
         return Ok(());
@@ -421,7 +423,9 @@ async fn cmd_timeline(globals: CliGlobals, args: &[String]) -> DomainResult<()> 
     let page = profile
         .engine
         .fetch_room_history(room_id, None, limit)
-        .await?;
+        .await;
+    profile.engine.shutdown().await;
+    let page = page?;
     for item in page.items {
         println!(
             "{} | sender={} | ts={} | {:?}",
@@ -469,16 +473,25 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     }
 
     let (profile, _) = restore_profile(&globals).await?;
-    let mut events = profile.engine.subscribe();
     let body = MessageBody {
         plain: text,
         html: None,
         mentions: Mentions::default(),
     };
-    let item = profile
+    let item = match profile
         .engine
         .enqueue_text_message(room_id, body, reply_to, thread_root)
-        .await?;
+        .await
+    {
+        Ok(item) => item,
+        Err(err) => {
+            profile.engine.shutdown().await;
+            return Err(err);
+        }
+    };
+    // Subscribe AFTER `enqueue_text_message` so the synchronous enqueue notification does not
+    // masquerade as a worker update.
+    let mut events = profile.engine.subscribe();
 
     // Give the background outbox worker a chance to flush and check for immediate failures,
     // without falsely claiming delivery when the projection page is truncated.
@@ -499,29 +512,25 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     };
 
     let wait_res = tokio::time::timeout(Duration::from_secs(15), async {
-        // Ignore the synchronous enqueue events emitted before the worker attempts delivery.
-        let mut saw_worker_update = false;
         loop {
             match lookup_echo()? {
                 (Some(SendState::Failed), _) => return Ok(Some(SendState::Failed)),
                 (Some(SendState::Sent), _) => return Ok(Some(SendState::Sent)),
-                (None, false) if saw_worker_update => return Ok(Some(SendState::Sent)),
-                (None, true) if saw_worker_update => return Ok(None),
-                _ => {}
+                (None, false) => return Ok(Some(SendState::Sent)),
+                (None, true) => return Ok(None),
+                (Some(SendState::LocalEcho), _) => {}
             }
             match events.recv().await {
-                Ok(CoreEvent::OutboxUpdated { room_id: ev_room }) if ev_room == room_id => {
-                    saw_worker_update = true;
-                }
+                Ok(CoreEvent::OutboxUpdated { room_id: ev_room }) if ev_room == room_id => {}
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    saw_worker_update = true;
-                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(None),
             }
         }
     })
     .await;
+
+    profile.engine.shutdown().await;
 
     match wait_res {
         Ok(Ok(Some(SendState::Sent))) => {
@@ -549,7 +558,9 @@ async fn cmd_create_dm(globals: CliGlobals, args: &[String]) -> DomainResult<()>
     })?;
     let peer = ActorId(parse_uuid(peer_raw, "peer_id")?);
     let (profile, _) = restore_profile(&globals).await?;
-    let room_id = profile.engine.create_direct(peer).await?;
+    let res = profile.engine.create_direct(peer).await;
+    profile.engine.shutdown().await;
+    let room_id = res?;
     println!("Created DM room_id={}", room_id.0);
     Ok(())
 }
@@ -563,10 +574,12 @@ async fn cmd_create_group(globals: CliGlobals, args: &[String]) -> DomainResult<
         members.push(ActorId(parse_uuid(raw, "member_id")?));
     }
     let (profile, _) = restore_profile(&globals).await?;
-    let room_id = profile
+    let res = profile
         .engine
         .create_group(Some(name.as_str()), None, &members, None)
-        .await?;
+        .await;
+    profile.engine.shutdown().await;
+    let room_id = res?;
     println!("Created group room_id={}", room_id.0);
     Ok(())
 }
@@ -576,10 +589,9 @@ async fn cmd_search(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         .first()
         .ok_or_else(|| DomainError::InvalidConfig("usage: amsg-cli search <query>".into()))?;
     let (profile, _) = restore_profile(&globals).await?;
-    let res = profile
-        .engine
-        .search_messages(query, None, 20, None)
-        .await?;
+    let res = profile.engine.search_messages(query, None, 20, None).await;
+    profile.engine.shutdown().await;
+    let res = res?;
     for hit in res.hits {
         println!(
             "room={} event={} rank={:.2} | {:?}",
@@ -591,7 +603,9 @@ async fn cmd_search(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
 
 async fn cmd_logout(globals: CliGlobals) -> DomainResult<()> {
     let (profile, device_id) = restore_profile(&globals).await?;
-    if let Err(err) = logout_with_retry(&profile.engine).await {
+    let res = logout_with_retry(&profile.engine).await;
+    profile.engine.shutdown().await;
+    if let Err(err) = res {
         return Err(DomainError::Unavailable(format!(
             "local credentials cleared, but remote revocation failed after retries for device_id={device_id} ({err}); revoke this device via account management if needed"
         )));

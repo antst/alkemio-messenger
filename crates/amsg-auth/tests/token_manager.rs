@@ -853,3 +853,106 @@ async fn logout_provider_cancel_during_adopt_inflight_preserves_rotated_token() 
     assert_eq!(tok, "rotated-after-cancel");
     assert_eq!(token_hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn drain_inflight_refresh_waits_for_detached_rotation_to_persist() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_srv = started.clone();
+    let release_srv = release.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_srv = base.clone();
+
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_srv = base_srv.clone();
+            let started_srv = started_srv.clone();
+            let release_srv = release_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line
+                    .starts_with("GET /_matrix/client/v1/auth_metadata")
+                {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"issuer":"{base_srv}","authorization_endpoint":"{base_srv}oauth2/auth","token_endpoint":"{base_srv}oauth2/token"}}"#
+                        ),
+                    )
+                } else if first_line.starts_with("POST /oauth2/token") {
+                    started_srv.notify_waiters();
+                    release_srv.notified().await;
+                    (
+                        "200 OK",
+                        r#"{"access_token":"drained-at","token_type":"Bearer","expires_in":600,"refresh_token":"drained-rt"}"#.to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let store = Arc::new(InMemorySecureStore::default());
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        store.clone(),
+    ));
+    let actor = ActorId(Uuid::new_v4());
+    let g = mgr
+        .set_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:alkem.io", actor.0),
+            device_id: DeviceId("dev-drain".into()),
+            access_token: "old-at".into(),
+            refresh_token: Some("spent-rt".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    let provider = mgr.scoped_provider(g);
+
+    // Start refresh via a foreground caller, then abort that caller once Hydra has received the
+    // request so only the detached refresh task remains in flight.
+    let caller = tokio::spawn(async move { provider.access_token().await });
+    started.notified().await;
+    caller.abort();
+    let _ = caller.await;
+
+    // Release Hydra after a short delay while `drain_inflight_refresh` awaits completion.
+    let rel = release.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        rel.notify_waiters();
+    });
+    mgr.drain_inflight_refresh().await;
+
+    // Fresh TokenManager reading the same SecureStore MUST see the persisted rotated refresh token.
+    let mgr2 = TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        store,
+    );
+    let (restored, _) = mgr2.restore_session().await.unwrap().unwrap();
+    assert_eq!(restored.access_token, "drained-at");
+    assert_eq!(restored.refresh_token.as_deref(), Some("drained-rt"));
+}

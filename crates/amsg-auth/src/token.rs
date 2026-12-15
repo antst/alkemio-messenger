@@ -565,6 +565,18 @@ impl TokenManager {
         wait_caller_refresh(rx).await
     }
 
+    /// Waits for any detached in-flight token refresh to settle and persist its rotated
+    /// refresh token to `SecureStore` before process/runtime shutdown.
+    pub async fn drain_inflight_refresh(&self) {
+        let rx = {
+            let st = self.inner.state.read().await;
+            st.inflight_refresh.as_ref().map(|r| r.caller_rx.clone())
+        };
+        if let Some(rx) = rx {
+            let _ = wait_caller_refresh(rx).await;
+        }
+    }
+
     fn is_expiring(expires_at_unix_secs: Option<i64>) -> bool {
         let Some(exp) = expires_at_unix_secs else {
             return false;

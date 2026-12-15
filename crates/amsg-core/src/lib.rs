@@ -860,6 +860,15 @@ impl MessengerEngine {
         self.stop_sync_locked().await;
     }
 
+    /// Gracefully stops background sync/outbox workers and drains any detached in-flight
+    /// OAuth token refresh so rotated refresh tokens are guaranteed to persist to `SecureStore`
+    /// before process or runtime shutdown.
+    pub async fn shutdown(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        stop_workers(&self.sync_worker, &self.outbox_worker, &self.outbox_notify).await;
+        self.tokens.drain_inflight_refresh().await;
+    }
+
     /// Manually reconciles any rooms marked dirty (exposed for integration tests and
     /// foreground resume triggers).
     pub async fn reconcile_pending_rooms(&self) -> DomainResult<()> {
