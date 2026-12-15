@@ -557,7 +557,7 @@ async fn superseded_discovery_never_routes_new_session_refresh_to_old_provider()
     let provider_a = mgr.scoped_provider(gen_a);
 
     // Start refresh on Provider A so discovery is pending.
-    let _pending_a = tokio::spawn(async move { provider_a.access_token().await });
+    let pending_a = tokio::spawn(async move { provider_a.access_token().await });
     a_discover_started.notified().await;
 
     // Switch to Provider B while Provider A's discovery is still in flight.
@@ -578,9 +578,12 @@ async fn superseded_discovery_never_routes_new_session_refresh_to_old_provider()
         .unwrap();
     let provider_b = mgr.scoped_provider(gen_b);
 
-    // Release Provider A's superseded discovery; it MUST NOT overwrite Provider B's metadata!
+    // Deterministically await Provider A's superseded refresh completion BEFORE starting B's refresh.
     release_a_discover.notify_waiters();
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(matches!(
+        pending_a.await.unwrap(),
+        Err(DomainError::Unauthenticated(_))
+    ));
 
     // Refreshing Session B MUST go strictly to Provider B, NEVER leaking `secret-refresh-b` to A.
     let tok_b = provider_b.access_token().await.unwrap();
@@ -600,4 +603,30 @@ async fn superseded_discovery_never_routes_new_session_refresh_to_old_provider()
             .any(|b| b.contains("secret-refresh-b")),
         "Session B's refresh token leaked to superseded Provider A!"
     );
+
+    // Also verify `restore_matching_session` rejects a concurrent cross-account SecureStore swap
+    // while accepting a fresher rotated token for the same account.
+    let same_acct_old = AuthSession {
+        homeserver_url: base_b.clone(),
+        graphql_url: base_b.join("/graphql").unwrap(),
+        server_name: "b.alkem.io".into(),
+        actor_id: actor_b,
+        matrix_user_id: format!("@{}:b.alkem.io", actor_b.0),
+        device_id: DeviceId("dev-b".into()),
+        access_token: "expired-b".into(),
+        refresh_token: Some("secret-refresh-b".into()),
+        expires_at_unix_secs: Some(1),
+    };
+    let (restored, _) = mgr.restore_matching_session(&same_acct_old).await.unwrap();
+    assert_eq!(restored.access_token, "rotated-access-1");
+
+    let wrong_acct = AuthSession {
+        actor_id: actor_a,
+        matrix_user_id: format!("@{}:b.alkem.io", actor_a.0),
+        ..same_acct_old
+    };
+    assert!(matches!(
+        mgr.restore_matching_session(&wrong_acct).await,
+        Err(DomainError::Unauthenticated(_))
+    ));
 }

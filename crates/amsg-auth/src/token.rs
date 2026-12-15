@@ -128,6 +128,15 @@ impl TokenManager {
             .insert(homeserver_url, metadata);
     }
 
+    pub async fn cached_metadata(&self, homeserver_url: &Url) -> Option<AuthMetadata> {
+        self.inner
+            .metadata_by_homeserver
+            .read()
+            .await
+            .get(homeserver_url)
+            .cloned()
+    }
+
     /// Persists a new session to `SecureStore` first, then atomically updates both
     /// `session` and `generation` under a single write lock. Never blocks on an in-flight
     /// network refresh from a prior session, and a `SecureStore` failure leaves the prior
@@ -173,6 +182,37 @@ impl TokenManager {
         st.session = Some(session.clone());
         st.inflight_refresh = None;
         Ok(Some((session, st.generation)))
+    }
+
+    /// Restores the latest persisted session under `store_lock`, verifying that its account
+    /// identity (`actor_id`, `matrix_user_id`, `device_id`, `server_name`, `homeserver_url`)
+    /// still matches `expected`. This allows picking up a fresher rotated token for the same
+    /// account while rejecting any concurrent cross-account change in a shared `SecureStore`.
+    pub async fn restore_matching_session(
+        &self,
+        expected: &AuthSession,
+    ) -> DomainResult<(AuthSession, u64)> {
+        let _store_guard = self.inner.store_lock.lock().await;
+        let Some(latest) = self.read_stored_session()? else {
+            return Err(DomainError::Unauthenticated(
+                "stored session cleared".into(),
+            ));
+        };
+        if latest.actor_id != expected.actor_id
+            || latest.matrix_user_id != expected.matrix_user_id
+            || latest.device_id != expected.device_id
+            || latest.server_name != expected.server_name
+            || latest.homeserver_url != expected.homeserver_url
+        {
+            return Err(DomainError::Unauthenticated(
+                "stored session identity changed during restore".into(),
+            ));
+        }
+        let mut st = self.inner.state.write().await;
+        st.generation += 1;
+        st.session = Some(latest.clone());
+        st.inflight_refresh = None;
+        Ok((latest, st.generation))
     }
 
     pub async fn current_session(&self) -> Option<AuthSession> {

@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use amsg_auth::{
-    AuthMetadata, AuthorizationRequest, OidcClient, OidcConfig, SecureStore, StaticTokenProvider,
+    AuthMetadata, AuthorizationRequest, InMemorySecureStore, OidcClient, OidcConfig, SecureStore,
     TokenManager,
 };
 use amsg_domain::{
@@ -324,11 +324,7 @@ impl MessengerEngine {
                 let g = tokens.set_session(session.clone()).await?;
                 (session, g)
             } else {
-                let (latest, g) = tokens
-                    .restore_session()
-                    .await?
-                    .ok_or_else(|| DomainError::Unauthenticated("stored session cleared".into()))?;
-                (latest, g)
+                tokens.restore_matching_session(&session).await?
             };
             let scoped_tokens = tokens.scoped_provider(generation);
 
@@ -1036,14 +1032,19 @@ impl MessengerEngine {
                 loop {
                     tokio::select! {
                         _ = tokio::time::sleep(interval) => {
-                            if let Err(err) = matrix.heartbeat_call(&delay_id).await {
-                                warn!(error = %err, delay_id, "MSC4140 call heartbeat failed");
+                            tokio::select! {
+                                res = matrix.heartbeat_call(&delay_id) => {
+                                    if let Err(err) = res {
+                                        warn!(error = %err, delay_id, "MSC4140 call heartbeat failed");
+                                    }
+                                }
+                                _ = wait_for_shutdown(&mut stop_rx) => {
+                                    break;
+                                }
                             }
                         }
-                        changed = stop_rx.changed() => {
-                            if changed.is_err() || *stop_rx.borrow() {
-                                break;
-                            }
+                        _ = wait_for_shutdown(&mut stop_rx) => {
+                            break;
                         }
                     }
                 }
@@ -1127,16 +1128,22 @@ impl MessengerEngine {
 
     /// Serialized sign-out:
     /// 1. Acquires `lifecycle_lock` so no concurrent `start_sync`/`activate_session` can race
-    /// 2. Signals AND awaits Sliding Sync, Outbox, and Call Heartbeat workers
-    /// 3. Immediately wipes local credentials, runtime, and account store (NEVER waiting on
-    ///    any stalled OAuth refresh)
-    /// 4. Performs best-effort remote cleanup (call leave, push unsubscribe, Matrix `/logout`)
-    ///    using a static, non-refreshing snapshot of the captured bearer token
+    /// 2. Signals AND awaits Sliding Sync, Outbox, and Call Heartbeat workers (all interruptible
+    ///    immediately on shutdown so a stalled refresh never freezes sign-out)
+    /// 3. Immediately wipes local credentials, runtime, and account store BEFORE remote I/O
+    /// 4. Performs remote cleanup (call leave, `unsubscribePush`, Matrix `/logout`) using a
+    ///    dedicated ephemeral `TokenManager` (so expired idle sessions refresh cleanly and
+    ///    actually revoke the device grant + push subscription, returning any revocation error
+    ///    while keeping local credentials wiped)
     pub async fn logout(&self) -> DomainResult<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         self.stop_workers_locked().await;
 
         let captured_session = self.tokens.current_session().await;
+        let cached_meta = match captured_session {
+            Some(ref s) => self.tokens.cached_metadata(&s.homeserver_url).await,
+            None => None,
+        };
 
         let _call_guard = self.call_lock.lock().await;
         let drained_calls: Vec<ActiveCall> = self
@@ -1146,24 +1153,13 @@ impl MessengerEngine {
             .drain()
             .map(|(_, c)| c)
             .collect();
+        let mut call_creds_to_leave = Vec::with_capacity(drained_calls.len());
         for mut call in drained_calls {
             if let Some(hb) = call.heartbeat.take() {
                 let _ = hb.stop_tx.send(true);
                 let _ = hb.join.await;
             }
-            if let Some(ref session) = captured_session
-                && let Ok(codec) = MatrixIdCodec::new(&session.server_name)
-            {
-                let static_tokens = Arc::new(StaticTokenProvider::new(&session.access_token));
-                let cleanup_matrix = MatrixAdapter::from_validated(
-                    session,
-                    &self.config.data_dir,
-                    self.http.clone(),
-                    static_tokens,
-                    codec,
-                );
-                let _ = cleanup_matrix.leave_call(&call.creds).await;
-            }
+            call_creds_to_leave.push(call.creds);
         }
 
         let _ = self.runtime.write().await.take();
@@ -1172,36 +1168,65 @@ impl MessengerEngine {
         }
         let push_sub_id = self.push_subscription_id.write().await.take();
 
-        // Wipe local credentials & invalidate generation immediately without waiting on
-        // any stalled OAuth refresh.
+        // Wipe local credentials & invalidate generation IMMEDIATELY before any remote I/O.
         self.tokens.clear_session().await?;
         let _ = self.events.send(CoreEvent::SessionChanged {
             authenticated: false,
         });
 
-        // Best-effort remote push unsubscribe + Matrix device revocation using the static
-        // captured bearer (never triggers or awaits token refresh).
-        if let Some(session) = captured_session {
-            let static_tokens: Arc<dyn amsg_auth::TokenProvider> =
-                Arc::new(StaticTokenProvider::new(&session.access_token));
+        // Remote cleanup using an isolated ephemeral `TokenManager` seeded with the captured
+        // session (never touches `SecureStore` and never waits on any prior stalled refresh,
+        // yet refreshes an expired idle bearer so push unsubscribe & Matrix `/logout` succeed).
+        let Some(session) = captured_session else {
+            return Ok(());
+        };
+        let logout_tokens = Arc::new(TokenManager::new(
+            self.oidc.clone(),
+            self.config.oidc.clone(),
+            Arc::new(InMemorySecureStore::default()),
+        ));
+        if let Some(meta) = cached_meta {
+            logout_tokens
+                .set_metadata(session.homeserver_url.clone(), meta)
+                .await;
+        }
+        let logout_gen = logout_tokens.set_session(session.clone()).await?;
+        let logout_provider = logout_tokens.scoped_provider(logout_gen);
+
+        let mut revocation_err: Option<DomainError> = None;
+
+        if let Ok(codec) = MatrixIdCodec::new(&session.server_name) {
+            let cleanup_matrix = MatrixAdapter::from_validated(
+                &session,
+                &self.config.data_dir,
+                self.http.clone(),
+                logout_provider.clone(),
+                codec,
+            );
+            for creds in &call_creds_to_leave {
+                if let Err(err) = cleanup_matrix.leave_call(creds).await {
+                    warn!(room = %creds.room_id.0, error = %err, "remote call leave during logout failed");
+                }
+            }
             if let Some(sub_id) = push_sub_id {
                 let cleanup_gql = AlkemioGraphqlClient::new(
                     self.http.clone(),
                     self.config.graphql_url.clone(),
-                    static_tokens.clone(),
+                    logout_provider,
                 );
-                let _ = cleanup_gql.unsubscribe_push(sub_id).await;
+                if let Err(err) = cleanup_gql.unsubscribe_push(sub_id).await {
+                    warn!(error = %err, "remote push unsubscribe during logout failed");
+                    revocation_err = Some(err);
+                }
             }
-            if let Ok(codec) = MatrixIdCodec::new(&session.server_name) {
-                let cleanup_matrix = MatrixAdapter::from_validated(
-                    &session,
-                    &self.config.data_dir,
-                    self.http.clone(),
-                    static_tokens,
-                    codec,
-                );
-                let _ = cleanup_matrix.logout().await;
+            if let Err(err) = cleanup_matrix.logout().await {
+                warn!(error = %err, "remote Matrix logout failed");
+                revocation_err = Some(err);
             }
+        }
+
+        if let Some(err) = revocation_err {
+            return Err(err);
         }
         Ok(())
     }

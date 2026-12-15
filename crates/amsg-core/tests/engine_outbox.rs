@@ -1348,8 +1348,10 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
     let heartbeat_started_clone = heartbeat_started.clone();
     let release_heartbeat = Arc::new(tokio::sync::Notify::new());
     let release_heartbeat_clone = release_heartbeat.clone();
-    let cancel_seen = Arc::new(tokio::sync::Notify::new());
-    let cancel_seen_clone = cancel_seen.clone();
+    let publish_started = Arc::new(tokio::sync::Notify::new());
+    let publish_started_clone = publish_started.clone();
+    let release_publish = Arc::new(tokio::sync::Notify::new());
+    let release_publish_clone = release_publish.clone();
     let block_heartbeat = Arc::new(AtomicBool::new(true));
     let block_heartbeat_clone = block_heartbeat.clone();
 
@@ -1381,7 +1383,8 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
             let actor1_str = actor1_str.clone();
             let heartbeat_started = heartbeat_started_clone.clone();
             let release_heartbeat = release_heartbeat_clone.clone();
-            let cancel_seen = cancel_seen_clone.clone();
+            let publish_started = publish_started_clone.clone();
+            let release_publish = release_publish_clone.clone();
             let block_heartbeat = block_heartbeat_clone.clone();
             let messages_started = messages_started_clone.clone();
             let release_messages = release_messages_clone.clone();
@@ -1517,9 +1520,12 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
                         "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{d1}/cancel"
                     )
                 {
-                    cancel_seen.notify_one();
                     (200, b"{}".to_vec())
                 } else if r.path.contains("/state/org.matrix.msc3401.call.member/") {
+                    if r.body.contains("\"call-2\"") {
+                        publish_started.notify_one();
+                        release_publish.notified().await;
+                    }
                     (
                         200,
                         b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec(),
@@ -1599,27 +1605,21 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
     );
     secure_store.fail_writes.store(false, Ordering::SeqCst);
 
-    // 2) Cancel `join_call` RIGHT DURING heartbeat shutdown (after `cancel(delay1)` succeeds,
-    //    BEFORE `publish_call_membership` starts) -> `leave_call` MUST still send `{}` cleanup!
+    // 2) Start call-1 whose heartbeat stalls in `/restart`, then rejoin with call-2:
+    //    heartbeat shutdown aborts immediately on `stop_rx` (WITHOUT waiting for `/restart`),
+    //    and cancelling `join_call` mid-publish still retains cleanup ownership for `leave_call`!
     engine.join_call(room_id, "call-1").await.unwrap();
     heartbeat_started.notified().await;
 
     let engine_rejoin = engine.clone();
     let rejoin_task = tokio::spawn(async move { engine_rejoin.join_call(room_id, "call-2").await });
-    cancel_seen.notified().await;
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Reaches `publish_call_membership` immediately even while `/restart` is still blocked!
+    publish_started.notified().await;
     rejoin_task.abort();
     let _ = rejoin_task.await;
+    release_publish.notify_waiters();
     release_heartbeat.notify_waiters();
 
-    // `call-2` membership was NEVER published, yet `leave_call` still owns the unguarded handle!
-    assert!(
-        !recorded
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| r.body.contains("\"call-2\""))
-    );
     engine.leave_call(room_id).await.unwrap();
     assert!(recorded.lock().unwrap().iter().any(|r| {
         r.method == "PUT"
@@ -1954,4 +1954,315 @@ async fn stalled_token_refresh_does_not_block_account_switch_and_stop_sync_prese
     }));
 
     release_refresh.notify_waiters();
+}
+
+#[tokio::test]
+async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_remote_errors() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let delay_id = Uuid::new_v4().to_string();
+    let delay_id_clone = delay_id.clone();
+    let push_sub_id = Uuid::new_v4().to_string();
+    let push_sub_clone = push_sub_id.clone();
+
+    let stall_token = Arc::new(AtomicBool::new(true));
+    let stall_token_clone = stall_token.clone();
+    let fail_logout = Arc::new(AtomicBool::new(false));
+    let fail_logout_clone = fail_logout.clone();
+    let token_hit = Arc::new(tokio::sync::Notify::new());
+    let token_hit_clone = token_hit.clone();
+    let release_token = Arc::new(tokio::sync::Notify::new());
+    let release_token_clone = release_token.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+    let recorded = Arc::new(Mutex::new(Vec::<Req>::new()));
+    let rec_clone = recorded.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = rec_clone.clone();
+            let base_url = base_str.clone();
+            let delay_id = delay_id_clone.clone();
+            let push_sub = push_sub_clone.clone();
+            let stall_tok = stall_token_clone.clone();
+            let fail_lo = fail_logout_clone.clone();
+            let tok_hit = token_hit_clone.clone();
+            let rel_tok = release_token_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut auth = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+                let r = Req {
+                    method,
+                    path,
+                    auth,
+                    body: body_part.to_string(),
+                };
+                rec.lock().unwrap().push(r.clone());
+
+                let (status, resp_body) = if r.path == "/_matrix/client/v1/auth_metadata" {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "issuer": format!("{base_url}/"),
+                            "authorization_endpoint": format!("{base_url}/oauth2/auth"),
+                            "token_endpoint": format!("{base_url}/oauth2/token")
+                        }))
+                        .unwrap(),
+                    )
+                } else if r.method == "POST" && r.path == "/oauth2/token" {
+                    tok_hit.notify_waiters();
+                    if stall_tok.load(Ordering::SeqCst) {
+                        rel_tok.notified().await;
+                    }
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "access_token": "refreshed-for-logout",
+                            "token_type": "Bearer",
+                            "expires_in": 600,
+                            "refresh_token": "refreshed-rt"
+                        }))
+                        .unwrap(),
+                    )
+                } else if r.path == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports" {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "rtc_transports": [{ "type": "livekit", "livekit_service_url": base_url }]
+                        }))
+                        .unwrap(),
+                    )
+                } else if r.path.ends_with("/openid/request_token") {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "access_token": "oid",
+                            "token_type": "Bearer",
+                            "matrix_server_name": "alkem.io",
+                            "expires_in": 3600
+                        }))
+                        .unwrap(),
+                    )
+                } else if r.path == "/sfu/get" {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({ "url": "wss://lk.alkem.io", "jwt": "jwt" }))
+                            .unwrap(),
+                    )
+                } else if r
+                    .path
+                    .contains("/delayed_event/org.matrix.msc3401.call.member/")
+                {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({ "delay_id": delay_id })).unwrap(),
+                    )
+                } else if r.path.contains("/state/org.matrix.msc3401.call.member/") {
+                    (
+                        200,
+                        b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec(),
+                    )
+                } else if r.path.ends_with("/restart") {
+                    // Heartbeat triggers 401 -> stalls inside `/oauth2/token`!
+                    (
+                        401,
+                        b"{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}".to_vec(),
+                    )
+                } else if r.path.ends_with("/send") {
+                    (200, b"{}".to_vec())
+                } else if r.path == "/graphql" {
+                    if r.auth.as_deref() == Some("Bearer expired-idle-tok") {
+                        (
+                            401,
+                            b"{\"errors\":[{\"message\":\"unauthorized\"}]}".to_vec(),
+                        )
+                    } else if r.body.contains("unsubscribePush") {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({ "data": { "unsubscribePush": true } }))
+                                .unwrap(),
+                        )
+                    } else {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "data": {
+                                    "subscribePush": {
+                                        "id": push_sub,
+                                        "transport": "apns",
+                                        "status": "ACTIVE",
+                                        "userAgent": null
+                                    }
+                                }
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                } else if r.path == "/_matrix/client/v3/logout" {
+                    if fail_lo.load(Ordering::SeqCst) {
+                        (
+                            500,
+                            b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"server down\"}".to_vec(),
+                        )
+                    } else if r.auth.as_deref() == Some("Bearer expired-idle-tok") {
+                        (
+                            401,
+                            b"{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}".to_vec(),
+                        )
+                    } else {
+                        (200, b"{}".to_vec())
+                    }
+                } else {
+                    (404, b"{}".to_vec())
+                };
+
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&resp_body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    config.call_heartbeat_interval = std::time::Duration::from_millis(10);
+    let engine = MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap();
+
+    // Case 1: Active call whose heartbeat hits 401 and stalls inside `/oauth2/token` ->
+    // `logout()` MUST abort heartbeat immediately, clear credentials, leave call, and revoke!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-call-lo".into()),
+            access_token: "live-call-tok".into(),
+            refresh_token: Some("rt-call".into()),
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine.join_call(room_id, "call-lo").await.unwrap();
+    token_hit.notified().await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), engine.logout())
+        .await
+        .expect("logout hung on active-call heartbeat waiting on stalled refresh")
+        .unwrap();
+    assert!(matches!(
+        engine.cached_conversations(&ChatFilter::All, false),
+        Err(DomainError::Unauthenticated(_))
+    ));
+    assert!(recorded.lock().unwrap().iter().any(|r| {
+        r.path == "/_matrix/client/v3/logout" && r.auth.as_deref() == Some("Bearer live-call-tok")
+    }));
+    release_token.notify_waiters();
+
+    // Case 2: Idle session whose access token expired (`expires_at_unix_secs: Some(1)`) while
+    // token endpoint IS healthy -> `logout()` MUST refresh and actually revoke push + Matrix!
+    stall_token.store(false, Ordering::SeqCst);
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-idle".into()),
+            access_token: "live-sub-tok".into(),
+            refresh_token: Some("rt-idle".into()),
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "apns-tok", None)
+        .await
+        .unwrap();
+    // Simulate time passing so access token is now expired before logout.
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-idle".into()),
+            access_token: "expired-idle-tok".into(),
+            refresh_token: Some("rt-idle".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    engine.logout().await.unwrap();
+    let reqs = recorded.lock().unwrap().clone();
+    assert!(reqs.iter().any(|r| {
+        r.path == "/graphql"
+            && r.body.contains("unsubscribePush")
+            && r.auth.as_deref() == Some("Bearer refreshed-for-logout")
+    }));
+    assert!(reqs.iter().any(|r| {
+        r.path == "/_matrix/client/v3/logout"
+            && r.auth.as_deref() == Some("Bearer refreshed-for-logout")
+    }));
+
+    // Case 3: Remote revocation returns 500 -> `logout()` MUST report Err (never falsely Ok)
+    // while STILL having wiped local credentials!
+    fail_logout.store(true, Ordering::SeqCst);
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-err".into()),
+            access_token: "live-err-tok".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(engine.logout().await.is_err());
+    assert!(matches!(
+        engine.cached_conversations(&ChatFilter::All, false),
+        Err(DomainError::Unauthenticated(_))
+    ));
 }
