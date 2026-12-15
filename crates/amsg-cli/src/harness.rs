@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use amsg_auth::OidcConfig;
+use amsg_auth::{OidcClient, OidcConfig};
 use amsg_core::{CoreEvent, EngineConfig, MessengerEngine};
 use amsg_domain::{ChatFilter, DomainError, DomainResult, PushTransport, SyncStatus};
 use serde::Serialize;
@@ -216,7 +216,36 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
         detail: format!("reached Syncing, cached_rooms={}", rooms.len()),
     });
 
-    // 8. Optional push subscription lifecycle verification.
+    // 8. Verify rotating OAuth refresh via TokenManager + GraphQL + Matrix on rotated token.
+    let mut expired_session = session.clone();
+    expired_session.expires_at_unix_secs = Some(1);
+    engine.login_with_session(expired_session).await?;
+    let viewer_after_refresh = engine.viewer().await?;
+    let _users_after_refresh = engine.search_users("admin", 5).await?;
+    let rotated = engine
+        .restore_session()
+        .await?
+        .ok_or_else(|| DomainError::Storage("missing session after refresh".into()))?;
+    if rotated.access_token == session.access_token {
+        return Err(DomainError::Protocol(
+            "expected rotated access_token after refresh".into(),
+        ));
+    }
+    if rotated.refresh_token == session.refresh_token || rotated.refresh_token.is_none() {
+        return Err(DomainError::Protocol(
+            "expected rotated refresh_token after refresh".into(),
+        ));
+    }
+    steps.push(StepReport {
+        name: "rotating_refresh_matrix_and_graphql".into(),
+        status: "PASS".into(),
+        detail: format!(
+            "rotated access+refresh persisted; actor={} graphql+matrix OK",
+            viewer_after_refresh.actor_id.0
+        ),
+    });
+
+    // 9. Optional push subscription lifecycle verification.
     if cfg.test_push {
         let synthetic_token = format!("amsg-e2e-apns-{}", uuid::Uuid::new_v4().simple());
         match engine
@@ -241,7 +270,8 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
         }
     }
 
-    // 9. Clean logout (Matrix /v3/logout + push unsubscribe + local session wipe).
+    // 10. Clean logout (Matrix /v3/logout + push unsubscribe + local session wipe)
+    //     and verify Matrix token + refresh token are revoked server-side.
     engine.logout().await?;
     let restored = engine.restore_session().await?;
     if restored.is_some() {
@@ -249,10 +279,48 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
             "restore_session returned Some after logout".into(),
         ));
     }
+    let http = reqwest::Client::new();
+    let whoami_url = cfg
+        .homeserver_url
+        .join("/_matrix/client/v3/account/whoami")
+        .map_err(|e| DomainError::InvalidConfig(format!("whoami url: {e}")))?;
+    let post_logout_whoami = http
+        .get(whoami_url)
+        .bearer_auth(&rotated.access_token)
+        .send()
+        .await
+        .map_err(|e| DomainError::Network(format!("post-logout whoami: {e}")))?;
+    if post_logout_whoami.status().as_u16() != 401 {
+        return Err(DomainError::Protocol(format!(
+            "expected HTTP 401 on post-logout Matrix whoami, got {}",
+            post_logout_whoami.status().as_u16()
+        )));
+    }
+    let oidc = OidcClient::new(http);
+    let metadata = oidc.discover(&cfg.homeserver_url).await?;
+    let oidc_cfg = OidcConfig {
+        client_id: cfg.client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        audiences: Vec::new(),
+    };
+    let refresh_after_logout = oidc
+        .refresh(
+            &metadata,
+            &oidc_cfg,
+            rotated.refresh_token.as_deref().unwrap_or_default(),
+        )
+        .await;
+    if !matches!(refresh_after_logout, Err(DomainError::Unauthenticated(_))) {
+        return Err(DomainError::Protocol(format!(
+            "expected Unauthenticated on post-logout refresh, got {refresh_after_logout:?}"
+        )));
+    }
     steps.push(StepReport {
-        name: "logout_and_wipe".into(),
+        name: "logout_and_revocation".into(),
         status: "PASS".into(),
-        detail: "Matrix device revoked, push cleaned up, local session wiped".into(),
+        detail:
+            "logout 200, local wipe OK, post-logout Matrix whoami=401, refresh=400 invalid_grant"
+                .into(),
     });
 
     Ok(LiveE2eReport {

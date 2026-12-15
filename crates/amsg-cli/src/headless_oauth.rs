@@ -122,6 +122,18 @@ pub async fn drive_headless_oauth(
             });
         }
 
+        // Case 0: Kratos redirected to the SPA login route (`...?flow=<uuid>`).
+        // Handle via Kratos's public JSON flow API directly so backend-only dev stacks
+        // (without a running frontend SPA at `/login`) work seamlessly.
+        if !login_submitted && let Some(flow_id) = query_param(&current, "flow") {
+            let next_url =
+                submit_kratos_login(&client, &mut jar, &current, &flow_id, email, password).await?;
+            login_submitted = true;
+            hops.push(format!("#{step} POST kratos-login flow={flow_id}"));
+            current = next_url;
+            continue;
+        }
+
         let mut req = client.get(current.clone());
         if let Some(cookie) = jar.header_for(&current) {
             req = req.header(COOKIE, cookie);
@@ -324,6 +336,7 @@ async fn submit_kratos_login(
     // Try standard Alkemio reverse-proxy Kratos paths on the same origin.
     let origin = format!("{}://{}", page_url.scheme(), page_url.authority());
     let candidate_paths = [
+        format!("{origin}/ory/kratos/public/self-service/login/flows?id={flow_id}"),
         format!("{origin}/kratos/self-service/login/flows?id={flow_id}"),
         format!("{origin}/self-service/login/flows?id={flow_id}"),
         format!("{origin}/.ory/kratos/public/self-service/login/flows?id={flow_id}"),
