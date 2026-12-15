@@ -1,0 +1,58 @@
+use std::time::Duration;
+
+use amsg_cli::harness::{LiveE2eConfig, default_graphql_url, default_server_name, run_live_e2e};
+use url::Url;
+use uuid::Uuid;
+
+/// Live end-to-end verification against a running `alkem-io/server-go` dev stack
+/// (e.g. `http://localhost:3620` with the `#263` `alkemio-messenger` OIDC client).
+///
+/// Run explicitly via:
+/// ```bash
+/// AMSG_LIVE_HOMESERVER=http://localhost:3620 \
+/// AMSG_LIVE_EMAIL=admin@alkem.io \
+/// AMSG_LIVE_PASSWORD=... \
+/// cargo test -p amsg-cli --test live_e2e -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "requires a live alkem-io/server-go stack with alkemio-messenger OIDC client (#263)"]
+async fn live_server_go_oidc_and_sync_e2e() {
+    let homeserver_raw = std::env::var("AMSG_LIVE_HOMESERVER")
+        .unwrap_or_else(|_| "http://localhost:3620".to_string());
+    let homeserver_url = Url::parse(&homeserver_raw).expect("valid AMSG_LIVE_HOMESERVER");
+    let graphql_url = std::env::var("AMSG_LIVE_GRAPHQL")
+        .ok()
+        .map(|s| Url::parse(&s).expect("valid AMSG_LIVE_GRAPHQL"))
+        .unwrap_or_else(|| default_graphql_url(&homeserver_url).unwrap());
+    let server_name = std::env::var("AMSG_LIVE_SERVER_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_server_name(&homeserver_url).unwrap());
+    let client_id =
+        std::env::var("AMSG_LIVE_CLIENT_ID").unwrap_or_else(|_| "alkemio-messenger".to_string());
+    let email = std::env::var("AMSG_LIVE_EMAIL").unwrap_or_else(|_| "admin@alkem.io".to_string());
+    let password = std::env::var("AMSG_LIVE_PASSWORD")
+        .expect("set AMSG_LIVE_PASSWORD to run live_server_go_oidc_and_sync_e2e");
+
+    let data_dir = std::env::temp_dir().join(format!("amsg-live-e2e-{}", Uuid::new_v4()));
+    let report = run_live_e2e(LiveE2eConfig {
+        homeserver_url,
+        graphql_url,
+        server_name,
+        client_id,
+        email,
+        password,
+        data_dir: data_dir.clone(),
+        test_push: true,
+        timeout: Duration::from_secs(30),
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    let report = report.expect("live server-go e2e failed");
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).expect("serialize live report")
+    );
+    assert!(report.passed);
+}

@@ -8,6 +8,7 @@ members = [
     "crates/amsg-graphql",
     "crates/amsg-core",
     "crates/amsg-ffi",
+    "crates/amsg-cli",
 ]
 
 [workspace.package]
