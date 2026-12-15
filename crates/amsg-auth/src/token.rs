@@ -351,6 +351,13 @@ impl TokenManager {
             return Ok(None);
         };
 
+        let mut ephemeral_session = session.clone();
+        if inflight_raw.is_some() {
+            // The in-flight detached refresh has already submitted (or is submitting) this
+            // single-use refresh token to Hydra. Erase it from the ephemeral fallback so a
+            // lost/failed handoff response can NEVER replay a spent refresh token.
+            ephemeral_session.refresh_token = None;
+        }
         let ephemeral = Arc::new(TokenManager::new(
             self.inner.oidc.clone(),
             self.inner.config.clone(),
@@ -358,10 +365,10 @@ impl TokenManager {
         ));
         if let Some(meta) = cached_meta {
             ephemeral
-                .set_metadata(session.homeserver_url.clone(), meta)
+                .set_metadata(ephemeral_session.homeserver_url.clone(), meta)
                 .await;
         }
-        let ephemeral_gen = ephemeral.set_session(session.clone()).await?;
+        let ephemeral_gen = ephemeral.set_session(ephemeral_session).await?;
         let provider: Arc<dyn TokenProvider> = Arc::new(LogoutTokenProvider {
             inflight: Mutex::new(inflight_raw),
             ephemeral,

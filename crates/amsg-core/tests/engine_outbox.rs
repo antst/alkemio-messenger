@@ -2033,6 +2033,7 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
                 rec.lock().unwrap().push(r.clone());
 
                 let is_rejected_bearer = r.auth.as_deref() == Some("Bearer expired-idle-tok")
+                    || r.auth.as_deref() == Some("Bearer early-rejected-tok")
                     || (reject_live.load(Ordering::SeqCst)
                         && r.auth.as_deref() == Some("Bearer live-call-tok"));
 
@@ -2203,6 +2204,10 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
         .await
         .unwrap();
     engine.join_call(room_id, "call-lo").await.unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "apns-same-acct", None)
+        .await
+        .unwrap();
 
     reject_live_call_tok.store(true, Ordering::SeqCst);
     let eng_fg = engine.clone();
@@ -2238,18 +2243,19 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
         Err(DomainError::Unauthenticated(_))
     ));
 
-    // `lifecycle_lock` is ALREADY released: `actor2` can sign in while actor1's remote
-    // revocation is still waiting on Hydra's stalled `rt-call` rotation!
+    // `lifecycle_lock` is ALREADY released: sign THE SAME `actor` back in and re-register
+    // the same push endpoint (server reuses `push_sub_id`!) while actor's previous logout
+    // is still waiting on Hydra's stalled `rt-call` rotation!
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         engine.login_with_session(AuthSession {
             homeserver_url: base.clone(),
             graphql_url: base.join("/graphql").unwrap(),
             server_name: "alkem.io".into(),
-            actor_id: actor2,
-            matrix_user_id: codec.format_user(actor2),
-            device_id: DeviceId("dev-actor2".into()),
-            access_token: "actor2-tok".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-relogin".into()),
+            access_token: "actor-relogin-tok".into(),
             refresh_token: None,
             expires_at_unix_secs: None,
         }),
@@ -2257,26 +2263,82 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
     .await
     .expect("next sign-in blocked on logout's stalled remote revocation")
     .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "apns-same-acct", None)
+        .await
+        .unwrap();
     engine.set_typing(room_id, true).await.unwrap();
 
-    // Release `rt-call` rotation -> actor1's logout coalesces onto `refreshed-for-logout`
-    // (NEVER re-submitting `rt-call`!) and revokes cleanly!
+    // Release `rt-call` rotation -> delayed logout coalesces onto `refreshed-for-logout`
+    // (NEVER re-submitting `rt-call`!), revokes the old Matrix device, AND MUST NOT call
+    // `unsubscribePush` for the reused `push_sub_id`!
     release_token.notify_waiters();
     tokio::time::timeout(std::time::Duration::from_secs(2), logout_task)
         .await
         .expect("logout did not finish after releasing rotation")
         .unwrap()
         .unwrap();
-    assert!(recorded.lock().unwrap().iter().any(|r| {
-        r.path == "/_matrix/client/v3/logout"
-            && r.auth.as_deref() == Some("Bearer refreshed-for-logout")
-    }));
-    // Actor2 remains signed in and functional!
+    {
+        let reqs = recorded.lock().unwrap();
+        assert!(reqs.iter().any(|r| {
+            r.path == "/_matrix/client/v3/logout"
+                && r.auth.as_deref() == Some("Bearer refreshed-for-logout")
+        }));
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| r.path == "/graphql" && r.body.contains("unsubscribePush")),
+            "delayed logout deleted same-account re-login's reused push subscription!"
+        );
+    }
+    // Re-logged-in session remains active and functional!
     assert!(engine.cached_conversations(&ChatFilter::All, false).is_ok());
 
-    // Case 2: Idle session whose access token expired (`expires_at_unix_secs: Some(1)`) while
-    // token endpoint IS healthy -> `logout()` MUST refresh and actually revoke push + Matrix!
+    // Case 2: No active call + bearer rejected with 401 BEFORE recorded expiry (`expires_at_unix_secs: None`)
+    // -> BOTH Matrix `/logout` AND GraphQL `unsubscribePush` must refresh/retry and succeed!
     stall_token.store(false, Ordering::SeqCst);
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor2,
+            matrix_user_id: codec.format_user(actor2),
+            device_id: DeviceId("dev-early-401".into()),
+            access_token: "live-sub-tok".into(),
+            refresh_token: Some("rt-early-401".into()),
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "apns-tok-early", None)
+        .await
+        .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor2,
+            matrix_user_id: codec.format_user(actor2),
+            device_id: DeviceId("dev-early-401".into()),
+            access_token: "early-rejected-tok".into(),
+            refresh_token: Some("rt-early-401".into()),
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine.logout().await.unwrap();
+    let reqs = recorded.lock().unwrap().clone();
+    assert!(reqs.iter().any(|r| {
+        r.path == "/graphql"
+            && r.body.contains("unsubscribePush")
+            && r.auth.as_deref() == Some("Bearer refreshed-for-logout")
+    }));
+
+    // Case 3: Idle session whose access token expired (`expires_at_unix_secs: Some(1)`) while
+    // token endpoint IS healthy -> `logout()` MUST refresh and actually revoke push + Matrix!
     engine
         .login_with_session(AuthSession {
             homeserver_url: base.clone(),
@@ -2310,12 +2372,6 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
         .await
         .unwrap();
     engine.logout().await.unwrap();
-    let reqs = recorded.lock().unwrap().clone();
-    assert!(reqs.iter().any(|r| {
-        r.path == "/graphql"
-            && r.body.contains("unsubscribePush")
-            && r.auth.as_deref() == Some("Bearer refreshed-for-logout")
-    }));
 
     // Case 3: Remote revocation returns 500 -> `logout()` MUST report Err (never falsely Ok)
     // while STILL having wiped local credentials!

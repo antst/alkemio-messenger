@@ -204,3 +204,38 @@ async fn graphql_403_maps_to_second_factor_required() {
     let err = client.viewer().await.unwrap_err();
     assert!(matches!(err, DomainError::SecondFactorRequired));
 }
+
+struct RotatingToken;
+
+#[async_trait]
+impl TokenProvider for RotatingToken {
+    async fn access_token(&self) -> amsg_domain::DomainResult<String> {
+        Ok("stale-gql-jwt".into())
+    }
+
+    async fn refresh_rejected(&self, rejected: &str) -> amsg_domain::DomainResult<String> {
+        assert_eq!(rejected, "stale-gql-jwt");
+        Ok("fresh-gql-jwt".into())
+    }
+}
+
+#[tokio::test]
+async fn graphql_401_retries_once_via_token_provider_refresh_rejected() {
+    let sub_uuid = Uuid::new_v4();
+    let (url, recorded) = mock_gql(|req| {
+        if req.auth.as_deref() == Some("Bearer stale-gql-jwt") {
+            (401, json!({ "error": "unauthorized" }))
+        } else {
+            (200, json!({ "data": { "unsubscribePush": true } }))
+        }
+    })
+    .await;
+
+    let client = AlkemioGraphqlClient::new(reqwest::Client::new(), url, Arc::new(RotatingToken));
+    assert!(client.unsubscribe_push(sub_uuid).await.unwrap());
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].auth.as_deref(), Some("Bearer stale-gql-jwt"));
+    assert_eq!(reqs[1].auth.as_deref(), Some("Bearer fresh-gql-jwt"));
+}

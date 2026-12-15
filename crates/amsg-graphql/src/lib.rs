@@ -264,52 +264,66 @@ impl AlkemioGraphqlClient {
         query: &str,
         variables: serde_json::Value,
     ) -> DomainResult<T> {
-        let token = self.tokens.access_token().await?;
-        let resp = self
-            .http
-            .post(self.endpoint.clone())
-            .bearer_auth(token)
-            .json(&GraphqlRequest { query, variables })
-            .send()
-            .await
-            .map_err(|e| DomainError::Network(format!("graphql request failed: {e}")))?;
+        let mut token = self.tokens.access_token().await?;
 
-        match resp.status().as_u16() {
-            401 => {
-                return Err(DomainError::Unauthenticated(
-                    "graphql bearer rejected".into(),
-                ));
+        for attempt in 0..2 {
+            let resp = self
+                .http
+                .post(self.endpoint.clone())
+                .bearer_auth(&token)
+                .json(&GraphqlRequest {
+                    query,
+                    variables: variables.clone(),
+                })
+                .send()
+                .await
+                .map_err(|e| DomainError::Network(format!("graphql request failed: {e}")))?;
+
+            match resp.status().as_u16() {
+                401 if attempt == 0 => {
+                    token = self.tokens.refresh_rejected(&token).await?;
+                    continue;
+                }
+                401 => {
+                    return Err(DomainError::Unauthenticated(
+                        "graphql bearer rejected".into(),
+                    ));
+                }
+                403 => return Err(DomainError::SecondFactorRequired),
+                503 => {
+                    return Err(DomainError::Unavailable(
+                        "graphql backend unavailable".into(),
+                    ));
+                }
+                s if !(200..300).contains(&s) => {
+                    return Err(DomainError::Protocol(format!("graphql HTTP {s}")));
+                }
+                _ => {}
             }
-            403 => return Err(DomainError::SecondFactorRequired),
-            503 => {
-                return Err(DomainError::Unavailable(
-                    "graphql backend unavailable".into(),
-                ));
+
+            let envelope: GraphqlEnvelope<T> = resp
+                .json()
+                .await
+                .map_err(|e| DomainError::Protocol(format!("invalid graphql JSON: {e}")))?;
+
+            if let Some(errors) = envelope.errors
+                && !errors.is_empty()
+            {
+                let msg = errors
+                    .into_iter()
+                    .map(|e| e.message)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(DomainError::Protocol(format!("graphql error: {msg}")));
             }
-            s if !(200..300).contains(&s) => {
-                return Err(DomainError::Protocol(format!("graphql HTTP {s}")));
-            }
-            _ => {}
+
+            return envelope
+                .data
+                .ok_or_else(|| DomainError::Protocol("graphql response missing data".into()));
         }
 
-        let envelope: GraphqlEnvelope<T> = resp
-            .json()
-            .await
-            .map_err(|e| DomainError::Protocol(format!("invalid graphql JSON: {e}")))?;
-
-        if let Some(errors) = envelope.errors
-            && !errors.is_empty()
-        {
-            let msg = errors
-                .into_iter()
-                .map(|e| e.message)
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(DomainError::Protocol(format!("graphql error: {msg}")));
-        }
-
-        envelope
-            .data
-            .ok_or_else(|| DomainError::Protocol("graphql response missing data".into()))
+        Err(DomainError::Unauthenticated(
+            "graphql bearer rejected".into(),
+        ))
     }
 }

@@ -630,3 +630,111 @@ async fn superseded_discovery_never_routes_new_session_refresh_to_old_provider()
         Err(DomainError::Unauthenticated(_))
     ));
 }
+
+#[tokio::test]
+async fn failed_inflight_refresh_handoff_never_replays_spent_token_on_logout() {
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits_clone = token_hits.clone();
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let accepted_clone = accepted.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_clone = release.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = token_hits_clone.clone();
+            let acc = accepted_clone.clone();
+            let rel = release_clone.clone();
+            let base_url = base_str.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let req_line = raw.lines().next().unwrap_or("");
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                if path == "/_matrix/client/v1/auth_metadata" {
+                    let body = serde_json::to_vec(&json!({
+                        "issuer": format!("{base_url}/"),
+                        "authorization_endpoint": format!("{base_url}/oauth2/auth"),
+                        "token_endpoint": format!("{base_url}/oauth2/token")
+                    }))
+                    .unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                } else if path == "/oauth2/token" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    acc.notify_waiters();
+                    rel.notified().await;
+                    // Simulate lost response after Hydra already consumed the single-use token!
+                    drop(socket);
+                }
+            });
+        }
+    });
+
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        Arc::new(InMemorySecureStore::default()),
+    ));
+    let actor = ActorId(Uuid::new_v4());
+    let g = mgr
+        .set_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:alkem.io", actor.0),
+            device_id: DeviceId("dev-lost".into()),
+            access_token: "stale-tok".into(),
+            refresh_token: Some("single-use-rt".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    let provider = mgr.scoped_provider(g);
+
+    // Start refresh so Hydra receives `single-use-rt`.
+    let pending = tokio::spawn(async move { provider.access_token().await });
+    accepted.notified().await;
+
+    // Logout hands off the in-flight receiver and strips `single-use-rt` from the fallback.
+    let (_, logout_provider) = mgr.take_session_for_logout().await.unwrap().unwrap();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(DomainError::Unauthenticated(_))
+    ));
+
+    // Drop TCP connection so the handoff fails with a network error.
+    release.notify_waiters();
+    assert!(logout_provider.access_token().await.is_err());
+
+    // Subsequent cleanup requests (e.g. call-leave fallback + `/logout`) MUST NOT replay `single-use-rt`!
+    assert!(matches!(
+        logout_provider.refresh_rejected("stale-tok").await,
+        Err(DomainError::Unauthenticated(_))
+    ));
+    assert!(matches!(
+        logout_provider.access_token().await,
+        Err(DomainError::Unauthenticated(_))
+    ));
+    assert_eq!(
+        token_hits.load(Ordering::SeqCst),
+        1,
+        "spent refresh token was replayed after a failed handoff!"
+    );
+}
