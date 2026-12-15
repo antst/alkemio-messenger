@@ -99,21 +99,22 @@ struct WorkerHandle {
 
 type PushSubKey = (ActorId, Uuid);
 type PushEndpointKey = (ActorId, String);
-type PushLocks = StdRwLock<HashMap<ActorId, Arc<Mutex<()>>>>;
+type PushLocks = StdRwLock<HashMap<PushEndpointKey, Arc<Mutex<()>>>>;
 type PushEndpointLocks = StdRwLock<HashMap<String, Arc<Mutex<()>>>>;
 type ActivePushSubscriptions = HashMap<PushSubKey, String>;
 type ActivePushRegistrations = StdMutex<Vec<(ActorId, watch::Receiver<bool>)>>;
 type InFlightResultRx = watch::Receiver<Option<DomainResult<()>>>;
 
-fn push_lock_for(locks: &PushLocks, actor_id: ActorId) -> Arc<Mutex<()>> {
+fn push_lock_for(locks: &PushLocks, actor_id: ActorId, endpoint: &str) -> Arc<Mutex<()>> {
+    let key = (actor_id, endpoint.to_string());
     if let Ok(guard) = locks.read()
-        && let Some(lock) = guard.get(&actor_id)
+        && let Some(lock) = guard.get(&key)
     {
         return lock.clone();
     }
     let mut guard = locks.write().unwrap_or_else(|e| e.into_inner());
     guard
-        .entry(actor_id)
+        .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(())))
         .clone()
 }
@@ -260,6 +261,7 @@ enum PushCleanupTokens {
 
 struct PendingPushUnsubscribe {
     seq: u64,
+    endpoint: String,
     tokens: PushCleanupTokens,
     in_flight: Arc<InFlightSlot>,
 }
@@ -634,11 +636,10 @@ impl MessengerEngine {
                     .is_some_and(|p| p.actor_id != committed_session.actor_id)
                 {
                     let mut push_guard = active_push_subscriptions.write().await;
-                    let drained_subs: Vec<PushSubKey> =
-                        push_guard.drain().map(|(k, _)| k).collect();
+                    let drained_subs: Vec<(PushSubKey, String)> = push_guard.drain().collect();
                     let mut pending = pending_push_unsubscribes.lock().await;
                     let mut completed = completed_orphan_unsubscribes.lock().await;
-                    for (old_actor, old_id) in drained_subs {
+                    for ((old_actor, old_id), endpoint) in drained_subs {
                         if let Some((_, old_provider)) = displaced_auth
                             .as_ref()
                             .filter(|(s, _)| s.actor_id == old_actor)
@@ -651,12 +652,19 @@ impl MessengerEngine {
                                 sub_key,
                                 PendingPushUnsubscribe {
                                     seq: entry_seq,
+                                    endpoint: endpoint.clone(),
                                     tokens: tokens.clone(),
                                     in_flight,
                                 },
                             );
                             completed.remove(&sub_key);
-                            old_pushes.push((sub_key, entry_seq, tokens, in_flight_guard));
+                            old_pushes.push((
+                                sub_key,
+                                entry_seq,
+                                endpoint,
+                                tokens,
+                                in_flight_guard,
+                            ));
                         }
                     }
                     drop(completed);
@@ -689,7 +697,7 @@ impl MessengerEngine {
                 }
                 (calls, old_pushes, old_unconfirmed)
             };
-            for (sub_key, entry_seq, tokens_bg, in_flight_guard) in displaced_pushes {
+            for (sub_key, entry_seq, endpoint_bg, tokens_bg, in_flight_guard) in displaced_pushes {
                 let push_locks_bg = push_locks.clone();
                 let push_subs_bg = active_push_subscriptions.clone();
                 let pending_bg = pending_push_unsubscribes.clone();
@@ -700,6 +708,7 @@ impl MessengerEngine {
                     let res = execute_pending_push_unsubscribe(
                         sub_key,
                         entry_seq,
+                        &endpoint_bg,
                         &tokens_bg,
                         &http_bg,
                         &gql_bg,
@@ -724,6 +733,7 @@ impl MessengerEngine {
                 let push_locks_bg = push_locks.clone();
                 let ep_locks_bg = push_endpoint_locks.clone();
                 let push_subs_bg = active_push_subscriptions.clone();
+                let active_unconf_bg = active_unconfirmed_endpoints.clone();
                 let pending_bg = pending_unconfirmed_push_cleanups.clone();
                 let http_bg = http.clone();
                 let gql_bg = graphql_url.clone();
@@ -738,6 +748,7 @@ impl MessengerEngine {
                         &push_locks_bg,
                         &ep_locks_bg,
                         &push_subs_bg,
+                        &active_unconf_bg,
                         &pending_bg,
                     )
                     .await;
@@ -1539,13 +1550,12 @@ impl MessengerEngine {
         // can NEVER cross account boundaries after a switch.
         let rt = self.require_runtime().await?;
 
-        // Strict lock order: `push_locks[actor] -> push_endpoint_locks[endpoint] -> runtime ->
+        // Strict lock order: `push_locks[(actor, ep)] -> push_endpoint_locks[ep] -> runtime ->
         // active_push_subscriptions -> pending -> completed`.
-        // Per-endpoint serialization prevents Account A's late `subscribePush(ep)` from
-        // overwriting Account B's binding on the SAME endpoint (`push.sql:16`) while allowing
-        // Account B to register a DIFFERENT endpoint immediately even if Account A's orphan
-        // `unsubscribePush` stalls.
-        let actor_push_lock = push_lock_for(&self.push_locks, rt.actor_id);
+        // Scoping both locks to the exact `endpoint` means a stalled operation on `ep-a` (even
+        // while Account B queues behind Account A on `ep-a`) NEVER blocks Account B from
+        // registering `ep-b` or running `logout()` cleanup for `ep-b`.
+        let actor_push_lock = push_lock_for(&self.push_locks, rt.actor_id, device_token);
         let actor_push_guard = actor_push_lock.lock_owned().await;
         if !self
             .runtime
@@ -1611,10 +1621,14 @@ impl MessengerEngine {
             {
                 Ok(ok) => ok,
                 Err((err, maybe_bearer)) => {
-                    // If the error is ambiguous (e.g. TCP drop after server commit), record the
-                    // endpoint so `logout()` / cross-account switch idempotently recovers the
-                    // committed subscription ID and deletes it unless another session claims it.
-                    if is_ambiguous_push_commit_error(&err) {
+                    // ONLY record as unconfirmed when `maybe_bearer` is `Some` (meaning a
+                    // `POST /graphql` `subscribePush` request was actually sent and not rejected
+                    // before commit!) AND the error is ambiguous (e.g. TCP drop after server
+                    // commit). Token acquisition or 401 failures NEVER create a synthetic
+                    // recovery that could evict another device at the user's push cap.
+                    if let Some(used_bearer) = maybe_bearer
+                        && is_ambiguous_push_commit_error(&err)
+                    {
                         let spec = UnconfirmedPushSpec {
                             transport,
                             endpoint: device_token.clone(),
@@ -1633,12 +1647,17 @@ impl MessengerEngine {
                                 false
                             }
                         };
-                        if !still_active && let Some(used_bearer) = maybe_bearer {
+                        if !still_active {
                             let owned_actively = active_push_subscriptions
                                 .read()
                                 .await
                                 .values()
-                                .any(|ep| ep == &device_token);
+                                .any(|ep| ep == &device_token)
+                                || active_unconfirmed_endpoints
+                                    .read()
+                                    .await
+                                    .keys()
+                                    .any(|(_, ep)| ep == &device_token);
                             if !owned_actively {
                                 let seq = push_seq.fetch_add(1, Ordering::SeqCst) + 1;
                                 pending_unconfirmed_push_cleanups
@@ -1703,6 +1722,7 @@ impl MessengerEngine {
                                     .entry(sub_key)
                                     .or_insert_with(|| PendingPushUnsubscribe {
                                         seq,
+                                        endpoint: device_token.clone(),
                                         tokens: PushCleanupTokens::Static(used_bearer),
                                         in_flight: InFlightSlot::new(),
                                     });
@@ -1786,18 +1806,19 @@ impl MessengerEngine {
                     .collect::<Vec<_>>();
                 let call_creds = calls.iter().map(|c| c.creds.clone()).collect::<Vec<_>>();
                 let mut push_guard = active_push_subscriptions.write().await;
-                let drained_subs: Vec<PushSubKey> = push_guard.drain().map(|(k, _)| k).collect();
+                let drained_subs: Vec<(PushSubKey, String)> = push_guard.drain().collect();
                 let mut queued_pushes = Vec::new();
                 if let Some((session, provider)) = logout_ctx.as_ref() {
                     let mut pending = pending_push_unsubscribes.lock().await;
                     let mut completed = completed_orphan_unsubscribes.lock().await;
-                    for sub_key in drained_subs {
+                    for (sub_key, endpoint) in drained_subs {
                         if session.actor_id == sub_key.0 && !completed.remove(&sub_key) {
                             let seq = push_seq.fetch_add(1, Ordering::SeqCst) + 1;
                             pending.insert(
                                 sub_key,
                                 PendingPushUnsubscribe {
                                     seq,
+                                    endpoint,
                                     tokens: PushCleanupTokens::Logout(provider.clone()),
                                     in_flight: InFlightSlot::new(),
                                 },
@@ -1949,20 +1970,22 @@ impl MessengerEngine {
 
         let push_phase = async {
             let mut push_err: Option<DomainError> = None;
-            // Synchronize briefly before snapshotting pending push cleanups:
-            // - For `Some(actor_id)`: wait on `push_locks[actor_id]` so THIS actor's in-flight
-            //   `register_push_token` finishes orphan cleanup/tracking first without waiting on
-            //   any other actor's stalled registration or `unsubscribePush`.
-            // - For `None` (follow-up retry after local sign-out): wait for any in-flight
-            //   detached `register_push_token` tasks to finish installing or queuing orphan
-            //   cleanups (never acquiring any per-endpoint lock that blocks new accounts!).
-            if current_actor.is_none() {
+            // Wait for any already-executing `register_push_token` tasks matching `current_actor`
+            // (or all active registrations when `current_actor == None`) to finish installing or
+            // queuing orphan cleanups. Registrations merely waiting on another actor's endpoint
+            // lock are NOT in `active_push_registrations` yet, so they NEVER stall this logout!
+            {
                 let active_regs: Vec<watch::Receiver<bool>> = {
                     let reg = self
                         .active_push_registrations
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    reg.iter().map(|(_, rx)| rx.clone()).collect()
+                    reg.iter()
+                        .filter(|(reg_actor, _)| {
+                            current_actor.is_none() || current_actor == Some(*reg_actor)
+                        })
+                        .map(|(_, rx)| rx.clone())
+                        .collect()
                 };
                 for mut rx in active_regs {
                     while !*rx.borrow() {
@@ -1973,13 +1996,6 @@ impl MessengerEngine {
                 }
             }
             let (sync_push, bg_push, sync_unconf, bg_unconf) = {
-                let _actor_push_guard = match current_actor {
-                    Some(actor_id) => {
-                        let lock = push_lock_for(&self.push_locks, actor_id);
-                        Some(lock.lock_owned().await)
-                    }
-                    None => None,
-                };
                 let active_subs = self.active_push_subscriptions.read().await;
                 let mut pending = self.pending_push_unsubscribes.lock().await;
                 let mut completed = self.completed_orphan_unsubscribes.lock().await;
@@ -1993,11 +2009,18 @@ impl MessengerEngine {
                             sync_items.push((
                                 *sub_key,
                                 entry.seq,
+                                entry.endpoint.clone(),
                                 entry.tokens.clone(),
                                 entry.in_flight.clone(),
                             ));
                         } else if let ClaimOutcome::Claimed(guard) = entry.in_flight.try_claim() {
-                            bg_items.push((*sub_key, entry.seq, entry.tokens.clone(), guard));
+                            bg_items.push((
+                                *sub_key,
+                                entry.seq,
+                                entry.endpoint.clone(),
+                                entry.tokens.clone(),
+                                guard,
+                            ));
                         }
                         true
                     }
@@ -2005,11 +2028,16 @@ impl MessengerEngine {
                 drop(completed);
                 drop(pending);
 
+                let active_unconf = self.active_unconfirmed_endpoints.read().await;
                 let mut pending_unconf = self.pending_unconfirmed_push_cleanups.lock().await;
                 let mut sync_unconf_items = Vec::new();
                 let mut bg_unconf_items = Vec::new();
                 pending_unconf.retain(|ep_key, entry| {
-                    if active_subs.values().any(|ep| ep == &entry.spec.endpoint) {
+                    let owned_actively = active_subs.values().any(|ep| ep == &entry.spec.endpoint)
+                        || active_unconf
+                            .keys()
+                            .any(|(_, ep)| ep == &entry.spec.endpoint);
+                    if owned_actively {
                         false
                     } else {
                         if current_actor.is_none() || current_actor == Some(ep_key.0) {
@@ -2034,7 +2062,7 @@ impl MessengerEngine {
                 });
                 (sync_items, bg_items, sync_unconf_items, bg_unconf_items)
             };
-            for (sub_key, item_seq, tokens_for_id, guard) in bg_push {
+            for (sub_key, item_seq, endpoint, tokens_for_id, guard) in bg_push {
                 let http = self.http.clone();
                 let gql = self.config.graphql_url.clone();
                 let push_locks = self.push_locks.clone();
@@ -2045,6 +2073,7 @@ impl MessengerEngine {
                     let res = execute_pending_push_unsubscribe(
                         sub_key,
                         item_seq,
+                        &endpoint,
                         &tokens_for_id,
                         &http,
                         &gql,
@@ -2063,6 +2092,7 @@ impl MessengerEngine {
                 let push_locks = self.push_locks.clone();
                 let ep_locks = self.push_endpoint_locks.clone();
                 let push_subs = self.active_push_subscriptions.clone();
+                let active_unconf = self.active_unconfirmed_endpoints.clone();
                 let pending_unconf = self.pending_unconfirmed_push_cleanups.clone();
                 tokio::spawn(async move {
                     let res = execute_pending_unconfirmed_push_cleanup(
@@ -2075,6 +2105,7 @@ impl MessengerEngine {
                         &push_locks,
                         &ep_locks,
                         &push_subs,
+                        &active_unconf,
                         &pending_unconf,
                     )
                     .await;
@@ -2082,7 +2113,7 @@ impl MessengerEngine {
                 });
             }
             let mut push_join = JoinSet::new();
-            for (sub_key, item_seq, tokens_for_id, in_flight) in sync_push {
+            for (sub_key, item_seq, endpoint, tokens_for_id, in_flight) in sync_push {
                 let http = self.http.clone();
                 let gql = self.config.graphql_url.clone();
                 let push_locks = self.push_locks.clone();
@@ -2093,6 +2124,7 @@ impl MessengerEngine {
                     run_or_coalesce_push_unsubscribe(
                         sub_key,
                         item_seq,
+                        endpoint,
                         tokens_for_id,
                         in_flight,
                         http,
@@ -2111,6 +2143,7 @@ impl MessengerEngine {
                 let push_locks = self.push_locks.clone();
                 let ep_locks = self.push_endpoint_locks.clone();
                 let push_subs = self.active_push_subscriptions.clone();
+                let active_unconf = self.active_unconfirmed_endpoints.clone();
                 let pending_unconf = self.pending_unconfirmed_push_cleanups.clone();
                 push_join.spawn(async move {
                     run_or_coalesce_unconfirmed_push_cleanup(
@@ -2124,6 +2157,7 @@ impl MessengerEngine {
                         push_locks,
                         ep_locks,
                         push_subs,
+                        active_unconf,
                         pending_unconf,
                     )
                     .await
@@ -2804,6 +2838,7 @@ async fn execute_pending_matrix_logout(
 async fn run_or_coalesce_push_unsubscribe(
     sub_key: PushSubKey,
     item_seq: u64,
+    endpoint: String,
     initial_tokens: PushCleanupTokens,
     in_flight: Arc<InFlightSlot>,
     http: reqwest::Client,
@@ -2830,6 +2865,7 @@ async fn run_or_coalesce_push_unsubscribe(
                 let res = execute_pending_push_unsubscribe(
                     sub_key,
                     item_seq,
+                    &endpoint,
                     &latest_tokens,
                     &http,
                     &graphql_url,
@@ -2856,6 +2892,7 @@ async fn run_or_coalesce_push_unsubscribe(
 async fn execute_pending_push_unsubscribe(
     sub_key: PushSubKey,
     item_seq: u64,
+    endpoint: &str,
     tokens: &PushCleanupTokens,
     http: &reqwest::Client,
     graphql_url: &Url,
@@ -2890,7 +2927,7 @@ async fn execute_pending_push_unsubscribe(
         }
     };
 
-    let actor_push_lock = push_lock_for(push_locks, sub_key.0);
+    let actor_push_lock = push_lock_for(push_locks, sub_key.0, endpoint);
     for attempt in 0..2 {
         let outcome = {
             let _push_guard = actor_push_lock.lock().await;
@@ -2980,6 +3017,7 @@ async fn run_or_coalesce_unconfirmed_push_cleanup(
     push_locks: Arc<PushLocks>,
     push_endpoint_locks: Arc<PushEndpointLocks>,
     active_push_subscriptions: Arc<RwLock<ActivePushSubscriptions>>,
+    active_unconfirmed_endpoints: Arc<RwLock<HashMap<PushEndpointKey, UnconfirmedPushSpec>>>,
     pending_unconfirmed_push_cleanups: Arc<Mutex<PendingUnconfirmedPushCleanups>>,
 ) -> DomainResult<()> {
     loop {
@@ -3006,6 +3044,7 @@ async fn run_or_coalesce_unconfirmed_push_cleanup(
                     &push_locks,
                     &push_endpoint_locks,
                     &active_push_subscriptions,
+                    &active_unconfirmed_endpoints,
                     &pending_unconfirmed_push_cleanups,
                 )
                 .await;
@@ -3024,8 +3063,8 @@ async fn run_or_coalesce_unconfirmed_push_cleanup(
 
 /// Resolves an ambiguous/lost-response `subscribePush` commit by atomically re-running
 /// idempotent `subscribePush(transport, endpoint, userAgent)` (under per-endpoint lock, ONLY
-/// when no active session owns `endpoint`) to recover the committed subscription UUID, and
-/// immediately calling `unsubscribePush(uuid)`.
+/// when no active session or newer unconfirmed registration owns `endpoint`) to recover the
+/// committed subscription UUID, and immediately calling `unsubscribePush(uuid)`.
 #[allow(clippy::too_many_arguments)]
 async fn execute_pending_unconfirmed_push_cleanup(
     ep_key: &PushEndpointKey,
@@ -3037,6 +3076,7 @@ async fn execute_pending_unconfirmed_push_cleanup(
     push_locks: &PushLocks,
     push_endpoint_locks: &PushEndpointLocks,
     active_push_subscriptions: &RwLock<ActivePushSubscriptions>,
+    active_unconfirmed_endpoints: &RwLock<HashMap<PushEndpointKey, UnconfirmedPushSpec>>,
     pending_unconfirmed_push_cleanups: &Mutex<PendingUnconfirmedPushCleanups>,
 ) -> DomainResult<()> {
     let (mut bearer, can_refresh_on_401, fallback_refresh_err) = match tokens {
@@ -3059,7 +3099,7 @@ async fn execute_pending_unconfirmed_push_cleanup(
         }
     };
 
-    let actor_push_lock = push_lock_for(push_locks, ep_key.0);
+    let actor_push_lock = push_lock_for(push_locks, ep_key.0, &spec.endpoint);
     let endpoint_lock = push_endpoint_lock_for(push_endpoint_locks, &spec.endpoint);
     for attempt in 0..2 {
         let outcome = {
@@ -3067,8 +3107,14 @@ async fn execute_pending_unconfirmed_push_cleanup(
             let _ep_guard = endpoint_lock.lock().await;
             let should_run = {
                 let active_subs = active_push_subscriptions.read().await;
+                let active_unconf = active_unconfirmed_endpoints.read().await;
                 let mut pending = pending_unconfirmed_push_cleanups.lock().await;
-                if active_subs.values().any(|ep| ep == &spec.endpoint) {
+                let superseded_by_active = active_subs.values().any(|ep| ep == &spec.endpoint)
+                    || active_unconf.keys().any(|(_, ep)| ep == &spec.endpoint);
+                let superseded_by_newer_pending = pending
+                    .iter()
+                    .any(|((a, ep), e)| ep == &spec.endpoint && *a != ep_key.0 && e.seq > item_seq);
+                if superseded_by_active || superseded_by_newer_pending {
                     if pending.get(ep_key).is_some_and(|e| e.seq == item_seq) {
                         pending.remove(ep_key);
                     }

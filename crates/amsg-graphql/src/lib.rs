@@ -362,7 +362,7 @@ impl AlkemioGraphqlClient {
                         .tokens
                         .refresh_rejected(&token)
                         .await
-                        .map_err(|e| (e, Some(token.clone())))?;
+                        .map_err(|e| (e, None))?;
                     continue;
                 }
                 401 => {
