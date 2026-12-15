@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::events::decode_timeline_event;
+use crate::events::{
+    decode_timeline_event, extract_mutated_target_event, extract_relation_parent_event,
+};
 use crate::http::MatrixHttp;
 
 #[derive(Deserialize)]
@@ -175,6 +177,18 @@ impl<'a> MessagingOps<'a> {
         room_id: RoomId,
         event_id: MessageId,
     ) -> DomainResult<Option<TimelineItem>> {
+        let (item, _) = self.fetch_event_with_parent(room_id, event_id).await?;
+        Ok(item)
+    }
+
+    /// Fetches a single room event via `/event/{event_id}` and also returns any parent
+    /// relation target (`m.relates_to.event_id`) so redactions/updates of relation events
+    /// (such as `m.reaction`) can cascade a refresh to the parent message.
+    pub async fn fetch_event_with_parent(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+    ) -> DomainResult<(Option<TimelineItem>, Option<MessageId>)> {
         let room = self.codec.format_room(room_id);
         let event = self.codec.format_event(event_id);
         let path = format!(
@@ -183,12 +197,10 @@ impl<'a> MessagingOps<'a> {
             encode_seg(&event)
         );
         let raw: Value = self.http.get_json(&path).await?;
-        Ok(decode_timeline_event(
-            self.codec,
-            room_id,
-            self.my_actor_id,
-            &raw,
-        ))
+        let item = decode_timeline_event(self.codec, room_id, self.my_actor_id, &raw);
+        let parent_target =
+            extract_relation_parent_event(self.codec, &raw).filter(|&p| p != event_id);
+        Ok((item, parent_target))
     }
 
     pub async fn fetch_messages(
@@ -197,6 +209,21 @@ impl<'a> MessagingOps<'a> {
         from_token: Option<&str>,
         limit: u32,
     ) -> DomainResult<TimelinePage> {
+        let (page, _) = self
+            .fetch_messages_with_targets(room_id, from_token, limit)
+            .await?;
+        Ok(page)
+    }
+
+    /// Fetches a backward `/messages` page AND extracts every target `MessageId` mutated
+    /// by edits, reactions, threads, or redactions within the raw chunk so multi-event
+    /// catch-up never misses mutations that fell outside Sliding Sync's 1-event window.
+    pub async fn fetch_messages_with_targets(
+        &self,
+        room_id: RoomId,
+        from_token: Option<&str>,
+        limit: u32,
+    ) -> DomainResult<(TimelinePage, Vec<MessageId>)> {
         let room = self.codec.format_room(room_id);
         let mut path = format!(
             "/_matrix/client/v3/rooms/{}/messages?dir=b&limit={}",
@@ -209,17 +236,25 @@ impl<'a> MessagingOps<'a> {
         }
 
         let resp: MessagesResp = self.http.get_json(&path).await?;
-        let mut items: Vec<TimelineItem> = resp
-            .chunk
-            .iter()
-            .filter_map(|ev| decode_timeline_event(self.codec, room_id, self.my_actor_id, ev))
-            .collect();
+        let mut mutated_targets = Vec::new();
+        let mut items: Vec<TimelineItem> = Vec::with_capacity(resp.chunk.len());
+        for ev in &resp.chunk {
+            if let Some(target_id) = extract_mutated_target_event(self.codec, ev) {
+                mutated_targets.push(target_id);
+            }
+            if let Some(item) = decode_timeline_event(self.codec, room_id, self.my_actor_id, ev) {
+                items.push(item);
+            }
+        }
         items.reverse();
 
-        Ok(TimelinePage {
-            items,
-            next_batch: resp.end,
-        })
+        Ok((
+            TimelinePage {
+                items,
+                next_batch: resp.end,
+            },
+            mutated_targets,
+        ))
     }
 
     pub async fn fetch_threads(

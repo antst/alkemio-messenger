@@ -153,12 +153,13 @@ impl LocalStore {
     /// Ownership-safe migration from the pre-account-scoped `<data_dir>/amsg-local.sqlite3`
     /// layout into `self` for `owner_actor_id`.
     /// - Outbox items with a local echo are migrated iff `echo.sender_id == owner_actor_id`.
-    /// - Pre-echo legacy media outbox items (no echo row) and drafts are migrated ONLY when
-    ///   ownership of the legacy database can be uniquely established as `owner_actor_id`
-    ///   (no messages authored by any other actor exist in the legacy DB). Any ambiguous or
-    ///   mixed-author row is preserved untouched in the legacy DB.
+    /// - Authorless rows (drafts and pre-echo legacy media outbox items without a local echo)
+    ///   are migrated ONLY when `kv_meta.owner_actor_id` explicitly records `owner_actor_id`
+    ///   (never inferred from cached message history, which may contain only incoming messages
+    ///   from another user). Otherwise authorless rows are preserved untouched in the legacy DB.
     /// - Source rows are deleted ONLY after verifying the destination store holds the exact
-    ///   matching `txn_id` and `payload_json` (or draft).
+    ///   matching `txn_id` + `payload_json` (or exact matching `Draft`). Conflicting destination
+    ///   drafts preserve the legacy source row untouched.
     pub fn migrate_legacy_root_if_owned(
         &self,
         root_data_dir: &Path,
@@ -183,22 +184,29 @@ impl LocalStore {
             return Ok(0);
         }
 
-        let mut distinct_authors: HashSet<ActorId> = HashSet::new();
-        {
-            let mut msg_stmt = legacy
-                .prepare("SELECT item_json FROM messages")
-                .map_err(sql_err)?;
-            for row in msg_stmt
-                .query_map([], |r| r.get::<_, String>(0))
+        // Check for an explicit independent owner record in `kv_meta`.
+        let has_kv_meta: bool = legacy
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv_meta')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        let explicit_owner: Option<ActorId> = if has_kv_meta {
+            legacy
+                .query_row(
+                    "SELECT value FROM kv_meta WHERE key = 'owner_actor_id'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
                 .map_err(sql_err)?
-            {
-                let raw = row.map_err(sql_err)?;
-                if let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) {
-                    distinct_authors.insert(item.sender_id);
-                }
-            }
-        }
-        let sole_owner = distinct_authors.len() == 1 && distinct_authors.contains(&owner_actor_id);
+                .and_then(|raw| Uuid::parse_str(&raw).ok())
+                .map(ActorId)
+        } else {
+            None
+        };
+        let explicitly_owned = explicit_owner == Some(owner_actor_id);
 
         // 1. Collect outbox items (LEFT JOIN messages so pre-echo legacy media queues are visible).
         let mut owned_outbox: Vec<(OutboxItem, TimelineItem, bool)> = Vec::new();
@@ -234,19 +242,21 @@ impl LocalStore {
                             owned_outbox.push((item, echo, true));
                         }
                     }
-                    None if sole_owner => {
+                    None if explicitly_owned => {
                         let echo = synthesize_legacy_echo(&item, owner_actor_id);
                         owned_outbox.push((item, echo, false));
                     }
-                    None => {}
+                    None => {
+                        // Authorless legacy row without independent owner record: preserve untouched.
+                    }
                 }
             }
         }
 
-        // 2. Drafts carry no author column in the legacy schema; migrate ONLY when the legacy DB
-        //    has a single unambiguous owner (`sole_owner`). Mixed-author rooms are preserved.
+        // 2. Drafts carry no author column; migrate ONLY when `kv_meta.owner_actor_id`
+        //    independently proves ownership.
         let mut owned_drafts: Vec<Draft> = Vec::new();
-        if sole_owner {
+        if explicitly_owned {
             let mut draft_stmt = legacy
                 .prepare("SELECT draft_json FROM drafts")
                 .map_err(sql_err)?;
@@ -260,8 +270,8 @@ impl LocalStore {
             }
         }
 
-        // 3. Copy to destination, verifying destination holds exact matching rows BEFORE deleting
-        //    anything from the legacy DB. Never swallow insert failures.
+        // 3. Copy to destination, verifying exact matching row equality BEFORE deleting
+        //    anything from the legacy DB. Conflicting drafts preserve the source row.
         let mut confirmed_outbox: Vec<(OutboxItem, bool)> = Vec::new();
         for (item, echo, had_legacy_echo) in &owned_outbox {
             let expected_payload = serde_json::to_string(&item.payload).map_err(ser_err)?;
@@ -275,11 +285,19 @@ impl LocalStore {
 
         let mut confirmed_drafts: Vec<Draft> = Vec::new();
         for draft in &owned_drafts {
-            if self.get_draft(draft.room_id)?.is_none() {
-                self.save_draft(draft)?;
-            }
-            if self.get_draft(draft.room_id)?.is_some() {
-                confirmed_drafts.push(draft.clone());
+            match self.get_draft(draft.room_id)? {
+                None => {
+                    self.save_draft(draft)?;
+                    if self.get_draft(draft.room_id)?.as_ref() == Some(draft) {
+                        confirmed_drafts.push(draft.clone());
+                    }
+                }
+                Some(ref existing) if existing == draft => {
+                    confirmed_drafts.push(draft.clone());
+                }
+                Some(_) => {
+                    // Destination already holds a different draft; preserve source untouched.
+                }
             }
         }
 
@@ -313,6 +331,16 @@ impl LocalStore {
         tx.commit().map_err(sql_err)?;
 
         Ok(migrated)
+    }
+
+    pub fn set_owner_metadata(&self, owner: ActorId) -> DomainResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO kv_meta (key, value) VALUES ('owner_actor_id', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![owner.0.to_string()],
+        )
+        .map_err(sql_err)?;
+        Ok(())
     }
 
     fn has_matching_outbox_row(
@@ -1838,7 +1866,8 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, RoomId(room_stay));
 
-        // Seed legacy DB with an outbox item + draft authored by `owner`.
+        // Seed legacy DB with explicit owner metadata + an outbox item + draft authored by `owner`.
+        legacy.set_owner_metadata(owner).unwrap();
         let echo_id = MessageId(Uuid::new_v4());
         let mut echo = sample_echo(RoomId(room_stay), echo_id, "legacy queued");
         echo.sender_id = owner;
@@ -1902,31 +1931,28 @@ mod tests {
             "legacy draft"
         );
 
-        // Mixed-author room: when another actor also authored a message in legacy DB,
-        // drafts and pre-echo media rows must NOT be attributed to or deleted by either user.
-        let mixed_dir = tempfile::tempdir().unwrap();
-        let mixed_legacy = LocalStore::open(mixed_dir.path(), 1024 * 1024).unwrap();
-        let mut msg_a = sample_echo(RoomId(room_stay), MessageId(Uuid::new_v4()), "from A");
-        msg_a.sender_id = owner;
-        let mut msg_b = sample_echo(RoomId(room_stay), MessageId(Uuid::new_v4()), "from B");
-        msg_b.sender_id = other;
-        mixed_legacy.upsert_message(&msg_a).unwrap();
-        mixed_legacy.upsert_message(&msg_b).unwrap();
-        mixed_legacy
+        // Incoming-only cache WITHOUT `kv_meta.owner_actor_id`:
+        // User A's legacy DB contains only an incoming message sent by User B, plus A's draft
+        // and A's pre-echo media upload. User B MUST NOT claim or delete A's draft or upload!
+        let incoming_dir = tempfile::tempdir().unwrap();
+        let incoming_legacy = LocalStore::open(incoming_dir.path(), 1024 * 1024).unwrap();
+        let mut msg_from_b = sample_echo(RoomId(room_stay), MessageId(Uuid::new_v4()), "from B");
+        msg_from_b.sender_id = other;
+        incoming_legacy.upsert_message(&msg_from_b).unwrap();
+        incoming_legacy
             .save_draft(&Draft {
                 room_id: RoomId(room_stay),
-                text: "ambiguous draft".into(),
+                text: "user A private draft".into(),
                 reply_to_message_id: None,
                 thread_root_id: None,
                 editing_message_id: None,
                 updated_at_ms: 999,
             })
             .unwrap();
-        // Insert a pre-echo legacy media outbox row directly.
         let pre_echo_txn = Uuid::new_v4();
         let pre_echo_id = MessageId(Uuid::new_v4());
         {
-            let conn = mixed_legacy.lock().unwrap();
+            let conn = incoming_legacy.lock().unwrap();
             let payload_json = serde_json::to_string(&OutboxPayload::Media {
                 local_path: "/tmp/pic.png".into(),
                 filename: "pic.png".into(),
@@ -1945,23 +1971,40 @@ mod tests {
             )
             .unwrap();
         }
-        let b_store = LocalStore::open(&mixed_dir.path().join("acct-b"), 1024 * 1024).unwrap();
+        let b_store = LocalStore::open(&incoming_dir.path().join("acct-b"), 1024 * 1024).unwrap();
         assert_eq!(
             b_store
-                .migrate_legacy_root_if_owned(mixed_dir.path(), other)
+                .migrate_legacy_root_if_owned(incoming_dir.path(), other)
                 .unwrap(),
             0
         );
         // Draft & pre-echo media row are preserved intact in legacy DB!
-        assert!(mixed_legacy.get_draft(RoomId(room_stay)).unwrap().is_some());
-        assert_eq!(mixed_legacy.list_pending_outbox().unwrap().len(), 1);
+        assert!(
+            incoming_legacy
+                .get_draft(RoomId(room_stay))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(incoming_legacy.list_pending_outbox().unwrap().len(), 1);
 
-        // Single-owner legacy DB with a pre-echo media outbox row migrates cleanly with synthesized echo!
-        let solo_dir = tempfile::tempdir().unwrap();
-        let solo_legacy = LocalStore::open(solo_dir.path(), 1024 * 1024).unwrap();
-        solo_legacy.upsert_message(&msg_a).unwrap();
+        // Explicitly-owned legacy DB with a pre-echo media outbox row AND a conflicting draft:
+        // - Pre-echo media row migrates cleanly with synthesized echo and is deleted from legacy DB.
+        // - Legacy draft whose destination room already holds a DIFFERENT draft is preserved untouched!
+        let owned_dir = tempfile::tempdir().unwrap();
+        let owned_legacy = LocalStore::open(owned_dir.path(), 1024 * 1024).unwrap();
+        owned_legacy.set_owner_metadata(owner).unwrap();
+        owned_legacy
+            .save_draft(&Draft {
+                room_id: RoomId(room_stay),
+                text: "older legacy draft".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 800,
+            })
+            .unwrap();
         {
-            let conn = solo_legacy.lock().unwrap();
+            let conn = owned_legacy.lock().unwrap();
             let payload_json = serde_json::to_string(&OutboxPayload::Media {
                 local_path: "/tmp/solo.png".into(),
                 filename: "solo.png".into(),
@@ -1980,10 +2023,21 @@ mod tests {
             )
             .unwrap();
         }
-        let a_store = LocalStore::open(&solo_dir.path().join("acct-a"), 1024 * 1024).unwrap();
+        let a_store = LocalStore::open(&owned_dir.path().join("acct-a"), 1024 * 1024).unwrap();
+        a_store
+            .save_draft(&Draft {
+                room_id: RoomId(room_stay),
+                text: "newer account draft".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 900,
+            })
+            .unwrap();
+        // Only the pre-echo media row migrates (1); the conflicting draft is NOT deleted from legacy DB!
         assert_eq!(
             a_store
-                .migrate_legacy_root_if_owned(solo_dir.path(), owner)
+                .migrate_legacy_root_if_owned(owned_dir.path(), owner)
                 .unwrap(),
             1
         );
@@ -1995,7 +2049,19 @@ mod tests {
                 .len(),
             1
         );
-        assert!(solo_legacy.list_pending_outbox().unwrap().is_empty());
+        assert!(owned_legacy.list_pending_outbox().unwrap().is_empty());
+        assert_eq!(
+            a_store.get_draft(RoomId(room_stay)).unwrap().unwrap().text,
+            "newer account draft"
+        );
+        assert_eq!(
+            owned_legacy
+                .get_draft(RoomId(room_stay))
+                .unwrap()
+                .unwrap()
+                .text,
+            "older legacy draft"
+        );
     }
 
     #[test]

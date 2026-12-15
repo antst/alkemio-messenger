@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use amsg_auth::{InMemorySecureStore, OidcConfig};
+use amsg_auth::{InMemorySecureStore, OidcConfig, SecureStore};
 use amsg_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
 use amsg_domain::{
-    ActorId, AuthSession, ChatFilter, DeviceId, DomainError, MatrixIdCodec, Mentions, MessageBody,
-    MessageContent, MessageId, RoomId, SendState,
+    ActorId, AuthSession, ChatFilter, DeviceId, DomainError, DomainResult, MatrixIdCodec, Mentions,
+    MessageBody, MessageContent, MessageId, RoomId, SendState,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -703,11 +703,32 @@ async fn sync_to_cache_refreshes_older_edited_message_and_drops_departed_rooms()
                 }))
                 .unwrap();
                 (200, body)
+            } else if step == 2 {
+                // Step 2: user leaves the room (MSC4186 delivers membership transitions in `required_state`)
+                // -> must drop room and clear sync state.
+                let body = serde_json::to_vec(&json!({
+                    "pos": "3",
+                    "lists": { "all_conversations": { "count": 0 } },
+                    "rooms": {
+                        room_str.clone(): {
+                            "required_state": [{
+                                "type": "m.room.member",
+                                "state_key": user_str,
+                                "event_id": "$01960f0c-6c2d-7a2b-8f1e-000000000009",
+                                "sender": user_str,
+                                "origin_server_ts": 3000,
+                                "content": { "membership": "leave" }
+                            }]
+                        }
+                    }
+                }))
+                .unwrap();
+                (200, body)
             } else {
                 // Keep sync quiet while assertions finish.
                 let body = serde_json::to_vec(&json!({
-                    "pos": "3",
-                    "lists": { "all_conversations": { "count": 1 } },
+                    "pos": "4",
+                    "lists": { "all_conversations": { "count": 0 } },
                     "rooms": {}
                 }))
                 .unwrap();
@@ -785,13 +806,21 @@ async fn sync_to_cache_refreshes_older_edited_message_and_drops_departed_rooms()
     engine.start_sync().await.unwrap();
 
     let mut saw_v2 = false;
-    for _ in 0..60 {
-        if let Ok(tl) = engine.cached_timeline(room_id, None, 10)
+    let mut saw_departed = false;
+    for _ in 0..80 {
+        if !saw_v2
+            && let Ok(tl) = engine.cached_timeline(room_id, None, 10)
             && let Some(item) = tl.iter().find(|m| m.id == old_ev)
             && item.is_edited
             && matches!(&item.content, MessageContent::Text(b) if b.plain == "v2 edited")
         {
             saw_v2 = true;
+        }
+        if saw_v2
+            && let Ok(rooms) = engine.cached_conversations(&ChatFilter::All, false)
+            && rooms.is_empty()
+        {
+            saw_departed = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -801,6 +830,17 @@ async fn sync_to_cache_refreshes_older_edited_message_and_drops_departed_rooms()
         saw_v2,
         "sync edit targeting older cached message did not refresh via /event/{{id}}"
     );
+    assert!(
+        saw_departed,
+        "departed room was not dropped from cached conversations after leave event"
+    );
+    let acct_store = amsg_store::LocalStore::open(
+        &tmp.path().join("accounts").join(actor.0.to_string()),
+        1024 * 1024,
+    )
+    .unwrap();
+    assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
+    assert!(acct_store.list_dirty_targets(room_id).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -920,4 +960,475 @@ async fn failed_rejoin_after_cancel_cleans_up_remote_membership_and_failed_activ
     assert_eq!(last.method, "PUT");
     assert!(last.path.contains("/state/org.matrix.msc3401.call.member/"));
     assert_eq!(last.body, "{}");
+}
+
+#[tokio::test]
+async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_history_preserves_dirty()
+ {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let sender = ActorId(Uuid::new_v4());
+    let sender_str = codec.format_user(sender);
+
+    let reacted_msg = MessageId(Uuid::now_v7());
+    let edited_msg = MessageId(Uuid::now_v7());
+    let rxn_ev = MessageId(Uuid::now_v7());
+    let edit_ev = MessageId(Uuid::now_v7());
+    let new_msg = MessageId(Uuid::now_v7());
+
+    let reacted_str = codec.format_event(reacted_msg);
+    let edited_str = codec.format_event(edited_msg);
+    let rxn_str = codec.format_event(rxn_ev);
+    let edit_str = codec.format_event(edit_ev);
+    let new_str = codec.format_event(new_msg);
+
+    let (base, _) = spawn_mock(move |req| {
+        if req.method == "GET" && req.path.contains("/messages?") {
+            // Simulate a multi-event catch-up chunk containing a newer message plus an
+            // edit event (`m.replace`) targeting an older cached message outside the window.
+            let body = serde_json::to_vec(&json!({
+                "chunk": [
+                    {
+                        "type": "m.room.message",
+                        "event_id": new_str,
+                        "sender": sender_str,
+                        "origin_server_ts": 5000,
+                        "content": { "msgtype": "m.text", "body": "latest" }
+                    },
+                    {
+                        "type": "m.room.message",
+                        "event_id": edit_str,
+                        "sender": sender_str,
+                        "origin_server_ts": 4500,
+                        "content": {
+                            "msgtype": "m.text",
+                            "body": "* edited in catchup",
+                            "m.new_content": { "msgtype": "m.text", "body": "edited in catchup" },
+                            "m.relates_to": {
+                                "rel_type": "m.replace",
+                                "event_id": edited_str
+                            }
+                        }
+                    }
+                ]
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.method == "GET" && req.path.ends_with(&format!("/event/%24{}", rxn_ev.0)) {
+            // Redacted reaction event referencing `reacted_msg` via `m.relates_to`.
+            let body = serde_json::to_vec(&json!({
+                "type": "m.reaction",
+                "event_id": rxn_str,
+                "sender": sender_str,
+                "origin_server_ts": 2000,
+                "content": {
+                    "m.relates_to": {
+                        "rel_type": "m.annotation",
+                        "event_id": reacted_str
+                    }
+                },
+                "unsigned": {
+                    "redacted_because": { "type": "m.room.redaction" }
+                }
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.method == "GET" && req.path.ends_with(&format!("/event/%24{}", reacted_msg.0))
+        {
+            // Parent message now has 0 aggregated reactions after reaction redaction.
+            let body = serde_json::to_vec(&json!({
+                "type": "m.room.message",
+                "event_id": reacted_str,
+                "sender": sender_str,
+                "origin_server_ts": 1000,
+                "content": { "msgtype": "m.text", "body": "was reacted" }
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.method == "GET" && req.path.ends_with(&format!("/event/%24{}", edited_msg.0))
+        {
+            let body = serde_json::to_vec(&json!({
+                "type": "m.room.message",
+                "event_id": edited_str,
+                "sender": sender_str,
+                "origin_server_ts": 1500,
+                "content": { "msgtype": "m.text", "body": "original" },
+                "unsigned": {
+                    "m.relations": {
+                        "m.replace": {
+                            "content": {
+                                "m.new_content": { "msgtype": "m.text", "body": "edited in catchup" }
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            (200, body)
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine = MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-cascade".into()),
+            access_token: "tok-cascade".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = amsg_store::LocalStore::open(
+        &tmp.path().join("accounts").join(actor.0.to_string()),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_room(&amsg_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: amsg_domain::RoomKind::Group,
+            title: "Cascade Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: amsg_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    // Seed both older messages into cache (one with a stale reaction, one unedited).
+    acct_store
+        .upsert_message(&amsg_domain::TimelineItem {
+            id: reacted_msg,
+            matrix_event_id: codec.format_event(reacted_msg),
+            room_id,
+            sender_id: sender,
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 1000,
+            content: MessageContent::Text(MessageBody {
+                plain: "was reacted".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![amsg_domain::ReactionGroup {
+                key: "👍".into(),
+                count: 1,
+                reacted_by_me: true,
+                my_reaction_event_id: Some(rxn_ev),
+            }],
+            send_state: SendState::Sent,
+        })
+        .unwrap();
+    acct_store
+        .upsert_message(&amsg_domain::TimelineItem {
+            id: edited_msg,
+            matrix_event_id: codec.format_event(edited_msg),
+            room_id,
+            sender_id: sender,
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 1500,
+            content: MessageContent::Text(MessageBody {
+                plain: "original".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: SendState::Sent,
+        })
+        .unwrap();
+    acct_store.mark_dirty_targets(&[(room_id, rxn_ev)]).unwrap();
+
+    // Manual `fetch_room_history` MUST NOT clear `needs_reconcile` or `room_dirty_targets`!
+    let _ = engine.fetch_room_history(room_id, None, 10).await.unwrap();
+    assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
+    assert_eq!(
+        acct_store.list_dirty_targets(room_id).unwrap(),
+        vec![rxn_ev]
+    );
+
+    // Reconcile must:
+    // 1) discover `edited_msg` from the `/messages` catch-up chunk and refresh it via `/event`,
+    // 2) NOT insert the raw `m.replace` event as a duplicate timeline item,
+    // 3) fetch `rxn_ev`, follow `m.relates_to.event_id` -> `reacted_msg`, and clear its stale reaction!
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
+    assert!(acct_store.list_dirty_targets(room_id).unwrap().is_empty());
+
+    let tl = engine.cached_timeline(room_id, None, 20).unwrap();
+    assert!(
+        !tl.iter().any(|m| m.id == edit_ev),
+        "m.replace event must not appear as a standalone timeline bubble"
+    );
+    let refreshed_edited = tl.iter().find(|m| m.id == edited_msg).unwrap();
+    assert!(refreshed_edited.is_edited);
+    assert!(matches!(
+        &refreshed_edited.content,
+        MessageContent::Text(b) if b.plain == "edited in catchup"
+    ));
+    let refreshed_reacted = tl.iter().find(|m| m.id == reacted_msg).unwrap();
+    assert!(
+        refreshed_reacted.reactions.is_empty(),
+        "redacted reaction did not cascade refresh to parent message"
+    );
+}
+
+struct ToggleFailSecureStore {
+    inner: InMemorySecureStore,
+    fail_writes: AtomicBool,
+}
+
+impl SecureStore for ToggleFailSecureStore {
+    fn get(&self, key: &str) -> DomainResult<Option<String>> {
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(DomainError::Storage(
+                "simulated keychain write failure".into(),
+            ));
+        }
+        self.inner.set(key, value)
+    }
+
+    fn delete(&self, key: &str) -> DomainResult<()> {
+        self.inner.delete(key)
+    }
+}
+
+#[tokio::test]
+async fn cancelled_call_rejoin_retains_cleanup_handle_and_keychain_failure_preserves_session() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let delay1 = Uuid::new_v4().to_string();
+    let d1 = delay1.clone();
+    let publish_started = Arc::new(tokio::sync::Notify::new());
+    let publish_started_clone = publish_started.clone();
+    let release_publish = Arc::new(tokio::sync::Notify::new());
+    let release_publish_clone = release_publish.clone();
+    let block_next_publish = Arc::new(AtomicBool::new(false));
+    let block_next_publish_clone = block_next_publish.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = base.to_string();
+    let recorded = Arc::new(Mutex::new(Vec::<Req>::new()));
+    let rec_clone = recorded.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = rec_clone.clone();
+            let base_url = base_str.clone();
+            let d1 = d1.clone();
+            let publish_started = publish_started_clone.clone();
+            let release_publish = release_publish_clone.clone();
+            let block_flag = block_next_publish_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut auth = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+                let r = Req {
+                    method,
+                    path,
+                    auth,
+                    body: body_part.to_string(),
+                };
+                rec.lock().unwrap().push(r.clone());
+
+                let (status, resp_body) = if r.path
+                    == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports"
+                {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "rtc_transports": [{ "type": "livekit", "livekit_service_url": base_url }]
+                        }))
+                        .unwrap(),
+                    )
+                } else if r.path.ends_with("/openid/request_token") {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "access_token": "oid",
+                            "token_type": "Bearer",
+                            "matrix_server_name": "alkem.io",
+                            "expires_in": 3600
+                        }))
+                        .unwrap(),
+                    )
+                } else if r.path == "/sfu/get" {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({ "url": "wss://lk.alkem.io", "jwt": "jwt" }))
+                            .unwrap(),
+                    )
+                } else if r
+                    .path
+                    .contains("/delayed_event/org.matrix.msc3401.call.member/")
+                {
+                    (200, serde_json::to_vec(&json!({ "delay_id": d1 })).unwrap())
+                } else if r.path
+                    == format!(
+                        "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{d1}/cancel"
+                    )
+                {
+                    (200, b"{}".to_vec())
+                } else if r.path.contains("/state/org.matrix.msc3401.call.member/") {
+                    if r.body != "{}" && block_flag.swap(false, Ordering::SeqCst) {
+                        publish_started.notify_one();
+                        release_publish.notified().await;
+                    }
+                    (
+                        200,
+                        b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec(),
+                    )
+                } else if r.path.contains("/typing/") {
+                    (200, b"{}".to_vec())
+                } else {
+                    (404, b"{}".to_vec())
+                };
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&resp_body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let secure_store = Arc::new(ToggleFailSecureStore {
+        inner: InMemorySecureStore::default(),
+        fail_writes: AtomicBool::new(false),
+    });
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine = Arc::new(MessengerEngine::new(config, secure_store.clone()).unwrap());
+    let actor1 = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor1,
+            matrix_user_id: codec.format_user(actor1),
+            device_id: DeviceId("dev-1".into()),
+            access_token: "tok-actor-1".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    // Simulate keychain failure during account switch -> actor1 session & bearer MUST stay usable!
+    secure_store.fail_writes.store(true, Ordering::SeqCst);
+    let actor2 = ActorId(Uuid::new_v4());
+    assert!(
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor2,
+                matrix_user_id: codec.format_user(actor2),
+                device_id: DeviceId("dev-2".into()),
+                access_token: "tok-actor-2".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .is_err()
+    );
+    let room_id = RoomId(Uuid::new_v4());
+    engine.set_typing(room_id, true).await.unwrap();
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path.contains("/typing/") && r.auth.as_deref() == Some("Bearer tok-actor-1"))
+    );
+
+    // Join call-1, then start rejoin and CANCEL its task right after `cancel(delay1)` while
+    // `publish_call_membership` is in-flight -> `leave_call` MUST still send empty `{}` cleanup!
+    engine.join_call(room_id, "call-1").await.unwrap();
+    block_next_publish.store(true, Ordering::SeqCst);
+    let engine_rejoin = engine.clone();
+    let rejoin_task = tokio::spawn(async move { engine_rejoin.join_call(room_id, "call-2").await });
+    publish_started.notified().await;
+    rejoin_task.abort();
+    let _ = rejoin_task.await;
+    release_publish.notify_waiters();
+
+    engine.leave_call(room_id).await.unwrap();
+    assert!(recorded.lock().unwrap().iter().any(|r| {
+        r.method == "PUT"
+            && r.path.contains("/state/org.matrix.msc3401.call.member/")
+            && r.body == "{}"
+    }));
 }

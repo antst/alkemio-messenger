@@ -23,6 +23,17 @@ pub fn decode_timeline_event(
     let unsigned = ev.get("unsigned");
     let raw_content = ev.get("content").unwrap_or(&Value::Null);
 
+    // Edit replacement events (`rel_type: "m.replace"`) are mutations of an existing message,
+    // never standalone timeline rows; their target is refreshed via `unsigned.m.relations.m.replace`.
+    if raw_content
+        .get("m.relates_to")
+        .and_then(|r| r.get("rel_type"))
+        .and_then(Value::as_str)
+        == Some("m.replace")
+    {
+        return None;
+    }
+
     // Bundled latest edit (`unsigned.m.relations.m.replace`) produced by `server-go`.
     let bundled_replace = unsigned
         .and_then(|u| u.get("m.relations"))
@@ -250,6 +261,34 @@ fn decode_reactions(
             })
         })
         .collect()
+}
+
+/// Extracts the target `MessageId` mutated by an incoming Matrix event:
+/// - `m.room.redaction`: returns the redacted event ID (`redacts` or `content.redacts`).
+/// - Relation events (`m.replace`, `m.annotation`, `m.thread`): returns `content.m.relates_to.event_id`.
+pub fn extract_mutated_target_event(codec: &MatrixIdCodec, ev: &Value) -> Option<MessageId> {
+    let ev_type = ev.get("type")?.as_str()?;
+    if ev_type == "m.room.redaction" {
+        let target = ev
+            .get("redacts")
+            .or_else(|| ev.get("content").and_then(|c| c.get("redacts")))
+            .and_then(Value::as_str)?;
+        return codec.parse_event(target).ok();
+    }
+    extract_relation_parent_event(codec, ev)
+}
+
+/// Extracts the parent `MessageId` referenced by a relation event (`m.replace`, `m.annotation`,
+/// `m.thread`), including when inspecting a fetched event via `/event/{id}` (for example,
+/// when a reaction event is redacted and we must also refresh the parent message's counts).
+pub fn extract_relation_parent_event(codec: &MatrixIdCodec, ev: &Value) -> Option<MessageId> {
+    let relates = ev.get("content")?.get("m.relates_to")?;
+    let rel_type = relates.get("rel_type")?.as_str()?;
+    if matches!(rel_type, "m.replace" | "m.annotation" | "m.thread") {
+        let target = relates.get("event_id")?.as_str()?;
+        return codec.parse_event(target).ok();
+    }
+    None
 }
 
 #[cfg(test)]

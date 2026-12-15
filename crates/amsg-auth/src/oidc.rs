@@ -31,7 +31,9 @@ impl Default for OidcConfig {
             client_id: "alkemio-messenger".to_string(),
             redirect_uri: Url::parse("io.alkem.messenger:/callback")
                 .expect("valid default redirect"),
-            audiences: vec!["urn:alkemio:matrix".into(), "alkemio-web".into()],
+            // `alkem-io/server-go` (#263) grants both `urn:alkemio:matrix` and `alkemio-web`
+            // audiences automatically for `alkemio-messenger`; omit `audience` by default.
+            audiences: Vec::new(),
         }
     }
 }
@@ -91,6 +93,9 @@ impl OidcClient {
     }
 
     /// Builds an OAuth 2.0 Authorization Code + PKCE request carrying Alkemio's Matrix device scope.
+    /// Per `alkem-io/server-go#263`, requests ONLY `urn:matrix:client:api:*` and
+    /// `urn:matrix:client:device:<fresh-id>` (never `offline_access`, `openid`, or `act-as`;
+    /// the server grants `offline_access` and both Matrix + GraphQL audiences automatically).
     pub fn build_authorization_request(
         &self,
         metadata: &AuthMetadata,
@@ -100,7 +105,7 @@ impl OidcClient {
         let pkce = PkcePair::generate();
         let state = Uuid::new_v4().to_string();
         let scope = format!(
-            "urn:matrix:client:api:* urn:matrix:client:device:{} offline_access",
+            "urn:matrix:client:api:* urn:matrix:client:device:{}",
             device_id.as_str()
         );
 
@@ -176,7 +181,7 @@ impl OidcClient {
             .map_err(|e| DomainError::Network(format!("token endpoint error: {e}")))?;
 
         let status = resp.status();
-        if status.as_u16() == 401 || status.as_u16() == 400 {
+        if matches!(status.as_u16(), 400 | 401 | 403) {
             let body = resp.text().await.unwrap_or_default();
             return Err(DomainError::Unauthenticated(format!(
                 "token exchange rejected ({status}): {body}"
@@ -224,11 +229,10 @@ mod tests {
             query.get("code_challenge_method").map(String::as_str),
             Some("S256")
         );
-        assert!(
-            query
-                .get("scope")
-                .unwrap()
-                .contains("urn:matrix:client:device:dev-123")
+        assert_eq!(
+            query.get("scope").map(String::as_str),
+            Some("urn:matrix:client:api:* urn:matrix:client:device:dev-123")
         );
+        assert!(!query.contains_key("audience"));
     }
 }

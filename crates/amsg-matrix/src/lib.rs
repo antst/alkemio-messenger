@@ -62,8 +62,12 @@ pub struct MatrixAdapter {
 impl MatrixAdapter {
     /// Validates the session identifiers and opens/verifies the SQLite Matrix store
     /// BEFORE mutating credentials or stopping an existing session's workers.
-    pub async fn validate_store(session: &AuthSession, store_dir: &Path) -> DomainResult<()> {
-        let _ = MatrixIdCodec::new(&session.server_name)?;
+    /// Returns the validated `MatrixIdCodec` so post-commit `from_validated` is infallible.
+    pub async fn validate_store(
+        session: &AuthSession,
+        store_dir: &Path,
+    ) -> DomainResult<MatrixIdCodec> {
+        let codec = MatrixIdCodec::new(&session.server_name)?;
         let user_id = OwnedUserId::try_from(session.matrix_user_id.as_str())
             .map_err(|e| DomainError::InvalidId(format!("invalid matrix user_id: {e}")))?;
         let device_id = <&RumaDeviceId>::from(session.device_id.as_str()).to_owned();
@@ -89,20 +93,28 @@ impl MatrixAdapter {
             )
             .await
             .map_err(|e| DomainError::Unauthenticated(format!("restore matrix session: {e}")))?;
-        Ok(())
+        Ok(codec)
     }
 
-    pub async fn connect(
+    /// Infallibly constructs a `MatrixAdapter` after `validate_store` has already succeeded,
+    /// ensuring post-commit session activation never fails after credentials are persisted.
+    pub fn from_validated(
         session: &AuthSession,
         store_dir: &Path,
         http_client: reqwest::Client,
         tokens: Arc<dyn TokenProvider>,
-    ) -> DomainResult<Self> {
-        let codec = MatrixIdCodec::new(&session.server_name)?;
+        codec: MatrixIdCodec,
+    ) -> Self {
         let matrix_http =
             http::MatrixHttp::new(http_client, session.homeserver_url.clone(), tokens.clone());
 
-        let adapter = Self {
+        debug!(
+            user = %session.matrix_user_id,
+            device = %session.device_id.as_str(),
+            "initialized matrix adapter (E2EE disabled)"
+        );
+
+        Self {
             homeserver_url: session.homeserver_url.clone(),
             store_dir: store_dir.to_path_buf(),
             tokens,
@@ -113,17 +125,23 @@ impl MatrixAdapter {
             device_id: session.device_id.clone(),
             typing_by_room: Arc::new(RwLock::new(HashMap::new())),
             pending_target_refreshes: Arc::new(AsyncMutex::new(HashSet::new())),
-        };
+        }
+    }
 
-        let _ = adapter.build_sdk_client(&session.access_token).await?;
-
-        debug!(
-            user = %session.matrix_user_id,
-            device = %session.device_id.as_str(),
-            "initialized matrix adapter (E2EE disabled)"
-        );
-
-        Ok(adapter)
+    pub async fn connect(
+        session: &AuthSession,
+        store_dir: &Path,
+        http_client: reqwest::Client,
+        tokens: Arc<dyn TokenProvider>,
+    ) -> DomainResult<Self> {
+        let codec = Self::validate_store(session, store_dir).await?;
+        Ok(Self::from_validated(
+            session,
+            store_dir,
+            http_client,
+            tokens,
+            codec,
+        ))
     }
 
     async fn build_sdk_client(&self, access_token: &str) -> DomainResult<Client> {
@@ -186,7 +204,7 @@ impl MatrixAdapter {
                 let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
                     return;
                 };
-                if let Some(target_id) = extract_mutated_target_event(&codec, &val) {
+                if let Some(target_id) = events::extract_mutated_target_event(&codec, &val) {
                     target_refreshes.lock().await.insert((room_id, target_id));
                 }
             }
@@ -255,6 +273,7 @@ impl MatrixAdapter {
             .timeline_limit(1)
             .required_state(vec![
                 (StateEventType::RoomCreate, "".into()),
+                (StateEventType::RoomMember, "$ME".into()),
                 (StateEventType::RoomName, "".into()),
                 (StateEventType::RoomAvatar, "".into()),
                 (StateEventType::RoomTopic, "".into()),
@@ -599,6 +618,16 @@ impl MatrixAdapter {
         self.messaging().fetch_event(room_id, event_id).await
     }
 
+    pub async fn fetch_event_with_parent(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+    ) -> DomainResult<(Option<TimelineItem>, Option<MessageId>)> {
+        self.messaging()
+            .fetch_event_with_parent(room_id, event_id)
+            .await
+    }
+
     pub async fn fetch_messages(
         &self,
         room_id: RoomId,
@@ -606,6 +635,17 @@ impl MatrixAdapter {
         limit: u32,
     ) -> DomainResult<TimelinePage> {
         self.messaging().fetch_messages(room_id, from, limit).await
+    }
+
+    pub async fn fetch_messages_with_targets(
+        &self,
+        room_id: RoomId,
+        from: Option<&str>,
+        limit: u32,
+    ) -> DomainResult<(TimelinePage, Vec<MessageId>)> {
+        self.messaging()
+            .fetch_messages_with_targets(room_id, from, limit)
+            .await
     }
 
     pub async fn fetch_threads(
@@ -822,24 +862,6 @@ impl MatrixAdapter {
             .await?;
         Ok(())
     }
-}
-
-fn extract_mutated_target_event(codec: &MatrixIdCodec, ev: &Value) -> Option<MessageId> {
-    let ev_type = ev.get("type")?.as_str()?;
-    if ev_type == "m.room.redaction" {
-        let target = ev
-            .get("redacts")
-            .or_else(|| ev.get("content").and_then(|c| c.get("redacts")))
-            .and_then(Value::as_str)?;
-        return codec.parse_event(target).ok();
-    }
-    let relates = ev.get("content")?.get("m.relates_to")?;
-    let rel_type = relates.get("rel_type")?.as_str()?;
-    if matches!(rel_type, "m.replace" | "m.annotation" | "m.thread") {
-        let target = relates.get("event_id")?.as_str()?;
-        return codec.parse_event(target).ok();
-    }
-    None
 }
 
 async fn wait_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay_ms: u64) -> bool {

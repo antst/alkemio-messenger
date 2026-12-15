@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -253,8 +253,10 @@ impl MessengerEngine {
     }
 
     async fn activate_session_locked(&self, session: AuthSession) -> DomainResult<()> {
-        // 1. Validate account store AND Matrix SQLite store BEFORE mutating credentials
-        //    or stopping the currently active session's workers.
+        // 1. Perform ALL fallible setup BEFORE mutating credentials or stopping the active
+        //    session's workers: open account store, tag its owner metadata, run legacy root
+        //    migration (which touches only the legacy root DB, never an active account store),
+        //    and validate the Matrix SQLite store.
         let account_dir = self
             .config
             .data_dir
@@ -264,18 +266,7 @@ impl MessengerEngine {
             &account_dir,
             self.config.media_cache_max_bytes,
         )?);
-        let matrix_dir = account_dir.join("matrix-store");
-        MatrixAdapter::validate_store(&session, &matrix_dir).await?;
-
-        // 2. Persist new credentials in SecureStore BEFORE advancing generation or stopping
-        //    the prior runtime; if SecureStore fails, the prior session stays 100% usable.
-        let generation = self.tokens.set_session(session.clone()).await?;
-        let scoped_tokens = self.tokens.scoped_provider(generation);
-
-        // 3. Drain previous workers completely BEFORE legacy migration / outbox recovery
-        //    so no old worker can race on a same-account recovery.
-        self.stop_workers_locked().await;
-
+        store.set_owner_metadata(session.actor_id)?;
         let migrated =
             store.migrate_legacy_root_if_owned(&self.config.data_dir, session.actor_id)?;
         if migrated > 0 {
@@ -285,24 +276,44 @@ impl MessengerEngine {
                 "migrated owned legacy root drafts/outbox into account store"
             );
         }
-        let recovered = store.recover_in_flight_outbox()?;
-        if recovered > 0 {
-            debug!(
-                actor = %session.actor_id.0,
-                recovered,
-                "recovered in-flight outbox items on session activation"
-            );
+        let matrix_dir = account_dir.join("matrix-store");
+        let codec = MatrixAdapter::validate_store(&session, &matrix_dir).await?;
+
+        // 2. Commit point: persist new credentials in SecureStore and atomically advance
+        //    the session generation. If SecureStore fails, the prior session stays 100% intact.
+        let generation = self.tokens.set_session(session.clone()).await?;
+        let scoped_tokens = self.tokens.scoped_provider(generation);
+
+        // 3. Infallible post-commit switchover (zero fallible `?` returns from here on):
+        //    drain previous workers completely BEFORE best-effort outbox recovery, construct
+        //    the pre-validated MatrixAdapter, publish the runtime, and spawn the outbox worker.
+        self.stop_workers_locked().await;
+
+        match store.recover_in_flight_outbox() {
+            Ok(recovered) if recovered > 0 => {
+                debug!(
+                    actor = %session.actor_id.0,
+                    recovered,
+                    "recovered in-flight outbox items on session activation"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    actor = %session.actor_id.0,
+                    error = %err,
+                    "best-effort in-flight outbox recovery failed"
+                );
+            }
         }
 
-        let matrix = Arc::new(
-            MatrixAdapter::connect(
-                &session,
-                &matrix_dir,
-                self.http.clone(),
-                scoped_tokens.clone(),
-            )
-            .await?,
-        );
+        let matrix = Arc::new(MatrixAdapter::from_validated(
+            &session,
+            &matrix_dir,
+            self.http.clone(),
+            scoped_tokens.clone(),
+            codec,
+        ));
         let graphql = AlkemioGraphqlClient::new(
             self.http.clone(),
             self.config.graphql_url.clone(),
@@ -661,9 +672,9 @@ impl MessengerEngine {
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
         let page = rt.matrix.fetch_messages(room_id, from_token, limit).await?;
-        let newest = page.items.last().map(|m| m.id);
-        rt.store
-            .complete_room_reconcile(room_id, &page.items, newest, &[])?;
+        // Persist fetched history pages without touching `room_sync_state` or
+        // `room_dirty_targets` so manual pagination never drops pending sync work.
+        rt.store.upsert_messages_batch(&page.items)?;
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         Ok(page)
     }
@@ -909,33 +920,43 @@ impl MessengerEngine {
             }
         }
 
-        let prev_creds = if let Some(prev) = self.active_calls.write().await.remove(&room_id) {
+        let prev_entry = self.active_calls.write().await.remove(&room_id);
+        let unguarded_prev = if let Some(prev) = prev_entry {
             if let Some(hb) = prev.heartbeat {
                 let _ = hb.stop_tx.send(true);
                 let _ = hb.join.await;
             }
-            Some(prev.creds)
+            let mut creds = prev.creds;
+            creds.delayed_leave_id = None;
+            // Immediately record the now-unguarded membership handle in `active_calls`
+            // BEFORE awaiting `publish_call_membership` so async future cancellation
+            // never drops cleanup ownership.
+            self.active_calls.write().await.insert(
+                room_id,
+                ActiveCall {
+                    creds: creds.clone(),
+                    heartbeat: None,
+                },
+            );
+            Some(creds)
         } else {
             None
         };
 
         // Phase 3: publish replacement membership + schedule new delayed leave.
-        // If this fails after cancelling the previous timer, clear the now-unguarded
-        // remote membership (or retain a retryable cleanup handle if cleanup also fails).
+        // If this fails after cancelling the previous timer, attempt to clear the
+        // now-unguarded remote membership (keeping the stored handle if cleanup also fails).
         let creds = match rt.matrix.publish_call_membership(prepared, call_id).await {
             Ok(c) => c,
             Err(err) => {
-                if let Some(mut old) = prev_creds {
-                    old.delayed_leave_id = None;
-                    if rt.matrix.leave_call(&old).await.is_err() {
-                        self.active_calls.write().await.insert(
-                            room_id,
-                            ActiveCall {
-                                creds: old,
-                                heartbeat: None,
-                            },
-                        );
-                    }
+                if let Some(old) = unguarded_prev
+                    && rt.matrix.leave_call(&old).await.is_ok()
+                {
+                    self.active_calls.write().await.remove(&room_id);
+                    let _ = self.events.send(CoreEvent::CallStateChanged {
+                        room_id,
+                        active: false,
+                    });
                 }
                 return Err(err);
             }
@@ -1158,6 +1179,7 @@ async fn reconcile_dirty_rooms(
 
         let stop_at = store.get_last_synced_event_id(room_id).ok().flatten();
         let mut collected: Vec<TimelineItem> = Vec::new();
+        let mut backfill_targets: Vec<MessageId> = Vec::new();
         let mut from_token: Option<String> = None;
         let mut newest_event_id: Option<MessageId> = None;
         let mut failed = false;
@@ -1165,16 +1187,17 @@ async fn reconcile_dirty_rooms(
 
         loop {
             match matrix
-                .fetch_messages(room_id, from_token.as_deref(), RECONCILE_PAGE_LIMIT)
+                .fetch_messages_with_targets(room_id, from_token.as_deref(), RECONCILE_PAGE_LIMIT)
                 .await
             {
-                Ok(page) => {
+                Ok((page, chunk_targets)) => {
                     if newest_event_id.is_none() {
                         newest_event_id = page.items.last().map(|m| m.id);
                     }
                     let reached_anchor =
                         stop_at.is_some_and(|anchor| page.items.iter().any(|m| m.id == anchor));
                     collected.extend(page.items);
+                    backfill_targets.extend(chunk_targets);
 
                     if reached_anchor || page.next_batch.is_none() {
                         break;
@@ -1201,23 +1224,40 @@ async fn reconcile_dirty_rooms(
             continue;
         }
 
-        // Also refresh any older cached messages mutated by edits, reactions, or redactions
-        // that fell outside the newly backfilled window.
-        let dirty_targets = store.list_dirty_targets(room_id).unwrap_or_default();
-        let mut refreshed_targets = Vec::new();
-        for target_id in dirty_targets {
+        // Refresh every older cached message mutated by edits, reactions, or redactions
+        // discovered either via Sliding Sync (`room_dirty_targets`) OR during catch-up
+        // `/messages` backfill (`backfill_targets`). When fetching a relation event
+        // (e.g. a redacted reaction), follow its `m.relates_to.event_id` to also refresh
+        // the parent message's aggregated reaction counts.
+        let persisted_dirty_targets = store.list_dirty_targets(room_id).unwrap_or_default();
+        let mut queue: VecDeque<MessageId> = VecDeque::new();
+        let mut queued_or_seen: HashSet<MessageId> = HashSet::new();
+        for tid in persisted_dirty_targets
+            .iter()
+            .copied()
+            .chain(backfill_targets.into_iter())
+        {
+            if queued_or_seen.insert(tid) {
+                queue.push_back(tid);
+            }
+        }
+
+        while let Some(target_id) = queue.pop_front() {
             if collected.iter().any(|m| m.id == target_id) {
-                refreshed_targets.push(target_id);
                 continue;
             }
-            match matrix.fetch_event(room_id, target_id).await {
-                Ok(Some(item)) => {
-                    collected.push(item);
-                    refreshed_targets.push(target_id);
+            match matrix.fetch_event_with_parent(room_id, target_id).await {
+                Ok((maybe_item, maybe_parent)) => {
+                    if let Some(item) = maybe_item {
+                        collected.push(item);
+                    }
+                    if let Some(parent_id) = maybe_parent
+                        && queued_or_seen.insert(parent_id)
+                    {
+                        queue.push_back(parent_id);
+                    }
                 }
-                Ok(None) | Err(DomainError::NotFound(_)) => {
-                    refreshed_targets.push(target_id);
-                }
+                Err(DomainError::NotFound(_)) => {}
                 Err(err) => {
                     warn!(room = %room_id.0, target = %target_id.0, error = %err, "target event refresh failed; will retry");
                     failed = true;
@@ -1230,9 +1270,12 @@ async fn reconcile_dirty_rooms(
             continue;
         }
 
-        if let Err(err) =
-            store.complete_room_reconcile(room_id, &collected, newest_event_id, &refreshed_targets)
-        {
+        if let Err(err) = store.complete_room_reconcile(
+            room_id,
+            &collected,
+            newest_event_id,
+            &persisted_dirty_targets,
+        ) {
             warn!(room = %room_id.0, error = %err, "failed to persist reconciled room timeline");
             continue;
         }

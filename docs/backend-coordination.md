@@ -4,11 +4,13 @@
 
 ## 1. Combined Matrix + GraphQL OAuth Client (Needed for M1/M2)
 
-- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/263 (Approved — build lane `seed/elementx-signin`)
-- **Approved Contract (via `seed@yolo5`):**
-  - Provisioned public PKCE client `alkemio-messenger` carrying Matrix + GraphQL audiences, actor claims (`alkemio_actor_id`), one Matrix device scope + `offline_access` (no `act-as` scope for now).
-  - Redirect URIs: custom scheme `io.alkem.messenger:/callback` + desktop loopback (`http://127.0.0.1/callback`); shows the sign-in consent screen (`Continue to Alkemio Messenger?`) until verified HTTPS Universal/App Links exist.
-  - Logout revokes the Matrix device grant immediately; the GraphQL access token expires naturally (10 min).
+- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/263 (Approved — build lane `seed/messenger-login`)
+- **Approved Contract (via `seed@yolo5` & `seed/messenger-login@yolo5`):**
+  - Provisioned public PKCE client `alkemio-messenger` carrying Matrix (`urn:alkemio:matrix`) + GraphQL (`alkemio-web`) audiences and identity claims (`alkemio_actor_id`, `email`, `email_verified`).
+  - Authorize request sends **only** `scope="urn:matrix:client:api:* urn:matrix:client:device:<fresh-uuid>"` (no `offline_access`, `openid`, `profile`, `email`, or `act-as`; the server grants `offline_access` and both audiences automatically; requesting `offline_access` fails consent with `access_denied`).
+  - Redirect URIs: custom scheme `io.alkem.messenger:/callback` + desktop loopback (`http://127.0.0.1/callback`, RFC 8252 any port); shows the sign-in consent screen (`Continue to Alkemio Messenger?`) on every sign-in until verified HTTPS Universal/App Links exist.
+  - Access token lifetime 10 min; refresh token 14 days, rotating. Device becomes live at code exchange (second sign-in before first exchange returns 403 on first exchange).
+  - Logout (`POST /_matrix/client/v3/logout`) revokes the Matrix device grant immediately; the GraphQL access token expires naturally (10 min).
 - **Acceptance Sign-In Matrix Gate (approved via `seed@yolo5`):**
   - Always use the system browser (`ASWebAuthenticationSession` on macOS/iOS, Custom Tabs on Android, default browser + loopback on desktop) — **never** an embedded WebView.
   - Once running against acceptance, test **Microsoft, LinkedIn, GitHub, and Cleverbase** on real iOS and Android devices, specifically checking providers that hand off to native apps so the return callback does not strand in the default browser; report each Provider × Platform as PASS or exact failure point.
