@@ -9,7 +9,7 @@
   - Provisioned public PKCE client `alkemio-messenger` carrying Matrix (`urn:alkemio:matrix`) + GraphQL (`alkemio-web`) audiences and identity claims (`alkemio_actor_id`, `email`, `email_verified`).
   - Authorize request sends **only** `scope="urn:matrix:client:api:* urn:matrix:client:device:<fresh-uuid>"` (no `offline_access`, `openid`, `profile`, `email`, or `act-as`; the server grants `offline_access` and both audiences automatically; requesting `offline_access` fails consent with `access_denied`).
   - Redirect URIs: custom scheme `io.alkem.messenger:/callback` + desktop loopback (`http://127.0.0.1/callback`, RFC 8252 any port); shows the sign-in consent screen (`Continue to Alkemio Messenger?`) on every sign-in until verified HTTPS Universal/App Links exist.
-  - Access token lifetime 10 min; refresh token 14 days, rotating. Device becomes live at code exchange (second sign-in before first exchange returns 403 on first exchange).
+  - Access token lifetime 10 min; refresh token 14 days, rotating. Device becomes live at code exchange (second sign-in before first exchange returns HTTP 400 `invalid_grant` on first exchange).
   - Logout (`POST /_matrix/client/v3/logout`) revokes the Matrix device grant immediately; the GraphQL access token expires naturally (10 min).
 - **Acceptance Sign-In Matrix Gate (approved via `seed@yolo5`):**
   - Always use the system browser (`ASWebAuthenticationSession` on macOS/iOS, Custom Tabs on Android, default browser + loopback on desktop) — **never** an embedded WebView.
@@ -43,3 +43,11 @@
 
 - **Status:** Tracked at `https://github.com/alkem-io/server-go/issues/232`.
 - **Plan:** `amsg` waits for `#232` to standardize on `m.mentions.user_ids` + `https://matrix.to/#/@<uuid>:<server>` pills; no legacy `[@Name](/user/slug)` compatibility code will be built into `amsg`.
+
+## 6. Push Subscription Atomic Logout Cleanup (`alkem-io/server-go#270`) (Hardening / Post-MVP)
+
+- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/270
+- **Why:** Verified against `internal/adapter/postgres/queries/push.sql:16,46` and `internal/app/notification_device.go:73`:
+  1. `subscribePush` has no server-side Matrix-device revocation fence or idempotency check, so after a proxy drops the HTTP response while `server-go` is still committing, a client cannot distinguish a pre-commit failure from a late commit via `viewer.pushSubscriptions`.
+  2. `UpsertPushSubscription` preserves `push_subscription.id` on `ON CONFLICT(endpoint)` while `DeletePushSubscription` (`unsubscribePush(id: UUID!)`) checks only `(id, user_id)` with no compare-and-swap predicate (`expectedUserAgent` / `device_id`), so a concurrent re-registration of the same endpoint by another client instance for the same user can be deleted by an older session's `unsubscribePush(id)`.
+- **Behavior in `amsg` until merged (ADR-0006):** `amsg` embeds a unique `[amsg-reg:<uuid>]` marker in `subscribePush.userAgent`, uses read-only `viewer.pushSubscriptions` matching + `unsubscribePush(id)` for ambiguous lost-response registrations (never replaying `subscribePush`, avoiding `TrimPush` evictions and cross-account endpoint overwrites), and clears the pending verification when no matching row is present so genuine pre-commit network errors never permanently wedge `logout()`.

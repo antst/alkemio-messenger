@@ -357,8 +357,10 @@ pub struct MessengerEngine {
     /// `(ActorId, Uuid)` so an owner change on the same subscription UUID never suppresses the
     /// new owner's cleanup.
     pending_push_unsubscribes: Arc<Mutex<PendingPushUnsubscribes>>,
-    /// Unconfirmed endpoints whose `subscribePush` response was lost and must be idempotently
-    /// resolved (`subscribePush` -> `unsubscribePush`) on logout / switch when not actively owned.
+    /// Unconfirmed registrations whose `subscribePush` response was lost and must be verified via
+    /// read-only `viewer.pushSubscriptions` (matching `[amsg-reg:<uuid>]` in `userAgent`) and
+    /// unsubscribed on logout / switch when not actively owned. See ADR-0006 and
+    /// `alkem-io/server-go#270` for the documented server-side protocol boundary.
     pending_unconfirmed_push_cleanups: Arc<Mutex<PendingUnconfirmedPushCleanups>>,
     /// Matrix device logouts (plus any drained call leaves) persisted before releasing
     /// `lifecycle_lock` so cancelling `logout()` mid-flight never strands a live Matrix grant.
@@ -3040,6 +3042,15 @@ async fn run_or_coalesce_unconfirmed_push_cleanup(
 /// (`[amsg-reg:<uuid>]`), then calls actor-scoped `unsubscribePush(id)` ONLY for rows still
 /// owned by this actor with that exact tag. NEVER calls `subscribePush` (zero device-cap
 /// eviction, zero cross-account overwrite, and never suppressed by another account's failure).
+/// Verifies an ambiguous (lost-response) `subscribePush` registration using strictly read-only
+/// `viewer.pushSubscriptions` matching `[amsg-reg:<uuid>]` in `userAgent`, then calls
+/// `unsubscribePush(id)` if a matching non-active row exists.
+///
+/// Clears the pending record when no matching row is found so genuine pre-commit transport errors
+/// never wedge `logout()`. Residual server-side races (late commit after proxy disconnect, or
+/// same-actor multi-instance re-registration between lookup and `unsubscribePush(id)`) cannot be
+/// closed without server-side device-bound revocation / CAS delete — see ADR-0006 and
+/// `alkem-io/server-go#270`.
 #[allow(clippy::too_many_arguments)]
 async fn execute_pending_unconfirmed_push_cleanup(
     unconf_key: PushUnconfirmedKey,

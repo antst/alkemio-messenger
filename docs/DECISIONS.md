@@ -29,3 +29,12 @@
 - **Status:** Accepted
 - **Decision:** Separate Conversations (flat Telegram list), Spaces & Forums (scoped drill-down + breadcrumbs + category chips), Activity log, and Calendar via a calm Left Mode Rail (desktop) / 4-tab bar (mobile) + collapsible Right Inspector for Threads/Info.
 - **Rationale:** Preserves Telegram calm for daily chat while cleanly supporting 2–4+ levels of Alkemio Space/Subspace/Forum hierarchy without deep indented tree clutter.
+
+## ADR-0006: Read-Only Push Verification on Lost `subscribePush` Responses (Pending `server-go#270`)
+- **Date:** 2026-12-16
+- **Status:** Accepted (server-side closure tracked in `alkem-io/server-go#270`)
+- **Decision:** On `subscribePush`, `amsg-core` embeds a globally unique `[amsg-reg:<uuid>]` tag in `userAgent`. If the HTTP response is lost before the subscription UUID is observed, logout/switch cleanup performs **read-only** `viewer.pushSubscriptions` lookup (never replaying `subscribePush`), deletes any matching non-active row via `unsubscribePush(id)`, and clears the pending record when no matching row exists.
+- **Rationale:**
+  - Replaying `subscribePush` during cleanup is unsafe against `server-go`'s `push.sql:16` / `notification_device.go:85` because `ON CONFLICT(endpoint)` can overwrite another account's binding and `TrimPush` can evict unrelated devices.
+  - Keeping an empty `viewer.pushSubscriptions` lookup unresolved would permanently break `logout()` after any genuine pre-commit transport/5xx failure of `register_push_token`.
+  - Two residual distributed races — (a) a proxy dropping the response while `server-go` commits after `viewer.pushSubscriptions` ran, and (b) another client instance of the same user re-registering the same endpoint between lookup and `unsubscribePush(id)` — cannot be closed purely client-side without server-side Matrix-device binding or CAS deletion on `unsubscribePush`, which is tracked explicitly in `alkem-io/server-go#270`.
