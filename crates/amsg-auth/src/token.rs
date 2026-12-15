@@ -249,6 +249,71 @@ impl TokenManager {
         Ok(st.generation)
     }
 
+    /// Like `set_session`, and also returns an isolated `LogoutTokenProvider` for the
+    /// displaced previous session (coalescing onto any in-flight rotation and able to
+    /// refresh an expired outgoing bearer) so direct cross-account switching can cleanly
+    /// unsubscribe the previous account's push endpoint without touching `SecureStore`.
+    pub async fn replace_session(
+        &self,
+        session: AuthSession,
+    ) -> DomainResult<(u64, Option<(AuthSession, Arc<LogoutTokenProvider>)>)> {
+        let (new_gen, prev_session, inflight_raw, cached_meta) = {
+            let _store_guard = self.inner.store_lock.lock().await;
+            let serialized = serde_json::to_string(&session)
+                .map_err(|e| DomainError::Storage(format!("serialize session: {e}")))?;
+            self.inner.store.set(SESSION_STORE_KEY, &serialized)?;
+
+            let mut st = self.inner.state.write().await;
+            st.generation += 1;
+            let new_gen = st.generation;
+            let prev = st.session.replace(session);
+            let raw_rx = st.inflight_refresh.take().map(|old| {
+                let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
+                    "session switched".into(),
+                ))));
+                old.raw_rx
+            });
+            drop(st);
+            let meta = match prev {
+                Some(ref s) => self
+                    .inner
+                    .metadata_by_homeserver
+                    .read()
+                    .await
+                    .get(&s.homeserver_url)
+                    .cloned(),
+                None => None,
+            };
+            (new_gen, prev, raw_rx, meta)
+        };
+
+        let Some(prev) = prev_session else {
+            return Ok((new_gen, None));
+        };
+
+        let mut ephemeral_session = prev.clone();
+        if inflight_raw.is_some() {
+            ephemeral_session.refresh_token = None;
+        }
+        let ephemeral = Arc::new(TokenManager::new(
+            self.inner.oidc.clone(),
+            self.inner.config.clone(),
+            Arc::new(InMemorySecureStore::default()),
+        ));
+        if let Some(meta) = cached_meta {
+            ephemeral
+                .set_metadata(ephemeral_session.homeserver_url.clone(), meta)
+                .await;
+        }
+        let ephemeral_gen = ephemeral.set_session(ephemeral_session).await?;
+        let provider = Arc::new(LogoutTokenProvider {
+            inflight: Mutex::new(inflight_raw),
+            ephemeral,
+            ephemeral_gen,
+        });
+        Ok((new_gen, Some((prev, provider))))
+    }
+
     /// Creates a `TokenProvider` strictly bound to `generation`.
     pub fn scoped_provider(self: &Arc<Self>, generation: u64) -> Arc<dyn TokenProvider> {
         Arc::new(ScopedTokenProvider {

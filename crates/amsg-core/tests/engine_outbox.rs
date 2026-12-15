@@ -2434,6 +2434,12 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
     let release_orphan_unsub_clone = release_orphan_unsub.clone();
     let matrix_revoked = Arc::new(AtomicBool::new(false));
     let matrix_revoked_clone = matrix_revoked.clone();
+    let fail_sub_b_once = Arc::new(AtomicBool::new(false));
+    let fail_sub_b_once_clone = fail_sub_b_once.clone();
+    let fail_sub_a_once = Arc::new(AtomicBool::new(false));
+    let fail_sub_a_once_clone = fail_sub_a_once.clone();
+    let sub_a_not_found_for_a = Arc::new(AtomicBool::new(false));
+    let sub_a_not_found_for_a_clone = sub_a_not_found_for_a.clone();
     let deleted_subs = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let deleted_subs_clone = deleted_subs.clone();
 
@@ -2464,6 +2470,9 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
             let orphan_unsub_started = orphan_unsub_started_clone.clone();
             let release_orphan_unsub = release_orphan_unsub_clone.clone();
             let matrix_revoked = matrix_revoked_clone.clone();
+            let fail_sub_b_once = fail_sub_b_once_clone.clone();
+            let fail_sub_a_once = fail_sub_a_once_clone.clone();
+            let sub_a_not_found_for_a = sub_a_not_found_for_a_clone.clone();
             let deleted_subs = deleted_subs_clone.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16 * 1024];
@@ -2508,6 +2517,17 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
                 } else if r.path == "/oauth2/token" {
                     if matrix_revoked.load(Ordering::SeqCst) {
                         (400, b"{\"error\":\"invalid_grant\"}".to_vec())
+                    } else if r.body.contains("rt-switch-a") {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "access_token": "tok-refreshed-switch-a",
+                                "token_type": "Bearer",
+                                "expires_in": 600,
+                                "refresh_token": "rt-switch-a-2"
+                            }))
+                            .unwrap(),
+                        )
                     } else {
                         (
                             200,
@@ -2613,6 +2633,35 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
                                     .unwrap(),
                                 )
                             }
+                        } else if r.body.contains(&sub_a.to_string())
+                            && r.auth.as_deref() == Some("Bearer tok-owner-a")
+                        {
+                            if fail_sub_a_once.swap(false, Ordering::SeqCst) {
+                                (503, b"{\"error\":\"unavailable\"}".to_vec())
+                            } else if sub_a_not_found_for_a.load(Ordering::SeqCst) {
+                                (
+                                    200,
+                                    serde_json::to_vec(&json!({
+                                        "errors": [{
+                                            "message": "not found",
+                                            "extensions": { "code": "NOT_FOUND" }
+                                        }]
+                                    }))
+                                    .unwrap(),
+                                )
+                            } else {
+                                (
+                                    200,
+                                    serde_json::to_vec(
+                                        &json!({ "data": { "unsubscribePush": true } }),
+                                    )
+                                    .unwrap(),
+                                )
+                            }
+                        } else if r.body.contains(&sub_b.to_string())
+                            && fail_sub_b_once.swap(false, Ordering::SeqCst)
+                        {
+                            (503, b"{\"error\":\"unavailable\"}".to_vec())
                         } else {
                             (
                                 200,
@@ -2766,14 +2815,35 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
     release_orphan_unsub.notify_waiters();
 
     // Now simulate that the previous deletion committed on server before response was lost
-    // -> server returns `NOT_FOUND` -> next `logout()` treats `NOT_FOUND` as cleaned up and succeeds!
+    // -> server returns `NOT_FOUND` -> next `logout()` actually sends one more retry,
+    // treats `NOT_FOUND` as cleaned up, and succeeds!
     orphan_not_found.store(true, Ordering::SeqCst);
+    let unsub_count_before = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_orphan.to_string())
+        })
+        .count();
     engine.logout().await.unwrap();
-    assert!(recorded.lock().unwrap().iter().any(|r| {
-        r.path == "/graphql"
-            && r.body.contains("unsubscribePush")
-            && r.body.contains(&sub_orphan.to_string())
-    }));
+    let unsub_count_after = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_orphan.to_string())
+        })
+        .count();
+    assert_eq!(
+        unsub_count_after,
+        unsub_count_before + 1,
+        "post-cancellation follow-up logout did not send a retry unsubscribePush!"
+    );
     orphan_not_found.store(false, Ordering::SeqCst);
 
     // 2) Re-registering the SAME endpoint (`ep-dup` -> `sub_dup`) while `logout()` runs ->
@@ -2919,8 +2989,9 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
             && r.auth.as_deref() == Some("Bearer tok-short-life")
     }));
 
-    // 5) Direct account switch without `logout()` drains `active_calls` AND unsubscribes
-    //    Account A's displaced push subscription with Account A's bearer!
+    // 5) Direct account switch without `logout()` drains `active_calls` AND refreshes
+    //    Account A's EXPIRED bearer via its refresh token to unsubscribe Account A's push!
+    matrix_revoked.store(false, Ordering::SeqCst);
     engine
         .login_with_session(AuthSession {
             homeserver_url: base.clone(),
@@ -2930,7 +3001,7 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
             matrix_user_id: codec.format_user(actor),
             device_id: DeviceId("dev-call-a".into()),
             access_token: "tok-call-a".into(),
-            refresh_token: None,
+            refresh_token: Some("rt-switch-a".into()),
             expires_at_unix_secs: None,
         })
         .await
@@ -2938,6 +3009,21 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
     engine.join_call(room_id, "call-a").await.unwrap();
     engine
         .register_push_token(amsg_domain::PushTransport::Apns, "ep-a", None)
+        .await
+        .unwrap();
+    // Simulate Account A's bearer expiring before direct switch to Account B.
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-call-a".into()),
+            access_token: "tok-call-a-expired".into(),
+            refresh_token: Some("rt-switch-a".into()),
+            expires_at_unix_secs: Some(1),
+        })
         .await
         .unwrap();
 
@@ -2970,7 +3056,7 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
             r.path == "/graphql"
                 && r.body.contains("unsubscribePush")
                 && r.body.contains(&sub_a.to_string())
-                && r.auth.as_deref() == Some("Bearer tok-call-a")
+                && r.auth.as_deref() == Some("Bearer tok-refreshed-switch-a")
         }) {
             saw_displaced_unsub = true;
             break;
@@ -2979,6 +3065,133 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
     }
     assert!(
         saw_displaced_unsub,
-        "direct account switch abandoned Account A's push subscription without unsubscribing!"
+        "direct account switch did not refresh Account A's expired bearer to unsubscribe push!"
+    );
+
+    // 6) Same-UUID owner change (Account A -> Account B registers same `sub_a`):
+    //    Account A's displaced cleanup hits 503 initially (staying queued), Account B registers
+    //    the exact same `sub_a` (taking ownership on `server-go`), then on Account B's `logout()`
+    //    Account A's retry receives `NOT_FOUND` -> MUST NOT suppress Account B's own
+    //    `unsubscribePush(sub_a)`!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-owner-a".into()),
+            access_token: "tok-owner-a".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-a", None)
+        .await
+        .unwrap();
+
+    fail_sub_a_once.store(true, Ordering::SeqCst);
+    sub_a_not_found_for_a.store(true, Ordering::SeqCst);
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: codec.format_user(actor_b),
+            device_id: DeviceId("dev-owner-b".into()),
+            access_token: "tok-owner-b".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    // Wait until Account A's first background attempt hits 503 (leaving `(actor, sub_a)` pending).
+    for _ in 0..40 {
+        if !fail_sub_a_once.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!fail_sub_a_once.load(Ordering::SeqCst));
+    // Account B registers the exact same endpoint (`ep-a` -> `sub_a`) and then logs out!
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-a", None)
+        .await
+        .unwrap();
+    engine.logout().await.unwrap();
+    assert!(
+        recorded.lock().unwrap().iter().any(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_a.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-owner-a")
+        }),
+        "Account A's pending unsubscribe was not retried!"
+    );
+    assert!(
+        recorded.lock().unwrap().iter().any(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_a.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-owner-b")
+        }),
+        "Account A's NOT_FOUND cleanup suppressed Account B's logout unsubscribe for same sub_id!"
+    );
+
+    // 7) First `logout()` hitting 503 on `unsubscribePush(sub_b)` retains `(actor_b, sub_b)`
+    //    in `pending_push_unsubscribes` so a follow-up `logout()` retries and succeeds!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: codec.format_user(actor_b),
+            device_id: DeviceId("dev-retry-lo".into()),
+            access_token: "tok-retry-lo".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-b", None)
+        .await
+        .unwrap();
+    fail_sub_b_once.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        engine.logout().await,
+        Err(DomainError::Unavailable(_))
+    ));
+    let retry_count_before = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_b.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-retry-lo")
+        })
+        .count();
+    assert_eq!(retry_count_before, 1);
+    engine.logout().await.unwrap();
+    let retry_count_after = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_b.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-retry-lo")
+        })
+        .count();
+    assert_eq!(
+        retry_count_after, 2,
+        "follow-up logout did not retry the failed first-attempt unsubscribePush!"
     );
 }
