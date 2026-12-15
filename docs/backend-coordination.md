@@ -9,7 +9,7 @@
   - Provisioned public PKCE client `alkemio-messenger` carrying Matrix (`urn:alkemio:matrix`) + GraphQL (`alkemio-web`) audiences and identity claims (`alkemio_actor_id`, `email`, `email_verified`).
   - Authorize request sends **only** `scope="urn:matrix:client:api:* urn:matrix:client:device:<fresh-uuid>"` (no `offline_access`, `openid`, `profile`, `email`, or `act-as`; the server grants `offline_access` and both audiences automatically; requesting `offline_access` fails consent with `access_denied`).
   - Redirect URIs: custom scheme `io.alkem.messenger:/callback` + desktop loopback (`http://127.0.0.1/callback`, RFC 8252 any port); shows the sign-in consent screen (`Continue to Alkemio Messenger?`) on every sign-in until verified HTTPS Universal/App Links exist.
-  - Access token lifetime 10 min; refresh token 14 days, rotating. Device becomes live at code exchange (second sign-in before first exchange returns HTTP 400 `invalid_grant` on first exchange).
+  - Access token lifetime 10 min; refresh token 14 days, rotating. Per prerequisite `alkem-io/server-go#267` (which supersedes the older public `develop` consent-time activation), the Matrix device becomes live at the token endpoint code exchange rather than at authorize/consent; as measured by `seed/messenger-login@yolo5` on the `#263` Hydra/Kratos prototype stack, a superseded code exchange (or revoked device / reused refresh token) returns HTTP `400` `error=invalid_grant`, which `amsg` treats as non-retryable `Unauthenticated`.
   - Logout (`POST /_matrix/client/v3/logout`) revokes the Matrix device grant immediately; the GraphQL access token expires naturally (10 min).
 - **Acceptance Sign-In Matrix Gate (approved via `seed@yolo5`):**
   - Always use the system browser (`ASWebAuthenticationSession` on macOS/iOS, Custom Tabs on Android, default browser + loopback on desktop) — **never** an embedded WebView.
@@ -44,9 +44,10 @@
 - **Status:** Tracked at `https://github.com/alkem-io/server-go/issues/232`.
 - **Plan:** `amsg` waits for `#232` to standardize on `m.mentions.user_ids` + `https://matrix.to/#/@<uuid>:<server>` pills; no legacy `[@Name](/user/slug)` compatibility code will be built into `amsg`.
 
-## 6. Push Subscription Atomic Logout Cleanup (`alkem-io/server-go#270`) (Hardening / Post-MVP)
+## 6. Push Subscription Atomic Logout Cleanup (`alkem-io/server-go#270`) (Needed for M3/M4 — Native Push Release Gate)
 
 - **Tracking Issue:** https://github.com/alkem-io/server-go/issues/270
+- **Milestone Dependency:** Required backend release gate for **WP-M3** (and **WP-M4** / **WP-M5**) before native push registration is enabled for MVP sign-out acceptance (`RFC-0001` §4.1: clean sign-out unsubscribes push without leaving a signed-out endpoint subscribed or deleting another active instance's renewed binding).
 - **Why:** Verified against `internal/adapter/postgres/queries/push.sql:16,46` and `internal/app/notification_device.go:73`:
   1. `subscribePush` has no server-side Matrix-device revocation fence or idempotency check, so after a proxy drops the HTTP response while `server-go` is still committing, a client cannot distinguish a pre-commit failure from a late commit via `viewer.pushSubscriptions`.
   2. `UpsertPushSubscription` preserves `push_subscription.id` on `ON CONFLICT(endpoint)` while `DeletePushSubscription` (`unsubscribePush(id: UUID!)`) checks only `(id, user_id)` with no compare-and-swap predicate (`expectedUserAgent` / `device_id`), so a concurrent re-registration of the same endpoint by another client instance for the same user can be deleted by an older session's `unsubscribePush(id)`.
