@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -97,7 +98,13 @@ struct WorkerHandle {
 }
 
 type PushSubKey = (ActorId, Uuid);
-type PendingPushUnsubscribes = HashMap<PushSubKey, Arc<dyn TokenProvider>>;
+
+struct PendingPushUnsubscribe {
+    seq: u64,
+    tokens: Arc<dyn TokenProvider>,
+}
+
+type PendingPushUnsubscribes = HashMap<PushSubKey, PendingPushUnsubscribe>;
 
 struct ActiveCall {
     creds: LiveKitJoinCredentials,
@@ -132,6 +139,9 @@ pub struct MessengerEngine {
     outbox_worker: Arc<RwLock<Option<WorkerHandle>>>,
     active_calls: Arc<RwLock<HashMap<RoomId, ActiveCall>>>,
     push_subscription_id: Arc<RwLock<Option<PushSubKey>>>,
+    /// Monotonic sequence counter tagging queued push unsubscribes so an earlier logout or
+    /// background switch cleanup can never delete or downgrade a newer logout's entry.
+    push_seq: Arc<AtomicU64>,
     /// Subscriptions whose `unsubscribePush` is pending or failed (e.g. 503 / cancellation)
     /// during logout, orphan registration cleanup, or direct cross-account switch, keyed by
     /// `(ActorId, Uuid)` so an owner change on the same subscription UUID never suppresses the
@@ -170,6 +180,7 @@ impl MessengerEngine {
             outbox_worker: Arc::new(RwLock::new(None)),
             active_calls: Arc::new(RwLock::new(HashMap::new())),
             push_subscription_id: Arc::new(RwLock::new(None)),
+            push_seq: Arc::new(AtomicU64::new(0)),
             pending_push_unsubscribes: Arc::new(Mutex::new(HashMap::new())),
             completed_orphan_unsubscribes: Arc::new(Mutex::new(HashSet::new())),
             events,
@@ -332,6 +343,7 @@ impl MessengerEngine {
         let active_store = self.active_store.clone();
         let active_calls = self.active_calls.clone();
         let push_subscription_id = self.push_subscription_id.clone();
+        let push_seq = self.push_seq.clone();
         let push_lock = self.push_lock.clone();
         let pending_push_unsubscribes = self.pending_push_unsubscribes.clone();
         let completed_orphan_unsubscribes = self.completed_orphan_unsubscribes.clone();
@@ -390,8 +402,9 @@ impl MessengerEngine {
             });
 
             // Atomically replace `runtime`, drain any previous session's `active_calls`,
-            // and capture any cross-account `push_subscription_id` for cleanup under strict
-            // `runtime -> active_calls / push_subscription_id` lock ordering.
+            // and capture+queue any cross-account `push_subscription_id` for cleanup under
+            // strict `runtime -> active_calls / push_subscription_id -> pending -> completed`
+            // lock ordering.
             let (drained_calls, displaced_push) = {
                 let mut rt_guard = runtime.write().await;
                 let prev = rt_guard.replace(rt.clone());
@@ -404,58 +417,116 @@ impl MessengerEngine {
                     .as_ref()
                     .is_some_and(|p| p.actor_id != committed_session.actor_id)
                 {
-                    push_subscription_id
-                        .write()
-                        .await
-                        .take()
-                        .and_then(|(old_actor, old_id)| {
-                            displaced_auth
-                                .as_ref()
-                                .filter(|(s, _)| s.actor_id == old_actor)
-                                .map(|(_, provider)| {
-                                    (
-                                        (old_actor, old_id),
-                                        provider.clone() as Arc<dyn TokenProvider>,
-                                    )
-                                })
-                        })
+                    let mut push_guard = push_subscription_id.write().await;
+                    let taken = push_guard.take().and_then(|(old_actor, old_id)| {
+                        displaced_auth
+                            .as_ref()
+                            .filter(|(s, _)| s.actor_id == old_actor)
+                            .map(|(_, provider)| {
+                                (
+                                    (old_actor, old_id),
+                                    provider.clone() as Arc<dyn TokenProvider>,
+                                )
+                            })
+                    });
+                    if let Some((sub_key, ref old_provider)) = taken {
+                        let entry_seq = push_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        pending_push_unsubscribes.lock().await.insert(
+                            sub_key,
+                            PendingPushUnsubscribe {
+                                seq: entry_seq,
+                                tokens: old_provider.clone(),
+                            },
+                        );
+                        completed_orphan_unsubscribes.lock().await.remove(&sub_key);
+                        Some((sub_key, entry_seq, old_provider.clone()))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
                 (calls, old_push)
             };
-            if let Some((sub_key, old_provider)) = displaced_push {
-                completed_orphan_unsubscribes.lock().await.remove(&sub_key);
-                pending_push_unsubscribes
-                    .lock()
-                    .await
-                    .insert(sub_key, old_provider);
+            if let Some((sub_key, entry_seq, old_provider)) = displaced_push {
                 let push_lock_bg = push_lock.clone();
                 let push_sub_bg = push_subscription_id.clone();
                 let pending_bg = pending_push_unsubscribes.clone();
                 let http_bg = http.clone();
                 let gql_bg = graphql_url.clone();
                 tokio::spawn(async move {
-                    let _guard = push_lock_bg.lock().await;
-                    if *push_sub_bg.read().await == Some(sub_key) {
-                        pending_bg.lock().await.remove(&sub_key);
-                        return;
-                    }
-                    let Some(provider_bg) = pending_bg.lock().await.get(&sub_key).cloned() else {
-                        return;
-                    };
-                    let cleanup_gql = AlkemioGraphqlClient::new(http_bg, gql_bg, provider_bg);
-                    match cleanup_gql.unsubscribe_push(sub_key.1).await {
-                        Ok(_) | Err(DomainError::NotFound(_)) => {
-                            pending_bg.lock().await.remove(&sub_key);
-                        }
+                    // Resolve/refresh the displaced account's bearer OUTSIDE `push_lock` so
+                    // a stalled outgoing OAuth exchange NEVER blocks the new account's
+                    // `register_push_token()`.
+                    let mut bearer = match old_provider.access_token().await {
+                        Ok(tok) => tok,
                         Err(err) => {
                             warn!(
                                 actor = %sub_key.0.0,
                                 sub_id = %sub_key.1,
                                 error = %err,
-                                "displaced push unsubscribe failed; retained for retry"
+                                "displaced push cleanup token refresh failed; retained for retry"
                             );
+                            return;
+                        }
+                    };
+                    for attempt in 0..2 {
+                        let outcome = {
+                            let _guard = push_lock_bg.lock().await;
+                            let should_run = {
+                                let active_sub = push_sub_bg.read().await;
+                                let mut pending = pending_bg.lock().await;
+                                if *active_sub == Some(sub_key) {
+                                    if pending.get(&sub_key).is_some_and(|e| e.seq == entry_seq) {
+                                        pending.remove(&sub_key);
+                                    }
+                                    false
+                                } else {
+                                    pending.get(&sub_key).is_some_and(|e| e.seq == entry_seq)
+                                }
+                            };
+                            if !should_run {
+                                return;
+                            }
+                            let cleanup_gql = AlkemioGraphqlClient::new(
+                                http_bg.clone(),
+                                gql_bg.clone(),
+                                Arc::new(StaticTokenProvider::new(bearer.clone())),
+                            );
+                            let res = cleanup_gql.unsubscribe_push(sub_key.1).await;
+                            if matches!(res, Ok(_) | Err(DomainError::NotFound(_))) {
+                                let mut pending = pending_bg.lock().await;
+                                if pending.get(&sub_key).is_some_and(|e| e.seq == entry_seq) {
+                                    pending.remove(&sub_key);
+                                }
+                            }
+                            res
+                        };
+                        match outcome {
+                            Ok(_) | Err(DomainError::NotFound(_)) => return,
+                            Err(DomainError::Unauthenticated(_)) if attempt == 0 => {
+                                match old_provider.refresh_rejected(&bearer).await {
+                                    Ok(next_tok) => bearer = next_tok,
+                                    Err(err) => {
+                                        warn!(
+                                            actor = %sub_key.0.0,
+                                            sub_id = %sub_key.1,
+                                            error = %err,
+                                            "displaced push cleanup 401 refresh failed; retained for retry"
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    actor = %sub_key.0.0,
+                                    sub_id = %sub_key.1,
+                                    error = %err,
+                                    "displaced push unsubscribe failed; retained for retry"
+                                );
+                                return;
+                            }
                         }
                     }
                 });
@@ -1259,19 +1330,19 @@ impl MessengerEngine {
             let installed = {
                 let rt_guard = self.runtime.read().await;
                 if rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
-                    *self.push_subscription_id.write().await = Some(sub_key);
+                    let mut push_guard = self.push_subscription_id.write().await;
+                    *push_guard = Some(sub_key);
+                    self.pending_push_unsubscribes.lock().await.remove(&sub_key);
+                    self.completed_orphan_unsubscribes
+                        .lock()
+                        .await
+                        .remove(&sub_key);
                     true
                 } else {
                     false
                 }
             };
-            if installed {
-                self.pending_push_unsubscribes.lock().await.remove(&sub_key);
-                self.completed_orphan_unsubscribes
-                    .lock()
-                    .await
-                    .remove(&sub_key);
-            } else {
+            if !installed {
                 if *self.push_subscription_id.read().await != Some(sub_key) {
                     match rt
                         .graphql
@@ -1288,11 +1359,15 @@ impl MessengerEngine {
                         Err(err) => {
                             // Retain `(sub_key, StaticTokenProvider(used_bearer))` if `logout()`
                             // has not already queued a fresher provider for `sub_key`.
+                            let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
                             self.pending_push_unsubscribes
                                 .lock()
                                 .await
                                 .entry(sub_key)
-                                .or_insert_with(|| Arc::new(StaticTokenProvider::new(used_bearer)));
+                                .or_insert_with(|| PendingPushUnsubscribe {
+                                    seq,
+                                    tokens: Arc::new(StaticTokenProvider::new(used_bearer)),
+                                });
                             return Err(err);
                         }
                     }
@@ -1324,53 +1399,73 @@ impl MessengerEngine {
     ///    returned `LogoutTokenProvider`, which coalesces onto any already-in-flight refresh
     ///    (never reusing a single-use Hydra refresh token) and refreshes expired idle bearers
     pub async fn logout(&self) -> DomainResult<()> {
-        let (logout_ctx, call_creds_to_leave, push_sub_key) = {
-            let _lifecycle = self.lifecycle_lock.lock().await;
-            self.stop_workers_locked().await;
+        // Run the entire local sign-out phase in a detached task owning `lifecycle_guard`
+        // (matching `activate_session_locked` cancel-safety):
+        // - `tokens.take_session_for_logout()` runs FIRST as the ONLY fallible step: if
+        //   `SecureStore::delete` fails, `runtime`, `active_calls`, `push_subscription_id`,
+        //   and workers stay untouched so a follow-up `logout()` cleanly tears down everything.
+        // - Once credentials are cleared, taking `push_subscription_id` and inserting it into
+        //   `pending_push_unsubscribes` happens atomically under `push_subscription_id.write()`,
+        //   and even cancelling `logout()` mid-local-teardown finishes stopping workers cleanly.
+        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+        let tokens = self.tokens.clone();
+        let sync_worker = self.sync_worker.clone();
+        let outbox_worker = self.outbox_worker.clone();
+        let outbox_notify = self.outbox_notify.clone();
+        let runtime = self.runtime.clone();
+        let active_store = self.active_store.clone();
+        let active_calls = self.active_calls.clone();
+        let push_subscription_id = self.push_subscription_id.clone();
+        let push_seq = self.push_seq.clone();
+        let pending_push_unsubscribes = self.pending_push_unsubscribes.clone();
+        let completed_orphan_unsubscribes = self.completed_orphan_unsubscribes.clone();
+        let events = self.events.clone();
 
-            // Atomically clear `runtime`, drain `active_calls`, AND take `push_subscription_id`
-            // under strict `runtime -> active_calls / push_subscription_id` lock ordering so no
-            // in-flight `join_call`, `leave_call`, or `register_push_token` can sneak state into
-            // the engine after logout clears `runtime`.
-            let (drained_calls, push_sub_key): (Vec<ActiveCall>, Option<(ActorId, Uuid)>) = {
-                let mut rt_guard = self.runtime.write().await;
+        let local_logout_task = tokio::spawn(async move {
+            let _lifecycle = lifecycle_guard;
+            let logout_ctx = tokens.take_session_for_logout().await?;
+
+            // Infallible local teardown (zero `?` returns after credentials are deleted):
+            let (drained_calls, queued_push) = {
+                let mut rt_guard = runtime.write().await;
                 let _ = rt_guard.take();
-                let calls = self
-                    .active_calls
+                let calls = active_calls
                     .write()
                     .await
                     .drain()
                     .map(|(_, c)| c)
-                    .collect();
-                let push_key = self.push_subscription_id.write().await.take();
-                (calls, push_key)
+                    .collect::<Vec<_>>();
+                let mut push_guard = push_subscription_id.write().await;
+                let push_sub_key = push_guard.take();
+                let mut queued = None;
+                if let (Some(sub_key), Some((session, provider))) =
+                    (push_sub_key, logout_ctx.as_ref())
+                    && session.actor_id == sub_key.0
+                {
+                    let mut pending = pending_push_unsubscribes.lock().await;
+                    let mut completed = completed_orphan_unsubscribes.lock().await;
+                    if !completed.remove(&sub_key) {
+                        let seq = push_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        pending.insert(
+                            sub_key,
+                            PendingPushUnsubscribe {
+                                seq,
+                                tokens: provider.clone(),
+                            },
+                        );
+                        queued = Some((sub_key, seq));
+                    }
+                }
+                (calls, queued)
             };
-            if let Ok(mut guard) = self.active_store.write() {
+            if let Ok(mut guard) = active_store.write() {
                 *guard = None;
             }
-            let logout_ctx = self.tokens.take_session_for_logout().await?;
-            // Persist this logout's push subscription into `pending_push_unsubscribes` BEFORE
-            // releasing `lifecycle_lock` or awaiting remote I/O so a 503 or task cancellation
-            // during `logout()` is always retried by a follow-up `logout()`.
-            if let (Some(sub_key), Some((session, provider))) = (push_sub_key, logout_ctx.as_ref())
-                && session.actor_id == sub_key.0
-            {
-                let already_done = self
-                    .completed_orphan_unsubscribes
-                    .lock()
-                    .await
-                    .remove(&sub_key);
-                if !already_done {
-                    self.pending_push_unsubscribes
-                        .lock()
-                        .await
-                        .insert(sub_key, provider.clone());
-                }
-            }
-            let _ = self.events.send(CoreEvent::SessionChanged {
+            let _ = events.send(CoreEvent::SessionChanged {
                 authenticated: false,
             });
 
+            stop_workers(&sync_worker, &outbox_worker, &outbox_notify).await;
             let mut call_creds = Vec::with_capacity(drained_calls.len());
             for mut call in drained_calls {
                 if let Some(hb) = call.heartbeat.take() {
@@ -1379,107 +1474,155 @@ impl MessengerEngine {
                 }
                 call_creds.push(call.creds);
             }
-            (logout_ctx, call_creds, push_sub_key)
-        };
+            Ok::<_, DomainError>((logout_ctx, call_creds, queued_push))
+        });
+
+        let (logout_ctx, call_creds_to_leave, queued_push) = local_logout_task
+            .await
+            .map_err(|e| DomainError::Protocol(format!("local logout task failed: {e}")))??;
         // `lifecycle_lock` is now released: local sign-out is complete and the next sign-in
         // can proceed immediately even if remote revocation below is slow or stalled.
 
         let mut revocation_err: Option<DomainError> = None;
-        let mut matrix_logout_ok = false;
 
         // Run Matrix call-leave & device logout BEFORE acquiring `push_lock` so any in-flight
         // token refresh/rotation finishes outside `push_lock` (and per server-go#263 D7, the
         // GraphQL access token remains valid until expiry after Matrix `/logout`).
-        let logout_provider = if let Some((session, provider)) = logout_ctx {
-            if let Ok(codec) = MatrixIdCodec::new(&session.server_name) {
-                let cleanup_matrix = MatrixAdapter::from_validated(
-                    &session,
-                    &self.config.data_dir,
-                    self.http.clone(),
-                    provider.clone(),
-                    codec,
-                );
-                for creds in &call_creds_to_leave {
-                    if let Err(err) = cleanup_matrix.leave_call(creds).await {
-                        warn!(room = %creds.room_id.0, error = %err, "remote call leave during logout failed");
-                    }
-                }
-                match cleanup_matrix.logout().await {
-                    Ok(()) => matrix_logout_ok = true,
-                    Err(err) => {
-                        warn!(error = %err, "remote Matrix logout failed");
-                        revocation_err = Some(err);
-                    }
+        if let Some((session, provider)) = logout_ctx
+            && let Ok(codec) = MatrixIdCodec::new(&session.server_name)
+        {
+            let cleanup_matrix = MatrixAdapter::from_validated(
+                &session,
+                &self.config.data_dir,
+                self.http.clone(),
+                provider.clone(),
+                codec,
+            );
+            for creds in &call_creds_to_leave {
+                if let Err(err) = cleanup_matrix.leave_call(creds).await {
+                    warn!(room = %creds.room_id.0, error = %err, "remote call leave during logout failed");
                 }
             }
-            Some(provider)
-        } else {
-            None
-        };
+            match cleanup_matrix.logout().await {
+                Ok(()) => {
+                    // Matrix `/logout` revoked the refresh grant while the current bearer
+                    // stays valid on `/graphql` until expiry (server-go#263 D7). Immediately
+                    // upgrade this logout's exact `seq` entry to `StaticTokenProvider` so
+                    // entering the 60s proactive leeway never fails (even across cancellation).
+                    if let Some((sub_key, seq)) = queued_push
+                        && let Some(tok) = provider.current_access_token().await
+                    {
+                        let mut pending = self.pending_push_unsubscribes.lock().await;
+                        if let Some(slot) = pending.get_mut(&sub_key)
+                            && slot.seq == seq
+                        {
+                            slot.tokens = Arc::new(StaticTokenProvider::new(tok));
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "remote Matrix logout failed");
+                    revocation_err = Some(err);
+                }
+            }
+        }
 
-        // Always acquire `push_lock` after releasing `lifecycle_lock` and running Matrix
+        // Always synchronize with `push_lock` after releasing `lifecycle_lock` and running Matrix
         // `/logout` so:
         // 1) any in-flight `register_push_token` finishes its orphan cleanup before `logout()`
-        //    returns (never returning `Ok(())` while an orphaned subscription failed to delete),
-        // 2) every pending push deletion — including this logout's own subscription — stays in
-        //    `pending_push_unsubscribes` until it succeeds or returns `NotFound` (cancel-safe and
-        //    retryable on transient 503),
-        // 3) once Matrix `/logout` revokes the refresh grant, this logout's queued entry is
-        //    switched to `StaticTokenProvider(current_access_token)` so entering the 60s
-        //    proactive refresh leeway never fails on `/graphql` (server-go#263 D7),
-        // 4) entries are keyed by `(ActorId, Uuid)` so an owner change on the same UUID never
-        //    suppresses the new owner's cleanup.
-        {
+        //    snapshots `pending_push_unsubscribes`,
+        // 2) checking `push_subscription_id` and snapshotting `pending_push_unsubscribes`
+        //    happens ATOMICALLY under `push_subscription_id.read() -> pending -> completed`,
+        //    so an earlier `logout()` can NEVER discard a newer `logout()`'s queued entry,
+        // 3) OAuth token resolution/refresh ALWAYS happens OUTSIDE `push_lock` so a stalled
+        //    token endpoint can NEVER block a newly signed-in account's `register_push_token()`,
+        // 4) entries stay in `pending_push_unsubscribes` until `unsubscribePush` returns `Ok`
+        //    or `NotFound` and are removed only when `entry.seq == item_seq`.
+        let pending_items: Vec<(PushSubKey, u64, Arc<dyn TokenProvider>)> = {
             let _push_guard = self.push_lock.lock().await;
-            let active_sub = *self.push_subscription_id.read().await;
-
-            if let Some(sub_key) = push_sub_key {
-                if self
-                    .completed_orphan_unsubscribes
-                    .lock()
-                    .await
-                    .remove(&sub_key)
-                {
-                    self.pending_push_unsubscribes.lock().await.remove(&sub_key);
-                } else if matrix_logout_ok
-                    && let Some(ref provider) = logout_provider
-                    && let Some(tok) = provider.current_access_token().await
-                {
-                    let mut pending = self.pending_push_unsubscribes.lock().await;
-                    if let Some(slot) = pending.get_mut(&sub_key) {
-                        *slot = Arc::new(StaticTokenProvider::new(tok));
-                    }
+            let active_sub = self.push_subscription_id.read().await;
+            let mut pending = self.pending_push_unsubscribes.lock().await;
+            let mut completed = self.completed_orphan_unsubscribes.lock().await;
+            let mut items = Vec::new();
+            pending.retain(|sub_key, entry| {
+                if completed.remove(sub_key) || *active_sub == Some(*sub_key) {
+                    false
+                } else {
+                    items.push((*sub_key, entry.seq, entry.tokens.clone()));
+                    true
                 }
-            }
+            });
+            items
+        };
 
-            // Snapshot entries WITHOUT draining so cancelling `logout()` mid-flight never
-            // drops unattempted or in-flight pending push deletions.
-            let pending_items: Vec<(PushSubKey, Arc<dyn TokenProvider>)> = self
-                .pending_push_unsubscribes
-                .lock()
-                .await
-                .iter()
-                .map(|(k, v)| (*k, v.clone()))
-                .collect();
-            for (sub_key, tokens_for_id) in pending_items {
-                if self
-                    .completed_orphan_unsubscribes
-                    .lock()
-                    .await
-                    .remove(&sub_key)
-                    || active_sub == Some(sub_key)
-                {
-                    self.pending_push_unsubscribes.lock().await.remove(&sub_key);
+        for (sub_key, item_seq, tokens_for_id) in pending_items {
+            // Resolve/refresh bearer OUTSIDE `push_lock`.
+            let mut bearer = match tokens_for_id.access_token().await {
+                Ok(tok) => tok,
+                Err(err) => {
+                    warn!(
+                        actor = %sub_key.0.0,
+                        sub_id = %sub_key.1,
+                        error = %err,
+                        "remote push unsubscribe token resolution failed; retained for retry"
+                    );
+                    if revocation_err.is_none() {
+                        revocation_err = Some(err);
+                    }
                     continue;
                 }
-                let cleanup_gql = AlkemioGraphqlClient::new(
-                    self.http.clone(),
-                    self.config.graphql_url.clone(),
-                    tokens_for_id,
-                );
-                match cleanup_gql.unsubscribe_push(sub_key.1).await {
-                    Ok(_) | Err(DomainError::NotFound(_)) => {
-                        self.pending_push_unsubscribes.lock().await.remove(&sub_key);
+            };
+            for attempt in 0..2 {
+                let outcome = {
+                    let _push_guard = self.push_lock.lock().await;
+                    let should_run = {
+                        let active_sub = self.push_subscription_id.read().await;
+                        let mut pending = self.pending_push_unsubscribes.lock().await;
+                        let mut completed = self.completed_orphan_unsubscribes.lock().await;
+                        if completed.remove(&sub_key) || *active_sub == Some(sub_key) {
+                            if pending.get(&sub_key).is_some_and(|e| e.seq == item_seq) {
+                                pending.remove(&sub_key);
+                            }
+                            false
+                        } else {
+                            pending.get(&sub_key).is_some_and(|e| e.seq == item_seq)
+                        }
+                    };
+                    if !should_run {
+                        break;
+                    }
+                    let cleanup_gql = AlkemioGraphqlClient::new(
+                        self.http.clone(),
+                        self.config.graphql_url.clone(),
+                        Arc::new(StaticTokenProvider::new(bearer.clone())),
+                    );
+                    let res = cleanup_gql.unsubscribe_push(sub_key.1).await;
+                    if matches!(res, Ok(_) | Err(DomainError::NotFound(_))) {
+                        let mut pending = self.pending_push_unsubscribes.lock().await;
+                        if pending.get(&sub_key).is_some_and(|e| e.seq == item_seq) {
+                            pending.remove(&sub_key);
+                        }
+                    }
+                    res
+                };
+                match outcome {
+                    Ok(_) | Err(DomainError::NotFound(_)) => break,
+                    Err(DomainError::Unauthenticated(_)) if attempt == 0 => {
+                        match tokens_for_id.refresh_rejected(&bearer).await {
+                            Ok(next_tok) => bearer = next_tok,
+                            Err(err) => {
+                                warn!(
+                                    actor = %sub_key.0.0,
+                                    sub_id = %sub_key.1,
+                                    error = %err,
+                                    "remote push unsubscribe 401 refresh failed; retained for retry"
+                                );
+                                if revocation_err.is_none() {
+                                    revocation_err = Some(err);
+                                }
+                                break;
+                            }
+                        }
                     }
                     Err(err) => {
                         warn!(
@@ -1491,6 +1634,7 @@ impl MessengerEngine {
                         if revocation_err.is_none() {
                             revocation_err = Some(err);
                         }
+                        break;
                     }
                 }
             }
@@ -1506,10 +1650,6 @@ impl MessengerEngine {
 
     async fn stop_sync_locked(&self) {
         stop_sync_worker(&self.sync_worker).await;
-    }
-
-    async fn stop_workers_locked(&self) {
-        stop_workers(&self.sync_worker, &self.outbox_worker, &self.outbox_notify).await;
     }
 
     async fn require_runtime(&self) -> DomainResult<Arc<ActiveRuntime>> {

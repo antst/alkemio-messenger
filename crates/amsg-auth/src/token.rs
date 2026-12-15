@@ -111,10 +111,19 @@ impl LogoutTokenProvider {
 
     async fn adopt_inflight_if_present(&self) -> DomainResult<Option<String>> {
         let mut guard = self.inflight.lock().await;
-        let Some(rx) = guard.take() else {
+        // Clone `watch::Receiver` instead of `.take()` before awaiting so cancelling the
+        // caller (e.g., an aborted `logout()`) mid-handoff NEVER drops the rotated credential;
+        // `*guard` is cleared only after `self.ephemeral` has adopted the rotated session.
+        let Some(rx) = guard.clone() else {
             return Ok(None);
         };
-        let rotated = wait_raw_refresh(rx).await?;
+        let rotated = match wait_raw_refresh(rx).await {
+            Ok(rotated) => rotated,
+            Err(err) => {
+                *guard = None;
+                return Err(err);
+            }
+        };
         let now = now_secs();
         if let Some(mut sess) = self.ephemeral.current_session().await {
             sess.access_token = rotated.access_token.clone();
@@ -127,6 +136,7 @@ impl LogoutTokenProvider {
             let mut st = self.ephemeral.inner.state.write().await;
             st.session = Some(sess);
         }
+        *guard = None;
         Ok(Some(rotated.access_token))
     }
 }
