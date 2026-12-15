@@ -140,6 +140,20 @@ impl AlkemioGraphqlClient {
         device_token: &str,
         user_agent: Option<&str>,
     ) -> DomainResult<(PushSubscriptionInfo, String)> {
+        self.subscribe_push_tracking_bearer(transport, device_token, user_agent)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// Like `subscribe_push_with_bearer`, and on transport/server failure also returns the
+    /// last bearer token sent on `/graphql` (if any) so callers can recover and clean up an
+    /// ambiguous/lost-response `subscribePush` commit even if logout raced concurrently.
+    pub async fn subscribe_push_tracking_bearer(
+        &self,
+        transport: PushTransport,
+        device_token: &str,
+        user_agent: Option<&str>,
+    ) -> Result<(PushSubscriptionInfo, String), (DomainError, Option<String>)> {
         const MUTATION: &str = r#"
             mutation AmsgSubscribePush($transport: String!, $endpoint: String!, $userAgent: String) {
                 subscribePush(transport: $transport, endpoint: $endpoint, userAgent: $userAgent) {
@@ -166,7 +180,7 @@ impl AlkemioGraphqlClient {
         }
 
         let (data, used_bearer): (Data, String) = self
-            .execute_with_bearer(
+            .execute_tracking_bearer(
                 MUTATION,
                 json!({
                     "transport": transport.as_alkemio_wire(),
@@ -312,7 +326,17 @@ impl AlkemioGraphqlClient {
         query: &str,
         variables: serde_json::Value,
     ) -> DomainResult<(T, String)> {
-        let mut token = self.tokens.access_token().await?;
+        self.execute_tracking_bearer(query, variables)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    async fn execute_tracking_bearer<T: for<'de> Deserialize<'de>>(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<(T, String), (DomainError, Option<String>)> {
+        let mut token = self.tokens.access_token().await.map_err(|e| (e, None))?;
 
         for attempt in 0..2 {
             let resp = self
@@ -325,34 +349,50 @@ impl AlkemioGraphqlClient {
                 })
                 .send()
                 .await
-                .map_err(|e| DomainError::Network(format!("graphql request failed: {e}")))?;
+                .map_err(|e| {
+                    (
+                        DomainError::Network(format!("graphql request failed: {e}")),
+                        Some(token.clone()),
+                    )
+                })?;
 
             match resp.status().as_u16() {
                 401 if attempt == 0 => {
-                    token = self.tokens.refresh_rejected(&token).await?;
+                    token = self
+                        .tokens
+                        .refresh_rejected(&token)
+                        .await
+                        .map_err(|e| (e, Some(token.clone())))?;
                     continue;
                 }
                 401 => {
-                    return Err(DomainError::Unauthenticated(
-                        "graphql bearer rejected".into(),
+                    return Err((
+                        DomainError::Unauthenticated("graphql bearer rejected".into()),
+                        Some(token),
                     ));
                 }
-                403 => return Err(DomainError::SecondFactorRequired),
+                403 => return Err((DomainError::SecondFactorRequired, Some(token))),
                 503 => {
-                    return Err(DomainError::Unavailable(
-                        "graphql backend unavailable".into(),
+                    return Err((
+                        DomainError::Unavailable("graphql backend unavailable".into()),
+                        Some(token),
                     ));
                 }
                 s if !(200..300).contains(&s) => {
-                    return Err(DomainError::Protocol(format!("graphql HTTP {s}")));
+                    return Err((
+                        DomainError::Protocol(format!("graphql HTTP {s}")),
+                        Some(token),
+                    ));
                 }
                 _ => {}
             }
 
-            let envelope: GraphqlEnvelope<T> = resp
-                .json()
-                .await
-                .map_err(|e| DomainError::Protocol(format!("invalid graphql JSON: {e}")))?;
+            let envelope: GraphqlEnvelope<T> = resp.json().await.map_err(|e| {
+                (
+                    DomainError::Protocol(format!("invalid graphql JSON: {e}")),
+                    Some(token.clone()),
+                )
+            })?;
 
             if let Some(errors) = envelope.errors
                 && !errors.is_empty()
@@ -365,23 +405,28 @@ impl AlkemioGraphqlClient {
                     .map(|e| e.message.as_str())
                     .collect::<Vec<_>>()
                     .join("; ");
-                return Err(match first_code {
+                let err = match first_code {
                     Some("NOT_FOUND") => DomainError::NotFound(msg),
                     Some("FORBIDDEN") => DomainError::Forbidden(msg),
                     Some("UNAVAILABLE") => DomainError::Unavailable(msg),
                     _ if msg.eq_ignore_ascii_case("not found") => DomainError::NotFound(msg),
                     _ => DomainError::Protocol(format!("graphql error: {msg}")),
-                });
+                };
+                return Err((err, Some(token)));
             }
 
-            let data = envelope
-                .data
-                .ok_or_else(|| DomainError::Protocol("graphql response missing data".into()))?;
+            let data = envelope.data.ok_or_else(|| {
+                (
+                    DomainError::Protocol("graphql response missing data".into()),
+                    Some(token.clone()),
+                )
+            })?;
             return Ok((data, token));
         }
 
-        Err(DomainError::Unauthenticated(
-            "graphql bearer rejected".into(),
+        Err((
+            DomainError::Unauthenticated("graphql bearer rejected".into()),
+            Some(token),
         ))
     }
 }

@@ -4753,3 +4753,312 @@ async fn logout_round20_register_push_lock_order_cancel_commit_and_no_cross_acco
         "cancelling register_push_token after server commit left sub_cancel enabled after logout!"
     );
 }
+
+#[tokio::test]
+async fn logout_round21_per_endpoint_orphan_stall_lost_sub_response_and_multi_endpoint() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Debug)]
+    struct Req {
+        path: String,
+        auth: Option<String>,
+        body: String,
+    }
+
+    let actor_a = ActorId(Uuid::new_v4());
+    let actor_b = ActorId(Uuid::new_v4());
+    let sub_a = Uuid::new_v4();
+    let sub_b = Uuid::new_v4();
+    let sub_lost = Uuid::new_v4();
+    let sub_one = Uuid::new_v4();
+    let sub_two = Uuid::new_v4();
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+
+    let stall_sub_a = Arc::new(AtomicBool::new(false));
+    let stall_sub_a_c = stall_sub_a.clone();
+    let sub_a_hit = Arc::new(tokio::sync::Notify::new());
+    let sub_a_hit_c = sub_a_hit.clone();
+    let release_sub_a = Arc::new(tokio::sync::Notify::new());
+    let release_sub_a_c = release_sub_a.clone();
+
+    let stall_orphan_a = Arc::new(AtomicBool::new(false));
+    let stall_orphan_a_c = stall_orphan_a.clone();
+    let orphan_a_hit = Arc::new(tokio::sync::Notify::new());
+    let orphan_a_hit_c = orphan_a_hit.clone();
+    let release_orphan_a = Arc::new(tokio::sync::Notify::new());
+    let release_orphan_a_c = release_orphan_a.clone();
+
+    let drop_lost_sub_once = Arc::new(AtomicBool::new(false));
+    let drop_lost_sub_once_c = drop_lost_sub_once.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::<Req>::new()));
+    let rec_c = recorded.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = rec_c.clone();
+            let st_sub_a = stall_sub_a_c.clone();
+            let s_a_hit = sub_a_hit_c.clone();
+            let rel_s_a = release_sub_a_c.clone();
+            let st_orph_a = stall_orphan_a_c.clone();
+            let o_a_hit = orphan_a_hit_c.clone();
+            let rel_o_a = release_orphan_a_c.clone();
+            let drop_lost = drop_lost_sub_once_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let path = head
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let mut auth = None;
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+                let r = Req {
+                    path,
+                    auth,
+                    body: body_part.to_string(),
+                };
+                rec.lock().unwrap().push(r.clone());
+
+                let (status, resp_body) = if r.path == "/_matrix/client/v3/logout" {
+                    (200, b"{}".to_vec())
+                } else if r.path == "/graphql" {
+                    if r.body.contains("unsubscribePush") {
+                        if r.body.contains(&sub_a.to_string())
+                            && st_orph_a.swap(false, Ordering::SeqCst)
+                        {
+                            o_a_hit.notify_waiters();
+                            rel_o_a.notified().await;
+                        }
+                        (
+                            200,
+                            serde_json::to_vec(&json!({ "data": { "unsubscribePush": true } }))
+                                .unwrap(),
+                        )
+                    } else {
+                        if r.body.contains("ep-a") && st_sub_a.swap(false, Ordering::SeqCst) {
+                            s_a_hit.notify_waiters();
+                            rel_s_a.notified().await;
+                        }
+                        if r.body.contains("ep-lost-sub") && drop_lost.swap(false, Ordering::SeqCst)
+                        {
+                            // Server committed `sub_lost`, then TCP connection dropped!
+                            drop(socket);
+                            return;
+                        }
+                        let id = if r.body.contains("ep-lost-sub") {
+                            sub_lost
+                        } else if r.body.contains("ep-one") {
+                            sub_one
+                        } else if r.body.contains("ep-two") {
+                            sub_two
+                        } else if r.body.contains("ep-b") {
+                            sub_b
+                        } else {
+                            sub_a
+                        };
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "data": {
+                                    "subscribePush": {
+                                        "id": id.to_string(),
+                                        "transport": "apns",
+                                        "status": "ACTIVE",
+                                        "userAgent": null
+                                    }
+                                }
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                } else {
+                    (404, b"{}".to_vec())
+                };
+
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&resp_body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap());
+
+    // 1) Account A's `register_push_token("ep-a")` becomes orphaned during switch to Account B
+    //    and its orphan `unsubscribePush(sub_a)` STALLS -> Account B registering a DIFFERENT
+    //    endpoint `"ep-b"` MUST succeed IMMEDIATELY!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-a".into()),
+            access_token: "tok-a".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    stall_sub_a.store(true, Ordering::SeqCst);
+    stall_orphan_a.store(true, Ordering::SeqCst);
+    let eng_reg_a = engine.clone();
+    let reg_a = tokio::spawn(async move {
+        eng_reg_a
+            .register_push_token(amsg_domain::PushTransport::Apns, "ep-a", None)
+            .await
+    });
+    sub_a_hit.notified().await;
+
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: codec.format_user(actor_b),
+            device_id: DeviceId("dev-b".into()),
+            access_token: "tok-b".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    // Release A's subscribePush -> A enters stalled orphan unsubscribePush(sub_a)!
+    release_sub_a.notify_waiters();
+    orphan_a_hit.notified().await;
+
+    // While A's orphan unsubscribePush(sub_a) is STILL stalled, B registers `"ep-b"` IMMEDIATELY!
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        engine.register_push_token(amsg_domain::PushTransport::Apns, "ep-b", None),
+    )
+    .await
+    .expect("Account B's different-endpoint register_push_token blocked on Account A's stalled orphan unsubscribe!")
+    .unwrap();
+    release_orphan_a.notify_waiters();
+    assert!(matches!(
+        reg_a.await.unwrap(),
+        Err(DomainError::Unauthenticated(_))
+    ));
+    engine.logout().await.unwrap();
+
+    // 2) Lost `subscribePush` response: server commits `sub_lost` and drops TCP ->
+    //    `register_push_token` returns `Err(Network)`, AND subsequent `logout()` recovers
+    //    `sub_lost` idempotently and calls `unsubscribePush(sub_lost)`!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: codec.format_user(actor_b),
+            device_id: DeviceId("dev-b-lost".into()),
+            access_token: "tok-b-lost".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    drop_lost_sub_once.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        engine
+            .register_push_token(amsg_domain::PushTransport::Apns, "ep-lost-sub", None)
+            .await,
+        Err(DomainError::Network(_))
+    ));
+    engine.logout().await.unwrap();
+    assert!(
+        recorded.lock().unwrap().iter().any(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_lost.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-b-lost")
+        }),
+        "logout did not recover and unsubscribe the lost-response subscribePush endpoint!"
+    );
+
+    // 3) Multiple distinct endpoints registered in one session (`ep-one` + `ep-two`):
+    //    `logout()` MUST unsubscribe BOTH `sub_one` AND `sub_two`!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: codec.format_user(actor_b),
+            device_id: DeviceId("dev-b-multi".into()),
+            access_token: "tok-b-multi".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-one", None)
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-two", None)
+        .await
+        .unwrap();
+    engine.logout().await.unwrap();
+    let reqs = recorded.lock().unwrap();
+    assert!(
+        reqs.iter().any(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_one.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-b-multi")
+        }),
+        "registering a second endpoint dropped cleanup ownership of the first endpoint!"
+    );
+    assert!(
+        reqs.iter().any(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_two.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-b-multi")
+        }),
+        "second registered endpoint was not unsubscribed on logout!"
+    );
+}
