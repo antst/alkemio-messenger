@@ -20,12 +20,34 @@ pub trait TokenProvider: Send + Sync {
     async fn refresh_rejected(&self, rejected_token: &str) -> DomainResult<String>;
 }
 
+/// Session-bound `TokenProvider` pinned to a single authenticated generation of
+/// `TokenManager`. Once that session logs out or another account signs in, every
+/// subsequent read or 401 retry fails with `DomainError::Unauthenticated` instead
+/// of leaking the new account's bearer token to an in-flight request.
+pub struct ScopedTokenProvider {
+    manager: Arc<TokenManager>,
+    generation: u64,
+}
+
+#[async_trait]
+impl TokenProvider for ScopedTokenProvider {
+    async fn access_token(&self) -> DomainResult<String> {
+        self.manager.access_token_for(self.generation).await
+    }
+
+    async fn refresh_rejected(&self, rejected_token: &str) -> DomainResult<String> {
+        self.manager
+            .refresh_rejected_for(self.generation, rejected_token)
+            .await
+    }
+}
+
 /// Single-flight token manager that serializes Hydra refresh-token rotations and logout
 /// cleanup so Matrix Sliding Sync, media fetches, and GraphQL requests never race.
 pub struct TokenManager {
     session: RwLock<Option<AuthSession>>,
-    /// Serializes refreshes and `clear_session` so an in-flight refresh can never
-    /// resurrect credentials after logout.
+    /// Serializes refreshes, `set_session`, and `clear_session` so an in-flight refresh
+    /// can never resurrect credentials after logout or cross account boundaries.
     refresh_lock: Mutex<()>,
     generation: AtomicU64,
     oidc: OidcClient,
@@ -51,22 +73,40 @@ impl TokenManager {
         *self.metadata.write().await = Some(metadata);
     }
 
-    pub async fn set_session(&self, session: AuthSession) -> DomainResult<()> {
+    /// Persists a new session and returns its unique generation identifier.
+    pub async fn set_session(&self, session: AuthSession) -> DomainResult<u64> {
         let _guard = self.refresh_lock.lock().await;
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.persist_session_locked(session).await
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.persist_session_locked(session).await?;
+        Ok(next_gen)
     }
 
-    pub async fn restore_session(&self) -> DomainResult<Option<AuthSession>> {
-        let _guard = self.refresh_lock.lock().await;
+    /// Creates a `TokenProvider` strictly bound to `generation`.
+    pub fn scoped_provider(self: &Arc<Self>, generation: u64) -> Arc<dyn TokenProvider> {
+        Arc::new(ScopedTokenProvider {
+            manager: self.clone(),
+            generation,
+        })
+    }
+
+    /// Reads the stored session from `SecureStore` without activating it yet.
+    pub fn read_stored_session(&self) -> DomainResult<Option<AuthSession>> {
         let Some(raw) = self.store.get(SESSION_STORE_KEY)? else {
             return Ok(None);
         };
         let session: AuthSession = serde_json::from_str(&raw)
             .map_err(|e| DomainError::Storage(format!("deserialize session: {e}")))?;
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        *self.session.write().await = Some(session.clone());
         Ok(Some(session))
+    }
+
+    pub async fn restore_session(&self) -> DomainResult<Option<(AuthSession, u64)>> {
+        let _guard = self.refresh_lock.lock().await;
+        let Some(session) = self.read_stored_session()? else {
+            return Ok(None);
+        };
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.session.write().await = Some(session.clone());
+        Ok(Some((session, next_gen)))
     }
 
     pub async fn current_session(&self) -> Option<AuthSession> {
@@ -74,13 +114,50 @@ impl TokenManager {
     }
 
     /// Serializes with any in-flight refresh and increments the session generation so
-    /// cleared credentials are never re-persisted.
+    /// cleared credentials are never re-persisted and old scoped providers immediately fail.
     pub async fn clear_session(&self) -> DomainResult<()> {
         let _guard = self.refresh_lock.lock().await;
         self.generation.fetch_add(1, Ordering::SeqCst);
         *self.session.write().await = None;
         *self.metadata.write().await = None;
         self.store.delete(SESSION_STORE_KEY)
+    }
+
+    pub async fn access_token_for(&self, expected_gen: u64) -> DomainResult<String> {
+        if self.generation.load(Ordering::SeqCst) != expected_gen {
+            return Err(DomainError::Unauthenticated(
+                "session has ended or switched".into(),
+            ));
+        }
+
+        let snapshot = self
+            .session
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| DomainError::Unauthenticated("no active session".into()))?;
+
+        // Re-verify generation after reading session snapshot.
+        if self.generation.load(Ordering::SeqCst) != expected_gen {
+            return Err(DomainError::Unauthenticated(
+                "session has ended or switched".into(),
+            ));
+        }
+
+        if !Self::is_expiring(snapshot.expires_at_unix_secs) {
+            return Ok(snapshot.access_token);
+        }
+
+        self.refresh_inner(Some(expected_gen), None).await
+    }
+
+    pub async fn refresh_rejected_for(
+        &self,
+        expected_gen: u64,
+        rejected_token: &str,
+    ) -> DomainResult<String> {
+        self.refresh_inner(Some(expected_gen), Some(rejected_token))
+            .await
     }
 
     async fn persist_session_locked(&self, session: AuthSession) -> DomainResult<()> {
@@ -91,9 +168,20 @@ impl TokenManager {
         Ok(())
     }
 
-    async fn refresh_inner(&self, rejected_token: Option<&str>) -> DomainResult<String> {
+    async fn refresh_inner(
+        &self,
+        expected_gen: Option<u64>,
+        rejected_token: Option<&str>,
+    ) -> DomainResult<String> {
         let _guard = self.refresh_lock.lock().await;
-        let start_gen = self.generation.load(Ordering::SeqCst);
+        let current_gen = self.generation.load(Ordering::SeqCst);
+        if let Some(want) = expected_gen
+            && current_gen != want
+        {
+            return Err(DomainError::Unauthenticated(
+                "session has ended or switched".into(),
+            ));
+        }
 
         let mut session = self
             .session
@@ -102,10 +190,6 @@ impl TokenManager {
             .clone()
             .ok_or_else(|| DomainError::Unauthenticated("no active session".into()))?;
 
-        // Coalesce concurrent callers:
-        // - For 401 retries: if another task already rotated away from `rejected_token`,
-        //   return the fresh token without issuing a duplicate refresh.
-        // - For proactive expiry refresh: if another task already renewed the expiry, reuse it.
         match rejected_token {
             Some(bad) if session.access_token != bad => {
                 return Ok(session.access_token);
@@ -137,8 +221,7 @@ impl TokenManager {
             .refresh(&metadata, &self.config, &refresh_token)
             .await?;
 
-        // Guard against any concurrent session clear (belt-and-suspenders alongside refresh_lock).
-        if self.generation.load(Ordering::SeqCst) != start_gen {
+        if self.generation.load(Ordering::SeqCst) != current_gen {
             return Err(DomainError::Unauthenticated(
                 "session changed during refresh".into(),
             ));
@@ -174,21 +257,13 @@ impl TokenManager {
 #[async_trait]
 impl TokenProvider for TokenManager {
     async fn access_token(&self) -> DomainResult<String> {
-        let snapshot = self
-            .session
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| DomainError::Unauthenticated("no active session".into()))?;
-
-        if !Self::is_expiring(snapshot.expires_at_unix_secs) {
-            return Ok(snapshot.access_token);
-        }
-
-        self.refresh_inner(None).await
+        let current_gen = self.generation.load(Ordering::SeqCst);
+        self.access_token_for(current_gen).await
     }
 
     async fn refresh_rejected(&self, rejected_token: &str) -> DomainResult<String> {
-        self.refresh_inner(Some(rejected_token)).await
+        let current_gen = self.generation.load(Ordering::SeqCst);
+        self.refresh_inner(Some(current_gen), Some(rejected_token))
+            .await
     }
 }

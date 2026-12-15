@@ -7,6 +7,6 @@
 | **WP-M1b** | Live `server-go` Harness | Interactive CLI + integration test suite verified against local `alkem-io/server-go` dev stack (including `alkemio-messenger` OIDC client) | Pending | Live integration test pass |
 | **WP-M2** | macOS Native Shell | `clients/apple` `AmsgAppleKit` + `AmsgMac` SwiftUI app over XCFramework: Telegram 3-column layout, Keychain, `ASWebAuthenticationSession`, media cache/upload, threads inspector, search | Pending | macOS build + UI tests |
 | **WP-M3** | Calls + Push + Polish | LiveKit Swift SDK integration, APNs push registration & deep links, room moderation UI, virtual contributor reset | Pending | End-to-end call & push test |
-| **WP-M4** | iOS / iPadOS Shell | `AmsgIOS` sharing `AmsgAppleKit`, PushKit/CallKit, Notification Service Extension, iPadOS split-view | Pending | iOS/iPadOS build |
-| **WP-M5** | Android Shell | Jetpack Compose over UniFFI Kotlin bindings, Custom Tabs OAuth, FCM push, LiveKit Android + TelecomManager | Pending | Android build + tests |
+| **WP-M4** | iOS / iPadOS Shell | `AmsgIOS` sharing `AmsgAppleKit`, PushKit/CallKit, Notification Service Extension, iPadOS split-view | Pending | iOS/iPadOS build + `#263` real-device Provider × Platform OAuth matrix (MS/LinkedIn/GitHub/Cleverbase) |
+| **WP-M5** | Android Shell | Jetpack Compose over UniFFI Kotlin bindings, Custom Tabs OAuth, FCM push, LiveKit Android + TelecomManager | Pending | Android build + tests + `#263` real-device Provider × Platform OAuth matrix (MS/LinkedIn/GitHub/Cleverbase) |
 | **WP-M6** | Post-MVP Evolution | Mentions (post `server-go#232`), Spaces & Forums drill-down UI, Activity log view, Calendar module, Windows/Linux native shells | Pending | Per-module gates |

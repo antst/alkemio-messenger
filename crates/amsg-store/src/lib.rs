@@ -5,9 +5,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use amsg_domain::{
-    BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode,
-    HierarchyScope, MediaVariant, MessageId, OutboxItem, OutboxPayload, OutboxState, RoomId,
-    RoomKind, RoomSummary, SendState, TimelineItem,
+    ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
+    HierarchyNode, HierarchyScope, MediaVariant, MessageId, OutboxItem, OutboxPayload, OutboxState,
+    RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -95,6 +95,12 @@ CREATE TABLE IF NOT EXISTS kv_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS room_sync_state (
+    room_id TEXT PRIMARY KEY,
+    needs_reconcile INTEGER NOT NULL DEFAULT 0,
+    last_synced_event_id TEXT
+);
 "#;
 
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `amsg-core`.
@@ -137,7 +143,303 @@ impl LocalStore {
         .map_err(sql_err)
     }
 
+    /// Ownership-safe migration from the pre-account-scoped `<data_dir>/amsg-local.sqlite3`
+    /// layout into `self` for `owner_actor_id`.
+    /// Migrates pending/failed/in-flight outbox items (and their local echoes) whose echo
+    /// `sender_id == owner_actor_id`, plus drafts for rooms belonging exclusively to that
+    /// actor, removing migrated rows from the legacy DB so another account never inherits them.
+    pub fn migrate_legacy_root_if_owned(
+        &self,
+        root_data_dir: &Path,
+        owner_actor_id: ActorId,
+    ) -> DomainResult<usize> {
+        let legacy_path = root_data_dir.join("amsg-local.sqlite3");
+        if !legacy_path.exists() {
+            return Ok(0);
+        }
+
+        let mut legacy = Connection::open(&legacy_path)
+            .map_err(|e| DomainError::Storage(format!("open legacy sqlite: {e}")))?;
+
+        // Ensure legacy tables exist before querying.
+        let has_outbox: bool = legacy
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        if !has_outbox {
+            return Ok(0);
+        }
+
+        let mut migrated = 0usize;
+
+        // 1. Collect outbox items whose local echo belongs to `owner_actor_id`.
+        let mut owned_outbox: Vec<(OutboxItem, TimelineItem)> = Vec::new();
+        {
+            let mut stmt = legacy
+                .prepare(
+                    r#"
+                    SELECT o.txn_id, o.room_id, o.local_echo_id, o.state, o.attempts, o.last_error, o.payload_json, o.created_at_ms, m.item_json
+                    FROM outbox o
+                    JOIN messages m ON m.id = o.local_echo_id
+                    "#,
+                )
+                .map_err(sql_err)?;
+
+            let rows = stmt
+                .query_map([], |row| {
+                    let outbox_res = decode_outbox_row(row)?;
+                    let item_json: String = row.get(8)?;
+                    Ok((outbox_res, item_json))
+                })
+                .map_err(sql_err)?;
+
+            for row in rows {
+                let (outbox_res, item_json) = row.map_err(sql_err)?;
+                let mut item = outbox_res?;
+                let echo: TimelineItem = serde_json::from_str(&item_json).map_err(ser_err)?;
+                if echo.sender_id == owner_actor_id {
+                    if item.state == OutboxState::Sending {
+                        item.state = OutboxState::Pending;
+                    }
+                    owned_outbox.push((item, echo));
+                }
+            }
+        }
+
+        // 2. Collect drafts safe to attribute to `owner_actor_id` (only when the legacy
+        //    messages table has no other author in that room, or has messages by `owner_actor_id`).
+        let mut owned_drafts: Vec<Draft> = Vec::new();
+        {
+            let mut msg_stmt = legacy
+                .prepare("SELECT room_id, item_json FROM messages")
+                .map_err(sql_err)?;
+            let mut room_authors: std::collections::HashMap<String, HashSet<ActorId>> =
+                std::collections::HashMap::new();
+            for row in msg_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sql_err)?
+            {
+                let (rid, raw) = row.map_err(sql_err)?;
+                if let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) {
+                    room_authors.entry(rid).or_default().insert(item.sender_id);
+                }
+            }
+
+            let mut draft_stmt = legacy
+                .prepare("SELECT room_id, draft_json FROM drafts")
+                .map_err(sql_err)?;
+            for row in draft_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sql_err)?
+            {
+                let (rid, raw) = row.map_err(sql_err)?;
+                let draft: Draft = serde_json::from_str(&raw).map_err(ser_err)?;
+                let belongs = room_authors
+                    .get(&rid)
+                    .is_some_and(|authors| authors.contains(&owner_actor_id));
+                if belongs {
+                    owned_drafts.push(draft);
+                }
+            }
+        }
+
+        // 3. Insert into account-scoped store first, then delete from legacy DB atomically.
+        for (item, echo) in &owned_outbox {
+            if self.enqueue_outbox_with_echo(item, echo, false).is_ok() {
+                migrated += 1;
+            }
+        }
+        for draft in &owned_drafts {
+            if self.get_draft(draft.room_id)?.is_none() {
+                self.save_draft(draft)?;
+                migrated += 1;
+            }
+        }
+
+        let tx = legacy.transaction().map_err(sql_err)?;
+        for (item, _) in &owned_outbox {
+            tx.execute(
+                "DELETE FROM outbox WHERE txn_id = ?1",
+                params![item.txn_id.to_string()],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM messages WHERE id = ?1",
+                params![item.local_echo_id.0.to_string()],
+            )
+            .map_err(sql_err)?;
+        }
+        for draft in &owned_drafts {
+            tx.execute(
+                "DELETE FROM drafts WHERE room_id = ?1",
+                params![draft.room_id.0.to_string()],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+
+        Ok(migrated)
+    }
+
     // ---- Rooms ----
+
+    /// Atomically upserts all currently joined rooms and removes any cached room rows
+    /// that are no longer joined (reconciling leaves, kicks, and bans).
+    pub fn sync_rooms(&self, joined_rooms: &[RoomSummary]) -> DomainResult<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+
+        let joined_ids: HashSet<String> = joined_rooms.iter().map(|r| r.id.0.to_string()).collect();
+
+        let existing_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM rooms").map_err(sql_err)?;
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sql_err)?
+        };
+
+        let mut removed = 0usize;
+        for id in existing_ids {
+            if !joined_ids.contains(&id) {
+                tx.execute("DELETE FROM rooms WHERE id = ?1", params![id])
+                    .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM room_sync_state WHERE room_id = ?1",
+                    params![id],
+                )
+                .map_err(sql_err)?;
+                removed += 1;
+            }
+        }
+
+        let now = now_ms();
+        for room in joined_rooms {
+            let json = serde_json::to_string(room).map_err(ser_err)?;
+            tx.execute(
+                r#"
+                INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(id) DO UPDATE SET
+                    kind = excluded.kind,
+                    is_pinned = excluded.is_pinned,
+                    is_muted = excluded.is_muted,
+                    is_archived = excluded.is_archived,
+                    unread_count = excluded.unread_count,
+                    last_message_ts_ms = excluded.last_message_ts_ms,
+                    summary_json = excluded.summary_json,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![
+                    room.id.0.to_string(),
+                    room_kind_key(room.kind),
+                    room.is_pinned as i64,
+                    room.is_muted as i64,
+                    room.is_archived as i64,
+                    room.unread_count as i64,
+                    room.last_message_ts_ms,
+                    json,
+                    now,
+                ],
+            )
+            .map_err(sql_err)?;
+        }
+
+        tx.commit().map_err(sql_err)?;
+        Ok(removed)
+    }
+
+    // ---- Sync Reconciliation Cursors ----
+
+    pub fn mark_rooms_dirty(&self, room_ids: &[RoomId]) -> DomainResult<()> {
+        if room_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        for rid in room_ids {
+            tx.execute(
+                r#"
+                INSERT INTO room_sync_state (room_id, needs_reconcile)
+                VALUES (?1, 1)
+                ON CONFLICT(room_id) DO UPDATE SET needs_reconcile = 1
+                "#,
+                params![rid.0.to_string()],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn list_dirty_rooms(&self) -> DomainResult<Vec<RoomId>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT room_id FROM room_sync_state WHERE needs_reconcile = 1")
+            .map_err(sql_err)?;
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?
+            .map(|res| {
+                let raw = res.map_err(sql_err)?;
+                Uuid::parse_str(&raw)
+                    .map(RoomId)
+                    .map_err(|e| DomainError::Storage(format!("bad dirty room_id: {e}")))
+            })
+            .collect()
+    }
+
+    pub fn get_last_synced_event_id(&self, room_id: RoomId) -> DomainResult<Option<MessageId>> {
+        let conn = self.lock()?;
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT last_synced_event_id FROM room_sync_state WHERE room_id = ?1",
+                params![room_id.0.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        raw.flatten()
+            .map(|s| {
+                Uuid::parse_str(&s)
+                    .map(MessageId)
+                    .map_err(|e| DomainError::Storage(format!("bad synced event_id: {e}")))
+            })
+            .transpose()
+    }
+
+    /// Atomically persists backfilled messages for `room_id`, updates `last_synced_event_id`,
+    /// and clears the room's `needs_reconcile` flag.
+    pub fn complete_room_reconcile(
+        &self,
+        room_id: RoomId,
+        items: &[TimelineItem],
+        newest_event_id: Option<MessageId>,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        for item in items {
+            upsert_message_on(&tx, item)?;
+        }
+        tx.execute(
+            r#"
+            INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id)
+            VALUES (?1, 0, ?2)
+            ON CONFLICT(room_id) DO UPDATE SET
+                needs_reconcile = 0,
+                last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
+            "#,
+            params![
+                room_id.0.to_string(),
+                newest_event_id.map(|id| id.0.to_string()),
+            ],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
 
     pub fn upsert_room(&self, room: &RoomSummary) -> DomainResult<()> {
         let conn = self.lock()?;
@@ -463,80 +765,115 @@ impl LocalStore {
             .collect()
     }
 
-    /// Atomically transitions a `pending` outbox item to `sending`.
-    /// Returns `Ok(true)` only when this caller won the claim (`rows_affected == 1`),
-    /// preventing dispatch of cancelled or already-claimed rows.
-    pub fn claim_outbox_item(&self, txn_id: Uuid) -> DomainResult<bool> {
+    /// Atomically transitions a `pending` outbox item to `sending` and returns its
+    /// claim generation (`attempts`). Returns `Ok(None)` if already claimed or cancelled.
+    pub fn claim_outbox_item(&self, txn_id: Uuid) -> DomainResult<Option<u32>> {
         let conn = self.lock()?;
+        let attempt: Option<i64> = conn
+            .query_row(
+                "UPDATE outbox SET state = 'sending', attempts = attempts + 1 WHERE txn_id = ?1 AND state = 'pending' RETURNING attempts",
+                params![txn_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(attempt.map(|n| n as u32))
+    }
+
+    /// Updates an in-flight outbox item's payload (e.g. persisting an uploaded `mxc://` URI
+    /// so retries reuse the exact same media URI under the original Matrix `txn_id`).
+    pub fn update_outbox_payload(
+        &self,
+        txn_id: Uuid,
+        claim_attempt: u32,
+        payload: &OutboxPayload,
+    ) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        let payload_json = serde_json::to_string(payload).map_err(ser_err)?;
         let affected = conn
             .execute(
-                "UPDATE outbox SET state = 'sending', attempts = attempts + 1 WHERE txn_id = ?1 AND state = 'pending'",
-                params![txn_id.to_string()],
+                "UPDATE outbox SET payload_json = ?3 WHERE txn_id = ?1 AND state = 'sending' AND attempts = ?2",
+                params![txn_id.to_string(), claim_attempt as i64, payload_json],
             )
             .map_err(sql_err)?;
         Ok(affected == 1)
     }
 
-    /// Updates an in-flight outbox item's payload (e.g. persisting an uploaded `mxc://` URI
-    /// so retries reuse the exact same media URI under the original Matrix `txn_id`).
-    pub fn update_outbox_payload(&self, txn_id: Uuid, payload: &OutboxPayload) -> DomainResult<()> {
-        let conn = self.lock()?;
-        let payload_json = serde_json::to_string(payload).map_err(ser_err)?;
-        conn.execute(
-            "UPDATE outbox SET payload_json = ?2 WHERE txn_id = ?1",
-            params![txn_id.to_string(), payload_json],
-        )
-        .map_err(sql_err)?;
-        Ok(())
-    }
-
-    /// Atomically promotes a local echo to its server-confirmed `TimelineItem` and removes
-    /// the outbox row. If promotion fails, the outbox row remains intact.
+    /// Atomically verifies claim ownership (`state = 'sending' AND attempts = claim_attempt`),
+    /// deletes the outbox row, and replaces the local echo with `confirmed`.
+    /// Returns `Ok(false)` without mutating `messages` if claim ownership no longer matches.
     pub fn complete_outbox_with_confirmed(
         &self,
         txn_id: Uuid,
+        claim_attempt: u32,
         local_echo_id: MessageId,
         confirmed: &TimelineItem,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM outbox WHERE txn_id = ?1 AND state = 'sending' AND attempts = ?2",
+                params![txn_id.to_string(), claim_attempt as i64],
+            )
+            .map_err(sql_err)?;
+        if deleted != 1 {
+            return Ok(false);
+        }
         tx.execute(
             "DELETE FROM messages WHERE id = ?1",
             params![local_echo_id.0.to_string()],
         )
         .map_err(sql_err)?;
         upsert_message_on(&tx, confirmed)?;
-        tx.execute(
-            "DELETE FROM outbox WHERE txn_id = ?1",
-            params![txn_id.to_string()],
-        )
-        .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
-        Ok(())
+        Ok(true)
     }
 
-    /// Atomically marks the outbox item `failed` AND transitions its timeline echo to
+    /// Completes a claimed non-echo outbox item (edit/reaction/redaction) if claim still matches.
+    pub fn complete_outbox_without_echo(
+        &self,
+        txn_id: Uuid,
+        claim_attempt: u32,
+    ) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM outbox WHERE txn_id = ?1 AND state = 'sending' AND attempts = ?2",
+                params![txn_id.to_string(), claim_attempt as i64],
+            )
+            .map_err(sql_err)?;
+        Ok(deleted == 1)
+    }
+
+    /// Atomically marks the claimed outbox item `failed` AND transitions its timeline echo to
     /// `SendState::Failed` so `cached_timeline` reflects failure immediately.
     pub fn mark_outbox_failed_with_echo(
         &self,
         txn_id: Uuid,
+        claim_attempt: u32,
         local_echo_id: MessageId,
         error: &str,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
-        tx.execute(
-            "UPDATE outbox SET state = 'failed', last_error = ?2 WHERE txn_id = ?1",
-            params![txn_id.to_string(), error],
-        )
-        .map_err(sql_err)?;
+        let updated = tx
+            .execute(
+                "UPDATE outbox SET state = 'failed', last_error = ?3 WHERE txn_id = ?1 AND state = 'sending' AND attempts = ?2",
+                params![txn_id.to_string(), claim_attempt as i64, error],
+            )
+            .map_err(sql_err)?;
+        if updated != 1 {
+            return Ok(false);
+        }
         update_message_send_state(&tx, local_echo_id, SendState::Failed)?;
         tx.commit().map_err(sql_err)?;
-        Ok(())
+        Ok(true)
     }
 
-    /// Atomically resets a failed outbox item to `pending` and its timeline echo back to
-    /// `SendState::LocalEcho`.
+    /// Atomically resets a `failed` outbox item to `pending` and its timeline echo back to
+    /// `SendState::LocalEcho`. Refuses to reset an in-flight `sending` item so callers cannot
+    /// bypass the in-flight cancellation guard.
     pub fn retry_outbox_with_echo(&self, txn_id: Uuid) -> DomainResult<Option<RoomId>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
@@ -556,9 +893,17 @@ impl LocalStore {
         let Some(item) = existing else {
             return Ok(None);
         };
+        if item.state == OutboxState::Sending {
+            return Err(DomainError::Forbidden(
+                "cannot retry outbox item currently in flight".into(),
+            ));
+        }
+        if item.state != OutboxState::Failed {
+            return Ok(Some(item.room_id));
+        }
 
         tx.execute(
-            "UPDATE outbox SET state = 'pending', last_error = NULL WHERE txn_id = ?1",
+            "UPDATE outbox SET state = 'pending', last_error = NULL WHERE txn_id = ?1 AND state = 'failed'",
             params![txn_id.to_string()],
         )
         .map_err(sql_err)?;
@@ -1186,17 +1531,36 @@ mod tests {
         };
         store.enqueue_outbox_with_echo(&item, &echo, true).unwrap();
 
-        // First claim wins; second claim fails.
-        assert!(store.claim_outbox_item(txn_id).unwrap());
-        assert!(!store.claim_outbox_item(txn_id).unwrap());
+        // First claim wins with attempt 1; second claim returns None.
+        let claim1 = store.claim_outbox_item(txn_id).unwrap().unwrap();
+        assert_eq!(claim1, 1);
+        assert!(store.claim_outbox_item(txn_id).unwrap().is_none());
 
-        // Cannot cancel while in flight (`sending`).
+        // Cannot cancel OR retry while in flight (`sending`).
         assert!(store.cancel_outbox_with_echo(txn_id).is_err());
+        assert!(store.retry_outbox_with_echo(txn_id).is_err());
+
+        // Stale claim ownership fails completion without mutating messages.
+        let mut confirmed = echo.clone();
+        confirmed.id = server_id;
+        confirmed.matrix_event_id = format!("${}", server_id.0);
+        confirmed.send_state = SendState::Sent;
+        assert!(
+            !store
+                .complete_outbox_with_confirmed(txn_id, 999, echo_id, &confirmed)
+                .unwrap()
+        );
+        assert_eq!(
+            store.list_timeline(room_id, None, 10).unwrap()[0].id,
+            echo_id
+        );
 
         // Failure transitions BOTH outbox and timeline echo to Failed.
-        store
-            .mark_outbox_failed_with_echo(txn_id, echo_id, "timeout")
-            .unwrap();
+        assert!(
+            store
+                .mark_outbox_failed_with_echo(txn_id, claim1, echo_id, "timeout")
+                .unwrap()
+        );
         let tl = store.list_timeline(room_id, None, 10).unwrap();
         assert_eq!(tl[0].send_state, SendState::Failed);
 
@@ -1205,15 +1569,14 @@ mod tests {
         let tl = store.list_timeline(room_id, None, 10).unwrap();
         assert_eq!(tl[0].send_state, SendState::LocalEcho);
 
-        // Claim and atomically complete + promote.
-        assert!(store.claim_outbox_item(txn_id).unwrap());
-        let mut confirmed = echo.clone();
-        confirmed.id = server_id;
-        confirmed.matrix_event_id = format!("${}", server_id.0);
-        confirmed.send_state = SendState::Sent;
-        store
-            .complete_outbox_with_confirmed(txn_id, echo_id, &confirmed)
-            .unwrap();
+        // Claim attempt 2 and atomically complete + promote.
+        let claim2 = store.claim_outbox_item(txn_id).unwrap().unwrap();
+        assert_eq!(claim2, 2);
+        assert!(
+            store
+                .complete_outbox_with_confirmed(txn_id, claim2, echo_id, &confirmed)
+                .unwrap()
+        );
 
         let tl = store.list_timeline(room_id, None, 10).unwrap();
         assert_eq!(tl.len(), 1);
@@ -1232,8 +1595,107 @@ mod tests {
             .enqueue_outbox_with_echo(&item2, &echo2, false)
             .unwrap();
         assert!(store.cancel_outbox_with_echo(txn2).unwrap().is_some());
-        assert!(!store.claim_outbox_item(txn2).unwrap());
+        assert!(store.claim_outbox_item(txn2).unwrap().is_none());
         assert_eq!(store.list_timeline(room_id, None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sync_rooms_removes_departed_rooms_and_legacy_migration_respects_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = LocalStore::open(tmp.path(), 1024 * 1024).unwrap();
+
+        let owner = ActorId(Uuid::new_v4());
+        let other = ActorId(Uuid::new_v4());
+        let room_stay = Uuid::new_v4();
+        let room_leave = Uuid::new_v4();
+
+        legacy
+            .sync_rooms(&[
+                sample_room(room_stay, RoomKind::Direct, false, 100, 0),
+                sample_room(room_leave, RoomKind::Group, false, 200, 0),
+            ])
+            .unwrap();
+        assert_eq!(
+            legacy
+                .list_conversations(&ChatFilter::All, false)
+                .unwrap()
+                .len(),
+            2
+        );
+        // Departing `room_leave` must remove it from Chats.
+        assert_eq!(
+            legacy
+                .sync_rooms(&[sample_room(room_stay, RoomKind::Direct, false, 100, 0)])
+                .unwrap(),
+            1
+        );
+        let remaining = legacy.list_conversations(&ChatFilter::All, false).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, RoomId(room_stay));
+
+        // Seed legacy DB with an outbox item + draft authored by `owner`.
+        let echo_id = MessageId(Uuid::new_v4());
+        let mut echo = sample_echo(RoomId(room_stay), echo_id, "legacy queued");
+        echo.sender_id = owner;
+        let outbox_item = OutboxItem {
+            txn_id: Uuid::new_v4(),
+            room_id: RoomId(room_stay),
+            local_echo_id: echo_id,
+            payload: OutboxPayload::Text {
+                body: MessageBody {
+                    plain: "legacy queued".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                reply_to: None,
+                thread_root: None,
+            },
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            created_at_ms: 500,
+        };
+        legacy
+            .enqueue_outbox_with_echo(&outbox_item, &echo, false)
+            .unwrap();
+        legacy
+            .save_draft(&Draft {
+                room_id: RoomId(room_stay),
+                text: "legacy draft".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 501,
+            })
+            .unwrap();
+
+        // A DIFFERENT account (`other`) must migrate 0 rows!
+        let other_store = LocalStore::open(&tmp.path().join("acct-other"), 1024 * 1024).unwrap();
+        assert_eq!(
+            other_store
+                .migrate_legacy_root_if_owned(tmp.path(), other)
+                .unwrap(),
+            0
+        );
+        assert!(other_store.list_pending_outbox().unwrap().is_empty());
+
+        // The owning account (`owner`) migrates BOTH the queued send and draft.
+        let owner_store = LocalStore::open(&tmp.path().join("acct-owner"), 1024 * 1024).unwrap();
+        assert_eq!(
+            owner_store
+                .migrate_legacy_root_if_owned(tmp.path(), owner)
+                .unwrap(),
+            2
+        );
+        assert_eq!(owner_store.list_pending_outbox().unwrap().len(), 1);
+        assert_eq!(
+            owner_store
+                .get_draft(RoomId(room_stay))
+                .unwrap()
+                .unwrap()
+                .text,
+            "legacy draft"
+        );
     }
 
     #[test]

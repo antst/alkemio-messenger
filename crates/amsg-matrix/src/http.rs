@@ -12,7 +12,7 @@ use url::Url;
 pub struct WhoAmI {
     pub actor_id: ActorId,
     pub matrix_user_id: String,
-    pub device_id: Option<DeviceId>,
+    pub device_id: DeviceId,
 }
 
 /// Authenticated HTTP client for `alkem-io/server-go`'s strict Matrix Client-Server routes.
@@ -61,11 +61,16 @@ pub async fn fetch_whoami(
     let resp = check_matrix_status(resp).await?;
     let parsed: WhoAmIResp = parse_json_response(resp).await?;
     let actor_id = codec.parse_user(&parsed.user_id)?;
+    let device_id = parsed
+        .device_id
+        .filter(|d| !d.trim().is_empty())
+        .map(DeviceId)
+        .ok_or_else(|| DomainError::Protocol("whoami response missing device_id".into()))?;
 
     Ok(WhoAmI {
         actor_id,
         matrix_user_id: parsed.user_id,
-        device_id: parsed.device_id.map(DeviceId),
+        device_id,
     })
 }
 

@@ -341,7 +341,7 @@ async fn outbox_failure_marks_echo_failed_and_media_retry_reuses_uploaded_mxc() 
 }
 
 #[tokio::test]
-async fn call_rejoin_cancels_previous_delay_and_leave_failure_retains_handle() {
+async fn call_rejoin_failure_orders_cancel_and_leave_retry_are_safe() {
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
     let delay1 = Uuid::new_v4().to_string();
     let delay2 = Uuid::new_v4().to_string();
@@ -349,6 +349,10 @@ async fn call_rejoin_cancels_previous_delay_and_leave_failure_retains_handle() {
     let d2 = delay2.clone();
     let join_num = Arc::new(AtomicUsize::new(0));
     let join_num_clone = join_num.clone();
+    let fail_sfu = Arc::new(AtomicBool::new(false));
+    let fail_sfu_clone = fail_sfu.clone();
+    let fail_cancel = Arc::new(AtomicBool::new(false));
+    let fail_cancel_clone = fail_cancel.clone();
     let fail_leave = Arc::new(AtomicBool::new(true));
     let fail_leave_clone = fail_leave.clone();
     let base_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -372,6 +376,9 @@ async fn call_rejoin_cancels_previous_delay_and_leave_failure_retains_handle() {
             .unwrap();
             (200, body)
         } else if req.path == "/sfu/get" {
+            if fail_sfu_clone.load(Ordering::SeqCst) {
+                return (503, b"{\"error\":\"sfu unavailable\"}".to_vec());
+            }
             let body = serde_json::to_vec(&json!({
                 "url": "wss://livekit.alkem.io",
                 "jwt": "lk-jwt"
@@ -400,7 +407,11 @@ async fn call_rejoin_cancels_previous_delay_and_leave_failure_retains_handle() {
         } else if req.path
             == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{d1}/cancel")
         {
-            (200, b"{}".to_vec())
+            if fail_cancel_clone.load(Ordering::SeqCst) {
+                (500, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec())
+            } else {
+                (200, b"{}".to_vec())
+            }
         } else if req.path
             == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{d2}/send")
         {
@@ -445,6 +456,23 @@ async fn call_rejoin_cancels_previous_delay_and_leave_failure_retains_handle() {
     let c1 = engine.join_call(room_id, "call-1").await.unwrap();
     assert_eq!(c1.delayed_leave_id.as_deref(), Some(delay1.as_str()));
 
+    // Failure order 1: SFU token exchange fails -> MUST NOT cancel delay1 or drop c1 handle.
+    fail_sfu.store(true, Ordering::SeqCst);
+    assert!(engine.join_call(room_id, "call-sfu-fail").await.is_err());
+    assert!(!recorded.lock().unwrap().iter().any(|r| {
+        r.path
+            == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay1}/cancel")
+    }));
+    fail_sfu.store(false, Ordering::SeqCst);
+
+    // Failure order 2: cancel(delay1) returns 500 -> MUST abort rejoin without publishing call-2.
+    fail_cancel.store(true, Ordering::SeqCst);
+    let count_before = join_num.load(Ordering::SeqCst);
+    assert!(engine.join_call(room_id, "call-cancel-fail").await.is_err());
+    assert_eq!(join_num.load(Ordering::SeqCst), count_before);
+    fail_cancel.store(false, Ordering::SeqCst);
+
+    // Now rejoin succeeds: cancels delay1, publishes call-2 with delay2.
     let c2 = engine.join_call(room_id, "call-2").await.unwrap();
     assert_eq!(c2.delayed_leave_id.as_deref(), Some(delay2.as_str()));
     assert!(recorded.lock().unwrap().iter().any(|r| {
@@ -452,6 +480,7 @@ async fn call_rejoin_cancels_previous_delay_and_leave_failure_retains_handle() {
             == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay1}/cancel")
     }));
 
+    // Failed leave retains handle so a retry succeeds.
     assert!(engine.leave_call(room_id).await.is_err());
     fail_leave.store(false, Ordering::SeqCst);
     engine.leave_call(room_id).await.unwrap();
@@ -459,4 +488,113 @@ async fn call_rejoin_cancels_previous_delay_and_leave_failure_retains_handle() {
         r.path
             == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay2}/send")
     }));
+}
+
+#[tokio::test]
+async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failure() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let sender = ActorId(Uuid::new_v4());
+    let sender_str = codec.format_user(sender);
+
+    let ev1 = MessageId(Uuid::now_v7());
+    let ev2 = MessageId(Uuid::now_v7());
+    let ev3 = MessageId(Uuid::now_v7());
+    let e1 = codec.format_event(ev1);
+    let e2 = codec.format_event(ev2);
+    let e3 = codec.format_event(ev3);
+
+    let fail_first_fetch = Arc::new(AtomicBool::new(true));
+    let fail_clone = fail_first_fetch.clone();
+
+    let (base, _) = spawn_mock(move |req| {
+        if req.method == "GET" && req.path.contains("/messages?") {
+            if fail_clone.swap(false, Ordering::SeqCst) {
+                return (503, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec());
+            }
+            if req.path.contains("from=page2") {
+                let body = serde_json::to_vec(&json!({
+                    "chunk": [{
+                        "type": "m.room.message",
+                        "event_id": e1,
+                        "sender": sender_str,
+                        "origin_server_ts": 1000,
+                        "content": { "msgtype": "m.text", "body": "msg-1" }
+                    }]
+                }))
+                .unwrap();
+                (200, body)
+            } else {
+                let body = serde_json::to_vec(&json!({
+                    "chunk": [
+                        {
+                            "type": "m.room.message",
+                            "event_id": e3,
+                            "sender": sender_str,
+                            "origin_server_ts": 3000,
+                            "content": { "msgtype": "m.text", "body": "msg-3" }
+                        },
+                        {
+                            "type": "m.room.message",
+                            "event_id": e2,
+                            "sender": sender_str,
+                            "origin_server_ts": 2000,
+                            "content": { "msgtype": "m.text", "body": "msg-2" }
+                        }
+                    ],
+                    "end": "page2"
+                }))
+                .unwrap();
+                (200, body)
+            }
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine = MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-rec".into()),
+            access_token: "tok-rec".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = amsg_store::LocalStore::open(
+        &tmp.path().join("accounts").join(actor.0.to_string()),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    // First reconcile hits 503 -> room MUST remain dirty.
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
+
+    // Second reconcile backfills BOTH pages (ev1, ev2, ev3) and clears dirty flag.
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl.len(), 3);
+    assert_eq!(tl[0].id, ev1);
+    assert_eq!(tl[1].id, ev2);
+    assert_eq!(tl[2].id, ev3);
 }

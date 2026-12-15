@@ -30,6 +30,7 @@ pub mod messaging;
 pub mod rooms;
 pub mod search;
 
+pub use calls::PreparedCallJoin;
 pub use http::{WhoAmI, fetch_whoami};
 pub use messaging::SendMediaRequest;
 
@@ -705,6 +706,18 @@ impl MatrixAdapter {
         self.search()
             .search_messages(term, rooms, limit, next_batch)
             .await
+    }
+
+    pub async fn prepare_call_join(&self, room_id: RoomId) -> DomainResult<PreparedCallJoin> {
+        self.calls().prepare_join(room_id).await
+    }
+
+    pub async fn publish_call_membership(
+        &self,
+        prepared: PreparedCallJoin,
+        call_id: &str,
+    ) -> DomainResult<LiveKitJoinCredentials> {
+        self.calls().publish_membership(prepared, call_id).await
     }
 
     pub async fn join_call(

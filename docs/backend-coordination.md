@@ -9,6 +9,9 @@
   - Provisioned public PKCE client `alkemio-messenger` carrying Matrix + GraphQL audiences, actor claims (`alkemio_actor_id`), one Matrix device scope + `offline_access` (no `act-as` scope for now).
   - Redirect URIs: custom scheme `io.alkem.messenger:/callback` + desktop loopback (`http://127.0.0.1/callback`); shows the sign-in consent screen (`Continue to Alkemio Messenger?`) until verified HTTPS Universal/App Links exist.
   - Logout revokes the Matrix device grant immediately; the GraphQL access token expires naturally (10 min).
+- **Acceptance Sign-In Matrix Gate (approved via `seed@yolo5`):**
+  - Always use the system browser (`ASWebAuthenticationSession` on macOS/iOS, Custom Tabs on Android, default browser + loopback on desktop) — **never** an embedded WebView.
+  - Once running against acceptance, test **Microsoft, LinkedIn, GitHub, and Cleverbase** on real iOS and Android devices, specifically checking providers that hand off to native apps so the return callback does not strand in the default browser; report each Provider × Platform as PASS or exact failure point.
 - **Workaround until merged:** Dev/local prototyping can test Matrix flows using an existing Matrix OAuth client or a Hydra-managed dev client.
 
 ## 2. Multi-App APNs Topic & Rich Push Payload (Needed for M3/M4)

@@ -176,10 +176,7 @@ async fn whoami_resolves_verified_actor_and_device() {
         .await
         .unwrap();
     assert_eq!(whoami.actor_id, actor);
-    assert_eq!(
-        whoami.device_id.as_ref().map(DeviceId::as_str),
-        Some("dev-verified")
-    );
+    assert_eq!(whoami.device_id.as_str(), "dev-verified");
     assert_eq!(
         recorded.lock().unwrap()[0].auth.as_deref(),
         Some("Bearer tok-who")
@@ -493,16 +490,60 @@ async fn search_preserves_context_and_room_creation_matches_backend_validation()
 #[tokio::test]
 async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_failure() {
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let device = DeviceId("dev-call-1".into());
+    let room_id = RoomId(Uuid::new_v4());
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_user: String =
+        url::form_urlencoded::byte_serialize(codec.format_user(actor).as_bytes()).collect();
+    let state_key = format!("_{}_{}_m.call", codec.format_user(actor), device.as_str());
+    let encoded_state_key: String =
+        url::form_urlencoded::byte_serialize(state_key.as_bytes()).collect();
+
+    let expected_openid_path =
+        format!("/_matrix/client/v3/user/{encoded_user}/openid/request_token");
+    let expected_state_path = format!(
+        "/_matrix/client/v3/rooms/{encoded_room}/state/org.matrix.msc3401.call.member/{encoded_state_key}"
+    );
+    let expected_state_path_for_handler = expected_state_path.clone();
+    let expected_delay_prefix = format!(
+        "/_matrix/client/unstable/org.matrix.msc4140/rooms/{encoded_room}/delayed_event/org.matrix.msc3401.call.member/"
+    );
+
     let delay_uuid = Uuid::new_v4().to_string();
     let delay_uuid_clone = delay_uuid.clone();
     let fail_delayed = Arc::new(AtomicUsize::new(0));
     let fail_delayed_clone = fail_delayed.clone();
+    let fail_cancel = Arc::new(AtomicUsize::new(0));
+    let fail_cancel_clone = fail_cancel.clone();
     let base_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let base_for_handler = base_holder.clone();
+    let expected_state_key_for_handler = state_key.clone();
 
     let (base, recorded) = spawn_mock_server(move |req| {
         let base_url = base_for_handler.lock().unwrap().clone().unwrap();
-        if req.method == "GET" && req.path == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports" {
+        if req.method == "POST" && req.path == "/sfu/get" {
+            let body = serde_json::to_vec(&json!({
+                "url": "wss://livekit.alkem.io",
+                "jwt": "lk-jwt-token"
+            }))
+            .unwrap();
+            return (200, "application/json", body);
+        }
+
+        // Every Matrix route MUST carry the Bearer token.
+        if req.auth.as_deref() != Some("Bearer tok-call") {
+            return (
+                401,
+                "application/json",
+                b"{\"errcode\":\"M_UNKNOWN_TOKEN\"}".to_vec(),
+            );
+        }
+
+        if req.method == "GET"
+            && req.path == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports"
+        {
             let body = serde_json::to_vec(&json!({
                 "rtc_transports": [{
                     "type": "livekit",
@@ -511,7 +552,7 @@ async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_
             }))
             .unwrap();
             (200, "application/json", body)
-        } else if req.method == "POST" && req.path.ends_with("/openid/request_token") {
+        } else if req.method == "POST" && req.path == expected_openid_path {
             let body = serde_json::to_vec(&json!({
                 "access_token": "oid-tok",
                 "token_type": "Bearer",
@@ -520,31 +561,71 @@ async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_
             }))
             .unwrap();
             (200, "application/json", body)
-        } else if req.method == "POST" && req.path == "/sfu/get" {
-            let body = serde_json::to_vec(&json!({
-                "url": "wss://livekit.alkem.io",
-                "jwt": "lk-jwt-token"
-            }))
-            .unwrap();
-            (200, "application/json", body)
-        } else if req.method == "PUT" && req.path.contains("/state/org.matrix.msc3401.call.member/") {
-            (200, "application/json", b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec())
-        } else if req.method == "PUT" && req.path.contains("/unstable/org.matrix.msc4140/rooms/") && req.path.contains("/delayed_event/org.matrix.msc3401.call.member/") {
+        } else if req.method == "PUT" && req.path == expected_state_path_for_handler {
+            (
+                200,
+                "application/json",
+                b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec(),
+            )
+        } else if req.method == "PUT"
+            && let Some(txn) = req.path.strip_prefix(&expected_delay_prefix)
+            && Uuid::parse_str(txn).is_ok()
+        {
+            let body_json: Value = serde_json::from_str(&req.body).unwrap();
+            let keys: HashSet<&str> = body_json
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, HashSet::from(["delay_ms", "state_key", "content"]));
+            assert_eq!(body_json["state_key"], expected_state_key_for_handler);
+            assert_eq!(body_json["content"], json!({}));
+            assert!(body_json["delay_ms"].as_i64().unwrap() > 0);
+
             if fail_delayed_clone.load(Ordering::SeqCst) > 0 {
-                return (500, "application/json", b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"delayed store down\"}".to_vec());
+                return (
+                    500,
+                    "application/json",
+                    b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"delayed store down\"}".to_vec(),
+                );
             }
             let body = serde_json::to_vec(&json!({
                 "delay_id": delay_uuid_clone
             }))
             .unwrap();
             (200, "application/json", body)
-        } else if req.method == "POST" && (req.path == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_uuid_clone}/restart")
-            || req.path == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_uuid_clone}/cancel")
-            || req.path == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_uuid_clone}/send"))
+        } else if req.method == "POST"
+            && req.path
+                == format!(
+                    "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_uuid_clone}/cancel"
+                )
+        {
+            if fail_cancel_clone.load(Ordering::SeqCst) > 0 {
+                return (
+                    500,
+                    "application/json",
+                    b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"cancel rejected\"}".to_vec(),
+                );
+            }
+            (200, "application/json", b"{}".to_vec())
+        } else if req.method == "POST"
+            && (req.path
+                == format!(
+                    "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_uuid_clone}/restart"
+                )
+                || req.path
+                    == format!(
+                        "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_uuid_clone}/send"
+                    ))
         {
             (200, "application/json", b"{}".to_vec())
         } else {
-            (404, "application/json", b"{\"errcode\":\"M_UNRECOGNIZED\"}".to_vec())
+            (
+                404,
+                "application/json",
+                b"{\"errcode\":\"M_UNRECOGNIZED\"}".to_vec(),
+            )
         }
     })
     .await;
@@ -555,15 +636,13 @@ async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_
         base,
         Arc::new(StaticToken("tok-call".into())),
     );
-    let device = DeviceId("dev-call-1".into());
     let calls = CallOps {
         http: &http,
         codec: &codec,
-        my_actor_id: ActorId(Uuid::new_v4()),
+        my_actor_id: actor,
         device_id: &device,
     };
 
-    let room_id = RoomId(Uuid::new_v4());
     let creds = calls.join_call(room_id, "call-1").await.unwrap();
     assert_eq!(creds.livekit_url, "wss://livekit.alkem.io");
     assert_eq!(creds.jwt, "lk-jwt-token");
@@ -571,18 +650,18 @@ async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_
 
     calls.heartbeat_delayed_leave(&delay_uuid).await.unwrap();
     calls.cancel_delayed_leave(&delay_uuid).await.unwrap();
+
+    fail_cancel.store(1, Ordering::SeqCst);
+    assert!(calls.cancel_delayed_leave(&delay_uuid).await.is_err());
+    fail_cancel.store(0, Ordering::SeqCst);
+
     calls.leave_call(&creds).await.unwrap();
 
-    // Verify failure during delayed-leave scheduling rolls back call.member state with empty `{}`.
     fail_delayed.store(1, Ordering::SeqCst);
     assert!(calls.join_call(room_id, "call-2").await.is_err());
     let last_req = recorded.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last_req.method, "PUT");
-    assert!(
-        last_req
-            .path
-            .contains("/state/org.matrix.msc3401.call.member/")
-    );
+    assert_eq!(last_req.path, expected_state_path);
     assert_eq!(last_req.body, "{}");
 }
 

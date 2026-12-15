@@ -12,6 +12,18 @@ use crate::messaging::encode_seg;
 const CALL_MEMBER_EVENT: &str = "org.matrix.msc3401.call.member";
 const DEFAULT_DELAYED_LEAVE_MS: i64 = 15_000;
 
+/// Non-mutating LiveKit transport + SFU JWT obtained before touching room call state.
+/// Splitting preparation from state publication guarantees that a failed rejoin discovery
+/// or token exchange never cancels or disturbs an existing active call's timer.
+#[derive(Debug, Clone)]
+pub struct PreparedCallJoin {
+    pub room_id: RoomId,
+    pub matrix_room_id: String,
+    pub livekit_service_url: String,
+    pub livekit_url: String,
+    pub jwt: String,
+}
+
 #[derive(Deserialize)]
 struct RtcTransportsResp {
     #[serde(default)]
@@ -74,17 +86,9 @@ impl<'a> CallOps<'a> {
             .map_err(|e| DomainError::Protocol(format!("invalid livekit_service_url {raw}: {e}")))
     }
 
-    /// Joins a room call:
-    /// 1. Discovers `livekit_service_url` via MSC4143
-    /// 2. Obtains a Matrix OpenID token & exchanges it at `lk-jwt-service/sfu/get`
-    /// 3. Writes the device-owned `org.matrix.msc3401.call.member` state event
-    /// 4. Schedules an `MSC4140` delayed empty-state leave event (propagating any error
-    ///    after rolling back the member state event so stale membership never lingers)
-    pub async fn join_call(
-        &self,
-        room_id: RoomId,
-        call_id: &str,
-    ) -> DomainResult<LiveKitJoinCredentials> {
+    /// Phase 1 (pure / non-mutating): discovers `livekit_service_url`, fetches OpenID token,
+    /// and exchanges it at `lk-jwt-service/sfu/get`.
+    pub async fn prepare_join(&self, room_id: RoomId) -> DomainResult<PreparedCallJoin> {
         let lk_service_url = self.discover_livekit_service_url().await?;
         let openid = self.request_openid_token().await?;
 
@@ -105,12 +109,28 @@ impl<'a> CallOps<'a> {
             )
             .await?;
 
+        Ok(PreparedCallJoin {
+            room_id,
+            matrix_room_id,
+            livekit_service_url: lk_service_url.to_string(),
+            livekit_url: lk.url,
+            jwt: lk.jwt,
+        })
+    }
+
+    /// Phase 2 (mutating): publishes device-owned `org.matrix.msc3401.call.member` state
+    /// and schedules the `MSC4140` delayed empty-state leave (rolling back membership on failure).
+    pub async fn publish_membership(
+        &self,
+        prepared: PreparedCallJoin,
+        call_id: &str,
+    ) -> DomainResult<LiveKitJoinCredentials> {
         let user_id = self.codec.format_user(self.my_actor_id);
         let state_key = format!("_{}_{}_m.call", user_id, self.device_id.as_str());
 
         let state_path = format!(
             "/_matrix/client/v3/rooms/{}/state/{}/{}",
-            encode_seg(&matrix_room_id),
+            encode_seg(&prepared.matrix_room_id),
             encode_seg(CALL_MEMBER_EVENT),
             encode_seg(&state_key)
         );
@@ -121,8 +141,8 @@ impl<'a> CallOps<'a> {
             "device_id": self.device_id.as_str(),
             "foci_preferred": [{
                 "type": "livekit",
-                "livekit_alias": matrix_room_id,
-                "livekit_service_url": lk_service_url.as_str(),
+                "livekit_alias": prepared.matrix_room_id,
+                "livekit_service_url": prepared.livekit_service_url,
             }]
         });
         let _: Value = self.http.put_json(&state_path, &member_content).await?;
@@ -130,7 +150,7 @@ impl<'a> CallOps<'a> {
         let delay_txn = Uuid::new_v4();
         let delay_path = format!(
             "/_matrix/client/unstable/org.matrix.msc4140/rooms/{}/delayed_event/{}/{}",
-            encode_seg(&matrix_room_id),
+            encode_seg(&prepared.matrix_room_id),
             encode_seg(CALL_MEMBER_EVENT),
             delay_txn
         );
@@ -148,7 +168,6 @@ impl<'a> CallOps<'a> {
         {
             Ok(resp) => resp,
             Err(err) => {
-                // Roll back membership state so the room is not left with an unguarded call member.
                 let _ = self
                     .http
                     .put_json::<_, Value>(&state_path, &json!({}))
@@ -158,13 +177,22 @@ impl<'a> CallOps<'a> {
         };
 
         Ok(LiveKitJoinCredentials {
-            room_id,
+            room_id: prepared.room_id,
             call_id: call_id.to_string(),
-            livekit_url: lk.url,
-            jwt: lk.jwt,
+            livekit_url: prepared.livekit_url,
+            jwt: prepared.jwt,
             delayed_leave_id: Some(delay_resp.delay_id),
             member_state_key: state_key,
         })
+    }
+
+    pub async fn join_call(
+        &self,
+        room_id: RoomId,
+        call_id: &str,
+    ) -> DomainResult<LiveKitJoinCredentials> {
+        let prepared = self.prepare_join(room_id).await?;
+        self.publish_membership(prepared, call_id).await
     }
 
     pub async fn heartbeat_delayed_leave(&self, delay_id: &str) -> DomainResult<()> {

@@ -648,8 +648,8 @@ impl From<LiveKitJoinCredentials> for FfiLiveKitJoin {
 }
 
 /// Cancellable event subscription handle returned to native UI shells.
-/// Calling `cancel()` or dropping the handle stops the forwarding task and releases
-/// the native callback immediately (preventing callback accumulation or leaks).
+/// Calling `cancel()` or dropping the handle signals the forwarding task asynchronously;
+/// a native `on_event` callback already executing may finish before the listener is dropped.
 #[derive(uniffi::Object)]
 pub struct FfiSubscription {
     stop_tx: watch::Sender<bool>,
@@ -657,6 +657,7 @@ pub struct FfiSubscription {
 
 #[uniffi::export]
 impl FfiSubscription {
+    /// Signals asynchronous cancellation of the event forwarding task.
     pub fn cancel(&self) {
         let _ = self.stop_tx.send(true);
     }

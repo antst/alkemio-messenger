@@ -1,20 +1,36 @@
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use amsg_auth::{InMemorySecureStore, OidcClient, OidcConfig, TokenManager, TokenProvider};
-use amsg_domain::{ActorId, AuthSession, DeviceId};
+use amsg_auth::{InMemorySecureStore, OidcClient, OidcConfig, TokenManager};
+use amsg_domain::{ActorId, AuthSession, DeviceId, DomainError};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 use uuid::Uuid;
 
-async fn spawn_oidc_mock() -> (Url, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+#[derive(Debug, Clone)]
+struct RecordedTokenReq {
+    method: String,
+    path: String,
+    content_type: Option<String>,
+    form: HashMap<String, String>,
+}
+
+async fn spawn_oidc_mock() -> (
+    Url,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Vec<RecordedTokenReq>>>,
+) {
     let discover_calls = Arc::new(AtomicUsize::new(0));
     let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::new(Mutex::new(Vec::new()));
     let d_clone = discover_calls.clone();
     let r_clone = refresh_calls.clone();
+    let rec_clone = recorded.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -27,17 +43,45 @@ async fn spawn_oidc_mock() -> (Url, Arc<AtomicUsize>, Arc<AtomicUsize>) {
             };
             let d = d_clone.clone();
             let r = r_clone.clone();
+            let rec = rec_clone.clone();
             let base = base_str.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
+                let mut buf = vec![0u8; 16 * 1024];
                 let Ok(n) = socket.read(&mut buf).await else {
                     return;
                 };
                 let raw = String::from_utf8_lossy(&buf[..n]);
-                let req_line = raw.lines().next().unwrap_or("");
-                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut content_type = None;
+                let mut content_len = 0usize;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-type") {
+                            content_type = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = body_part.to_string();
+                while body.len() < content_len {
+                    let Ok(m) = socket.read(&mut buf).await else {
+                        break;
+                    };
+                    if m == 0 {
+                        break;
+                    }
+                    body.push_str(&String::from_utf8_lossy(&buf[..m]));
+                }
 
-                let body = if path == "/_matrix/client/v1/auth_metadata" {
+                let resp_bytes = if method == "GET" && path == "/_matrix/client/v1/auth_metadata" {
                     d.fetch_add(1, Ordering::SeqCst);
                     serde_json::to_vec(&json!({
                         "issuer": format!("{base}/"),
@@ -45,7 +89,17 @@ async fn spawn_oidc_mock() -> (Url, Arc<AtomicUsize>, Arc<AtomicUsize>) {
                         "token_endpoint": format!("{base}/oauth2/token")
                     }))
                     .unwrap()
-                } else if path == "/oauth2/token" {
+                } else if method == "POST" && path == "/oauth2/token" {
+                    let form: HashMap<String, String> =
+                        url::form_urlencoded::parse(body.as_bytes())
+                            .into_owned()
+                            .collect();
+                    rec.lock().unwrap().push(RecordedTokenReq {
+                        method,
+                        path,
+                        content_type,
+                        form,
+                    });
                     let count = r.fetch_add(1, Ordering::SeqCst) + 1;
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     serde_json::to_vec(&json!({
@@ -64,10 +118,10 @@ async fn spawn_oidc_mock() -> (Url, Arc<AtomicUsize>, Arc<AtomicUsize>) {
 
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+                    resp_bytes.len()
                 );
                 let _ = socket.write_all(header.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
+                let _ = socket.write_all(&resp_bytes).await;
             });
         }
     });
@@ -76,16 +130,16 @@ async fn spawn_oidc_mock() -> (Url, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         Url::parse(&format!("http://{addr}")).unwrap(),
         discover_calls,
         refresh_calls,
+        recorded,
     )
 }
 
 #[tokio::test]
 async fn restore_then_refresh_discovers_metadata_without_deadlocking() {
-    let (base, discover_calls, refresh_calls) = spawn_oidc_mock().await;
+    let (base, discover_calls, refresh_calls, recorded) = spawn_oidc_mock().await;
     let store = Arc::new(InMemorySecureStore::default());
     let actor = ActorId(Uuid::new_v4());
 
-    // First instance writes an expired session.
     let mgr1 = TokenManager::new(
         OidcClient::new(reqwest::Client::new()),
         OidcConfig::default(),
@@ -111,23 +165,46 @@ async fn restore_then_refresh_discovers_metadata_without_deadlocking() {
         OidcConfig::default(),
         store,
     ));
-    assert!(mgr2.restore_session().await.unwrap().is_some());
+    let (_, session_gen) = mgr2.restore_session().await.unwrap().unwrap();
+    let provider = mgr2.scoped_provider(session_gen);
 
     let (t1, t2, t3) = tokio::join!(
-        mgr2.access_token(),
-        mgr2.access_token(),
-        mgr2.access_token()
+        provider.access_token(),
+        provider.access_token(),
+        provider.access_token()
     );
     assert_eq!(t1.unwrap(), "rotated-access-1");
     assert_eq!(t2.unwrap(), "rotated-access-1");
     assert_eq!(t3.unwrap(), "rotated-access-1");
     assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    // Assert exact HTTP method, content-type, and OAuth2 refresh form fields.
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].path, "/oauth2/token");
+    assert_eq!(
+        reqs[0].content_type.as_deref(),
+        Some("application/x-www-form-urlencoded")
+    );
+    assert_eq!(
+        reqs[0].form.get("grant_type").map(String::as_str),
+        Some("refresh_token")
+    );
+    assert_eq!(
+        reqs[0].form.get("client_id").map(String::as_str),
+        Some("alkemio-messenger")
+    );
+    assert_eq!(
+        reqs[0].form.get("refresh_token").map(String::as_str),
+        Some("initial-refresh")
+    );
 }
 
 #[tokio::test]
-async fn refresh_rejected_rotates_non_expiring_bearer_and_coalesces_concurrent_401s() {
-    let (base, _, refresh_calls) = spawn_oidc_mock().await;
+async fn scoped_provider_coalesces_401s_and_never_crosses_account_sessions() {
+    let (base, _, refresh_calls, _) = spawn_oidc_mock().await;
     let store = Arc::new(InMemorySecureStore::default());
     let mgr = Arc::new(TokenManager::new(
         OidcClient::new(reqwest::Client::new()),
@@ -140,31 +217,66 @@ async fn refresh_rejected_rotates_non_expiring_bearer_and_coalesces_concurrent_4
         .unwrap()
         .as_secs() as i64
         + 3600;
-    let actor = ActorId(Uuid::new_v4());
-    mgr.set_session(AuthSession {
-        homeserver_url: base.clone(),
-        graphql_url: base.join("/graphql").unwrap(),
-        server_name: "alkem.io".into(),
-        actor_id: actor,
-        matrix_user_id: format!("@{}:alkem.io", actor.0),
-        device_id: DeviceId("dev-401".into()),
-        access_token: "revoked-early-token".into(),
-        refresh_token: Some("refresh-401".into()),
-        expires_at_unix_secs: Some(future_exp),
-    })
-    .await
-    .unwrap();
+    let actor_a = ActorId(Uuid::new_v4());
+    let gen_a = mgr
+        .set_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: format!("@{}:alkem.io", actor_a.0),
+            device_id: DeviceId("dev-a".into()),
+            access_token: "revoked-early-token".into(),
+            refresh_token: Some("refresh-a".into()),
+            expires_at_unix_secs: Some(future_exp),
+        })
+        .await
+        .unwrap();
+    let provider_a = mgr.scoped_provider(gen_a);
 
     let (r1, r2) = tokio::join!(
-        mgr.refresh_rejected("revoked-early-token"),
-        mgr.refresh_rejected("revoked-early-token")
+        provider_a.refresh_rejected("revoked-early-token"),
+        provider_a.refresh_rejected("revoked-early-token")
     );
     assert_eq!(r1.unwrap(), "rotated-access-1");
     assert_eq!(r2.unwrap(), "rotated-access-1");
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
 
-    // Clear session (logout) serialized with refresh leaves no stored session.
+    // Account B signs in -> Account A's scoped provider MUST fail, NEVER returning B's bearer!
+    let actor_b = ActorId(Uuid::new_v4());
+    let gen_b = mgr
+        .set_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: format!("@{}:alkem.io", actor_b.0),
+            device_id: DeviceId("dev-b".into()),
+            access_token: "account-b-secret-token".into(),
+            refresh_token: Some("refresh-b".into()),
+            expires_at_unix_secs: Some(future_exp),
+        })
+        .await
+        .unwrap();
+    let provider_b = mgr.scoped_provider(gen_b);
+
+    assert!(matches!(
+        provider_a.access_token().await,
+        Err(DomainError::Unauthenticated(_))
+    ));
+    assert!(matches!(
+        provider_a.refresh_rejected("rotated-access-1").await,
+        Err(DomainError::Unauthenticated(_))
+    ));
+    assert_eq!(
+        provider_b.access_token().await.unwrap(),
+        "account-b-secret-token"
+    );
+
     mgr.clear_session().await.unwrap();
-    assert!(mgr.current_session().await.is_none());
+    assert!(matches!(
+        provider_b.access_token().await,
+        Err(DomainError::Unauthenticated(_))
+    ));
     assert!(mgr.restore_session().await.unwrap().is_none());
 }
