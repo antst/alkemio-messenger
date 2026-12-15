@@ -2396,3 +2396,295 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
         Err(DomainError::Unauthenticated(_))
     ));
 }
+
+#[tokio::test]
+async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_logout_leeway() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let sub_a = Uuid::new_v4();
+    let sub_b = Uuid::new_v4();
+    let sub_orphan = Uuid::new_v4();
+
+    let sub_started = Arc::new(tokio::sync::Notify::new());
+    let sub_started_clone = sub_started.clone();
+    let release_sub = Arc::new(tokio::sync::Notify::new());
+    let release_sub_clone = release_sub.clone();
+    let logout_started = Arc::new(tokio::sync::Notify::new());
+    let logout_started_clone = logout_started.clone();
+    let release_logout = Arc::new(tokio::sync::Notify::new());
+    let release_logout_clone = release_logout.clone();
+    let block_logout = Arc::new(AtomicBool::new(false));
+    let block_logout_clone = block_logout.clone();
+    let matrix_revoked = Arc::new(AtomicBool::new(false));
+    let matrix_revoked_clone = matrix_revoked.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+    let recorded = Arc::new(Mutex::new(Vec::<Req>::new()));
+    let rec_clone = recorded.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = rec_clone.clone();
+            let base_url = base_str.clone();
+            let sub_started = sub_started_clone.clone();
+            let release_sub = release_sub_clone.clone();
+            let logout_started = logout_started_clone.clone();
+            let release_logout = release_logout_clone.clone();
+            let block_logout = block_logout_clone.clone();
+            let matrix_revoked = matrix_revoked_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut auth = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+                let r = Req {
+                    method,
+                    path,
+                    auth,
+                    body: body_part.to_string(),
+                };
+                rec.lock().unwrap().push(r.clone());
+
+                let (status, resp_body) = if r.path == "/_matrix/client/v1/auth_metadata" {
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "issuer": format!("{base_url}/"),
+                            "authorization_endpoint": format!("{base_url}/oauth2/auth"),
+                            "token_endpoint": format!("{base_url}/oauth2/token")
+                        }))
+                        .unwrap(),
+                    )
+                } else if r.path == "/oauth2/token" {
+                    if matrix_revoked.load(Ordering::SeqCst) {
+                        (400, b"{\"error\":\"invalid_grant\"}".to_vec())
+                    } else {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "access_token": "tok-short-life",
+                                "token_type": "Bearer",
+                                // Expires in 30s -> ALREADY inside the 60s proactive refresh leeway
+                                // by the time GraphQL runs after Matrix `/logout`!
+                                "expires_in": 30,
+                                "refresh_token": "rt-short"
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                } else if r.path == "/_matrix/client/v3/logout" {
+                    if block_logout.swap(false, Ordering::SeqCst) {
+                        logout_started.notify_waiters();
+                        release_logout.notified().await;
+                    }
+                    matrix_revoked.store(true, Ordering::SeqCst);
+                    (200, b"{}".to_vec())
+                } else if r.path == "/graphql" {
+                    if r.body.contains("unsubscribePush") {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({ "data": { "unsubscribePush": true } }))
+                                .unwrap(),
+                        )
+                    } else if r.body.contains("ep-orphan") {
+                        sub_started.notify_waiters();
+                        release_sub.notified().await;
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "data": {
+                                    "subscribePush": {
+                                        "id": sub_orphan.to_string(),
+                                        "transport": "apns",
+                                        "status": "ACTIVE",
+                                        "userAgent": null
+                                    }
+                                }
+                            }))
+                            .unwrap(),
+                        )
+                    } else {
+                        let id = if r.body.contains("ep-b") {
+                            sub_b
+                        } else {
+                            sub_a
+                        };
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "data": {
+                                    "subscribePush": {
+                                        "id": id.to_string(),
+                                        "transport": "apns",
+                                        "status": "ACTIVE",
+                                        "userAgent": null
+                                    }
+                                }
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                } else {
+                    (404, b"{}".to_vec())
+                };
+
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&resp_body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap());
+
+    // 1) `subscribePush` commits on server AFTER `logout()` already cleared runtime ->
+    //    `register_push_token` MUST return `Unauthenticated` AND clean up `sub_orphan`!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-1".into()),
+            access_token: "tok-orphan".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    let eng_reg = engine.clone();
+    let reg_task = tokio::spawn(async move {
+        eng_reg
+            .register_push_token(amsg_domain::PushTransport::Apns, "ep-orphan", None)
+            .await
+    });
+    sub_started.notified().await;
+    engine.logout().await.unwrap();
+    release_sub.notify_waiters();
+    assert!(matches!(
+        reg_task.await.unwrap(),
+        Err(DomainError::Unauthenticated(_))
+    ));
+    assert!(recorded.lock().unwrap().iter().any(|r| {
+        r.path == "/graphql"
+            && r.body.contains("unsubscribePush")
+            && r.body.contains(&sub_orphan.to_string())
+    }));
+
+    // 2) Same-account re-login registers a DIFFERENT endpoint (`ep-b` -> `sub_b`) while delayed
+    //    logout of `sub_a` is pending -> delayed logout MUST still unsubscribe `sub_a`!
+    matrix_revoked.store(false, Ordering::SeqCst);
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-2".into()),
+            access_token: "tok-a".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-a", None)
+        .await
+        .unwrap();
+
+    block_logout.store(true, Ordering::SeqCst);
+    let eng_lo = engine.clone();
+    let lo_task = tokio::spawn(async move { eng_lo.logout().await });
+    logout_started.notified().await;
+
+    // Sign THE SAME actor back in and register DIFFERENT endpoint `ep-b` (`sub_b`).
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-3".into()),
+            access_token: "tok-b".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-b", None)
+        .await
+        .unwrap();
+
+    release_logout.notify_waiters();
+    lo_task.await.unwrap().unwrap();
+    assert!(recorded.lock().unwrap().iter().any(|r| {
+        r.path == "/graphql"
+            && r.body.contains("unsubscribePush")
+            && r.body.contains(&sub_a.to_string())
+    }));
+
+    // 3) Post-Matrix-`/logout` leeway: Matrix `/logout` refreshes to `tok-short-life` (expires
+    //    in 30s, inside the 60s leeway window) and revokes the refresh grant -> GraphQL
+    //    `unsubscribePush` MUST send `Bearer tok-short-life` directly without failing to refresh!
+    matrix_revoked.store(false, Ordering::SeqCst);
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-leeway".into()),
+            access_token: "tok-exp".into(),
+            refresh_token: Some("rt-leeway".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    engine.logout().await.unwrap();
+    assert!(recorded.lock().unwrap().iter().any(|r| {
+        r.path == "/graphql"
+            && r.body.contains("unsubscribePush")
+            && r.body.contains(&sub_b.to_string())
+            && r.auth.as_deref() == Some("Bearer tok-short-life")
+    }));
+}

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use amsg_auth::{InMemorySecureStore, OidcClient, OidcConfig, TokenManager};
+use amsg_auth::{InMemorySecureStore, OidcClient, OidcConfig, TokenManager, TokenProvider};
 use amsg_domain::{ActorId, AuthSession, DeviceId, DomainError};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

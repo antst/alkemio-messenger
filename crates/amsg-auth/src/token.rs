@@ -92,13 +92,23 @@ struct InflightRefresh {
 /// local credentials are already wiped. Coalesces onto any already-in-flight refresh rotation
 /// (never double-spending a single-use refresh token) and refreshes expired idle bearers so
 /// remote `unsubscribePush` and Matrix `/logout` revoke cleanly.
-struct LogoutTokenProvider {
+pub struct LogoutTokenProvider {
     inflight: Mutex<Option<RawRefreshRx>>,
     ephemeral: Arc<TokenManager>,
     ephemeral_gen: u64,
 }
 
 impl LogoutTokenProvider {
+    /// Returns the latest access token held by this logout provider without triggering a
+    /// proactive refresh (used for post-Matrix-`/logout` GraphQL `unsubscribePush`, where
+    /// the Matrix refresh grant is already revoked while the bearer remains valid on `/graphql`).
+    pub async fn current_access_token(&self) -> Option<String> {
+        self.ephemeral
+            .current_session()
+            .await
+            .map(|s| s.access_token)
+    }
+
     async fn adopt_inflight_if_present(&self) -> DomainResult<Option<String>> {
         let mut guard = self.inflight.lock().await;
         let Some(rx) = guard.take() else {
@@ -325,7 +335,7 @@ impl TokenManager {
     /// already-in-flight rotation (never reusing a single-use refresh token).
     pub async fn take_session_for_logout(
         &self,
-    ) -> DomainResult<Option<(AuthSession, Arc<dyn TokenProvider>)>> {
+    ) -> DomainResult<Option<(AuthSession, Arc<LogoutTokenProvider>)>> {
         let (captured_session, inflight_raw, cached_meta) = {
             let _store_guard = self.inner.store_lock.lock().await;
             self.inner.store.delete(SESSION_STORE_KEY)?;
@@ -369,7 +379,7 @@ impl TokenManager {
                 .await;
         }
         let ephemeral_gen = ephemeral.set_session(ephemeral_session).await?;
-        let provider: Arc<dyn TokenProvider> = Arc::new(LogoutTokenProvider {
+        let provider = Arc::new(LogoutTokenProvider {
             inflight: Mutex::new(inflight_raw),
             ephemeral,
             ephemeral_gen,

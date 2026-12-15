@@ -4,7 +4,8 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use amsg_auth::{
-    AuthMetadata, AuthorizationRequest, OidcClient, OidcConfig, SecureStore, TokenManager,
+    AuthMetadata, AuthorizationRequest, OidcClient, OidcConfig, SecureStore, StaticTokenProvider,
+    TokenManager, TokenProvider,
 };
 use amsg_domain::{
     ActorId, AuthSession, ChatFilter, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
@@ -1100,15 +1101,23 @@ impl MessengerEngine {
     }
 
     async fn leave_call_locked(&self, room_id: RoomId) -> DomainResult<()> {
-        let active = self.active_calls.write().await.remove(&room_id);
-        let Some(mut call) = active else {
-            return Ok(());
+        // Atomically snapshot `rt` AND remove `call` under strict `runtime -> active_calls`
+        // lock ordering so `leave_call` can never pair an ended session's call handle with
+        // a newly signed-in account's runtime or bearer.
+        let (rt, mut call) = {
+            let rt_guard = self.runtime.read().await;
+            let Some(rt) = rt_guard.clone() else {
+                return Ok(());
+            };
+            let Some(call) = self.active_calls.write().await.remove(&room_id) else {
+                return Ok(());
+            };
+            (rt, call)
         };
         if let Some(hb) = call.heartbeat.take() {
             let _ = hb.stop_tx.send(true);
             let _ = hb.join.await;
         }
-        let rt = self.require_runtime().await?;
         if let Err(err) = rt.matrix.leave_call(&call.creds).await {
             // Retain the call handle for retry ONLY if the same runtime is still active
             // (under strict `runtime -> active_calls` lock ordering so a concurrent logout
@@ -1141,12 +1150,35 @@ impl MessengerEngine {
     ) -> DomainResult<PushSubscriptionInfo> {
         let _push_guard = self.push_lock.lock().await;
         let rt = self.require_runtime().await?;
-        let info = rt
+        let (info, used_bearer) = rt
             .graphql
-            .subscribe_push(transport, device_token, user_agent)
+            .subscribe_push_with_bearer(transport, device_token, user_agent)
             .await?;
         if let Ok(uuid) = Uuid::parse_str(&info.id) {
-            *self.push_subscription_id.write().await = Some(uuid);
+            // Atomically verify `rt` is still the active runtime under strict
+            // `push_lock -> runtime -> push_subscription_id` lock order. If `logout()`
+            // cleared `rt` while `subscribePush` was in flight, immediately unsubscribe
+            // the orphaned ID using the bearer that just succeeded on `/graphql`.
+            let installed = {
+                let rt_guard = self.runtime.read().await;
+                if rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
+                    *self.push_subscription_id.write().await = Some(uuid);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !installed {
+                if *self.push_subscription_id.read().await != Some(uuid) {
+                    let _ = rt
+                        .graphql
+                        .unsubscribe_push_with_bearer(uuid, &used_bearer)
+                        .await;
+                }
+                return Err(DomainError::Unauthenticated(
+                    "session ended during push registration".into(),
+                ));
+            }
         }
         Ok(info)
     }
@@ -1174,23 +1206,26 @@ impl MessengerEngine {
             let _lifecycle = self.lifecycle_lock.lock().await;
             self.stop_workers_locked().await;
 
-            // Atomically clear `runtime` AND drain `active_calls` under the strict lock order
-            // `runtime -> active_calls` so no in-flight `join_call`/`leave_call` can re-insert
-            // call state after logout clears the runtime.
-            let drained_calls: Vec<ActiveCall> = {
+            // Atomically clear `runtime`, drain `active_calls`, AND take `push_subscription_id`
+            // under strict `runtime -> active_calls / push_subscription_id` lock ordering so no
+            // in-flight `join_call`, `leave_call`, or `register_push_token` can sneak state into
+            // the engine after logout clears `runtime`.
+            let (drained_calls, push_sub_id): (Vec<ActiveCall>, Option<Uuid>) = {
                 let mut rt_guard = self.runtime.write().await;
                 let _ = rt_guard.take();
-                self.active_calls
+                let calls = self
+                    .active_calls
                     .write()
                     .await
                     .drain()
                     .map(|(_, c)| c)
-                    .collect()
+                    .collect();
+                let push_id = self.push_subscription_id.write().await.take();
+                (calls, push_id)
             };
             if let Ok(mut guard) = self.active_store.write() {
                 *guard = None;
             }
-            let push_sub_id = self.push_subscription_id.write().await.take();
             let logout_ctx = self.tokens.take_session_for_logout().await?;
             let _ = self.events.send(CoreEvent::SessionChanged {
                 authenticated: false,
@@ -1214,6 +1249,7 @@ impl MessengerEngine {
         };
 
         let mut revocation_err: Option<DomainError> = None;
+        let mut matrix_logout_ok = false;
 
         // Run Matrix call-leave & device logout BEFORE acquiring `push_lock` so any in-flight
         // token refresh/rotation finishes outside `push_lock` (and per server-go#263 D7, the
@@ -1231,28 +1267,36 @@ impl MessengerEngine {
                     warn!(room = %creds.room_id.0, error = %err, "remote call leave during logout failed");
                 }
             }
-            if let Err(err) = cleanup_matrix.logout().await {
-                warn!(error = %err, "remote Matrix logout failed");
-                revocation_err = Some(err);
+            match cleanup_matrix.logout().await {
+                Ok(()) => matrix_logout_ok = true,
+                Err(err) => {
+                    warn!(error = %err, "remote Matrix logout failed");
+                    revocation_err = Some(err);
+                }
             }
         }
 
         if let Some(sub_id) = push_sub_id {
             let _push_guard = self.push_lock.lock().await;
-            // On `server-go`, signing back into the same account with the same endpoint reuses
-            // `sub_id`. Never delete a subscription if the same account is already active again!
-            let same_actor_active = self
-                .runtime
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|rt| rt.actor_id == session.actor_id);
+            // Skip `unsubscribePush` ONLY if the exact `sub_id` was actively reused by a
+            // newer session's `register_push_token` (same-account sign-in without reusing
+            // that endpoint MUST still unsubscribe the old endpoint!).
             let sub_reused_active = *self.push_subscription_id.read().await == Some(sub_id);
-            if !same_actor_active && !sub_reused_active {
+            if !sub_reused_active {
+                // If Matrix `/logout` already revoked the refresh grant, send the existing
+                // bearer directly via `StaticTokenProvider` so entering the 60s proactive
+                // refresh leeway never fails GraphQL cleanup while `/graphql` still accepts it.
+                let gql_tokens: Arc<dyn TokenProvider> = if matrix_logout_ok
+                    && let Some(tok) = logout_provider.current_access_token().await
+                {
+                    Arc::new(StaticTokenProvider::new(tok))
+                } else {
+                    logout_provider
+                };
                 let cleanup_gql = AlkemioGraphqlClient::new(
                     self.http.clone(),
                     self.config.graphql_url.clone(),
-                    logout_provider,
+                    gql_tokens,
                 );
                 if let Err(err) = cleanup_gql.unsubscribe_push(sub_id).await {
                     warn!(error = %err, "remote push unsubscribe during logout failed");

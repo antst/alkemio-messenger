@@ -119,6 +119,21 @@ impl AlkemioGraphqlClient {
         device_token: &str,
         user_agent: Option<&str>,
     ) -> DomainResult<PushSubscriptionInfo> {
+        let (info, _) = self
+            .subscribe_push_with_bearer(transport, device_token, user_agent)
+            .await?;
+        Ok(info)
+    }
+
+    /// Subscribes for push notifications and also returns the exact bearer token that
+    /// succeeded on `/graphql`, allowing callers to clean up an orphaned subscription if
+    /// logout invalidated the session's `ScopedTokenProvider` while `subscribePush` was in flight.
+    pub async fn subscribe_push_with_bearer(
+        &self,
+        transport: PushTransport,
+        device_token: &str,
+        user_agent: Option<&str>,
+    ) -> DomainResult<(PushSubscriptionInfo, String)> {
         const MUTATION: &str = r#"
             mutation AmsgSubscribePush($transport: String!, $endpoint: String!, $userAgent: String) {
                 subscribePush(transport: $transport, endpoint: $endpoint, userAgent: $userAgent) {
@@ -144,8 +159,8 @@ impl AlkemioGraphqlClient {
             user_agent: Option<String>,
         }
 
-        let data: Data = self
-            .execute(
+        let (data, used_bearer): (Data, String) = self
+            .execute_with_bearer(
                 MUTATION,
                 json!({
                     "transport": transport.as_alkemio_wire(),
@@ -155,12 +170,15 @@ impl AlkemioGraphqlClient {
             )
             .await?;
 
-        Ok(PushSubscriptionInfo {
-            id: data.subscribe_push.id.to_string(),
-            transport: data.subscribe_push.transport,
-            status: data.subscribe_push.status,
-            user_agent: data.subscribe_push.user_agent,
-        })
+        Ok((
+            PushSubscriptionInfo {
+                id: data.subscribe_push.id.to_string(),
+                transport: data.subscribe_push.transport,
+                status: data.subscribe_push.status,
+                user_agent: data.subscribe_push.user_agent,
+            },
+            used_bearer,
+        ))
     }
 
     pub async fn unsubscribe_push(&self, subscription_id: Uuid) -> DomainResult<bool> {
@@ -180,6 +198,21 @@ impl AlkemioGraphqlClient {
             .execute(MUTATION, json!({ "id": subscription_id }))
             .await?;
         Ok(data.unsubscribe_push)
+    }
+
+    /// Unsubscribes a push subscription directly with a previously validated bearer token
+    /// (used for post-logout cleanup without touching `TokenProvider`).
+    pub async fn unsubscribe_push_with_bearer(
+        &self,
+        subscription_id: Uuid,
+        bearer: &str,
+    ) -> DomainResult<bool> {
+        let client = AlkemioGraphqlClient::new(
+            self.http.clone(),
+            self.endpoint.clone(),
+            Arc::new(amsg_auth::StaticTokenProvider::new(bearer)),
+        );
+        client.unsubscribe_push(subscription_id).await
     }
 
     pub async fn reset_push_badge_count(&self) -> DomainResult<bool> {
@@ -264,6 +297,15 @@ impl AlkemioGraphqlClient {
         query: &str,
         variables: serde_json::Value,
     ) -> DomainResult<T> {
+        let (data, _) = self.execute_with_bearer(query, variables).await?;
+        Ok(data)
+    }
+
+    async fn execute_with_bearer<T: for<'de> Deserialize<'de>>(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> DomainResult<(T, String)> {
         let mut token = self.tokens.access_token().await?;
 
         for attempt in 0..2 {
@@ -317,9 +359,10 @@ impl AlkemioGraphqlClient {
                 return Err(DomainError::Protocol(format!("graphql error: {msg}")));
             }
 
-            return envelope
+            let data = envelope
                 .data
-                .ok_or_else(|| DomainError::Protocol("graphql response missing data".into()));
+                .ok_or_else(|| DomainError::Protocol("graphql response missing data".into()))?;
+            return Ok((data, token));
         }
 
         Err(DomainError::Unauthenticated(

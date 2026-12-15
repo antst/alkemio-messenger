@@ -6,4 +6,6 @@ pub mod token;
 pub use oidc::{AuthMetadata, AuthorizationRequest, OidcClient, OidcConfig, TokenResponse};
 pub use pkce::PkcePair;
 pub use store::{InMemorySecureStore, SecureStore};
-pub use token::{ScopedTokenProvider, StaticTokenProvider, TokenManager, TokenProvider};
+pub use token::{
+    LogoutTokenProvider, ScopedTokenProvider, StaticTokenProvider, TokenManager, TokenProvider,
+};
