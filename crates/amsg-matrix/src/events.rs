@@ -1,0 +1,317 @@
+use amsg_domain::{
+    ActorId, CallSummary, MatrixIdCodec, MediaAttachment, Mentions, MessageBody, MessageContent,
+    MessageId, ReactionGroup, ReplyPreview, RoomId, SendState, ThreadSummary, TimelineItem,
+};
+use serde_json::Value;
+
+/// Translates a raw Matrix room event JSON object from `alkem-io/server-go`
+/// (sync, `/messages`, `/threads`, `/relations`, `/search`) into an Alkemio `TimelineItem`.
+pub fn decode_timeline_event(
+    codec: &MatrixIdCodec,
+    room_id: RoomId,
+    my_actor_id: ActorId,
+    ev: &Value,
+) -> Option<TimelineItem> {
+    let event_type = ev.get("type")?.as_str()?;
+    let event_id_str = ev.get("event_id")?.as_str()?;
+    let sender_str = ev.get("sender")?.as_str()?;
+    let ts_ms = ev.get("origin_server_ts")?.as_i64()?;
+
+    let id = codec.parse_event(event_id_str).ok()?;
+    let sender_id = codec.parse_user(sender_str).ok()?;
+
+    let unsigned = ev.get("unsigned");
+    let raw_content = ev.get("content").unwrap_or(&Value::Null);
+
+    // Bundled latest edit (`unsigned.m.relations.m.replace`) produced by `server-go`.
+    let bundled_replace = unsigned
+        .and_then(|u| u.get("m.relations"))
+        .and_then(|r| r.get("m.replace"))
+        .and_then(|rep| rep.get("content"))
+        .and_then(|c| c.get("m.new_content"));
+
+    let is_edited = bundled_replace.is_some();
+    let effective_content = bundled_replace.unwrap_or(raw_content);
+
+    let is_redacted = unsigned.and_then(|u| u.get("redacted_because")).is_some()
+        || (event_type == "m.room.message"
+            && raw_content.as_object().is_some_and(|m| m.is_empty()));
+
+    let content = if is_redacted {
+        MessageContent::Redacted
+    } else {
+        match event_type {
+            "m.room.message" => decode_room_message(codec, effective_content)?,
+            "m.call.notify" | "org.matrix.msc4075.call.notify" => {
+                MessageContent::Call(CallSummary {
+                    call_id: raw_content
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    active_participants: vec![sender_id],
+                })
+            }
+            _ => return None,
+        }
+    };
+
+    let relates_to = raw_content.get("m.relates_to");
+    let thread_root_id = relates_to
+        .filter(|r| r.get("rel_type").and_then(Value::as_str) == Some("m.thread"))
+        .and_then(|r| r.get("event_id").and_then(Value::as_str))
+        .and_then(|raw| codec.parse_event(raw).ok());
+
+    let reply_to = relates_to
+        .and_then(|r| r.get("m.in_reply_to"))
+        .and_then(|r| r.get("event_id").and_then(Value::as_str))
+        .and_then(|raw| codec.parse_event(raw).ok())
+        .map(|target_message_id| ReplyPreview {
+            target_message_id,
+            sender_id,
+            sender_name: None,
+            snippet: String::new(),
+        });
+
+    let thread_summary = decode_thread_summary(codec, unsigned);
+    let reactions = decode_reactions(codec, my_actor_id, unsigned);
+
+    Some(TimelineItem {
+        id,
+        matrix_event_id: event_id_str.to_string(),
+        room_id,
+        sender_id,
+        sender_name: None,
+        sender_avatar_mxc: None,
+        timestamp_ms: ts_ms,
+        content,
+        is_edited,
+        reply_to,
+        thread_root_id,
+        thread_summary,
+        reactions,
+        send_state: SendState::Sent,
+    })
+}
+
+fn decode_room_message(codec: &MatrixIdCodec, content: &Value) -> Option<MessageContent> {
+    let msgtype = content.get("msgtype")?.as_str()?;
+    let body = extract_body(codec, content);
+
+    match msgtype {
+        "m.text" | "m.notice" | "m.emote" => Some(MessageContent::Text(body)),
+        "m.image" => Some(MessageContent::Image {
+            caption: optional_caption(content, body),
+            media: extract_media(content)?,
+        }),
+        "m.file" => Some(MessageContent::File {
+            caption: optional_caption(content, body),
+            media: extract_media(content)?,
+        }),
+        "m.audio" => Some(MessageContent::Audio {
+            caption: optional_caption(content, body),
+            media: extract_media(content)?,
+            is_voice_note: content.get("org.matrix.msc3245.voice").is_some(),
+        }),
+        "m.video" => Some(MessageContent::Video {
+            caption: optional_caption(content, body),
+            media: extract_media(content)?,
+        }),
+        _ => None,
+    }
+}
+
+fn extract_body(codec: &MatrixIdCodec, content: &Value) -> MessageBody {
+    let plain = content
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let html = content
+        .get("formatted_body")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let mentions = content
+        .get("m.mentions")
+        .map(|m| {
+            let user_ids = m
+                .get("user_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|s| codec.parse_user(s).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let room = m.get("room").and_then(Value::as_bool).unwrap_or(false);
+            Mentions { user_ids, room }
+        })
+        .unwrap_or_default();
+
+    MessageBody {
+        plain,
+        html,
+        mentions,
+    }
+}
+
+fn optional_caption(content: &Value, body: MessageBody) -> Option<MessageBody> {
+    let filename = content.get("filename").and_then(Value::as_str);
+    if body.plain.is_empty() || filename == Some(body.plain.as_str()) {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+fn extract_media(content: &Value) -> Option<MediaAttachment> {
+    let mxc_uri = content.get("url")?.as_str()?.to_string();
+    let info = content.get("info");
+    Some(MediaAttachment {
+        mxc_uri,
+        filename: content
+            .get("filename")
+            .or_else(|| content.get("body"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        mime_type: info
+            .and_then(|i| i.get("mimetype"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        size_bytes: info.and_then(|i| i.get("size")).and_then(Value::as_u64),
+        width: info
+            .and_then(|i| i.get("w"))
+            .and_then(Value::as_u64)
+            .map(|v| v as u32),
+        height: info
+            .and_then(|i| i.get("h"))
+            .and_then(Value::as_u64)
+            .map(|v| v as u32),
+        duration_ms: info.and_then(|i| i.get("duration")).and_then(Value::as_u64),
+        thumbnail_mxc_uri: info
+            .and_then(|i| i.get("thumbnail_url"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    })
+}
+
+fn decode_thread_summary(codec: &MatrixIdCodec, unsigned: Option<&Value>) -> Option<ThreadSummary> {
+    let thread = unsigned?.get("m.relations")?.get("m.thread")?;
+    let reply_count = thread.get("count").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let latest = thread.get("latest_event");
+    let latest_reply_id = latest
+        .and_then(|e| e.get("event_id"))
+        .and_then(Value::as_str)
+        .and_then(|raw| codec.parse_event(raw).ok());
+    let latest_reply_ts_ms = latest
+        .and_then(|e| e.get("origin_server_ts"))
+        .and_then(Value::as_i64);
+    Some(ThreadSummary {
+        reply_count,
+        latest_reply_id,
+        latest_reply_ts_ms,
+        has_unread: false,
+    })
+}
+
+fn decode_reactions(
+    codec: &MatrixIdCodec,
+    my_actor_id: ActorId,
+    unsigned: Option<&Value>,
+) -> Vec<ReactionGroup> {
+    let Some(chunks) = unsigned
+        .and_then(|u| u.get("m.relations"))
+        .and_then(|r| r.get("m.annotation"))
+        .and_then(|a| a.get("chunk"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    chunks
+        .iter()
+        .filter_map(|chunk| {
+            let key = chunk.get("key")?.as_str()?.to_string();
+            let count = chunk.get("count")?.as_u64()? as u32;
+            let my_id: Option<MessageId> = chunk
+                .get("sender")
+                .and_then(Value::as_str)
+                .and_then(|s| codec.parse_user(s).ok())
+                .filter(|&actor| actor == my_actor_id)
+                .and_then(|_| chunk.get("event_id").and_then(Value::as_str))
+                .and_then(|raw| codec.parse_event(raw).ok());
+            Some(ReactionGroup {
+                key,
+                count,
+                reacted_by_me: my_id.is_some(),
+                my_reaction_event_id: my_id,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn decodes_edited_threaded_message_with_reactions() {
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let sender = ActorId(Uuid::new_v4());
+        let event_id = MessageId(Uuid::new_v4());
+        let root_id = MessageId(Uuid::new_v4());
+
+        let raw = json!({
+            "type": "m.room.message",
+            "event_id": codec.format_event(event_id),
+            "sender": codec.format_user(sender),
+            "origin_server_ts": 1730000000000i64,
+            "content": {
+                "msgtype": "m.text",
+                "body": "original",
+                "m.relates_to": {
+                    "rel_type": "m.thread",
+                    "event_id": codec.format_event(root_id),
+                    "m.in_reply_to": { "event_id": codec.format_event(root_id) }
+                }
+            },
+            "unsigned": {
+                "m.relations": {
+                    "m.replace": {
+                        "content": {
+                            "m.new_content": {
+                                "msgtype": "m.text",
+                                "body": "edited body",
+                                "m.mentions": { "user_ids": [codec.format_user(sender)], "room": false }
+                            }
+                        }
+                    },
+                    "m.annotation": {
+                        "chunk": [
+                            { "type": "m.reaction", "key": "👍", "count": 3 }
+                        ]
+                    }
+                }
+            }
+        });
+
+        let item = decode_timeline_event(&codec, room_id, sender, &raw).unwrap();
+        assert!(item.is_edited);
+        assert_eq!(item.thread_root_id, Some(root_id));
+        assert_eq!(item.reactions.len(), 1);
+        assert_eq!(item.reactions[0].key, "👍");
+        assert_eq!(item.reactions[0].count, 3);
+        match item.content {
+            MessageContent::Text(b) => {
+                assert_eq!(b.plain, "edited body");
+                assert_eq!(b.mentions.user_ids, vec![sender]);
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+}

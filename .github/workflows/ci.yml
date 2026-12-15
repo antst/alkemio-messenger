@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+
+jobs:
+  rust-workspace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Verify UniFFI Swift & Kotlin bindings
+        run: |
+          cargo build -p amsg-ffi
+          cargo run -p amsg-ffi --bin uniffi-bindgen -- generate \
+            --library target/debug/libamsg_ffi.so \
+            --language swift \
+            --out-dir target/ci-swift
+          cargo run -p amsg-ffi --bin uniffi-bindgen -- generate \
+            --library target/debug/libamsg_ffi.so \
+            --language kotlin \
+            --out-dir target/ci-kotlin

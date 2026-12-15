@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+amsg-auth.workspace = true
 amsg-domain.workspace = true
 futures-util.workspace = true
 matrix-sdk.workspace = true
@@ -16,3 +17,6 @@ tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

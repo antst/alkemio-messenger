@@ -164,14 +164,20 @@ mod tests {
     #[test]
     fn rejects_foreign_or_non_canonical_ids() {
         let codec = MatrixIdCodec::new("alkem.io").unwrap();
-        assert!(codec
-            .parse_user("@01960f0c-6c2d-7a2b-8f1e-123456789abc:other.org")
-            .is_err());
-        assert!(codec
-            .parse_user("@01960F0C-6C2D-7A2B-8F1E-123456789ABC:alkem.io")
-            .is_err());
-        assert!(codec
-            .parse_mxc("mxc://other.org/01960f0c-6c2d-7a2b-8f1e-123456789abc")
-            .is_err());
+        assert!(
+            codec
+                .parse_user("@01960f0c-6c2d-7a2b-8f1e-123456789abc:other.org")
+                .is_err()
+        );
+        assert!(
+            codec
+                .parse_user("@01960F0C-6C2D-7A2B-8F1E-123456789ABC:alkem.io")
+                .is_err()
+        );
+        assert!(
+            codec
+                .parse_mxc("mxc://other.org/01960f0c-6c2d-7a2b-8f1e-123456789abc")
+                .is_err()
+        );
     }
 }

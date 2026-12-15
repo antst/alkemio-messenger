@@ -10,9 +10,14 @@ amsg-auth.workspace = true
 amsg-domain.workspace = true
 amsg-graphql.workspace = true
 amsg-matrix.workspace = true
+amsg-store.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"

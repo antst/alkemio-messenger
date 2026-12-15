@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/amsg-domain",
+    "crates/amsg-store",
     "crates/amsg-auth",
     "crates/amsg-matrix",
     "crates/amsg-graphql",
@@ -17,6 +18,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 amsg-domain = { path = "crates/amsg-domain" }
+amsg-store = { path = "crates/amsg-store" }
 amsg-auth = { path = "crates/amsg-auth" }
 amsg-matrix = { path = "crates/amsg-matrix" }
 amsg-graphql = { path = "crates/amsg-graphql" }
@@ -28,6 +30,7 @@ futures-util = "0.3"
 matrix-sdk = { version = "0.18.0", default-features = false, features = ["bundled-sqlite", "markdown"] }
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

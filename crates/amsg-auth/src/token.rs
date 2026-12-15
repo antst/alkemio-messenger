@@ -86,9 +86,12 @@ impl TokenManager {
 #[async_trait]
 impl TokenProvider for TokenManager {
     async fn access_token(&self) -> DomainResult<String> {
-        let snapshot = self.session.read().await.clone().ok_or_else(|| {
-            DomainError::Unauthenticated("no active session".into())
-        })?;
+        let snapshot = self
+            .session
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| DomainError::Unauthenticated("no active session".into()))?;
 
         if !Self::is_expiring(snapshot.expires_at_unix_secs) {
             return Ok(snapshot.access_token);
@@ -100,18 +103,22 @@ impl TokenProvider for TokenManager {
     async fn force_refresh(&self) -> DomainResult<String> {
         let _guard = self.refresh_lock.lock().await;
 
-        let mut session = self.session.read().await.clone().ok_or_else(|| {
-            DomainError::Unauthenticated("no active session".into())
-        })?;
+        let mut session = self
+            .session
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| DomainError::Unauthenticated("no active session".into()))?;
 
         // Re-check after acquiring the single-flight lock in case another task just refreshed.
         if !Self::is_expiring(session.expires_at_unix_secs) {
             return Ok(session.access_token);
         }
 
-        let refresh_token = session.refresh_token.clone().ok_or_else(|| {
-            DomainError::Unauthenticated("session has no refresh token".into())
-        })?;
+        let refresh_token = session
+            .refresh_token
+            .clone()
+            .ok_or_else(|| DomainError::Unauthenticated("session has no refresh token".into()))?;
 
         let metadata = match self.metadata.read().await.clone() {
             Some(m) => m,

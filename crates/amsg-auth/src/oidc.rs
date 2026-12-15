@@ -215,8 +215,14 @@ mod tests {
 
         let query: std::collections::HashMap<_, _> =
             req.authorize_url.query_pairs().into_owned().collect();
-        assert_eq!(query.get("client_id").map(String::as_str), Some("alkemio-messenger"));
-        assert_eq!(query.get("code_challenge_method").map(String::as_str), Some("S256"));
+        assert_eq!(
+            query.get("client_id").map(String::as_str),
+            Some("alkemio-messenger")
+        );
+        assert_eq!(
+            query.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
         assert!(
             query
                 .get("scope")

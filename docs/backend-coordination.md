@@ -4,6 +4,7 @@
 
 ## 1. Combined Matrix + GraphQL OAuth Client (Needed for M1/M2)
 
+- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/263
 - **Why:** Today, `alkemio-web-go` uses an HTTP-only session cookie (not a Matrix device grant), while Matrix OAuth clients (`element-web`, `element-x-android`) carry `audience: ["urn:alkemio:matrix"]` and `claims: []` (missing `alkemio_actor_id` and GraphQL's `BEARER_AUD_ALLOW_LIST` audience).
 - **Minimal change:**
   1. Add one `oidc.client` seed row (`alkemio-messenger`) in `db/seed/attributes/attribute_type.tsv`:
@@ -17,6 +18,7 @@
 
 ## 2. Multi-App APNs Topic & Rich Push Payload (Needed for M3/M4)
 
+- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/264
 - **Why:** `internal/adapter/push/apns.go` currently sends with one static `APNS_TOPIC` (the main Alkemio mobile app bundle ID), and push payloads contain only `{title, body, url, badge}`.
 - **Minimal change:**
   1. Support an `amsg` APNs transport (e.g., `transport.apns_amsg` or an app-scoped topic config) bound to `amsg`'s Apple bundle ID (`io.alkem.amsg`) so both the main Alkemio app and `amsg` can receive APNs pushes concurrently.
@@ -25,6 +27,7 @@
 
 ## 3. Incoming Call Push (`VoIP` APNs + High-Priority FCM) (Needed for M3/M4/M5)
 
+- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/265
 - **Why:** Native CallKit (iOS) requires PushKit VoIP pushes (`apns-push-type: voip`, `apns-topic: <bundle-id>.voip`), and Android `TelecomManager` requires high-priority FCM data messages to ring when the app is backgrounded/terminated.
 - **Minimal change:**
   1. Wire `call_notify` (`m.call.notify`) outbox/notification handling to an **immediate** (non-digested) push delivery carrying `{type: "call", room_id, call_id, caller_id, caller_name}`.

@@ -96,11 +96,7 @@ impl AlkemioGraphqlClient {
             .actor
             .map(|a| ActorId(a.id))
             .ok_or_else(|| DomainError::Unauthenticated("viewer has no actor".into()))?;
-        let matrix_user_id = data
-            .viewer
-            .matrix
-            .map(|m| m.user_id)
-            .unwrap_or_default();
+        let matrix_user_id = data.viewer.matrix.map(|m| m.user_id).unwrap_or_default();
         let unread_notifications = data.viewer.unread.map(|u| u.notifications).unwrap_or(0);
         let second_factor_required = data
             .viewer
@@ -279,9 +275,17 @@ impl AlkemioGraphqlClient {
             .map_err(|e| DomainError::Network(format!("graphql request failed: {e}")))?;
 
         match resp.status().as_u16() {
-            401 => return Err(DomainError::Unauthenticated("graphql bearer rejected".into())),
+            401 => {
+                return Err(DomainError::Unauthenticated(
+                    "graphql bearer rejected".into(),
+                ));
+            }
             403 => return Err(DomainError::SecondFactorRequired),
-            503 => return Err(DomainError::Unavailable("graphql backend unavailable".into())),
+            503 => {
+                return Err(DomainError::Unavailable(
+                    "graphql backend unavailable".into(),
+                ));
+            }
             s if !(200..300).contains(&s) => {
                 return Err(DomainError::Protocol(format!("graphql HTTP {s}")));
             }

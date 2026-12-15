@@ -1,0 +1,334 @@
+use std::collections::HashMap;
+
+use amsg_domain::{
+    ActorId, DomainError, DomainResult, MatrixIdCodec, PresenceState, RoomId, RoomMember,
+    RoomMemberRole, UserDirectoryEntry,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::http::MatrixHttp;
+use crate::messaging::encode_seg;
+
+#[derive(Deserialize)]
+struct CreateRoomResp {
+    room_id: String,
+}
+
+#[derive(Deserialize)]
+struct UserDirectoryResp {
+    #[serde(default)]
+    results: Vec<UserDirectoryRow>,
+}
+
+#[derive(Deserialize)]
+struct UserDirectoryRow {
+    user_id: String,
+    display_name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct JoinedMembersResp {
+    #[serde(default)]
+    joined: HashMap<String, JoinedMemberProfile>,
+}
+
+#[derive(Deserialize)]
+struct JoinedMemberProfile {
+    display_name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+/// Complete DM & Group conversation management matching `alkem-io/server-go`'s strict
+/// Matrix endpoints (names 3–128 chars, 1..=99 invitees, strict JSON decoding).
+pub struct RoomOps<'a> {
+    pub http: &'a MatrixHttp,
+    pub codec: &'a MatrixIdCodec,
+    pub my_actor_id: ActorId,
+}
+
+impl<'a> RoomOps<'a> {
+    pub async fn search_user_directory(
+        &self,
+        search_term: &str,
+        limit: u32,
+    ) -> DomainResult<Vec<UserDirectoryEntry>> {
+        let body = json!({
+            "search_term": search_term,
+            "limit": limit.clamp(1, 50),
+        });
+        let resp: UserDirectoryResp = self
+            .http
+            .post_json("/_matrix/client/v3/user_directory/search", &body)
+            .await?;
+
+        Ok(resp
+            .results
+            .into_iter()
+            .filter_map(|row| {
+                let actor_id = self.codec.parse_user(&row.user_id).ok()?;
+                Some(UserDirectoryEntry {
+                    actor_id,
+                    matrix_user_id: row.user_id,
+                    display_name: row.display_name,
+                    avatar_mxc: row.avatar_url,
+                })
+            })
+            .collect())
+    }
+
+    pub async fn create_direct(&self, peer_actor_id: ActorId) -> DomainResult<RoomId> {
+        let body = json!({
+            "is_direct": true,
+            "preset": "trusted_private_chat",
+            "invite": [self.codec.format_user(peer_actor_id)],
+        });
+        let resp: CreateRoomResp = self
+            .http
+            .post_json("/_matrix/client/v3/createRoom", &body)
+            .await?;
+        self.codec.parse_room(&resp.room_id)
+    }
+
+    pub async fn create_group(
+        &self,
+        name: Option<&str>,
+        topic: Option<&str>,
+        invitees: &[ActorId],
+        avatar_mxc: Option<&str>,
+    ) -> DomainResult<RoomId> {
+        if invitees.is_empty() || invitees.len() > 99 {
+            return Err(DomainError::InvalidConfig(
+                "group conversation requires 1 to 99 invitees".into(),
+            ));
+        }
+        if let Some(n) = name {
+            let len = n.chars().count();
+            if !(3..=128).contains(&len) {
+                return Err(DomainError::InvalidConfig(
+                    "group name must be 3 to 128 characters".into(),
+                ));
+            }
+        }
+
+        let invite: Vec<String> = invitees
+            .iter()
+            .map(|id| self.codec.format_user(*id))
+            .collect();
+
+        let mut body = json!({
+            "is_direct": false,
+            "preset": "private_chat",
+            "invite": invite,
+        });
+        if let Some(n) = name {
+            body["name"] = json!(n);
+        }
+        if let Some(t) = topic {
+            body["topic"] = json!(t);
+        }
+        if let Some(mxc) = avatar_mxc {
+            body["initial_state"] = json!([{
+                "type": "m.room.avatar",
+                "state_key": "",
+                "content": { "url": mxc }
+            }]);
+        }
+
+        let resp: CreateRoomResp = self
+            .http
+            .post_json("/_matrix/client/v3/createRoom", &body)
+            .await?;
+        self.codec.parse_room(&resp.room_id)
+    }
+
+    pub async fn list_members(&self, room_id: RoomId) -> DomainResult<Vec<RoomMember>> {
+        let room = self.codec.format_room(room_id);
+        let joined_path = format!(
+            "/_matrix/client/v3/rooms/{}/joined_members",
+            encode_seg(&room)
+        );
+        let pl_path = format!(
+            "/_matrix/client/v3/rooms/{}/state/m.room.power_levels",
+            encode_seg(&room)
+        );
+
+        let joined: JoinedMembersResp = self.http.get_json(&joined_path).await?;
+        let power_levels: Value = self.http.get_json(&pl_path).await.unwrap_or(Value::Null);
+        let users_pl = power_levels.get("users").and_then(Value::as_object);
+        let default_pl = power_levels
+            .get("users_default")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+
+        let mut members: Vec<RoomMember> = joined
+            .joined
+            .into_iter()
+            .filter_map(|(user_id, profile)| {
+                let actor_id = self.codec.parse_user(&user_id).ok()?;
+                let level = users_pl
+                    .and_then(|m| m.get(&user_id))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(default_pl);
+                Some(RoomMember {
+                    actor_id,
+                    matrix_user_id: user_id,
+                    display_name: profile.display_name,
+                    avatar_mxc: profile.avatar_url,
+                    role: RoomMemberRole::from_power_level(level),
+                    presence: PresenceState::Offline,
+                })
+            })
+            .collect();
+
+        members.sort_by(|a, b| {
+            b.role
+                .to_power_level()
+                .cmp(&a.role.to_power_level())
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+        Ok(members)
+    }
+
+    pub async fn invite(&self, room_id: RoomId, actor_id: ActorId) -> DomainResult<()> {
+        let room = self.codec.format_room(room_id);
+        let path = format!("/_matrix/client/v3/rooms/{}/invite", encode_seg(&room));
+        let _: Value = self
+            .http
+            .post_json(
+                &path,
+                &json!({ "user_id": self.codec.format_user(actor_id) }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn kick(
+        &self,
+        room_id: RoomId,
+        actor_id: ActorId,
+        reason: Option<&str>,
+    ) -> DomainResult<()> {
+        self.moderate(room_id, "kick", actor_id, reason).await
+    }
+
+    pub async fn ban(
+        &self,
+        room_id: RoomId,
+        actor_id: ActorId,
+        reason: Option<&str>,
+    ) -> DomainResult<()> {
+        self.moderate(room_id, "ban", actor_id, reason).await
+    }
+
+    pub async fn unban(&self, room_id: RoomId, actor_id: ActorId) -> DomainResult<()> {
+        self.moderate(room_id, "unban", actor_id, None).await
+    }
+
+    pub async fn leave(&self, room_id: RoomId) -> DomainResult<()> {
+        let room = self.codec.format_room(room_id);
+        let path = format!("/_matrix/client/v3/rooms/{}/leave", encode_seg(&room));
+        let _: Value = self.http.post_json(&path, &json!({})).await?;
+        Ok(())
+    }
+
+    pub async fn set_room_name(&self, room_id: RoomId, name: &str) -> DomainResult<()> {
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/state/m.room.name",
+            encode_seg(&room)
+        );
+        let _: Value = self.http.put_json(&path, &json!({ "name": name })).await?;
+        Ok(())
+    }
+
+    pub async fn set_room_avatar(&self, room_id: RoomId, mxc_uri: &str) -> DomainResult<()> {
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/state/m.room.avatar",
+            encode_seg(&room)
+        );
+        let _: Value = self
+            .http
+            .put_json(&path, &json!({ "url": mxc_uri }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_member_role(
+        &self,
+        room_id: RoomId,
+        actor_id: ActorId,
+        role: RoomMemberRole,
+    ) -> DomainResult<()> {
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/state/m.room.power_levels",
+            encode_seg(&room)
+        );
+        let mut current: Value = self.http.get_json(&path).await?;
+        let user_id = self.codec.format_user(actor_id);
+        if let Some(users) = current.get_mut("users").and_then(Value::as_object_mut) {
+            users.insert(user_id, json!(role.to_power_level()));
+        } else {
+            current["users"] = json!({ user_id: role.to_power_level() });
+        }
+        let _: Value = self.http.put_json(&path, &current).await?;
+        Ok(())
+    }
+
+    /// Sets or removes a Matrix room tag (e.g., `m.favourite` for pinned chats,
+    /// `m.lowpriority` for archived chats, or custom `u.<folder>` tags).
+    pub async fn set_room_tag(
+        &self,
+        room_id: RoomId,
+        tag: &str,
+        order: Option<f64>,
+    ) -> DomainResult<()> {
+        let user = self.codec.format_user(self.my_actor_id);
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/user/{}/rooms/{}/tags/{}",
+            encode_seg(&user),
+            encode_seg(&room),
+            encode_seg(tag)
+        );
+        let body = match order {
+            Some(o) => json!({ "order": o }),
+            None => json!({}),
+        };
+        let _: Value = self.http.put_json(&path, &body).await?;
+        Ok(())
+    }
+
+    pub async fn delete_room_tag(&self, room_id: RoomId, tag: &str) -> DomainResult<()> {
+        let user = self.codec.format_user(self.my_actor_id);
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/user/{}/rooms/{}/tags/{}",
+            encode_seg(&user),
+            encode_seg(&room),
+            encode_seg(tag)
+        );
+        let _: Value = self.http.delete_json(&path).await?;
+        Ok(())
+    }
+
+    async fn moderate(
+        &self,
+        room_id: RoomId,
+        action: &str,
+        actor_id: ActorId,
+        reason: Option<&str>,
+    ) -> DomainResult<()> {
+        let room = self.codec.format_room(room_id);
+        let path = format!("/_matrix/client/v3/rooms/{}/{action}", encode_seg(&room));
+        let mut body = json!({ "user_id": self.codec.format_user(actor_id) });
+        if let Some(r) = reason {
+            body["reason"] = json!(r);
+        }
+        let _: Value = self.http.post_json(&path, &body).await?;
+        Ok(())
+    }
+}
