@@ -738,3 +738,118 @@ async fn failed_inflight_refresh_handoff_never_replays_spent_token_on_logout() {
         "spent refresh token was replayed after a failed handoff!"
     );
 }
+
+#[tokio::test]
+async fn logout_provider_cancel_during_adopt_inflight_preserves_rotated_token() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits_c = token_hits.clone();
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let accepted_c = accepted.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_c = release.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_str.clone();
+            let hits = token_hits_c.clone();
+            let acc = accepted_c.clone();
+            let rel = release_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let path = raw
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = if path == "/_matrix/client/v1/auth_metadata" {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/oauth2/auth","token_endpoint":"{base_url}/oauth2/token"}}"#
+                        ),
+                    )
+                } else {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    acc.notify_waiters();
+                    rel.notified().await;
+                    (
+                        200,
+                        r#"{"access_token":"rotated-after-cancel","token_type":"Bearer","expires_in":600,"refresh_token":"next-rt"}"#.to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        Arc::new(InMemorySecureStore::default()),
+    ));
+    let actor = ActorId(Uuid::new_v4());
+    let g = mgr
+        .set_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:alkem.io", actor.0),
+            device_id: DeviceId("dev-cancel-handoff".into()),
+            access_token: "expired-tok".into(),
+            refresh_token: Some("single-use-rt-cancel".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    let provider = mgr.scoped_provider(g);
+
+    let pending = tokio::spawn(async move { provider.access_token().await });
+    accepted.notified().await;
+
+    let (_, logout_provider) = mgr.take_session_for_logout().await.unwrap().unwrap();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(DomainError::Unauthenticated(_))
+    ));
+
+    // Deterministically poll `logout_provider.access_token()` so it enters
+    // `adopt_inflight_if_present()` and suspends on `wait_raw_refresh(rx)` -> Poll::Pending,
+    // then DROP the future to cancel it mid-handoff!
+    {
+        let mut fut = Box::pin(logout_provider.access_token());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+            "expected LogoutTokenProvider::access_token to suspend inside adopt_inflight_if_present"
+        );
+    }
+
+    // Release the detached Hydra rotation -> follow-up call MUST still receive the rotated token
+    // without replaying `single-use-rt-cancel`!
+    release.notify_waiters();
+    let tok = logout_provider.access_token().await.unwrap();
+    assert_eq!(tok, "rotated-after-cancel");
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+}

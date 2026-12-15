@@ -3122,15 +3122,7 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
         .await
         .unwrap();
     engine.logout().await.unwrap();
-    assert!(
-        recorded.lock().unwrap().iter().any(|r| {
-            r.path == "/graphql"
-                && r.body.contains("unsubscribePush")
-                && r.body.contains(&sub_a.to_string())
-                && r.auth.as_deref() == Some("Bearer tok-owner-a")
-        }),
-        "Account A's pending unsubscribe was not retried!"
-    );
+    // Account B's own unsubscribePush MUST have completed synchronously during Account B's logout!
     assert!(
         recorded.lock().unwrap().iter().any(|r| {
             r.path == "/graphql"
@@ -3139,6 +3131,31 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
                 && r.auth.as_deref() == Some("Bearer tok-owner-b")
         }),
         "Account A's NOT_FOUND cleanup suppressed Account B's logout unsubscribe for same sub_id!"
+    );
+    // Account A's idle pending entry is retried in a detached background task (never blocking B).
+    let mut saw_owner_a_retry = false;
+    for _ in 0..40 {
+        if recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.path == "/graphql"
+                    && r.body.contains("unsubscribePush")
+                    && r.body.contains(&sub_a.to_string())
+                    && r.auth.as_deref() == Some("Bearer tok-owner-a")
+            })
+            .count()
+            >= 2
+        {
+            saw_owner_a_retry = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_owner_a_retry,
+        "Account A's pending unsubscribe was not retried!"
     );
 
     // 7) First `logout()` hitting 503 on `unsubscribePush(sub_b)` retains `(actor_b, sub_b)`
@@ -3251,6 +3268,10 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
     let logout_hit_c = logout_hit.clone();
     let release_logout = Arc::new(tokio::sync::Notify::new());
     let release_logout_c = release_logout.clone();
+    let lost_logout_resp = Arc::new(AtomicBool::new(false));
+    let lost_logout_resp_c = lost_logout_resp.clone();
+    let lost_grant_revoked = Arc::new(AtomicBool::new(false));
+    let lost_grant_revoked_c = lost_grant_revoked.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3273,6 +3294,8 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
             let blk_lo = block_logout_c.clone();
             let lo_hit = logout_hit_c.clone();
             let rel_lo = release_logout_c.clone();
+            let lost_lo = lost_logout_resp_c.clone();
+            let lost_rev = lost_grant_revoked_c.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16 * 1024];
                 let Ok(n) = socket.read(&mut buf).await else {
@@ -3316,24 +3339,28 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
                             .into_owned()
                             .collect();
                     let rt = form.get("refresh_token").cloned().unwrap_or_default();
-                    if !seen.lock().unwrap().insert(rt.clone()) {
+                    if (rt.starts_with("rt-lost-resp") && lost_rev.load(Ordering::SeqCst))
+                        || !seen.lock().unwrap().insert(rt.clone())
+                    {
                         (400, b"{\"error\":\"invalid_grant\"}".to_vec())
                     } else {
                         tok_hit.notify_waiters();
                         if stall_tok.load(Ordering::SeqCst) {
                             rel_tok.notified().await;
                         }
-                        let tok = if rt == "rt-handoff" {
-                            "tok-after-cancel-handoff"
+                        let (tok, exp) = if rt == "rt-handoff" {
+                            ("tok-after-cancel-handoff", 600)
+                        } else if rt == "rt-lost-resp" {
+                            ("tok-lost-resp-short", 30)
                         } else {
-                            "tok-stalled-switch-refreshed"
+                            ("tok-stalled-switch-refreshed", 600)
                         };
                         (
                             200,
                             serde_json::to_vec(&json!({
                                 "access_token": tok,
                                 "token_type": "Bearer",
-                                "expires_in": 600,
+                                "expires_in": exp,
                                 "refresh_token": format!("{rt}-next")
                             }))
                             .unwrap(),
@@ -3346,7 +3373,23 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
                         lo_hit.notify_waiters();
                         rel_lo.notified().await;
                     }
-                    (200, b"{}".to_vec())
+                    if r.auth.as_deref() == Some("Bearer tok-lost-resp-short") {
+                        if lost_lo.swap(false, Ordering::SeqCst) {
+                            // Server revoked the device + refresh grant, then TCP connection dropped!
+                            lost_rev.store(true, Ordering::SeqCst);
+                            drop(socket);
+                            return;
+                        } else if lost_rev.load(Ordering::SeqCst) {
+                            (
+                                401,
+                                b"{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"revoked\"}".to_vec(),
+                            )
+                        } else {
+                            (200, b"{}".to_vec())
+                        }
+                    } else {
+                        (200, b"{}".to_vec())
+                    }
                 } else if r.path == "/graphql" {
                     if r.body.contains("unsubscribePush") {
                         (
@@ -3506,10 +3549,18 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
     cancel_lo.abort();
     let _ = cancel_lo.await;
 
-    // Release the detached rotation -> follow-up `logout()` MUST adopt `tok-after-cancel-handoff`!
+    // Release the detached rotation -> follow-up `logout()` MUST adopt `tok-after-cancel-handoff`
+    // AND execute BOTH Matrix `/logout` AND GraphQL `unsubscribePush(sub_a)`!
     stall_token.store(false, Ordering::SeqCst);
     release_token.notify_waiters();
     engine.logout().await.unwrap();
+    assert!(
+        recorded.lock().unwrap().iter().any(|r| {
+            r.path == "/_matrix/client/v3/logout"
+                && r.auth.as_deref() == Some("Bearer tok-after-cancel-handoff")
+        }),
+        "cancelling logout mid-handoff left Matrix device grant live on follow-up logout!"
+    );
     assert!(
         recorded.lock().unwrap().iter().any(|r| {
             r.path == "/graphql"
@@ -3572,7 +3623,8 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
         .unwrap();
     // Wait until Account A's background cleanup hits `/oauth2/token` and stalls!
     token_hit.notified().await;
-    // Account B's `register_push_token` MUST succeed immediately while Account A is STILL stalled!
+    // Account B's `register_push_token` AND Account B's `logout()` MUST BOTH succeed
+    // immediately while Account A's OAuth refresh is STILL stalled!
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         engine.register_push_token(amsg_domain::PushTransport::Apns, "ep-b", None),
@@ -3582,6 +3634,25 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
         "new account's register_push_token blocked on displaced account's stalled OAuth refresh!",
     )
     .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), engine.logout())
+        .await
+        .expect("new account's logout() blocked on displaced account's stalled OAuth refresh!")
+        .unwrap();
+    assert!(
+        recorded.lock().unwrap().iter().any(|r| {
+            r.path == "/_matrix/client/v3/logout" && r.auth.as_deref() == Some("Bearer tok-new-b")
+        }),
+        "new account's Matrix /logout did not run while old account's refresh was stalled!"
+    );
+    assert!(
+        recorded.lock().unwrap().iter().any(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_b.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-new-b")
+        }),
+        "new account's unsubscribePush did not run while old account's refresh was stalled!"
+    );
     // Release Account A's OAuth refresh and confirm its displaced unsubscribe completes.
     stall_token.store(false, Ordering::SeqCst);
     release_token.notify_waiters();
@@ -3599,7 +3670,6 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(saw_stalled_unsub);
-    engine.logout().await.unwrap();
 
     // 4) Earlier delayed `logout_1` MUST NOT discard `(actor_a, sub_a)` queued by a later
     //    `logout_2` after same-account re-login reuses `sub_a`!
@@ -3662,4 +3732,62 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
         }),
         "earlier logout discarded the subscription queued by the later logout!"
     );
+
+    // 5) Lost Matrix `/logout` response after server revoked the grant while the bearer has
+    //    30s left (inside the 60s proactive refresh leeway):
+    //    - Hydra rejects refresh with `400 invalid_grant`, YET push cleanup MUST fall back to
+    //      the existing `tok-lost-resp-short` and unsubscribe `sub_a` on `/graphql`!
+    //    - Follow-up `logout()` retries Matrix `/logout`, observes `Unauthenticated` (already
+    //      revoked on server), clears the pending Matrix logout, and returns `Ok(())`!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-lost-resp".into()),
+            access_token: "tok-lost-init".into(),
+            refresh_token: Some("rt-lost-resp".into()),
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-a", None)
+        .await
+        .unwrap();
+    // Expire initial token so Matrix `/logout` refreshes to `tok-lost-resp-short` (expires_in: 30s).
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-lost-resp".into()),
+            access_token: "tok-lost-expired".into(),
+            refresh_token: Some("rt-lost-resp".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    lost_logout_resp.store(true, Ordering::SeqCst);
+    // First logout returns Err(Network) because the `/logout` TCP response was lost...
+    assert!(matches!(
+        engine.logout().await,
+        Err(DomainError::Network(_))
+    ));
+    // ...YET GraphQL `unsubscribePush(sub_a)` ALREADY succeeded via fallback to `tok-lost-resp-short`!
+    assert!(
+        recorded.lock().unwrap().iter().any(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_a.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-lost-resp-short")
+        }),
+        "lost Matrix /logout response stranded GraphQL unsubscribePush during 60s refresh leeway!"
+    );
+    // Follow-up logout retries Matrix `/logout`, gets 401/invalid_grant (already revoked), and succeeds!
+    engine.logout().await.unwrap();
 }
