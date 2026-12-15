@@ -109,6 +109,18 @@ impl LogoutTokenProvider {
             .map(|s| s.access_token)
     }
 
+    /// Returns the existing access token if it has NOT actually expired (`expires_at > now`,
+    /// ignoring the 60s proactive refresh leeway). Used by GraphQL `unsubscribePush` so a
+    /// still-usable bearer is attempted immediately without blocking on a potentially stalled
+    /// or revoked OAuth token endpoint.
+    pub async fn usable_existing_access_token(&self) -> Option<String> {
+        let sess = self.ephemeral.current_session().await?;
+        match sess.expires_at_unix_secs {
+            Some(exp) if exp <= now_secs() => None,
+            _ => Some(sess.access_token),
+        }
+    }
+
     async fn adopt_inflight_if_present(&self) -> DomainResult<Option<String>> {
         let mut guard = self.inflight.lock().await;
         // Clone `watch::Receiver` instead of `.take()` before awaiting so cancelling the
