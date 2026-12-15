@@ -1,0 +1,62 @@
+import AmsgFFI
+import SwiftUI
+
+/// Account, connection, and clean sign-out settings modal.
+public struct SettingsSheetView: View {
+    @Bindable var store: MessengerStore
+    @Environment(\.dismiss) private var dismiss
+
+    public init(store: MessengerStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Alkemio Messenger Settings")
+                    .font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            Form {
+                Section("Connection") {
+                    LabeledContent("Homeserver", value: store.connectionConfig.homeserverURL)
+                    LabeledContent("Matrix Server", value: store.connectionConfig.serverName)
+                    LabeledContent("OAuth Client", value: store.connectionConfig.oauthClientID)
+                    LabeledContent("Sync State", value: syncStatusLabel)
+                }
+
+                Section("Conversations") {
+                    Toggle("Show archived chats", isOn: $store.showArchivedRooms)
+                        .onChange(of: store.showArchivedRooms) { _, _ in
+                            store.refreshCachedRooms()
+                        }
+                }
+
+                Section("Account") {
+                    Button("Sign Out", role: .destructive) {
+                        Task {
+                            await store.signOut()
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        }
+        .padding(20)
+        .frame(width: 440, height: 360)
+    }
+
+    private var syncStatusLabel: String {
+        switch store.syncStatus {
+        case .idle: return "Idle"
+        case .connecting: return "Connecting"
+        case .syncing: return "Connected (Sliding Sync)"
+        case .backoff(let ms): return "Reconnecting (\(ms)ms)"
+        case .disconnected: return "Disconnected"
+        }
+    }
+}

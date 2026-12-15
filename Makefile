@@ -21,6 +21,8 @@ bindings-swift:
 		--library target/debug/libamsg_ffi.so \
 		--language swift \
 		--out-dir clients/apple/Generated
+	mkdir -p clients/apple/AmsgAppleKit/Sources/AmsgFFI
+	cp clients/apple/Generated/amsg_ffi.swift clients/apple/AmsgAppleKit/Sources/AmsgFFI/amsg_ffi.swift
 
 bindings-kotlin:
 	cargo build -p amsg-ffi

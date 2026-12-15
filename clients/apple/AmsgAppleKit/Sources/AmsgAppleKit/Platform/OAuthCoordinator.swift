@@ -1,0 +1,179 @@
+import Foundation
+#if canImport(AuthenticationServices)
+import AuthenticationServices
+#endif
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
+public struct OAuthCallbackPayload: Equatable, Sendable {
+    public let code: String
+    public let state: String
+
+    public init(code: String, state: String) {
+        self.code = code
+        self.state = state
+    }
+}
+
+public enum OAuthAuthorizerError: LocalizedError, Equatable, Sendable {
+    case cancelled
+    case accessDenied(description: String)
+    case malformedCallback(String)
+    case stateMismatch
+    case unsupportedPlatform
+
+    public var errorDescription: String? {
+        switch self {
+        case .cancelled:
+            return "Sign-in was cancelled."
+        case .accessDenied(let description):
+            return "Authorization denied: \(description)"
+        case .malformedCallback(let detail):
+            return "Invalid OAuth callback: \(detail)"
+        case .stateMismatch:
+            return "OAuth state mismatch. Please try signing in again."
+        case .unsupportedPlatform:
+            return "System browser authentication is unavailable on this platform."
+        }
+    }
+}
+
+/// Abstraction over platform system-browser OAuth sign-in so `MessengerStore` stays
+/// fully unit-testable while production uses `ASWebAuthenticationSession` (never WebViews).
+@MainActor
+public protocol OAuthAuthorizer: AnyObject {
+    func authorize(authorizeURL: URL, expectedState: String) async throws -> OAuthCallbackPayload
+}
+
+/// Parses and validates an OAuth 2.0 callback URL (`io.alkem.messenger:/callback?code=...&state=...`
+/// or `http://127.0.0.1:<port>/callback?code=...&state=...`).
+public func parseOAuthCallbackURL(
+    _ callbackURL: URL,
+    expectedState: String
+) throws -> OAuthCallbackPayload {
+    guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
+        throw OAuthAuthorizerError.malformedCallback(callbackURL.absoluteString)
+    }
+    let params = Dictionary(
+        uniqueKeysWithValues: (components.queryItems ?? []).compactMap { item in
+            item.value.map { (item.name, $0) }
+        }
+    )
+
+    if let error = params["error"] {
+        let desc = params["error_description"] ?? error
+        if error == "access_denied" {
+            throw OAuthAuthorizerError.accessDenied(description: desc)
+        }
+        throw OAuthAuthorizerError.malformedCallback("\(error): \(desc)")
+    }
+
+    guard let code = params["code"], !code.isEmpty else {
+        throw OAuthAuthorizerError.malformedCallback("missing authorization code")
+    }
+    guard let state = params["state"], !state.isEmpty else {
+        throw OAuthAuthorizerError.malformedCallback("missing OAuth state")
+    }
+    guard state == expectedState else {
+        throw OAuthAuthorizerError.stateMismatch
+    }
+    return OAuthCallbackPayload(code: code, state: state)
+}
+
+/// System-browser OAuth coordinator backed by `ASWebAuthenticationSession` using the
+/// `io.alkem.messenger` custom URL scheme (`io.alkem.messenger:/callback`).
+///
+/// Uses `prefersEphemeralWebBrowserSession = false` so system-browser sessions,
+/// passkeys, and social IdP cookies remain available (per `alkem-io/server-go#263`).
+@MainActor
+public final class SystemBrowserOAuthAuthorizer: NSObject, OAuthAuthorizer {
+    public let callbackScheme: String
+    #if canImport(AuthenticationServices)
+    private var activeSession: ASWebAuthenticationSession?
+    #endif
+
+    public init(callbackScheme: String = "io.alkem.messenger") {
+        self.callbackScheme = callbackScheme
+    }
+
+    public func authorize(
+        authorizeURL: URL,
+        expectedState: String
+    ) async throws -> OAuthCallbackPayload {
+        #if canImport(AuthenticationServices)
+        return try await withCheckedThrowingContinuation { continuation in
+            let session = ASWebAuthenticationSession(
+                url: authorizeURL,
+                callbackURLScheme: callbackScheme
+            ) { [weak self] callbackURL, error in
+                Task { @MainActor in
+                    self?.activeSession = nil
+                }
+                if let error = error as? ASWebAuthenticationSessionError,
+                   error.code == .canceledLogin
+                {
+                    continuation.resume(throwing: OAuthAuthorizerError.cancelled)
+                    return
+                }
+                if let error {
+                    continuation.resume(
+                        throwing: OAuthAuthorizerError.malformedCallback(error.localizedDescription)
+                    )
+                    return
+                }
+                guard let callbackURL else {
+                    continuation.resume(
+                        throwing: OAuthAuthorizerError.malformedCallback("empty callback URL")
+                    )
+                    return
+                }
+                do {
+                    let payload = try parseOAuthCallbackURL(
+                        callbackURL,
+                        expectedState: expectedState
+                    )
+                    continuation.resume(returning: payload)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+            session.presentationContextProvider = self
+            session.prefersEphemeralWebBrowserSession = false
+            self.activeSession = session
+
+            if !session.start() {
+                self.activeSession = nil
+                continuation.resume(
+                    throwing: OAuthAuthorizerError.malformedCallback(
+                        "ASWebAuthenticationSession failed to start"
+                    )
+                )
+            }
+        }
+        #else
+        throw OAuthAuthorizerError.unsupportedPlatform
+        #endif
+    }
+}
+
+#if canImport(AuthenticationServices)
+extension SystemBrowserOAuthAuthorizer: ASWebAuthenticationPresentationContextProviding {
+    public func presentationAnchor(
+        for session: ASWebAuthenticationSession
+    ) -> ASPresentationAnchor {
+        #if canImport(AppKit)
+        return NSApplication.shared.keyWindow
+            ?? NSApplication.shared.windows.first
+            ?? ASPresentationAnchor()
+        #elseif canImport(UIKit)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? ASPresentationAnchor()
+        #else
+        return ASPresentationAnchor()
+        #endif
+    }
+}
+#endif

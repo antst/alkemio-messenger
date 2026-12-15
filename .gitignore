@@ -4,4 +4,5 @@ Cargo.lock
 .DS_Store
 clients/apple/.build
 clients/apple/Generated
+clients/apple/AmsgAppleKit/Sources/AmsgFFI/amsg_ffi.swift
 *.xcframework

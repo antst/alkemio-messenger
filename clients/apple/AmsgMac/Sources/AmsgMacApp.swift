@@ -1,0 +1,91 @@
+import AmsgAppleKit
+import AmsgFFI
+import Foundation
+import SwiftUI
+
+@main
+struct AmsgMacApp: App {
+    @State private var store: MessengerStore
+
+    init() {
+        let dataDir = Self.resolveAppDataDir()
+        let savedConfig = Self.loadSavedConfig()
+        let store = MessengerStore(
+            connectionConfig: savedConfig,
+            dataDir: dataDir,
+            secureStore: KeychainSecureStore(service: "io.alkem.messenger"),
+            oauthAuthorizer: SystemBrowserOAuthAuthorizer(callbackScheme: "io.alkem.messenger"),
+            featureFlags: .mvp
+        )
+        self._store = State(initialValue: store)
+    }
+
+    var body: some Scene {
+        WindowGroup("Alkemio Messenger") {
+            MessengerShellView(store: store)
+                .frame(minWidth: 820, minHeight: 540)
+                .task {
+                    await store.bootstrap()
+                }
+                .onChange(of: store.connectionConfig) { _, newConfig in
+                    Self.persistConfig(newConfig)
+                }
+        }
+        .defaultSize(width: 1180, height: 760)
+        .commands {
+            CommandMenu("Messenger") {
+                Button("Quick Switcher…") {
+                    store.showQuickSwitcher = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(store.sessionState != .signedIn)
+
+                Button("New Chat or Group…") {
+                    store.showNewChatSheet = true
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(store.sessionState != .signedIn)
+
+                Divider()
+
+                Button("Search in Conversation") {
+                    store.toggleInspector(.search)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(store.selectedRoomId == nil)
+
+                Button("Toggle Room Info") {
+                    store.toggleInspector(.roomInfo)
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(store.selectedRoomId == nil)
+            }
+        }
+    }
+
+    private static func resolveAppDataDir() -> String {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dir = base.appendingPathComponent("io.alkem.messenger", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.path
+    }
+
+    private static let configDefaultsKey = "io.alkem.messenger.connectionConfig"
+
+    private static func loadSavedConfig() -> AppConnectionConfig {
+        guard let data = UserDefaults.standard.data(forKey: configDefaultsKey),
+              let decoded = try? JSONDecoder().decode(AppConnectionConfig.self, from: data)
+        else {
+            return AppConnectionConfig()
+        }
+        return decoded
+    }
+
+    private static func persistConfig(_ config: AppConnectionConfig) {
+        if let data = try? JSONEncoder().encode(config) {
+            UserDefaults.standard.set(data, forKey: configDefaultsKey)
+        }
+    }
+}
