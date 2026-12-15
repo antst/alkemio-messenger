@@ -1405,83 +1405,119 @@ impl MessengerEngine {
         device_token: &str,
         user_agent: Option<&str>,
     ) -> DomainResult<PushSubscriptionInfo> {
-        // Strict lock order: `push_register_lock -> push_locks[actor] -> runtime -> push_subscription_id`.
-        // Holding `push_register_lock` across `subscribePush` + immediate orphan cleanup prevents
-        // an older account's late `subscribePush` from overwriting a new account's endpoint binding
-        // on `server-go` (`push.sql:16`) and lets logged-out retry `logout()` wait for in-flight
-        // registrations, WITHOUT ever blocking on a different actor's stalled `unsubscribePush`.
-        let _reg_guard = self.push_register_lock.lock().await;
-        let (rt, _push_guard) = loop {
-            let rt = self.require_runtime().await?;
-            let lock = push_lock_for(&self.push_locks, rt.actor_id);
-            let guard = lock.lock_owned().await;
-            let cur = self.require_runtime().await?;
-            if cur.actor_id == rt.actor_id {
-                break (cur, guard);
-            }
-        };
-        let (info, used_bearer) = rt
-            .graphql
-            .subscribe_push_with_bearer(transport, device_token, user_agent)
-            .await?;
-        if let Ok(uuid) = Uuid::parse_str(&info.id) {
-            let sub_key = (rt.actor_id, uuid);
-            // Atomically verify `rt` is still the active runtime under strict
-            // `push_lock -> runtime -> push_subscription_id` lock order. If `logout()`
-            // cleared `rt` while `subscribePush` was in flight, immediately unsubscribe
-            // the orphaned ID using the bearer that just succeeded on `/graphql`.
-            let installed = {
-                let rt_guard = self.runtime.read().await;
-                if rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
-                    let mut push_guard = self.push_subscription_id.write().await;
-                    *push_guard = Some(sub_key);
-                    self.pending_push_unsubscribes.lock().await.remove(&sub_key);
-                    self.completed_orphan_unsubscribes
-                        .lock()
-                        .await
-                        .remove(&sub_key);
-                    true
-                } else {
-                    false
-                }
-            };
-            if !installed {
-                if *self.push_subscription_id.read().await != Some(sub_key) {
-                    match rt
-                        .graphql
-                        .unsubscribe_push_with_bearer(uuid, &used_bearer)
-                        .await
-                    {
-                        Ok(_) | Err(DomainError::NotFound(_)) => {
-                            self.pending_push_unsubscribes.lock().await.remove(&sub_key);
-                            self.completed_orphan_unsubscribes
-                                .lock()
-                                .await
-                                .insert(sub_key);
-                        }
-                        Err(err) => {
-                            // Retain `(sub_key, PushCleanupTokens::Static(used_bearer))` if `logout()`
-                            // has not already queued a fresher provider for `sub_key`.
-                            let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                            self.pending_push_unsubscribes
-                                .lock()
-                                .await
-                                .entry(sub_key)
-                                .or_insert_with(|| PendingPushUnsubscribe {
-                                    seq,
-                                    tokens: PushCleanupTokens::Static(used_bearer),
-                                    in_flight: InFlightSlot::new(),
-                                });
-                            return Err(err);
+        // Capture the caller's exact runtime BEFORE acquiring any lock so a queued registration
+        // can NEVER cross account boundaries after a switch.
+        let rt = self.require_runtime().await?;
+
+        // Strict lock order: `push_locks[actor] -> push_register_lock -> runtime -> push_subscription_id`.
+        // Acquiring `push_locks[actor]` BEFORE `push_register_lock` ensures that if Account A's
+        // stalled `unsubscribePush` holds `push_locks[actor_a]`, Account A's registration waits
+        // WITHOUT holding `push_register_lock`, so Account B's registration succeeds immediately.
+        let actor_push_lock = push_lock_for(&self.push_locks, rt.actor_id);
+        let actor_push_guard = actor_push_lock.lock_owned().await;
+        if !self
+            .runtime
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+        {
+            return Err(DomainError::Unauthenticated(
+                "session changed before push registration".into(),
+            ));
+        }
+
+        let reg_guard = self.push_register_lock.clone().lock_owned().await;
+        if !self
+            .runtime
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+        {
+            return Err(DomainError::Unauthenticated(
+                "session changed before push registration".into(),
+            ));
+        }
+
+        // Execute `subscribePush` + `push_subscription_id` installation / immediate orphan cleanup
+        // inside a detached task that owns BOTH `actor_push_guard` and `reg_guard`. If the caller
+        // drops/cancels `register_push_token` after the server commits the subscription, the
+        // detached task still receives the ID and records it (or immediately unsubscribes/queues
+        // it if the session ended) BEFORE releasing the locks so a follow-up `logout()` can never
+        // miss the committed subscription.
+        let runtime = self.runtime.clone();
+        let push_subscription_id = self.push_subscription_id.clone();
+        let push_seq = self.push_seq.clone();
+        let pending_push_unsubscribes = self.pending_push_unsubscribes.clone();
+        let completed_orphan_unsubscribes = self.completed_orphan_unsubscribes.clone();
+        let device_token = device_token.to_string();
+        let user_agent = user_agent.map(ToOwned::to_owned);
+
+        let reg_task = tokio::spawn(async move {
+            let _actor_guard = actor_push_guard;
+            let _reg_guard = reg_guard;
+            let (info, used_bearer) = rt
+                .graphql
+                .subscribe_push_with_bearer(transport, &device_token, user_agent.as_deref())
+                .await?;
+            if let Ok(uuid) = Uuid::parse_str(&info.id) {
+                let sub_key = (rt.actor_id, uuid);
+                // Atomically verify `rt` is still the active runtime under strict
+                // `push_locks[actor] -> push_register_lock -> runtime -> push_subscription_id`
+                // lock order. If `logout()` cleared `rt` while `subscribePush` was in flight,
+                // immediately unsubscribe the orphaned ID using the bearer that just succeeded.
+                let installed = {
+                    let rt_guard = runtime.read().await;
+                    if rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
+                        let mut push_guard = push_subscription_id.write().await;
+                        *push_guard = Some(sub_key);
+                        pending_push_unsubscribes.lock().await.remove(&sub_key);
+                        completed_orphan_unsubscribes.lock().await.remove(&sub_key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !installed {
+                    if *push_subscription_id.read().await != Some(sub_key) {
+                        match rt
+                            .graphql
+                            .unsubscribe_push_with_bearer(uuid, &used_bearer)
+                            .await
+                        {
+                            Ok(_) | Err(DomainError::NotFound(_)) => {
+                                pending_push_unsubscribes.lock().await.remove(&sub_key);
+                                completed_orphan_unsubscribes.lock().await.insert(sub_key);
+                            }
+                            Err(err) => {
+                                // Retain `(sub_key, Static(used_bearer))` if `logout()` has not
+                                // already queued a fresher provider for `sub_key`.
+                                let seq = push_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                pending_push_unsubscribes
+                                    .lock()
+                                    .await
+                                    .entry(sub_key)
+                                    .or_insert_with(|| PendingPushUnsubscribe {
+                                        seq,
+                                        tokens: PushCleanupTokens::Static(used_bearer),
+                                        in_flight: InFlightSlot::new(),
+                                    });
+                                return Err(err);
+                            }
                         }
                     }
+                    return Err(DomainError::Unauthenticated(
+                        "session ended during push registration".into(),
+                    ));
                 }
-                return Err(DomainError::Unauthenticated(
-                    "session ended during push registration".into(),
-                ));
             }
-        }
-        Ok(info)
+            Ok(info)
+        });
+
+        reg_task
+            .await
+            .map_err(|e| DomainError::Protocol(format!("push registration task failed: {e}")))?
     }
 
     pub async fn reset_push_badge(&self) -> DomainResult<()> {
@@ -2614,4 +2650,51 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn inflight_slot_replays_terminal_error_and_resets_on_retryable_or_drop() {
+        let slot = InFlightSlot::new();
+
+        // 1) Dropping a claimed guard without `finish` resets to Idle and wakes waiters with None.
+        let ClaimOutcome::Claimed(guard1) = slot.try_claim() else {
+            panic!("expected Claimed");
+        };
+        let ClaimOutcome::Running(rx1) = slot.try_claim() else {
+            panic!("expected Running");
+        };
+        drop(guard1);
+        assert!(wait_inflight_result(rx1).await.is_none());
+
+        // 2) Retryable finish (`terminal = false`) broadcasts the error AND resets to Idle.
+        let ClaimOutcome::Claimed(guard2) = slot.try_claim() else {
+            panic!("expected Claimed after cancel");
+        };
+        let ClaimOutcome::Running(rx2) = slot.try_claim() else {
+            panic!("expected Running");
+        };
+        guard2.finish(&Err(DomainError::Unavailable("503".into())), false);
+        assert!(matches!(
+            wait_inflight_result(rx2).await,
+            Some(Err(DomainError::Unavailable(_)))
+        ));
+
+        // 3) Terminal finish (`terminal = true`) permanently transitions to Done so late
+        //    followers claiming AFTER removal still observe the exact terminal Unauthenticated error!
+        let ClaimOutcome::Claimed(guard3) = slot.try_claim() else {
+            panic!("expected Claimed after retryable error");
+        };
+        guard3.finish(&Err(DomainError::Unauthenticated("revoked".into())), true);
+        match slot.try_claim() {
+            ClaimOutcome::Done(Err(DomainError::Unauthenticated(_))) => {}
+            other => panic!(
+                "expected Done(Err(Unauthenticated)), got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+    }
 }

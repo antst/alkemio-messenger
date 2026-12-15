@@ -4465,3 +4465,291 @@ async fn logout_round19_same_endpoint_terminal_error_retry_reg_and_concurrent_pu
         Err(DomainError::Unauthenticated(_))
     ));
 }
+
+#[tokio::test]
+async fn logout_round20_register_push_lock_order_cancel_commit_and_no_cross_account() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Debug)]
+    struct Req {
+        path: String,
+        auth: Option<String>,
+        body: String,
+    }
+
+    let actor_a = ActorId(Uuid::new_v4());
+    let actor_b = ActorId(Uuid::new_v4());
+    let sub_a = Uuid::new_v4();
+    let sub_b = Uuid::new_v4();
+    let sub_cancel = Uuid::new_v4();
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+
+    let stall_unsub_a = Arc::new(AtomicBool::new(false));
+    let stall_unsub_a_c = stall_unsub_a.clone();
+    let unsub_a_hit = Arc::new(tokio::sync::Notify::new());
+    let unsub_a_hit_c = unsub_a_hit.clone();
+    let release_unsub_a = Arc::new(tokio::sync::Notify::new());
+    let release_unsub_a_c = release_unsub_a.clone();
+
+    let stall_sub_cancel = Arc::new(AtomicBool::new(false));
+    let stall_sub_cancel_c = stall_sub_cancel.clone();
+    let sub_cancel_hit = Arc::new(tokio::sync::Notify::new());
+    let sub_cancel_hit_c = sub_cancel_hit.clone();
+    let release_sub_cancel = Arc::new(tokio::sync::Notify::new());
+    let release_sub_cancel_c = release_sub_cancel.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::<Req>::new()));
+    let rec_c = recorded.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = rec_c.clone();
+            let st_unsub_a = stall_unsub_a_c.clone();
+            let u_hit = unsub_a_hit_c.clone();
+            let rel_u = release_unsub_a_c.clone();
+            let st_sub_c = stall_sub_cancel_c.clone();
+            let s_hit = sub_cancel_hit_c.clone();
+            let rel_s = release_sub_cancel_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let path = head
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let mut auth = None;
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+                let r = Req {
+                    path,
+                    auth,
+                    body: body_part.to_string(),
+                };
+                rec.lock().unwrap().push(r.clone());
+
+                let (status, resp_body) = if r.path == "/_matrix/client/v3/logout" {
+                    (200, b"{}".to_vec())
+                } else if r.path == "/graphql" {
+                    if r.body.contains("unsubscribePush") {
+                        if r.body.contains(&sub_a.to_string())
+                            && st_unsub_a.swap(false, Ordering::SeqCst)
+                        {
+                            u_hit.notify_waiters();
+                            rel_u.notified().await;
+                        }
+                        (
+                            200,
+                            serde_json::to_vec(&json!({ "data": { "unsubscribePush": true } }))
+                                .unwrap(),
+                        )
+                    } else {
+                        if r.body.contains("ep-cancel-commit")
+                            && st_sub_c.swap(false, Ordering::SeqCst)
+                        {
+                            s_hit.notify_waiters();
+                            rel_s.notified().await;
+                        }
+                        let id = if r.body.contains("ep-cancel-commit") {
+                            sub_cancel
+                        } else if r.body.contains("ep-b") {
+                            sub_b
+                        } else {
+                            sub_a
+                        };
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "data": {
+                                    "subscribePush": {
+                                        "id": id.to_string(),
+                                        "transport": "apns",
+                                        "status": "ACTIVE",
+                                        "userAgent": null
+                                    }
+                                }
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                } else {
+                    (404, b"{}".to_vec())
+                };
+
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&resp_body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap());
+
+    // 1 + 3) Account A's old `unsubscribePush(sub_a)` stalls holding `push_locks[actor_a]`.
+    //        Account A logs back in and queues `register_push_token("ep-a-re")` (waiting on
+    //        `push_locks[actor_a]` WITHOUT holding `push_register_lock`!).
+    //        Switch to Account B ->
+    //        (a) Account B's `register_push_token("ep-b")` MUST succeed IMMEDIATELY!
+    //        (b) When Account A's stalled unsubscribe releases, Account A's queued registration
+    //            MUST fail with `Unauthenticated` and NEVER send `"ep-a-re"` under Account B!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-a1".into()),
+            access_token: "tok-a1".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(amsg_domain::PushTransport::Apns, "ep-a", None)
+        .await
+        .unwrap();
+
+    stall_unsub_a.store(true, Ordering::SeqCst);
+    let eng_lo_a = engine.clone();
+    let lo_a = tokio::spawn(async move { eng_lo_a.logout().await });
+    unsub_a_hit.notified().await;
+
+    // Account A logs back in and calls `register_push_token("ep-a-re")` -> blocks on `push_locks[actor_a]`.
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-a2".into()),
+            access_token: "tok-a2".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    let eng_reg_a = engine.clone();
+    let reg_a_queued = tokio::spawn(async move {
+        eng_reg_a
+            .register_push_token(amsg_domain::PushTransport::Apns, "ep-a-re", None)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Switch to Account B while Account A's `unsubscribePush` AND `register_push_token` are STILL stalled!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: codec.format_user(actor_b),
+            device_id: DeviceId("dev-b1".into()),
+            access_token: "tok-b1".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        engine.register_push_token(amsg_domain::PushTransport::Apns, "ep-b", None),
+    )
+    .await
+    .expect("Account B's register_push_token blocked behind Account A's stalled unsubscribe!")
+    .unwrap();
+
+    // Release Account A's stalled unsubscribe -> `reg_a_queued` MUST fail with `Unauthenticated`
+    // and NEVER cross into Account B's runtime!
+    release_unsub_a.notify_waiters();
+    lo_a.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            reg_a_queued.await.unwrap(),
+            Err(DomainError::Unauthenticated(_))
+        ),
+        "queued Account A registration crossed into Account B's session!"
+    );
+    assert!(
+        !recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.body.contains("ep-a-re")),
+        "queued Account A registration sent ep-a-re after account switch!"
+    );
+
+    // 2) Cancelling `register_push_token("ep-cancel-commit")` AFTER the server received
+    //    `subscribePush` (committing `sub_cancel`) MUST still record/clean up `sub_cancel`
+    //    in the detached task before releasing locks so `logout()` unsubscribes `sub_cancel`!
+    stall_sub_cancel.store(true, Ordering::SeqCst);
+    let eng_reg_c = engine.clone();
+    let reg_c = tokio::spawn(async move {
+        eng_reg_c
+            .register_push_token(amsg_domain::PushTransport::Apns, "ep-cancel-commit", None)
+            .await
+    });
+    sub_cancel_hit.notified().await;
+    // Caller cancels `register_push_token` BEFORE the server sends back `sub_cancel`!
+    reg_c.abort();
+    let _ = reg_c.await;
+
+    // Now start `logout()` and release the server's `subscribePush` response:
+    // `logout()` MUST wait for the detached task and ensure `sub_cancel` IS unsubscribed!
+    let eng_lo_b = engine.clone();
+    let lo_b = tokio::spawn(async move { eng_lo_b.logout().await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        !lo_b.is_finished(),
+        "logout returned before detached cancelled registration received sub_cancel!"
+    );
+    release_sub_cancel.notify_waiters();
+    lo_b.await.unwrap().unwrap();
+    assert!(
+        recorded.lock().unwrap().iter().any(|r| {
+            r.path == "/graphql"
+                && r.body.contains("unsubscribePush")
+                && r.body.contains(&sub_cancel.to_string())
+                && r.auth.as_deref() == Some("Bearer tok-b1")
+        }),
+        "cancelling register_push_token after server commit left sub_cancel enabled after logout!"
+    );
+}
