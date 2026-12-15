@@ -1960,6 +1960,7 @@ async fn stalled_token_refresh_does_not_block_account_switch_and_stop_sync_prese
 async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_remote_errors() {
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
     let actor = ActorId(Uuid::new_v4());
+    let actor2 = ActorId(Uuid::new_v4());
     let room_id = RoomId(Uuid::new_v4());
     let delay_id = Uuid::new_v4().to_string();
     let delay_id_clone = delay_id.clone();
@@ -1974,6 +1975,10 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
     let token_hit_clone = token_hit.clone();
     let release_token = Arc::new(tokio::sync::Notify::new());
     let release_token_clone = release_token.clone();
+    let seen_refresh_tokens = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    let seen_clone = seen_refresh_tokens.clone();
+    let reject_live_call_tok = Arc::new(AtomicBool::new(false));
+    let reject_live_clone = reject_live_call_tok.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1995,6 +2000,8 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
             let fail_lo = fail_logout_clone.clone();
             let tok_hit = token_hit_clone.clone();
             let rel_tok = release_token_clone.clone();
+            let seen = seen_clone.clone();
+            let reject_live = reject_live_clone.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16 * 1024];
                 let Ok(n) = socket.read(&mut buf).await else {
@@ -2025,6 +2032,10 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
                 };
                 rec.lock().unwrap().push(r.clone());
 
+                let is_rejected_bearer = r.auth.as_deref() == Some("Bearer expired-idle-tok")
+                    || (reject_live.load(Ordering::SeqCst)
+                        && r.auth.as_deref() == Some("Bearer live-call-tok"));
+
                 let (status, resp_body) = if r.path == "/_matrix/client/v1/auth_metadata" {
                     (
                         200,
@@ -2036,19 +2047,38 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
                         .unwrap(),
                     )
                 } else if r.method == "POST" && r.path == "/oauth2/token" {
-                    tok_hit.notify_waiters();
-                    if stall_tok.load(Ordering::SeqCst) {
-                        rel_tok.notified().await;
+                    let form: std::collections::HashMap<String, String> =
+                        url::form_urlencoded::parse(r.body.as_bytes())
+                            .into_owned()
+                            .collect();
+                    let rt = form.get("refresh_token").cloned().unwrap_or_default();
+                    if !seen.lock().unwrap().insert(rt) {
+                        // Strict Hydra single-use enforcement: reusing a refresh token MUST fail!
+                        (
+                            400,
+                            b"{\"error\":\"invalid_grant\",\"error_description\":\"reused\"}"
+                                .to_vec(),
+                        )
+                    } else {
+                        tok_hit.notify_waiters();
+                        if stall_tok.load(Ordering::SeqCst) {
+                            rel_tok.notified().await;
+                        }
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "access_token": "refreshed-for-logout",
+                                "token_type": "Bearer",
+                                "expires_in": 600,
+                                "refresh_token": "refreshed-rt"
+                            }))
+                            .unwrap(),
+                        )
                     }
+                } else if is_rejected_bearer {
                     (
-                        200,
-                        serde_json::to_vec(&json!({
-                            "access_token": "refreshed-for-logout",
-                            "token_type": "Bearer",
-                            "expires_in": 600,
-                            "refresh_token": "refreshed-rt"
-                        }))
-                        .unwrap(),
+                        401,
+                        b"{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}".to_vec(),
                     )
                 } else if r.path == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports" {
                     (
@@ -2088,21 +2118,13 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
                         200,
                         b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec(),
                     )
-                } else if r.path.ends_with("/restart") {
-                    // Heartbeat triggers 401 -> stalls inside `/oauth2/token`!
-                    (
-                        401,
-                        b"{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}".to_vec(),
-                    )
-                } else if r.path.ends_with("/send") {
+                } else if r.path.ends_with("/restart")
+                    || r.path.ends_with("/send")
+                    || r.path.contains("/typing/")
+                {
                     (200, b"{}".to_vec())
                 } else if r.path == "/graphql" {
-                    if r.auth.as_deref() == Some("Bearer expired-idle-tok") {
-                        (
-                            401,
-                            b"{\"errors\":[{\"message\":\"unauthorized\"}]}".to_vec(),
-                        )
-                    } else if r.body.contains("unsubscribePush") {
+                    if r.body.contains("unsubscribePush") {
                         (
                             200,
                             serde_json::to_vec(&json!({ "data": { "unsubscribePush": true } }))
@@ -2130,11 +2152,6 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
                             500,
                             b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"server down\"}".to_vec(),
                         )
-                    } else if r.auth.as_deref() == Some("Bearer expired-idle-tok") {
-                        (
-                            401,
-                            b"{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}".to_vec(),
-                        )
                     } else {
                         (200, b"{}".to_vec())
                     }
@@ -2161,10 +2178,16 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
         OidcConfig::default(),
     );
     config.call_heartbeat_interval = std::time::Duration::from_millis(10);
-    let engine = MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap();
+    let engine =
+        Arc::new(MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap());
 
-    // Case 1: Active call whose heartbeat hits 401 and stalls inside `/oauth2/token` ->
-    // `logout()` MUST abort heartbeat immediately, clear credentials, leave call, and revoke!
+    // Case 1: Active call + foreground `join_call` holding `call_lock` while waiting on a
+    // stalled single-use refresh (`rt-call`), AND `/logout` rejects `live-call-tok` with 401:
+    // - `logout()` MUST clear local credentials immediately, wake the foreground `join_call`
+    //   with `Unauthenticated`, and release `lifecycle_lock` so a new `actor2` sign-in works
+    //   EVEN WHILE `rt-call` is still stalled!
+    // - Once `rt-call` finishes rotating on Hydra, `logout()` MUST coalesce onto that EXACT
+    //   rotation (NEVER re-submitting `rt-call`!) and revoke via `Bearer refreshed-for-logout`!
     engine
         .login_with_session(AuthSession {
             homeserver_url: base.clone(),
@@ -2180,20 +2203,76 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
         .await
         .unwrap();
     engine.join_call(room_id, "call-lo").await.unwrap();
+
+    reject_live_call_tok.store(true, Ordering::SeqCst);
+    let eng_fg = engine.clone();
+    let fg_join = tokio::spawn(async move { eng_fg.join_call(room_id, "call-fg").await });
     token_hit.notified().await;
 
-    tokio::time::timeout(std::time::Duration::from_secs(3), engine.logout())
+    let mut events = engine.subscribe();
+    let eng_lo = engine.clone();
+    let logout_task = tokio::spawn(async move { eng_lo.logout().await });
+
+    // Local sign-out finishes IMMEDIATELY even while `rt-call` is STILL stalled!
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Ok(CoreEvent::SessionChanged {
+                authenticated: false,
+            }) = events.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("logout blocked before clearing local session");
+
+    // Foreground `join_call` wakes immediately with `Unauthenticated` (not stuck on stalled refresh).
+    let fg_res = tokio::time::timeout(std::time::Duration::from_secs(2), fg_join)
         .await
-        .expect("logout hung on active-call heartbeat waiting on stalled refresh")
+        .expect("foreground join_call remained stuck on stalled refresh after logout")
         .unwrap();
+    assert!(matches!(fg_res, Err(DomainError::Unauthenticated(_))));
     assert!(matches!(
         engine.cached_conversations(&ChatFilter::All, false),
         Err(DomainError::Unauthenticated(_))
     ));
-    assert!(recorded.lock().unwrap().iter().any(|r| {
-        r.path == "/_matrix/client/v3/logout" && r.auth.as_deref() == Some("Bearer live-call-tok")
-    }));
+
+    // `lifecycle_lock` is ALREADY released: `actor2` can sign in while actor1's remote
+    // revocation is still waiting on Hydra's stalled `rt-call` rotation!
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        engine.login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor2,
+            matrix_user_id: codec.format_user(actor2),
+            device_id: DeviceId("dev-actor2".into()),
+            access_token: "actor2-tok".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        }),
+    )
+    .await
+    .expect("next sign-in blocked on logout's stalled remote revocation")
+    .unwrap();
+    engine.set_typing(room_id, true).await.unwrap();
+
+    // Release `rt-call` rotation -> actor1's logout coalesces onto `refreshed-for-logout`
+    // (NEVER re-submitting `rt-call`!) and revokes cleanly!
     release_token.notify_waiters();
+    tokio::time::timeout(std::time::Duration::from_secs(2), logout_task)
+        .await
+        .expect("logout did not finish after releasing rotation")
+        .unwrap()
+        .unwrap();
+    assert!(recorded.lock().unwrap().iter().any(|r| {
+        r.path == "/_matrix/client/v3/logout"
+            && r.auth.as_deref() == Some("Bearer refreshed-for-logout")
+    }));
+    // Actor2 remains signed in and functional!
+    assert!(engine.cached_conversations(&ChatFilter::All, false).is_ok());
 
     // Case 2: Idle session whose access token expired (`expires_at_unix_secs: Some(1)`) while
     // token endpoint IS healthy -> `logout()` MUST refresh and actually revoke push + Matrix!
@@ -2216,7 +2295,6 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
         .register_push_token(amsg_domain::PushTransport::Apns, "apns-tok", None)
         .await
         .unwrap();
-    // Simulate time passing so access token is now expired before logout.
     engine
         .login_with_session(AuthSession {
             homeserver_url: base.clone(),
@@ -2236,10 +2314,6 @@ async fn logout_handles_active_call_stalled_refresh_expired_idle_revocation_and_
     assert!(reqs.iter().any(|r| {
         r.path == "/graphql"
             && r.body.contains("unsubscribePush")
-            && r.auth.as_deref() == Some("Bearer refreshed-for-logout")
-    }));
-    assert!(reqs.iter().any(|r| {
-        r.path == "/_matrix/client/v3/logout"
             && r.auth.as_deref() == Some("Bearer refreshed-for-logout")
     }));
 

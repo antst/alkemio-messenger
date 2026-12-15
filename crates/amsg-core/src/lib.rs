@@ -4,8 +4,7 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use amsg_auth::{
-    AuthMetadata, AuthorizationRequest, InMemorySecureStore, OidcClient, OidcConfig, SecureStore,
-    TokenManager,
+    AuthMetadata, AuthorizationRequest, OidcClient, OidcConfig, SecureStore, TokenManager,
 };
 use amsg_domain::{
     ActorId, AuthSession, ChatFilter, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
@@ -1054,6 +1053,27 @@ impl MessengerEngine {
             None
         };
 
+        // If the session logged out or switched while `join_call` was in flight, do NOT
+        // install a zombie call/heartbeat into `active_calls`; clean up the remote membership
+        // we just published and return `Unauthenticated`.
+        let still_same_runtime = self
+            .runtime
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &rt));
+        if !still_same_runtime {
+            if let Some(hb) = heartbeat {
+                let _ = hb.stop_tx.send(true);
+                let _ = hb.join.await;
+            }
+            self.active_calls.write().await.remove(&room_id);
+            let _ = rt.matrix.leave_call(&creds).await;
+            return Err(DomainError::Unauthenticated(
+                "session ended during call join".into(),
+            ));
+        }
+
         self.active_calls.write().await.insert(
             room_id,
             ActiveCall {
@@ -1126,72 +1146,59 @@ impl MessengerEngine {
         Ok(())
     }
 
-    /// Serialized sign-out:
-    /// 1. Acquires `lifecycle_lock` so no concurrent `start_sync`/`activate_session` can race
-    /// 2. Signals AND awaits Sliding Sync, Outbox, and Call Heartbeat workers (all interruptible
-    ///    immediately on shutdown so a stalled refresh never freezes sign-out)
-    /// 3. Immediately wipes local credentials, runtime, and account store BEFORE remote I/O
-    /// 4. Performs remote cleanup (call leave, `unsubscribePush`, Matrix `/logout`) using a
-    ///    dedicated ephemeral `TokenManager` (so expired idle sessions refresh cleanly and
-    ///    actually revoke the device grant + push subscription, returning any revocation error
-    ///    while keeping local credentials wiped)
+    /// Serialized local sign-out followed by lock-free remote revocation:
+    /// 1. Acquires `lifecycle_lock`, stops sync & outbox workers, clears `runtime` and
+    ///    `active_store`, and atomically calls `tokens.take_session_for_logout()` — wiping
+    ///    `SecureStore`, advancing `generation`, and immediately waking any foreground call
+    ///    (`join_call`/`leave_call`) waiting on a stalled refresh with `Unauthenticated`
+    /// 2. Drains `active_calls` and stops all call heartbeat workers (interruptible immediately
+    ///    on shutdown; never blocks on `call_lock`)
+    /// 3. Releases `lifecycle_lock` BEFORE remote cleanup so a new sign-in is NEVER blocked
+    ///    by a slow or stalled token/homeserver endpoint
+    /// 4. Runs remote cleanup (`leave_call`, `unsubscribePush`, Matrix `/logout`) via the
+    ///    returned `LogoutTokenProvider`, which coalesces onto any already-in-flight refresh
+    ///    (never reusing a single-use Hydra refresh token) and refreshes expired idle bearers
     pub async fn logout(&self) -> DomainResult<()> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        self.stop_workers_locked().await;
+        let (logout_ctx, call_creds_to_leave, push_sub_id) = {
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            self.stop_workers_locked().await;
 
-        let captured_session = self.tokens.current_session().await;
-        let cached_meta = match captured_session {
-            Some(ref s) => self.tokens.cached_metadata(&s.homeserver_url).await,
-            None => None,
-        };
-
-        let _call_guard = self.call_lock.lock().await;
-        let drained_calls: Vec<ActiveCall> = self
-            .active_calls
-            .write()
-            .await
-            .drain()
-            .map(|(_, c)| c)
-            .collect();
-        let mut call_creds_to_leave = Vec::with_capacity(drained_calls.len());
-        for mut call in drained_calls {
-            if let Some(hb) = call.heartbeat.take() {
-                let _ = hb.stop_tx.send(true);
-                let _ = hb.join.await;
+            // Wipe local credentials & wake superseded foreground callers FIRST (never blocks
+            // on `call_lock` or any stalled OAuth refresh).
+            let _ = self.runtime.write().await.take();
+            if let Ok(mut guard) = self.active_store.write() {
+                *guard = None;
             }
-            call_creds_to_leave.push(call.creds);
-        }
+            let push_sub_id = self.push_subscription_id.write().await.take();
+            let logout_ctx = self.tokens.take_session_for_logout().await?;
+            let _ = self.events.send(CoreEvent::SessionChanged {
+                authenticated: false,
+            });
 
-        let _ = self.runtime.write().await.take();
-        if let Ok(mut guard) = self.active_store.write() {
-            *guard = None;
-        }
-        let push_sub_id = self.push_subscription_id.write().await.take();
+            // Drain active calls & stop heartbeat workers without waiting on `call_lock`.
+            let drained_calls: Vec<ActiveCall> = self
+                .active_calls
+                .write()
+                .await
+                .drain()
+                .map(|(_, c)| c)
+                .collect();
+            let mut call_creds = Vec::with_capacity(drained_calls.len());
+            for mut call in drained_calls {
+                if let Some(hb) = call.heartbeat.take() {
+                    let _ = hb.stop_tx.send(true);
+                    let _ = hb.join.await;
+                }
+                call_creds.push(call.creds);
+            }
+            (logout_ctx, call_creds, push_sub_id)
+        };
+        // `lifecycle_lock` is now released: local sign-out is complete and the next sign-in
+        // can proceed immediately even if remote revocation below is slow or stalled.
 
-        // Wipe local credentials & invalidate generation IMMEDIATELY before any remote I/O.
-        self.tokens.clear_session().await?;
-        let _ = self.events.send(CoreEvent::SessionChanged {
-            authenticated: false,
-        });
-
-        // Remote cleanup using an isolated ephemeral `TokenManager` seeded with the captured
-        // session (never touches `SecureStore` and never waits on any prior stalled refresh,
-        // yet refreshes an expired idle bearer so push unsubscribe & Matrix `/logout` succeed).
-        let Some(session) = captured_session else {
+        let Some((session, logout_provider)) = logout_ctx else {
             return Ok(());
         };
-        let logout_tokens = Arc::new(TokenManager::new(
-            self.oidc.clone(),
-            self.config.oidc.clone(),
-            Arc::new(InMemorySecureStore::default()),
-        ));
-        if let Some(meta) = cached_meta {
-            logout_tokens
-                .set_metadata(session.homeserver_url.clone(), meta)
-                .await;
-        }
-        let logout_gen = logout_tokens.set_session(session.clone()).await?;
-        let logout_provider = logout_tokens.scoped_provider(logout_gen);
 
         let mut revocation_err: Option<DomainError> = None;
 
