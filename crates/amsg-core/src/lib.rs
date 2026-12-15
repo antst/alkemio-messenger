@@ -110,6 +110,9 @@ pub struct MessengerEngine {
     /// Serializes session activation, sync start/stop, and logout so workers and credentials
     /// always transition atomically with no race conditions.
     lifecycle_lock: Mutex<()>,
+    /// Serializes call join/rejoin/leave operations so concurrent joins cannot arm
+    /// duplicate MSC4140 timers for the same device state key.
+    call_lock: Mutex<()>,
     /// Account-scoped store mirror for synchronous <16ms cached UI reads.
     /// Populated only after authenticated session activation and cleared on logout.
     active_store: StdRwLock<Option<Arc<LocalStore>>>,
@@ -140,6 +143,7 @@ impl MessengerEngine {
             oidc,
             tokens,
             lifecycle_lock: Mutex::new(()),
+            call_lock: Mutex::new(()),
             active_store: StdRwLock::new(None),
             runtime: RwLock::new(None),
             pending_auth: RwLock::new(None),
@@ -235,18 +239,22 @@ impl MessengerEngine {
     }
 
     pub async fn restore_session(&self) -> DomainResult<Option<AuthSession>> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let Some(session) = self.tokens.read_stored_session()? else {
             return Ok(None);
         };
-        self.activate_session(session.clone()).await?;
+        self.activate_session_locked(session.clone()).await?;
         Ok(Some(session))
     }
 
     async fn activate_session(&self, session: AuthSession) -> DomainResult<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
+        self.activate_session_locked(session).await
+    }
 
-        // 1. Perform fallible account-scoped store & legacy migration setup BEFORE mutating
-        //    stored credentials or stopping the currently active session.
+    async fn activate_session_locked(&self, session: AuthSession) -> DomainResult<()> {
+        // 1. Validate account store AND Matrix SQLite store BEFORE mutating credentials
+        //    or stopping the currently active session's workers.
         let account_dir = self
             .config
             .data_dir
@@ -256,6 +264,18 @@ impl MessengerEngine {
             &account_dir,
             self.config.media_cache_max_bytes,
         )?);
+        let matrix_dir = account_dir.join("matrix-store");
+        MatrixAdapter::validate_store(&session, &matrix_dir).await?;
+
+        // 2. Persist new credentials in SecureStore BEFORE advancing generation or stopping
+        //    the prior runtime; if SecureStore fails, the prior session stays 100% usable.
+        let generation = self.tokens.set_session(session.clone()).await?;
+        let scoped_tokens = self.tokens.scoped_provider(generation);
+
+        // 3. Drain previous workers completely BEFORE legacy migration / outbox recovery
+        //    so no old worker can race on a same-account recovery.
+        self.stop_workers_locked().await;
+
         let migrated =
             store.migrate_legacy_root_if_owned(&self.config.data_dir, session.actor_id)?;
         if migrated > 0 {
@@ -274,34 +294,15 @@ impl MessengerEngine {
             );
         }
 
-        // 2. Drain any previous session's workers before rotating TokenManager to the new account.
-        self.stop_workers_locked().await;
-
-        let previous_session = self.tokens.current_session().await;
-        let generation = self.tokens.set_session(session.clone()).await?;
-        let scoped_tokens = self.tokens.scoped_provider(generation);
-
-        let matrix_dir = account_dir.join("matrix-store");
-        let matrix = match MatrixAdapter::connect(
-            &session,
-            &matrix_dir,
-            self.http.clone(),
-            scoped_tokens.clone(),
-        )
-        .await
-        {
-            Ok(m) => Arc::new(m),
-            Err(err) => {
-                // Roll back credentials if Matrix store setup fails.
-                if let Some(prev) = previous_session {
-                    let _ = self.tokens.set_session(prev).await;
-                } else {
-                    let _ = self.tokens.clear_session().await;
-                }
-                return Err(err);
-            }
-        };
-
+        let matrix = Arc::new(
+            MatrixAdapter::connect(
+                &session,
+                &matrix_dir,
+                self.http.clone(),
+                scoped_tokens.clone(),
+            )
+            .await?,
+        );
         let graphql = AlkemioGraphqlClient::new(
             self.http.clone(),
             self.config.graphql_url.clone(),
@@ -350,7 +351,7 @@ impl MessengerEngine {
                     move |status| {
                         let _ = events_status.send(CoreEvent::SyncStatusChanged(status));
                     },
-                    move |rooms, changed_rooms| {
+                    move |rooms, changed_rooms, dirty_targets| {
                         let matrix_inner = matrix_for_cb.clone();
                         let store_inner = store.clone();
                         let events_inner = events.clone();
@@ -366,6 +367,9 @@ impl MessengerEngine {
                             }
                             if let Err(err) = store_inner.mark_rooms_dirty(&changed_rooms) {
                                 warn!(error = %err, "failed to mark changed rooms dirty");
+                            }
+                            if let Err(err) = store_inner.mark_dirty_targets(&dirty_targets) {
+                                warn!(error = %err, "failed to mark mutated target events dirty");
                             }
                             reconcile_dirty_rooms(&matrix_inner, &store_inner, &events_inner).await;
                         }
@@ -659,7 +663,7 @@ impl MessengerEngine {
         let page = rt.matrix.fetch_messages(room_id, from_token, limit).await?;
         let newest = page.items.last().map(|m| m.id);
         rt.store
-            .complete_room_reconcile(room_id, &page.items, newest)?;
+            .complete_room_reconcile(room_id, &page.items, newest, &[])?;
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         Ok(page)
     }
@@ -881,6 +885,7 @@ impl MessengerEngine {
         room_id: RoomId,
         call_id: &str,
     ) -> DomainResult<LiveKitJoinCredentials> {
+        let _call_guard = self.call_lock.lock().await;
         let rt = self.require_runtime().await?;
 
         // Phase 1: non-mutating discovery + OpenID + LiveKit JWT exchange.
@@ -904,15 +909,37 @@ impl MessengerEngine {
             }
         }
 
-        if let Some(prev) = self.active_calls.write().await.remove(&room_id)
-            && let Some(hb) = prev.heartbeat
-        {
-            let _ = hb.stop_tx.send(true);
-            let _ = hb.join.await;
-        }
+        let prev_creds = if let Some(prev) = self.active_calls.write().await.remove(&room_id) {
+            if let Some(hb) = prev.heartbeat {
+                let _ = hb.stop_tx.send(true);
+                let _ = hb.join.await;
+            }
+            Some(prev.creds)
+        } else {
+            None
+        };
 
         // Phase 3: publish replacement membership + schedule new delayed leave.
-        let creds = rt.matrix.publish_call_membership(prepared, call_id).await?;
+        // If this fails after cancelling the previous timer, clear the now-unguarded
+        // remote membership (or retain a retryable cleanup handle if cleanup also fails).
+        let creds = match rt.matrix.publish_call_membership(prepared, call_id).await {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(mut old) = prev_creds {
+                    old.delayed_leave_id = None;
+                    if rt.matrix.leave_call(&old).await.is_err() {
+                        self.active_calls.write().await.insert(
+                            room_id,
+                            ActiveCall {
+                                creds: old,
+                                heartbeat: None,
+                            },
+                        );
+                    }
+                }
+                return Err(err);
+            }
+        };
 
         let heartbeat = if let Some(delay_id) = creds.delayed_leave_id.clone() {
             let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -954,6 +981,11 @@ impl MessengerEngine {
     }
 
     pub async fn leave_call(&self, room_id: RoomId) -> DomainResult<()> {
+        let _call_guard = self.call_lock.lock().await;
+        self.leave_call_locked(room_id).await
+    }
+
+    async fn leave_call_locked(&self, room_id: RoomId) -> DomainResult<()> {
         let active = self.active_calls.write().await.remove(&room_id);
         let Some(mut call) = active else {
             return Ok(());
@@ -1014,9 +1046,10 @@ impl MessengerEngine {
         let _lifecycle = self.lifecycle_lock.lock().await;
         self.stop_workers_locked().await;
 
+        let _call_guard = self.call_lock.lock().await;
         let calls: Vec<RoomId> = self.active_calls.read().await.keys().copied().collect();
         for room_id in calls {
-            let _ = self.leave_call(room_id).await;
+            let _ = self.leave_call_locked(room_id).await;
         }
         self.active_calls.write().await.clear();
 
@@ -1117,11 +1150,18 @@ async fn reconcile_dirty_rooms(
     };
 
     for room_id in dirty_rooms {
+        // Skip and drop sync state for rooms we are no longer joined to.
+        if store.get_room(room_id).ok().flatten().is_none() {
+            let _ = store.clear_room_sync_state(room_id);
+            continue;
+        }
+
         let stop_at = store.get_last_synced_event_id(room_id).ok().flatten();
         let mut collected: Vec<TimelineItem> = Vec::new();
         let mut from_token: Option<String> = None;
         let mut newest_event_id: Option<MessageId> = None;
         let mut failed = false;
+        let mut departed = false;
 
         loop {
             match matrix
@@ -1141,8 +1181,45 @@ async fn reconcile_dirty_rooms(
                     }
                     from_token = page.next_batch;
                 }
+                Err(DomainError::Forbidden(_) | DomainError::NotFound(_)) => {
+                    departed = true;
+                    break;
+                }
                 Err(err) => {
                     warn!(room = %room_id.0, error = %err, "room timeline reconcile failed; will retry on next sync");
+                    failed = true;
+                    break;
+                }
+            }
+        }
+
+        if departed {
+            let _ = store.clear_room_sync_state(room_id);
+            continue;
+        }
+        if failed {
+            continue;
+        }
+
+        // Also refresh any older cached messages mutated by edits, reactions, or redactions
+        // that fell outside the newly backfilled window.
+        let dirty_targets = store.list_dirty_targets(room_id).unwrap_or_default();
+        let mut refreshed_targets = Vec::new();
+        for target_id in dirty_targets {
+            if collected.iter().any(|m| m.id == target_id) {
+                refreshed_targets.push(target_id);
+                continue;
+            }
+            match matrix.fetch_event(room_id, target_id).await {
+                Ok(Some(item)) => {
+                    collected.push(item);
+                    refreshed_targets.push(target_id);
+                }
+                Ok(None) | Err(DomainError::NotFound(_)) => {
+                    refreshed_targets.push(target_id);
+                }
+                Err(err) => {
+                    warn!(room = %room_id.0, target = %target_id.0, error = %err, "target event refresh failed; will retry");
                     failed = true;
                     break;
                 }
@@ -1153,7 +1230,9 @@ async fn reconcile_dirty_rooms(
             continue;
         }
 
-        if let Err(err) = store.complete_room_reconcile(room_id, &collected, newest_event_id) {
+        if let Err(err) =
+            store.complete_room_reconcile(room_id, &collected, newest_event_id, &refreshed_targets)
+        {
             warn!(room = %room_id.0, error = %err, "failed to persist reconciled room timeline");
             continue;
         }
@@ -1323,11 +1402,16 @@ async fn dispatch_outbox_item(
                         uploaded_mxc: Some(uri.clone()),
                         uploaded_size: Some(sz),
                     };
-                    rt.store.update_outbox_payload(
+                    let persisted = rt.store.update_outbox_payload(
                         item.txn_id,
                         claim_attempt,
                         &persisted_payload,
                     )?;
+                    if !persisted {
+                        return Err(DomainError::Forbidden(
+                            "outbox claim lost before media send".into(),
+                        ));
+                    }
                     (uri, sz)
                 }
             };

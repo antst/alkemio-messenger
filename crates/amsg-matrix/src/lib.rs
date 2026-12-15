@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,16 +8,18 @@ use amsg_auth::TokenProvider;
 use amsg_domain::{
     ActorId, AuthSession, DeviceId, DomainError, DomainResult, LiveKitJoinCredentials,
     MatrixIdCodec, MediaVariant, MessageBody, MessageId, PresenceState, RoomCapabilities, RoomId,
-    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SyncStatus, TimelinePage,
-    UserDirectoryEntry,
+    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SyncStatus, TimelineItem,
+    TimelinePage, UserDirectoryEntry,
 };
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::authentication::matrix::MatrixSession;
-use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
+use matrix_sdk::ruma::events::{AnySyncTimelineEvent, StateEventType};
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{DeviceId as RumaDeviceId, OwnedUserId};
 use matrix_sdk::{Client, Room, RoomState, SessionMeta, SessionTokens};
-use tokio::sync::{RwLock, watch};
+use serde_json::Value;
+use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 use tracing::{debug, warn};
 use url::Url;
 use uuid::Uuid;
@@ -52,9 +54,44 @@ pub struct MatrixAdapter {
     matrix_user_id: String,
     device_id: DeviceId,
     typing_by_room: Arc<RwLock<HashMap<RoomId, Vec<ActorId>>>>,
+    /// Collects `(RoomId, target MessageId)` for edits, reactions, and redactions observed
+    /// in Sliding Sync so reconciliation refreshes older cached target events via `/event/{id}`.
+    pending_target_refreshes: Arc<AsyncMutex<HashSet<(RoomId, MessageId)>>>,
 }
 
 impl MatrixAdapter {
+    /// Validates the session identifiers and opens/verifies the SQLite Matrix store
+    /// BEFORE mutating credentials or stopping an existing session's workers.
+    pub async fn validate_store(session: &AuthSession, store_dir: &Path) -> DomainResult<()> {
+        let _ = MatrixIdCodec::new(&session.server_name)?;
+        let user_id = OwnedUserId::try_from(session.matrix_user_id.as_str())
+            .map_err(|e| DomainError::InvalidId(format!("invalid matrix user_id: {e}")))?;
+        let device_id = <&RumaDeviceId>::from(session.device_id.as_str()).to_owned();
+
+        let client = Client::builder()
+            .homeserver_url(session.homeserver_url.as_str())
+            .sqlite_store(store_dir, None)
+            .build()
+            .await
+            .map_err(|e| DomainError::Protocol(format!("matrix client build failed: {e}")))?;
+
+        client
+            .matrix_auth()
+            .restore_session(
+                MatrixSession {
+                    meta: SessionMeta { user_id, device_id },
+                    tokens: SessionTokens {
+                        access_token: session.access_token.clone(),
+                        refresh_token: None,
+                    },
+                },
+                matrix_sdk::store::RoomLoadSettings::default(),
+            )
+            .await
+            .map_err(|e| DomainError::Unauthenticated(format!("restore matrix session: {e}")))?;
+        Ok(())
+    }
+
     pub async fn connect(
         session: &AuthSession,
         store_dir: &Path,
@@ -75,9 +112,9 @@ impl MatrixAdapter {
             matrix_user_id: session.matrix_user_id.clone(),
             device_id: session.device_id.clone(),
             typing_by_room: Arc::new(RwLock::new(HashMap::new())),
+            pending_target_refreshes: Arc::new(AsyncMutex::new(HashSet::new())),
         };
 
-        // Validate store initialization and session restore eagerly so invalid config fails fast.
         let _ = adapter.build_sdk_client(&session.access_token).await?;
 
         debug!(
@@ -134,6 +171,24 @@ impl MatrixAdapter {
                     .filter_map(|u| codec.parse_user(u.as_str()).ok())
                     .collect();
                 typing_map.write().await.insert(room_id, actors);
+            }
+        });
+
+        let target_refreshes = self.pending_target_refreshes.clone();
+        let codec_targets = self.codec.clone();
+        client.add_event_handler(move |raw: Raw<AnySyncTimelineEvent>, room: Room| {
+            let target_refreshes = target_refreshes.clone();
+            let codec = codec_targets.clone();
+            async move {
+                let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
+                    return;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
+                    return;
+                };
+                if let Some(target_id) = extract_mutated_target_event(&codec, &val) {
+                    target_refreshes.lock().await.insert((room_id, target_id));
+                }
             }
         });
 
@@ -243,7 +298,7 @@ impl MatrixAdapter {
         on_update: FUpdate,
     ) where
         FStatus: Fn(SyncStatus) + Send + Sync,
-        FUpdate: Fn(Vec<RoomSummary>, Vec<RoomId>) -> Fut + Send + Sync,
+        FUpdate: Fn(Vec<RoomSummary>, Vec<RoomId>, Vec<(RoomId, MessageId)>) -> Fut + Send + Sync,
         Fut: Future<Output = ()> + Send,
     {
         let mut backoff_ms: u64 = 1_000;
@@ -323,12 +378,24 @@ impl MatrixAdapter {
                                     backoff_ms = 1_000;
                                     on_status(SyncStatus::Syncing);
                                     let rooms = self.snapshot_rooms_from(&client, false).await;
+                                    let joined_set: HashSet<RoomId> =
+                                        rooms.iter().map(|r| r.id).collect();
+                                    // Filter changed rooms to joined rooms so leaves/kicks never
+                                    // recreate sync cursors for departed rooms.
                                     let changed_ids: Vec<RoomId> = summary
                                         .rooms
                                         .iter()
                                         .filter_map(|r| self.codec.parse_room(r.as_str()).ok())
+                                        .filter(|rid| joined_set.contains(rid))
                                         .collect();
-                                    on_update(rooms, changed_ids).await;
+                                    let dirty_targets: Vec<(RoomId, MessageId)> = {
+                                        let mut guard = self.pending_target_refreshes.lock().await;
+                                        guard
+                                            .drain()
+                                            .filter(|(rid, _)| joined_set.contains(rid))
+                                            .collect()
+                                    };
+                                    on_update(rooms, changed_ids, dirty_targets).await;
                                 }
                                 Some(Err(err)) => {
                                     let msg = err.to_string();
@@ -522,6 +589,14 @@ impl MatrixAdapter {
         self.messaging()
             .redact(room_id, txn_id, target, reason)
             .await
+    }
+
+    pub async fn fetch_event(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+    ) -> DomainResult<Option<TimelineItem>> {
+        self.messaging().fetch_event(room_id, event_id).await
     }
 
     pub async fn fetch_messages(
@@ -747,6 +822,24 @@ impl MatrixAdapter {
             .await?;
         Ok(())
     }
+}
+
+fn extract_mutated_target_event(codec: &MatrixIdCodec, ev: &Value) -> Option<MessageId> {
+    let ev_type = ev.get("type")?.as_str()?;
+    if ev_type == "m.room.redaction" {
+        let target = ev
+            .get("redacts")
+            .or_else(|| ev.get("content").and_then(|c| c.get("redacts")))
+            .and_then(Value::as_str)?;
+        return codec.parse_event(target).ok();
+    }
+    let relates = ev.get("content")?.get("m.relates_to")?;
+    let rel_type = relates.get("rel_type")?.as_str()?;
+    if matches!(rel_type, "m.replace" | "m.annotation" | "m.thread") {
+        let target = relates.get("event_id")?.as_str()?;
+        return codec.parse_event(target).ok();
+    }
+    None
 }
 
 async fn wait_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay_ms: u64) -> bool {

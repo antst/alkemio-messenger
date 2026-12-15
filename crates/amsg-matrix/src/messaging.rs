@@ -170,6 +170,27 @@ impl<'a> MessagingOps<'a> {
         self.codec.parse_event(&resp.event_id)
     }
 
+    pub async fn fetch_event(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+    ) -> DomainResult<Option<TimelineItem>> {
+        let room = self.codec.format_room(room_id);
+        let event = self.codec.format_event(event_id);
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/event/{}",
+            encode_seg(&room),
+            encode_seg(&event)
+        );
+        let raw: Value = self.http.get_json(&path).await?;
+        Ok(decode_timeline_event(
+            self.codec,
+            room_id,
+            self.my_actor_id,
+            &raw,
+        ))
+    }
+
     pub async fn fetch_messages(
         &self,
         room_id: RoomId,

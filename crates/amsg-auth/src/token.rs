@@ -73,11 +73,12 @@ impl TokenManager {
         *self.metadata.write().await = Some(metadata);
     }
 
-    /// Persists a new session and returns its unique generation identifier.
+    /// Persists a new session to `SecureStore` first and only advances the session generation
+    /// once persistence succeeds (so a storage write failure never invalidates the prior session).
     pub async fn set_session(&self, session: AuthSession) -> DomainResult<u64> {
         let _guard = self.refresh_lock.lock().await;
-        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.persist_session_locked(session).await?;
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(next_gen)
     }
 

@@ -6,8 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use amsg_domain::{
     ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
-    HierarchyNode, HierarchyScope, MediaVariant, MessageId, OutboxItem, OutboxPayload, OutboxState,
-    RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
+    HierarchyNode, HierarchyScope, MediaAttachment, MediaVariant, MessageContent, MessageId,
+    OutboxItem, OutboxPayload, OutboxState, ReplyPreview, RoomId, RoomKind, RoomSummary, SendState,
+    TimelineItem,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -101,6 +102,12 @@ CREATE TABLE IF NOT EXISTS room_sync_state (
     needs_reconcile INTEGER NOT NULL DEFAULT 0,
     last_synced_event_id TEXT
 );
+
+CREATE TABLE IF NOT EXISTS room_dirty_targets (
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (room_id, event_id)
+);
 "#;
 
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `amsg-core`.
@@ -145,9 +152,13 @@ impl LocalStore {
 
     /// Ownership-safe migration from the pre-account-scoped `<data_dir>/amsg-local.sqlite3`
     /// layout into `self` for `owner_actor_id`.
-    /// Migrates pending/failed/in-flight outbox items (and their local echoes) whose echo
-    /// `sender_id == owner_actor_id`, plus drafts for rooms belonging exclusively to that
-    /// actor, removing migrated rows from the legacy DB so another account never inherits them.
+    /// - Outbox items with a local echo are migrated iff `echo.sender_id == owner_actor_id`.
+    /// - Pre-echo legacy media outbox items (no echo row) and drafts are migrated ONLY when
+    ///   ownership of the legacy database can be uniquely established as `owner_actor_id`
+    ///   (no messages authored by any other actor exist in the legacy DB). Any ambiguous or
+    ///   mixed-author row is preserved untouched in the legacy DB.
+    /// - Source rows are deleted ONLY after verifying the destination store holds the exact
+    ///   matching `txn_id` and `payload_json` (or draft).
     pub fn migrate_legacy_root_if_owned(
         &self,
         root_data_dir: &Path,
@@ -161,7 +172,6 @@ impl LocalStore {
         let mut legacy = Connection::open(&legacy_path)
             .map_err(|e| DomainError::Storage(format!("open legacy sqlite: {e}")))?;
 
-        // Ensure legacy tables exist before querying.
         let has_outbox: bool = legacy
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox')",
@@ -173,17 +183,32 @@ impl LocalStore {
             return Ok(0);
         }
 
-        let mut migrated = 0usize;
+        let mut distinct_authors: HashSet<ActorId> = HashSet::new();
+        {
+            let mut msg_stmt = legacy
+                .prepare("SELECT item_json FROM messages")
+                .map_err(sql_err)?;
+            for row in msg_stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?
+            {
+                let raw = row.map_err(sql_err)?;
+                if let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) {
+                    distinct_authors.insert(item.sender_id);
+                }
+            }
+        }
+        let sole_owner = distinct_authors.len() == 1 && distinct_authors.contains(&owner_actor_id);
 
-        // 1. Collect outbox items whose local echo belongs to `owner_actor_id`.
-        let mut owned_outbox: Vec<(OutboxItem, TimelineItem)> = Vec::new();
+        // 1. Collect outbox items (LEFT JOIN messages so pre-echo legacy media queues are visible).
+        let mut owned_outbox: Vec<(OutboxItem, TimelineItem, bool)> = Vec::new();
         {
             let mut stmt = legacy
                 .prepare(
                     r#"
                     SELECT o.txn_id, o.room_id, o.local_echo_id, o.state, o.attempts, o.last_error, o.payload_json, o.created_at_ms, m.item_json
                     FROM outbox o
-                    JOIN messages m ON m.id = o.local_echo_id
+                    LEFT JOIN messages m ON m.id = o.local_echo_id
                     "#,
                 )
                 .map_err(sql_err)?;
@@ -191,7 +216,7 @@ impl LocalStore {
             let rows = stmt
                 .query_map([], |row| {
                     let outbox_res = decode_outbox_row(row)?;
-                    let item_json: String = row.get(8)?;
+                    let item_json: Option<String> = row.get(8)?;
                     Ok((outbox_res, item_json))
                 })
                 .map_err(sql_err)?;
@@ -199,80 +224,86 @@ impl LocalStore {
             for row in rows {
                 let (outbox_res, item_json) = row.map_err(sql_err)?;
                 let mut item = outbox_res?;
-                let echo: TimelineItem = serde_json::from_str(&item_json).map_err(ser_err)?;
-                if echo.sender_id == owner_actor_id {
-                    if item.state == OutboxState::Sending {
-                        item.state = OutboxState::Pending;
+                if item.state == OutboxState::Sending {
+                    item.state = OutboxState::Pending;
+                }
+                match item_json {
+                    Some(raw) => {
+                        let echo: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
+                        if echo.sender_id == owner_actor_id {
+                            owned_outbox.push((item, echo, true));
+                        }
                     }
-                    owned_outbox.push((item, echo));
+                    None if sole_owner => {
+                        let echo = synthesize_legacy_echo(&item, owner_actor_id);
+                        owned_outbox.push((item, echo, false));
+                    }
+                    None => {}
                 }
             }
         }
 
-        // 2. Collect drafts safe to attribute to `owner_actor_id` (only when the legacy
-        //    messages table has no other author in that room, or has messages by `owner_actor_id`).
+        // 2. Drafts carry no author column in the legacy schema; migrate ONLY when the legacy DB
+        //    has a single unambiguous owner (`sole_owner`). Mixed-author rooms are preserved.
         let mut owned_drafts: Vec<Draft> = Vec::new();
-        {
-            let mut msg_stmt = legacy
-                .prepare("SELECT room_id, item_json FROM messages")
-                .map_err(sql_err)?;
-            let mut room_authors: std::collections::HashMap<String, HashSet<ActorId>> =
-                std::collections::HashMap::new();
-            for row in msg_stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(sql_err)?
-            {
-                let (rid, raw) = row.map_err(sql_err)?;
-                if let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) {
-                    room_authors.entry(rid).or_default().insert(item.sender_id);
-                }
-            }
-
+        if sole_owner {
             let mut draft_stmt = legacy
-                .prepare("SELECT room_id, draft_json FROM drafts")
+                .prepare("SELECT draft_json FROM drafts")
                 .map_err(sql_err)?;
             for row in draft_stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map([], |r| r.get::<_, String>(0))
                 .map_err(sql_err)?
             {
-                let (rid, raw) = row.map_err(sql_err)?;
+                let raw = row.map_err(sql_err)?;
                 let draft: Draft = serde_json::from_str(&raw).map_err(ser_err)?;
-                let belongs = room_authors
-                    .get(&rid)
-                    .is_some_and(|authors| authors.contains(&owner_actor_id));
-                if belongs {
-                    owned_drafts.push(draft);
-                }
+                owned_drafts.push(draft);
             }
         }
 
-        // 3. Insert into account-scoped store first, then delete from legacy DB atomically.
-        for (item, echo) in &owned_outbox {
-            if self.enqueue_outbox_with_echo(item, echo, false).is_ok() {
-                migrated += 1;
+        // 3. Copy to destination, verifying destination holds exact matching rows BEFORE deleting
+        //    anything from the legacy DB. Never swallow insert failures.
+        let mut confirmed_outbox: Vec<(OutboxItem, bool)> = Vec::new();
+        for (item, echo, had_legacy_echo) in &owned_outbox {
+            let expected_payload = serde_json::to_string(&item.payload).map_err(ser_err)?;
+            if !self.has_matching_outbox_row(item.txn_id, &expected_payload)? {
+                self.enqueue_outbox_with_echo(item, echo, false)?;
+            }
+            if self.has_matching_outbox_row(item.txn_id, &expected_payload)? {
+                confirmed_outbox.push((item.clone(), *had_legacy_echo));
             }
         }
+
+        let mut confirmed_drafts: Vec<Draft> = Vec::new();
         for draft in &owned_drafts {
             if self.get_draft(draft.room_id)?.is_none() {
                 self.save_draft(draft)?;
-                migrated += 1;
+            }
+            if self.get_draft(draft.room_id)?.is_some() {
+                confirmed_drafts.push(draft.clone());
             }
         }
 
+        let migrated = confirmed_outbox.len() + confirmed_drafts.len();
+        if migrated == 0 {
+            return Ok(0);
+        }
+
         let tx = legacy.transaction().map_err(sql_err)?;
-        for (item, _) in &owned_outbox {
+        for (item, had_legacy_echo) in &confirmed_outbox {
             tx.execute(
                 "DELETE FROM outbox WHERE txn_id = ?1",
                 params![item.txn_id.to_string()],
             )
             .map_err(sql_err)?;
-            tx.execute(
-                "DELETE FROM messages WHERE id = ?1",
-                params![item.local_echo_id.0.to_string()],
-            )
-            .map_err(sql_err)?;
+            if *had_legacy_echo {
+                tx.execute(
+                    "DELETE FROM messages WHERE id = ?1",
+                    params![item.local_echo_id.0.to_string()],
+                )
+                .map_err(sql_err)?;
+            }
         }
-        for draft in &owned_drafts {
+        for draft in &confirmed_drafts {
             tx.execute(
                 "DELETE FROM drafts WHERE room_id = ?1",
                 params![draft.room_id.0.to_string()],
@@ -282,6 +313,23 @@ impl LocalStore {
         tx.commit().map_err(sql_err)?;
 
         Ok(migrated)
+    }
+
+    fn has_matching_outbox_row(
+        &self,
+        txn_id: Uuid,
+        expected_payload_json: &str,
+    ) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM outbox WHERE txn_id = ?1",
+                params![txn_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(found.as_deref() == Some(expected_payload_json))
     }
 
     // ---- Rooms ----
@@ -309,6 +357,11 @@ impl LocalStore {
                     .map_err(sql_err)?;
                 tx.execute(
                     "DELETE FROM room_sync_state WHERE room_id = ?1",
+                    params![id],
+                )
+                .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM room_dirty_targets WHERE room_id = ?1",
                     params![id],
                 )
                 .map_err(sql_err)?;
@@ -375,6 +428,67 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Records older target message IDs modified by edits, reactions, or redactions so
+    /// reconciliation refreshes them via `/event/{eventId}` even if outside the latest page.
+    pub fn mark_dirty_targets(&self, targets: &[(RoomId, MessageId)]) -> DomainResult<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        for (rid, eid) in targets {
+            tx.execute(
+                "INSERT OR IGNORE INTO room_dirty_targets (room_id, event_id) VALUES (?1, ?2)",
+                params![rid.0.to_string(), eid.0.to_string()],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                r#"
+                INSERT INTO room_sync_state (room_id, needs_reconcile)
+                VALUES (?1, 1)
+                ON CONFLICT(room_id) DO UPDATE SET needs_reconcile = 1
+                "#,
+                params![rid.0.to_string()],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn list_dirty_targets(&self, room_id: RoomId) -> DomainResult<Vec<MessageId>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT event_id FROM room_dirty_targets WHERE room_id = ?1")
+            .map_err(sql_err)?;
+        stmt.query_map(params![room_id.0.to_string()], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?
+            .map(|res| {
+                let raw = res.map_err(sql_err)?;
+                Uuid::parse_str(&raw)
+                    .map(MessageId)
+                    .map_err(|e| DomainError::Storage(format!("bad dirty target event_id: {e}")))
+            })
+            .collect()
+    }
+
+    pub fn clear_room_sync_state(&self, room_id: RoomId) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_sync_state WHERE room_id = ?1",
+            params![room_id.0.to_string()],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_dirty_targets WHERE room_id = ?1",
+            params![room_id.0.to_string()],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
     pub fn list_dirty_rooms(&self) -> DomainResult<Vec<RoomId>> {
         let conn = self.lock()?;
         let mut stmt = conn
@@ -410,18 +524,26 @@ impl LocalStore {
             .transpose()
     }
 
-    /// Atomically persists backfilled messages for `room_id`, updates `last_synced_event_id`,
-    /// and clears the room's `needs_reconcile` flag.
+    /// Atomically persists backfilled messages + refreshed older target events for `room_id`,
+    /// updates `last_synced_event_id`, clears reconciled target markers, and clears `needs_reconcile`.
     pub fn complete_room_reconcile(
         &self,
         room_id: RoomId,
         items: &[TimelineItem],
         newest_event_id: Option<MessageId>,
+        cleared_targets: &[MessageId],
     ) -> DomainResult<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         for item in items {
             upsert_message_on(&tx, item)?;
+        }
+        for target_id in cleared_targets {
+            tx.execute(
+                "DELETE FROM room_dirty_targets WHERE room_id = ?1 AND event_id = ?2",
+                params![room_id.0.to_string(), target_id.0.to_string()],
+            )
+            .map_err(sql_err)?;
         }
         tx.execute(
             r#"
@@ -1246,6 +1368,89 @@ impl LocalStore {
     }
 }
 
+fn synthesize_legacy_echo(item: &OutboxItem, sender_id: ActorId) -> TimelineItem {
+    let (content, reply_to, thread_root_id) = match &item.payload {
+        OutboxPayload::Text {
+            body,
+            reply_to,
+            thread_root,
+        } => (MessageContent::Text(body.clone()), *reply_to, *thread_root),
+        OutboxPayload::Media {
+            local_path,
+            filename,
+            mime_type,
+            caption,
+            is_voice_note,
+            reply_to,
+            thread_root,
+            uploaded_mxc,
+            uploaded_size,
+        } => {
+            let media = MediaAttachment {
+                mxc_uri: uploaded_mxc
+                    .clone()
+                    .unwrap_or_else(|| format!("local://{local_path}")),
+                filename: Some(filename.clone()),
+                mime_type: Some(mime_type.clone()),
+                size_bytes: *uploaded_size,
+                width: None,
+                height: None,
+                duration_ms: None,
+                thumbnail_mxc_uri: None,
+            };
+            let content = if mime_type.starts_with("image/") {
+                MessageContent::Image {
+                    caption: caption.clone(),
+                    media,
+                }
+            } else if mime_type.starts_with("video/") {
+                MessageContent::Video {
+                    caption: caption.clone(),
+                    media,
+                }
+            } else if mime_type.starts_with("audio/") || *is_voice_note {
+                MessageContent::Audio {
+                    caption: caption.clone(),
+                    media,
+                    is_voice_note: *is_voice_note,
+                }
+            } else {
+                MessageContent::File {
+                    caption: caption.clone(),
+                    media,
+                }
+            };
+            (content, *reply_to, *thread_root)
+        }
+        _ => (MessageContent::Redacted, None, None),
+    };
+
+    TimelineItem {
+        id: item.local_echo_id,
+        matrix_event_id: format!("${}", item.local_echo_id.0),
+        room_id: item.room_id,
+        sender_id,
+        sender_name: None,
+        sender_avatar_mxc: None,
+        timestamp_ms: item.created_at_ms,
+        content,
+        is_edited: false,
+        reply_to: reply_to.map(|target| ReplyPreview {
+            target_message_id: target,
+            sender_id,
+            sender_name: None,
+            snippet: String::new(),
+        }),
+        thread_root_id,
+        thread_summary: None,
+        reactions: Vec::new(),
+        send_state: match item.state {
+            OutboxState::Failed => SendState::Failed,
+            OutboxState::Pending | OutboxState::Sending => SendState::LocalEcho,
+        },
+    }
+}
+
 fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<()> {
     let json = serde_json::to_string(item).map_err(ser_err)?;
     conn.execute(
@@ -1696,6 +1901,101 @@ mod tests {
                 .text,
             "legacy draft"
         );
+
+        // Mixed-author room: when another actor also authored a message in legacy DB,
+        // drafts and pre-echo media rows must NOT be attributed to or deleted by either user.
+        let mixed_dir = tempfile::tempdir().unwrap();
+        let mixed_legacy = LocalStore::open(mixed_dir.path(), 1024 * 1024).unwrap();
+        let mut msg_a = sample_echo(RoomId(room_stay), MessageId(Uuid::new_v4()), "from A");
+        msg_a.sender_id = owner;
+        let mut msg_b = sample_echo(RoomId(room_stay), MessageId(Uuid::new_v4()), "from B");
+        msg_b.sender_id = other;
+        mixed_legacy.upsert_message(&msg_a).unwrap();
+        mixed_legacy.upsert_message(&msg_b).unwrap();
+        mixed_legacy
+            .save_draft(&Draft {
+                room_id: RoomId(room_stay),
+                text: "ambiguous draft".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 999,
+            })
+            .unwrap();
+        // Insert a pre-echo legacy media outbox row directly.
+        let pre_echo_txn = Uuid::new_v4();
+        let pre_echo_id = MessageId(Uuid::new_v4());
+        {
+            let conn = mixed_legacy.lock().unwrap();
+            let payload_json = serde_json::to_string(&OutboxPayload::Media {
+                local_path: "/tmp/pic.png".into(),
+                filename: "pic.png".into(),
+                mime_type: "image/png".into(),
+                caption: None,
+                is_voice_note: false,
+                reply_to: None,
+                thread_root: None,
+                uploaded_mxc: None,
+                uploaded_size: None,
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO outbox (txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms) VALUES (?1, ?2, ?3, 'pending', 0, NULL, ?4, 1000)",
+                params![pre_echo_txn.to_string(), room_stay.to_string(), pre_echo_id.0.to_string(), payload_json],
+            )
+            .unwrap();
+        }
+        let b_store = LocalStore::open(&mixed_dir.path().join("acct-b"), 1024 * 1024).unwrap();
+        assert_eq!(
+            b_store
+                .migrate_legacy_root_if_owned(mixed_dir.path(), other)
+                .unwrap(),
+            0
+        );
+        // Draft & pre-echo media row are preserved intact in legacy DB!
+        assert!(mixed_legacy.get_draft(RoomId(room_stay)).unwrap().is_some());
+        assert_eq!(mixed_legacy.list_pending_outbox().unwrap().len(), 1);
+
+        // Single-owner legacy DB with a pre-echo media outbox row migrates cleanly with synthesized echo!
+        let solo_dir = tempfile::tempdir().unwrap();
+        let solo_legacy = LocalStore::open(solo_dir.path(), 1024 * 1024).unwrap();
+        solo_legacy.upsert_message(&msg_a).unwrap();
+        {
+            let conn = solo_legacy.lock().unwrap();
+            let payload_json = serde_json::to_string(&OutboxPayload::Media {
+                local_path: "/tmp/solo.png".into(),
+                filename: "solo.png".into(),
+                mime_type: "image/png".into(),
+                caption: None,
+                is_voice_note: false,
+                reply_to: None,
+                thread_root: None,
+                uploaded_mxc: None,
+                uploaded_size: None,
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO outbox (txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms) VALUES (?1, ?2, ?3, 'pending', 0, NULL, ?4, 1000)",
+                params![pre_echo_txn.to_string(), room_stay.to_string(), pre_echo_id.0.to_string(), payload_json],
+            )
+            .unwrap();
+        }
+        let a_store = LocalStore::open(&solo_dir.path().join("acct-a"), 1024 * 1024).unwrap();
+        assert_eq!(
+            a_store
+                .migrate_legacy_root_if_owned(solo_dir.path(), owner)
+                .unwrap(),
+            1
+        );
+        assert_eq!(a_store.list_pending_outbox().unwrap().len(), 1);
+        assert_eq!(
+            a_store
+                .list_timeline(RoomId(room_stay), None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(solo_legacy.list_pending_outbox().unwrap().is_empty());
     }
 
     #[test]
