@@ -23,10 +23,12 @@ pub struct LiveE2eConfig {
     pub email: String,
     pub password: String,
     pub data_dir: PathBuf,
-    /// Opt-in push subscription probe. Requires a dedicated test identity (not the shared
-    /// default `admin@alkem.io`) because `server-go` `SubscribePush` calls `TrimPush` at the
-    /// user's device cap and can evict an existing subscription that logout cannot restore.
+    /// Opt-in push subscription probe. Requires both `test_push = true` AND explicit
+    /// `disposable_push_account_confirmed = true` (and never the shared default `admin@alkem.io`),
+    /// because `server-go` `SubscribePush` calls `TrimPush` at the user's device cap and can
+    /// evict an existing subscription that logout cannot restore.
     pub test_push: bool,
+    pub disposable_push_account_confirmed: bool,
     pub timeout: Duration,
 }
 
@@ -66,22 +68,37 @@ pub fn default_graphql_url(homeserver_url: &Url) -> DomainResult<Url> {
         .map_err(|e| DomainError::InvalidConfig(format!("derive graphql url: {e}")))
 }
 
-/// Guards against running the live push probe (`subscribePush` -> `TrimPush`) on the shared
-/// default admin account, which could evict another active device subscription.
-pub fn validate_push_probe_account(test_push: bool, email: &str) -> DomainResult<()> {
-    if test_push && email.trim().eq_ignore_ascii_case(SHARED_DEFAULT_ACCOUNT) {
+/// Guards against running the live push probe (`subscribePush` -> `TrimPush`) on any shared
+/// or non-disposable account, which could evict another active device subscription at the
+/// server's device cap.
+pub fn validate_push_probe_account(
+    test_push: bool,
+    disposable_account_confirmed: bool,
+    email: &str,
+) -> DomainResult<()> {
+    if !test_push {
+        return Ok(());
+    }
+    if email.trim().eq_ignore_ascii_case(SHARED_DEFAULT_ACCOUNT) {
         return Err(DomainError::InvalidConfig(format!(
             "refusing to run push probe on shared default account {SHARED_DEFAULT_ACCOUNT} \
-             (SubscribePush calls TrimPush and may evict an existing device); \
-             pass a dedicated test identity via --email / AMSG_LIVE_EMAIL or disable the push probe"
+             (SubscribePush calls TrimPush and may evict an existing device)"
         )));
+    }
+    if !disposable_account_confirmed {
+        return Err(DomainError::InvalidConfig(
+            "push probe requires explicit confirmation that the target account is a disposable \
+             test identity (--disposable-push-account / AMSG_LIVE_DISPOSABLE_PUSH_ACCOUNT=1) \
+             because SubscribePush triggers TrimPush at the device cap"
+                .into(),
+        ));
     }
     Ok(())
 }
 
-/// Retries `engine.logout()` on transient errors while keeping the same in-memory
-/// `MessengerEngine` (and its `pending_matrix_logouts` / `pending_push_unsubscribes` state)
-/// alive so temporary network blips never strand a server-side device grant.
+/// Retries `engine.logout()` on transient errors (including HTTP 500/502 mapped to `Protocol`
+/// by `MatrixHttp` / `AlkemioGraphqlClient`) while keeping the same in-memory `MessengerEngine`
+/// alive so temporary server/network errors never strand a server-side device grant.
 pub async fn logout_with_retry(engine: &MessengerEngine) -> DomainResult<()> {
     let backoffs = [
         Duration::from_millis(250),
@@ -104,12 +121,19 @@ pub async fn logout_with_retry(engine: &MessengerEngine) -> DomainResult<()> {
 fn is_retryable_logout_err(err: &DomainError) -> bool {
     matches!(
         err,
-        DomainError::Network(_) | DomainError::Unavailable(_) | DomainError::RateLimited { .. }
+        DomainError::Network(_)
+            | DomainError::Unavailable(_)
+            | DomainError::Protocol(_)
+            | DomainError::RateLimited { .. }
     )
 }
 
 pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
-    validate_push_probe_account(cfg.test_push, &cfg.email)?;
+    validate_push_probe_account(
+        cfg.test_push,
+        cfg.disposable_push_account_confirmed,
+        &cfg.email,
+    )?;
 
     let mut steps = Vec::new();
 
@@ -470,16 +494,88 @@ mod tests {
 
     #[test]
     fn push_probe_requires_dedicated_non_default_identity() {
-        validate_push_probe_account(false, "admin@alkem.io").unwrap();
+        validate_push_probe_account(false, false, "admin@alkem.io").unwrap();
         assert!(matches!(
-            validate_push_probe_account(true, "admin@alkem.io"),
+            validate_push_probe_account(true, true, "admin@alkem.io"),
             Err(DomainError::InvalidConfig(_))
         ));
         assert!(matches!(
-            validate_push_probe_account(true, " ADMIN@ALKEM.IO "),
+            validate_push_probe_account(true, true, " ADMIN@ALKEM.IO "),
             Err(DomainError::InvalidConfig(_))
         ));
-        validate_push_probe_account(true, "e2e-push-bot@alkem.io").unwrap();
+        // Any non-default account without explicit disposable confirmation is also rejected.
+        assert!(matches!(
+            validate_push_probe_account(true, false, "other-user@alkem.io"),
+            Err(DomainError::InvalidConfig(_))
+        ));
+        validate_push_probe_account(true, true, "e2e-push-bot@alkem.io").unwrap();
+    }
+
+    #[tokio::test]
+    async fn logout_with_retry_recovers_from_transient_http_500_on_same_engine() {
+        use amsg_auth::InMemorySecureStore;
+        use amsg_domain::{ActorId, DeviceId};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = if n == 0 {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n{\"error\":\"db glitch\"}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("amsg-cli-logout500-{}", uuid::Uuid::new_v4()));
+        let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let graphql = base.join("/graphql").unwrap();
+        let store = Arc::new(InMemorySecureStore::default());
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                graphql.clone(),
+                format!("127.0.0.1:{port}"),
+                dir.clone(),
+                OidcConfig::default(),
+            ),
+            store,
+        )
+        .unwrap();
+
+        let actor_id = ActorId(uuid::Uuid::new_v4());
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base,
+                graphql_url: graphql,
+                server_name: format!("127.0.0.1:{port}"),
+                actor_id,
+                matrix_user_id: format!("@{}:127.0.0.1:{port}", actor_id.0),
+                device_id: DeviceId("dev-500-retry".into()),
+                access_token: "live-at".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(i64::MAX / 2),
+            })
+            .await
+            .unwrap();
+
+        logout_with_retry(&engine).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(engine.restore_session().await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

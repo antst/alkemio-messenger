@@ -84,15 +84,20 @@ fn main() {
     };
 
     let result = rt.block_on(dispatch(globals, cmd, cmd_args));
-    // Wait for all Tokio worker threads / detached credential writes to settle BEFORE
-    // `_profile_lock` is dropped at the end of `main()`.
     rt.shutdown_timeout(Duration::from_secs(10));
-    drop(_profile_lock);
 
-    if let Err(err) = result {
-        eprintln!("error: {err}");
-        std::process::exit(1);
-    }
+    // Keep `_profile_lock` open until process termination (`process::exit`) so the OS kernel
+    // releases the advisory file lock ONLY after every thread in this process (including any
+    // blocking `sync_all()` / `rename()` worker that outlived `shutdown_timeout`) has exited.
+    let exit_code = match result {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("error: {err}");
+            1
+        }
+    };
+    std::mem::forget(_profile_lock);
+    std::process::exit(exit_code);
 }
 
 async fn dispatch(globals: CliGlobals, cmd: &str, cmd_args: &[String]) -> DomainResult<()> {
@@ -475,53 +480,61 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         .enqueue_text_message(room_id, body, reply_to, thread_root)
         .await?;
 
-    // Check the exact projection containing the echo (`cached_thread` for threaded replies,
-    // `cached_timeline` for main-timeline messages) and wait for outbox worker completion.
-    let lookup_echo = || -> DomainResult<Option<SendState>> {
+    // Give the background outbox worker a chance to flush and check for immediate failures,
+    // without falsely claiming delivery when the projection page is truncated.
+    const PROBE_LIMIT: usize = 500;
+    let lookup_echo = || -> DomainResult<(Option<SendState>, bool)> {
         let items = match thread_root {
-            Some(root_id) => profile.engine.cached_thread(room_id, root_id, 50)?,
-            None => profile.engine.cached_timeline(room_id, None, 50)?,
+            Some(root_id) => profile
+                .engine
+                .cached_thread(room_id, root_id, PROBE_LIMIT)?,
+            None => profile.engine.cached_timeline(room_id, None, PROBE_LIMIT)?,
         };
-        Ok(items
+        let truncated = items.len() >= PROBE_LIMIT;
+        let state = items
             .iter()
             .find(|m| m.id == item.local_echo_id)
-            .map(|m| m.send_state))
+            .map(|m| m.send_state);
+        Ok((state, truncated))
     };
 
     let wait_res = tokio::time::timeout(Duration::from_secs(15), async {
+        // Ignore the synchronous enqueue events emitted before the worker attempts delivery.
+        let mut saw_worker_update = false;
         loop {
             match lookup_echo()? {
-                None => return Ok(SendState::Sent),
-                Some(SendState::Failed) => return Ok(SendState::Failed),
-                Some(SendState::Sent) => return Ok(SendState::Sent),
-                Some(SendState::LocalEcho) => {}
+                (Some(SendState::Failed), _) => return Ok(Some(SendState::Failed)),
+                (Some(SendState::Sent), _) => return Ok(Some(SendState::Sent)),
+                (None, false) if saw_worker_update => return Ok(Some(SendState::Sent)),
+                (None, true) if saw_worker_update => return Ok(None),
+                _ => {}
             }
             match events.recv().await {
-                Ok(CoreEvent::OutboxUpdated { room_id: ev_room })
-                | Ok(CoreEvent::TimelineUpdated { room_id: ev_room })
-                    if ev_room == room_id => {}
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return Ok(SendState::LocalEcho);
+                Ok(CoreEvent::OutboxUpdated { room_id: ev_room }) if ev_room == room_id => {
+                    saw_worker_update = true;
                 }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    saw_worker_update = true;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(None),
             }
         }
     })
     .await;
 
     match wait_res {
-        Ok(Ok(SendState::Sent)) => {
+        Ok(Ok(Some(SendState::Sent))) => {
             println!("Delivered message txn_id={}", item.txn_id);
             Ok(())
         }
-        Ok(Ok(SendState::Failed)) => Err(DomainError::Unavailable(format!(
+        Ok(Ok(Some(SendState::Failed))) => Err(DomainError::Unavailable(format!(
             "message txn_id={} failed delivery (persisted in local outbox)",
             item.txn_id
         ))),
-        Ok(Ok(SendState::LocalEcho)) | Err(_) => {
+        Ok(Ok(_)) | Err(_) => {
             println!(
-                "Queued durably in local outbox txn_id={} (delivery still pending)",
+                "Queued durably in local outbox txn_id={} (delivery unconfirmed/pending)",
                 item.txn_id
             );
             Ok(())
@@ -593,6 +606,9 @@ async fn cmd_e2e_headless(globals: CliGlobals, args: &[String]) -> DomainResult<
     let mut test_push = std::env::var("AMSG_LIVE_TEST_PUSH")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut disposable_push_account_confirmed = std::env::var("AMSG_LIVE_DISPOSABLE_PUSH_ACCOUNT")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut timeout_secs: u64 = 30;
 
     let mut i = 0;
@@ -608,6 +624,9 @@ async fn cmd_e2e_headless(globals: CliGlobals, args: &[String]) -> DomainResult<
             }
             "--test-push" => {
                 test_push = true;
+            }
+            "--disposable-push-account" => {
+                disposable_push_account_confirmed = true;
             }
             "--no-push" => {
                 test_push = false;
@@ -644,6 +663,7 @@ async fn cmd_e2e_headless(globals: CliGlobals, args: &[String]) -> DomainResult<
         password,
         data_dir: run_dir.clone(),
         test_push,
+        disposable_push_account_confirmed,
         timeout: Duration::from_secs(timeout_secs),
     })
     .await;
@@ -699,6 +719,6 @@ SUBCOMMANDS:
   create-group <name> [member-uuid...]
   search <query>
   logout
-  e2e-headless --email <email> --password <password> [--test-push] [--timeout-secs N]"
+  e2e-headless --email <email> --password <password> [--test-push --disposable-push-account] [--timeout-secs N]"
     );
 }

@@ -15,8 +15,8 @@ use uuid::Uuid;
 /// cargo test -p amsg-cli --test live_e2e -- --ignored --nocapture
 /// ```
 ///
-/// To include the push subscription probe, set `AMSG_LIVE_TEST_PUSH=1` AND pass a
-/// dedicated non-default test identity in `AMSG_LIVE_EMAIL` (never `admin@alkem.io`).
+/// To include the push subscription probe, set BOTH `AMSG_LIVE_TEST_PUSH=1` AND
+/// `AMSG_LIVE_DISPOSABLE_PUSH_ACCOUNT=1` with a disposable test identity in `AMSG_LIVE_EMAIL`.
 #[tokio::test]
 #[ignore = "requires a live alkem-io/server-go stack with alkemio-messenger OIDC client (#263)"]
 async fn live_server_go_oidc_and_sync_e2e() {
@@ -39,6 +39,9 @@ async fn live_server_go_oidc_and_sync_e2e() {
     let test_push = std::env::var("AMSG_LIVE_TEST_PUSH")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let disposable_push_account_confirmed = std::env::var("AMSG_LIVE_DISPOSABLE_PUSH_ACCOUNT")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     let data_dir = std::env::temp_dir().join(format!("amsg-live-e2e-{}", Uuid::new_v4()));
     let report = run_live_e2e(LiveE2eConfig {
@@ -50,6 +53,7 @@ async fn live_server_go_oidc_and_sync_e2e() {
         password,
         data_dir: data_dir.clone(),
         test_push,
+        disposable_push_account_confirmed,
         timeout: Duration::from_secs(30),
     })
     .await;
