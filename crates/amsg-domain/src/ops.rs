@@ -49,6 +49,12 @@ pub enum OutboxPayload {
         is_voice_note: bool,
         reply_to: Option<MessageId>,
         thread_root: Option<MessageId>,
+        /// Populated once the upload completes so retries reuse the same MXC URI
+        /// under the original Matrix `txn_id`.
+        #[serde(default)]
+        uploaded_mxc: Option<String>,
+        #[serde(default)]
+        uploaded_size: Option<u64>,
     },
 }
 

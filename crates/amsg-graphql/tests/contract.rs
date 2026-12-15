@@ -17,7 +17,7 @@ impl TokenProvider for StaticToken {
     async fn access_token(&self) -> DomainResult<String> {
         Ok(self.0.clone())
     }
-    async fn force_refresh(&self) -> DomainResult<String> {
+    async fn refresh_rejected(&self, _rejected_token: &str) -> DomainResult<String> {
         Ok(self.0.clone())
     }
 }

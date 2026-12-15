@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,14 +8,18 @@ use amsg_auth::TokenProvider;
 use amsg_domain::{
     ActorId, AuthSession, DeviceId, DomainError, DomainResult, LiveKitJoinCredentials,
     MatrixIdCodec, MediaVariant, MessageBody, MessageId, PresenceState, RoomCapabilities, RoomId,
-    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SyncStatus, UserDirectoryEntry,
+    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SyncStatus, TimelinePage,
+    UserDirectoryEntry,
 };
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::ruma::events::StateEventType;
+use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::ruma::{DeviceId as RumaDeviceId, OwnedUserId};
 use matrix_sdk::{Client, Room, RoomState, SessionMeta, SessionTokens};
-use tokio::sync::watch;
+use tokio::sync::{RwLock, watch};
 use tracing::{debug, warn};
+use url::Url;
 use uuid::Uuid;
 
 pub mod calls;
@@ -24,19 +30,27 @@ pub mod messaging;
 pub mod rooms;
 pub mod search;
 
-pub use messaging::{SendMediaRequest, TimelinePage};
-pub use search::SearchResults;
+pub use http::{WhoAmI, fetch_whoami};
+pub use messaging::SendMediaRequest;
+
+const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
+const SLIDING_SYNC_BATCH_SIZE: u32 = 50;
 
 /// Matrix transport adapter combining:
-/// 1. `matrix-sdk` (E2EE disabled) for SQLite sync state & Simplified Sliding Sync (`MSC3575`)
+/// 1. `matrix-sdk` (E2EE disabled) for SQLite sync state & Simplified Sliding Sync (`MSC3575`),
+///    rebuilt with the latest `TokenProvider` bearer on reconnect so token rotation never stalls sync.
 /// 2. `MatrixHttp` sharing `TokenProvider` for strict-JSON `alkem-io/server-go` endpoints
 ///    (idempotent `txn_id` sends/threads/reactions/edits/redactions, Bearer media, search, LiveKit calls).
 pub struct MatrixAdapter {
-    client: Client,
+    homeserver_url: Url,
+    store_dir: PathBuf,
+    tokens: Arc<dyn TokenProvider>,
     http: http::MatrixHttp,
     codec: MatrixIdCodec,
     my_actor_id: ActorId,
+    matrix_user_id: String,
     device_id: DeviceId,
+    typing_by_room: Arc<RwLock<HashMap<RoomId, Vec<ActorId>>>>,
 }
 
 impl MatrixAdapter {
@@ -47,23 +61,50 @@ impl MatrixAdapter {
         tokens: Arc<dyn TokenProvider>,
     ) -> DomainResult<Self> {
         let codec = MatrixIdCodec::new(&session.server_name)?;
+        let matrix_http =
+            http::MatrixHttp::new(http_client, session.homeserver_url.clone(), tokens.clone());
 
+        let adapter = Self {
+            homeserver_url: session.homeserver_url.clone(),
+            store_dir: store_dir.to_path_buf(),
+            tokens,
+            http: matrix_http,
+            codec,
+            my_actor_id: session.actor_id,
+            matrix_user_id: session.matrix_user_id.clone(),
+            device_id: session.device_id.clone(),
+            typing_by_room: Arc::new(RwLock::new(HashMap::new())),
+        };
+
+        // Validate store initialization and session restore eagerly so invalid config fails fast.
+        let _ = adapter.build_sdk_client(&session.access_token).await?;
+
+        debug!(
+            user = %session.matrix_user_id,
+            device = %session.device_id.as_str(),
+            "initialized matrix adapter (E2EE disabled)"
+        );
+
+        Ok(adapter)
+    }
+
+    async fn build_sdk_client(&self, access_token: &str) -> DomainResult<Client> {
         let client = Client::builder()
-            .homeserver_url(session.homeserver_url.as_str())
-            .sqlite_store(store_dir, None)
+            .homeserver_url(self.homeserver_url.as_str())
+            .sqlite_store(&self.store_dir, None)
             .build()
             .await
             .map_err(|e| DomainError::Protocol(format!("matrix client build failed: {e}")))?;
 
-        let user_id = OwnedUserId::try_from(session.matrix_user_id.as_str())
+        let user_id = OwnedUserId::try_from(self.matrix_user_id.as_str())
             .map_err(|e| DomainError::InvalidId(format!("invalid matrix user_id: {e}")))?;
-        let device_id = <&RumaDeviceId>::from(session.device_id.as_str()).to_owned();
+        let device_id = <&RumaDeviceId>::from(self.device_id.as_str()).to_owned();
 
         let matrix_session = MatrixSession {
             meta: SessionMeta { user_id, device_id },
             tokens: SessionTokens {
-                access_token: session.access_token.clone(),
-                refresh_token: session.refresh_token.clone(),
+                access_token: access_token.to_string(),
+                refresh_token: None,
             },
         };
 
@@ -76,22 +117,26 @@ impl MatrixAdapter {
             .await
             .map_err(|e| DomainError::Unauthenticated(format!("restore matrix session: {e}")))?;
 
-        let matrix_http =
-            http::MatrixHttp::new(http_client, session.homeserver_url.clone(), tokens);
+        let typing_map = self.typing_by_room.clone();
+        let codec = self.codec.clone();
+        client.add_event_handler(move |ev: SyncTypingEvent, room: Room| {
+            let typing_map = typing_map.clone();
+            let codec = codec.clone();
+            async move {
+                let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
+                    return;
+                };
+                let actors: Vec<ActorId> = ev
+                    .content
+                    .user_ids
+                    .iter()
+                    .filter_map(|u| codec.parse_user(u.as_str()).ok())
+                    .collect();
+                typing_map.write().await.insert(room_id, actors);
+            }
+        });
 
-        debug!(
-            user = %session.matrix_user_id,
-            device = %session.device_id.as_str(),
-            "restored matrix-sdk session (E2EE disabled)"
-        );
-
-        Ok(Self {
-            client,
-            http: matrix_http,
-            codec,
-            my_actor_id: session.actor_id,
-            device_id: session.device_id.clone(),
-        })
+        Ok(client)
     }
 
     pub fn codec(&self) -> &MatrixIdCodec {
@@ -142,38 +187,24 @@ impl MatrixAdapter {
         }
     }
 
-    /// Builds a Simplified Sliding Sync (`MSC3575`) instance against `server-go`.
-    pub async fn build_sliding_sync(&self, id: &str) -> DomainResult<matrix_sdk::SlidingSync> {
+    async fn build_sliding_sync(
+        client: &Client,
+        id: &str,
+    ) -> DomainResult<matrix_sdk::SlidingSync> {
         use matrix_sdk::{SlidingSyncList, SlidingSyncMode};
 
+        // Growing mode pages in batches without capping the user's room list at a fixed ceiling.
         let all_rooms = SlidingSyncList::builder("all_conversations")
-            .sync_mode(SlidingSyncMode::new_selective().add_range(0..=99))
+            .sync_mode(SlidingSyncMode::new_growing(SLIDING_SYNC_BATCH_SIZE))
             .timeline_limit(1)
             .required_state(vec![
-                (
-                    matrix_sdk::ruma::events::StateEventType::RoomCreate,
-                    "".into(),
-                ),
-                (
-                    matrix_sdk::ruma::events::StateEventType::RoomName,
-                    "".into(),
-                ),
-                (
-                    matrix_sdk::ruma::events::StateEventType::RoomAvatar,
-                    "".into(),
-                ),
-                (
-                    matrix_sdk::ruma::events::StateEventType::RoomTopic,
-                    "".into(),
-                ),
-                (
-                    matrix_sdk::ruma::events::StateEventType::RoomPowerLevels,
-                    "".into(),
-                ),
-                (
-                    matrix_sdk::ruma::events::StateEventType::RoomEncryption,
-                    "".into(),
-                ),
+                (StateEventType::RoomCreate, "".into()),
+                (StateEventType::RoomName, "".into()),
+                (StateEventType::RoomAvatar, "".into()),
+                (StateEventType::RoomTopic, "".into()),
+                (StateEventType::RoomPowerLevels, "".into()),
+                (StateEventType::RoomEncryption, "".into()),
+                (StateEventType::from(ROOM_CONTEXT_STATE_TYPE), "".into()),
             ]);
 
         let mut account_data =
@@ -188,7 +219,7 @@ impl MatrixAdapter {
             matrix_sdk::ruma::api::client::sync::sync_events::v5::request::Typing::default();
         typing.enabled = Some(true);
 
-        self.client
+        client
             .sliding_sync(id)
             .map_err(|e| DomainError::Protocol(format!("sliding sync init failed: {e}")))?
             .add_list(all_rooms)
@@ -200,16 +231,19 @@ impl MatrixAdapter {
             .map_err(|e| DomainError::Protocol(format!("sliding sync build failed: {e}")))
     }
 
-    /// Drives Simplified Sliding Sync (`MSC3575`) continuously with exponential backoff,
-    /// calling `on_update` on every batch until `shutdown` signals `true`.
-    pub async fn run_sliding_sync_loop<FStatus, FUpdate>(
+    /// Drives Simplified Sliding Sync (`MSC3575`) continuously with `TokenProvider` as the
+    /// single renewal authority. On any error/reconnect, acquires the latest (or freshly
+    /// rotated) bearer from `TokenProvider` and rebuilds the SDK client so token renewal
+    /// never stalls sync.
+    pub async fn run_sliding_sync_loop<FStatus, FUpdate, Fut>(
         &self,
         mut shutdown: watch::Receiver<bool>,
         on_status: FStatus,
         on_update: FUpdate,
     ) where
         FStatus: Fn(SyncStatus) + Send + Sync,
-        FUpdate: Fn(Vec<RoomSummary>, Vec<RoomId>) + Send + Sync,
+        FUpdate: Fn(Vec<RoomSummary>, Vec<RoomId>) -> Fut + Send + Sync,
+        Fut: Future<Output = ()> + Send,
     {
         let mut backoff_ms: u64 = 1_000;
 
@@ -220,71 +254,130 @@ impl MatrixAdapter {
             }
 
             on_status(SyncStatus::Connecting);
-            let sync = match self.build_sliding_sync("amsg-main").await {
-                Ok(s) => s,
+            let active_token = match self.tokens.access_token().await {
+                Ok(t) => t,
                 Err(err) => {
-                    warn!(error = %err, backoff_ms, "failed to initialize sliding sync");
+                    warn!(error = %err, backoff_ms, "sliding sync token acquisition failed");
                     on_status(SyncStatus::Backoff {
                         retry_in_ms: backoff_ms,
                     });
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() {
-                                on_status(SyncStatus::Disconnected);
-                                return;
-                            }
-                        }
+                    if wait_or_shutdown(&mut shutdown, backoff_ms).await {
+                        on_status(SyncStatus::Disconnected);
+                        return;
                     }
                     backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
                 }
             };
 
-            let stream = sync.sync();
-            pin_mut!(stream);
-
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            on_status(SyncStatus::Disconnected);
-                            return;
-                        }
+            let client = match self.build_sdk_client(&active_token).await {
+                Ok(c) => c,
+                Err(err) => {
+                    warn!(error = %err, backoff_ms, "sliding sync client init failed");
+                    on_status(SyncStatus::Backoff {
+                        retry_in_ms: backoff_ms,
+                    });
+                    if wait_or_shutdown(&mut shutdown, backoff_ms).await {
+                        on_status(SyncStatus::Disconnected);
+                        return;
                     }
-                    next = stream.next() => {
-                        match next {
-                            Some(Ok(summary)) => {
-                                backoff_ms = 1_000;
-                                on_status(SyncStatus::Syncing);
-                                let rooms = self.snapshot_rooms(false).await;
-                                let changed_ids: Vec<RoomId> = summary
-                                    .rooms
-                                    .iter()
-                                    .filter_map(|r| self.codec.parse_room(r.as_str()).ok())
-                                    .collect();
-                                on_update(rooms, changed_ids);
+                    backoff_ms = (backoff_ms * 2).min(30_000);
+                    continue;
+                }
+            };
+
+            let sync = match Self::build_sliding_sync(&client, "amsg-main").await {
+                Ok(s) => s,
+                Err(err) => {
+                    warn!(error = %err, backoff_ms, "failed to build sliding sync");
+                    drop(client);
+                    on_status(SyncStatus::Backoff {
+                        retry_in_ms: backoff_ms,
+                    });
+                    if wait_or_shutdown(&mut shutdown, backoff_ms).await {
+                        on_status(SyncStatus::Disconnected);
+                        return;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(30_000);
+                    continue;
+                }
+            };
+
+            let mut needs_token_refresh = false;
+            {
+                let stream = sync.sync();
+                pin_mut!(stream);
+
+                loop {
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                on_status(SyncStatus::Disconnected);
+                                return;
                             }
-                            Some(Err(err)) => {
-                                warn!(error = %err, backoff_ms, "sliding sync error; retrying");
-                                on_status(SyncStatus::Backoff { retry_in_ms: backoff_ms });
-                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                                backoff_ms = (backoff_ms * 2).min(30_000);
-                                break;
-                            }
-                            None => {
-                                break;
+                        }
+                        next = stream.next() => {
+                            match next {
+                                Some(Ok(summary)) => {
+                                    backoff_ms = 1_000;
+                                    on_status(SyncStatus::Syncing);
+                                    let rooms = self.snapshot_rooms_from(&client, false).await;
+                                    let changed_ids: Vec<RoomId> = summary
+                                        .rooms
+                                        .iter()
+                                        .filter_map(|r| self.codec.parse_room(r.as_str()).ok())
+                                        .collect();
+                                    on_update(rooms, changed_ids).await;
+                                }
+                                Some(Err(err)) => {
+                                    let msg = err.to_string();
+                                    warn!(error = %msg, backoff_ms, "sliding sync error; reconnecting");
+                                    if msg.contains("M_UNKNOWN_TOKEN") || msg.contains("401") {
+                                        needs_token_refresh = true;
+                                    }
+                                    break;
+                                }
+                                None => {
+                                    break;
+                                }
                             }
                         }
                     }
                 }
             }
+            drop(sync);
+            drop(client);
+
+            if needs_token_refresh {
+                match self.tokens.refresh_rejected(&active_token).await {
+                    Ok(_) => {
+                        backoff_ms = 1_000;
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "sliding sync token refresh failed");
+                    }
+                }
+            }
+
+            on_status(SyncStatus::Backoff {
+                retry_in_ms: backoff_ms,
+            });
+            if wait_or_shutdown(&mut shutdown, backoff_ms).await {
+                on_status(SyncStatus::Disconnected);
+                return;
+            }
+            backoff_ms = (backoff_ms * 2).min(30_000);
         }
     }
 
-    pub async fn snapshot_rooms(&self, include_non_conversations: bool) -> Vec<RoomSummary> {
+    async fn snapshot_rooms_from(
+        &self,
+        client: &Client,
+        include_non_conversations: bool,
+    ) -> Vec<RoomSummary> {
         let mut out = Vec::new();
-        for room in self.client.rooms() {
+        for room in client.rooms() {
             if room.state() != RoomState::Joined || room.is_space() {
                 continue;
             }
@@ -308,8 +401,18 @@ impl MatrixAdapter {
         let raw_id = room.room_id().as_str();
         let id = self.codec.parse_room(raw_id).ok()?;
 
-        let is_direct = room.is_direct().await.unwrap_or(false);
-        let kind = if is_direct {
+        // Content rooms carry `io.alkemio.room_context`; classify them out of Direct/Group
+        // so content rooms never leak into MVP Chats.
+        let has_room_context = room
+            .get_state_event(StateEventType::from(ROOM_CONTEXT_STATE_TYPE), "")
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+
+        let kind = if has_room_context {
+            RoomKind::Comments
+        } else if room.is_direct().await.unwrap_or(false) {
             RoomKind::Direct
         } else {
             RoomKind::Group
@@ -322,6 +425,18 @@ impl MatrixAdapter {
             .unwrap_or_else(|_| raw_id.to_string());
 
         let unread = room.unread_notification_counts();
+        let last_message_ts_ms = room
+            .latest_event_timestamp()
+            .map(|ts| i64::from(ts.0))
+            .or_else(|| room.recency_stamp().map(|s| u64::from(s) as i64));
+
+        let typing_actors = self
+            .typing_by_room
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
 
         Some(RoomSummary {
             id,
@@ -334,8 +449,8 @@ impl MatrixAdapter {
             highlight_count: unread.highlight_count as u32,
             last_message_id: None,
             last_message_preview: None,
-            last_message_ts_ms: None,
-            typing_actors: Vec::new(),
+            last_message_ts_ms,
+            typing_actors,
             is_pinned: room.is_favourite(),
             is_muted: false,
             is_archived: room.is_low_priority(),
@@ -604,6 +719,10 @@ impl MatrixAdapter {
         self.calls().heartbeat_delayed_leave(delay_id).await
     }
 
+    pub async fn cancel_call_leave(&self, delay_id: &str) -> DomainResult<()> {
+        self.calls().cancel_delayed_leave(delay_id).await
+    }
+
     pub async fn leave_call(&self, creds: &LiveKitJoinCredentials) -> DomainResult<()> {
         self.calls().leave_call(creds).await
     }
@@ -614,5 +733,12 @@ impl MatrixAdapter {
             .post_json("/_matrix/client/v3/logout", &serde_json::json!({}))
             .await?;
         Ok(())
+    }
+}
+
+async fn wait_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay_ms: u64) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
     }
 }

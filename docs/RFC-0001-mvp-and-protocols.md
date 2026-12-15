@@ -80,7 +80,7 @@ Add a single declared `oidc.client` row `alkemio-messenger` in `db/seed/attribut
 - `consent_ref`: `"matrix-device"` (provides `urn:matrix:client:api:*`, `urn:matrix:client:device:<device_id>`, `offline_access`, `urn:alkemio:act-as:*`)
 - `claims`: `["alkemio_actor_id", "email", "email_verified"]` (already supported by `OIDCProvider.Hook` and `refreshGrant`!)
 - `client.audience`: `["urn:alkemio:matrix", "alkemio-web"]` (or deployment-configured GraphQL bearer audience in `BEARER_AUD_ALLOW_LIST`)
-- `client.redirect_uris`: `["io.alkem.amsg:/callback", "http://127.0.0.1/callback"]` (RFC 8252 native custom scheme + loopback for desktop)
+- `client.redirect_uris`: `["io.alkem.messenger:/callback", "http://127.0.0.1/callback"]` (RFC 8252 native custom scheme + loopback for desktop)
 - `token_endpoint_auth_method`: `"none"` (public native client with PKCE)
 - `admission`: `"provisioned"` (or `"broker"` if using RFC 7591 registration)
 
@@ -102,7 +102,7 @@ What already works in `server-go` today:
 - **Matrix pushers**: `/_matrix/client/v3/pushers` is intentionally unimplemented (`[]`), so using Alkemio's native GraphQL push path avoids running Sygnal altogether.
 
 **Small `server-go` additions needed as `amsg` reaches iOS/macOS/Android push + calls:**
-1. **Separate APNs topic (bundle ID) for `amsg`**: `push.APNs` currently has a single `APNS_TOPIC` (the main Alkemio mobile app bundle ID). Because `amsg` is a dedicated app with its own Apple bundle ID (e.g., `io.alkem.amsg`), `server-go` needs an additional APNs transport (e.g. `apns_amsg` / `apns_macos` or per-app topic map) so APNs accepts pushes for `amsg` devices without breaking the main Alkemio app.
+1. **Separate APNs topic (bundle ID) for `amsg`**: `push.APNs` currently has a single `APNS_TOPIC` (the main Alkemio mobile app bundle ID). Because `amsg` is a dedicated app with its own Apple bundle ID (`io.alkem.messenger`), `server-go` needs an additional APNs transport (e.g. `apns_amsg` / `apns_macos` or per-app topic map) so APNs accepts pushes for `amsg` devices without breaking the main Alkemio app.
 2. **Structured room/event metadata in push payload**: Current APNs/FCM payloads carry `{title, body, url, badge}`. Adding `room_id` and `event_id` (or parsing a canonical deep-link `url` format) enables `amsg` to jump directly into the conversation and trigger background sync on tap.
 3. **Incoming call push (VoIP / high-priority data)**:
    - iOS requires **PushKit VoIP push** (`apns-push-type: voip`, `apns-topic: <bundle-id>.voip`) to wake CallKit reliably.

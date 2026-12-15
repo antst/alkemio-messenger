@@ -1,16 +1,24 @@
 use std::sync::Arc;
 
 use amsg_auth::TokenProvider;
-use amsg_domain::{DomainError, DomainResult};
+use amsg_domain::{ActorId, DeviceId, DomainError, DomainResult, MatrixIdCodec};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
+/// Verified identity returned by `GET /_matrix/client/v3/account/whoami`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhoAmI {
+    pub actor_id: ActorId,
+    pub matrix_user_id: String,
+    pub device_id: Option<DeviceId>,
+}
+
 /// Authenticated HTTP client for `alkem-io/server-go`'s strict Matrix Client-Server routes.
 /// Uses `Authorization: Bearer <token>` on every call (including media routes where
 /// `server-go` explicitly refuses `?access_token=`), and performs a single-flight token
-/// refresh retry on `401 M_UNKNOWN_TOKEN`.
+/// refresh retry on `401 M_UNKNOWN_TOKEN` coalesced by the rejected bearer.
 #[derive(Clone)]
 pub struct MatrixHttp {
     http: reqwest::Client,
@@ -23,6 +31,42 @@ struct MatrixErrorBody {
     errcode: Option<String>,
     error: Option<String>,
     retry_after_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WhoAmIResp {
+    user_id: String,
+    device_id: Option<String>,
+}
+
+/// Resolves and verifies the authenticated Matrix actor and device via
+/// `GET /_matrix/client/v3/account/whoami` using a newly exchanged access token.
+pub async fn fetch_whoami(
+    http: &reqwest::Client,
+    homeserver_url: &Url,
+    codec: &MatrixIdCodec,
+    access_token: &str,
+) -> DomainResult<WhoAmI> {
+    let url = homeserver_url
+        .join("/_matrix/client/v3/account/whoami")
+        .map_err(|e| DomainError::InvalidConfig(format!("invalid whoami url: {e}")))?;
+
+    let resp = http
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| DomainError::Network(format!("whoami request failed: {e}")))?;
+
+    let resp = check_matrix_status(resp).await?;
+    let parsed: WhoAmIResp = parse_json_response(resp).await?;
+    let actor_id = codec.parse_user(&parsed.user_id)?;
+
+    Ok(WhoAmI {
+        actor_id,
+        matrix_user_id: parsed.user_id,
+        device_id: parsed.device_id.map(DeviceId),
+    })
 }
 
 impl MatrixHttp {
@@ -65,10 +109,10 @@ impl MatrixHttp {
     }
 
     pub async fn get_bytes(&self, path: &str) -> DomainResult<(Vec<u8>, Option<String>)> {
+        let url = self.join(path)?;
         let resp = self
-            .send_with_refresh(|client, url, token| client.get(url).bearer_auth(token))
+            .send_authed(url, |client, url, token| client.get(url).bearer_auth(token))
             .await?;
-        let resp = self.exec_path(path, resp).await?;
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -152,22 +196,6 @@ impl MatrixHttp {
             .map_err(|e| DomainError::Protocol(format!("invalid JSON from {url}: {e}")))
     }
 
-    async fn exec_path(
-        &self,
-        path: &str,
-        builder: impl Fn(&reqwest::Client, Url, &str) -> reqwest::RequestBuilder,
-    ) -> DomainResult<reqwest::Response> {
-        let url = self.join(path)?;
-        self.send_authed(url, builder).await
-    }
-
-    async fn send_with_refresh<F>(&self, f: F) -> DomainResult<F>
-    where
-        F: Fn(&reqwest::Client, Url, &str) -> reqwest::RequestBuilder,
-    {
-        Ok(f)
-    }
-
     async fn send_authed(
         &self,
         url: Url,
@@ -179,15 +207,14 @@ impl MatrixHttp {
             .await
             .map_err(|e| DomainError::Network(format!("matrix request failed: {e}")))?;
 
-        if resp.status() == StatusCode::UNAUTHORIZED {
-            // Try a single-flight refresh once before surfacing Unauthenticated.
-            if let Ok(refreshed) = self.tokens.force_refresh().await {
-                let retry = build(&self.http, url, &refreshed)
-                    .send()
-                    .await
-                    .map_err(|e| DomainError::Network(format!("matrix retry failed: {e}")))?;
-                return check_matrix_status(retry).await;
-            }
+        if resp.status() == StatusCode::UNAUTHORIZED
+            && let Ok(refreshed) = self.tokens.refresh_rejected(&token).await
+        {
+            let retry = build(&self.http, url, &refreshed)
+                .send()
+                .await
+                .map_err(|e| DomainError::Network(format!("matrix retry failed: {e}")))?;
+            return check_matrix_status(retry).await;
         }
 
         check_matrix_status(resp).await

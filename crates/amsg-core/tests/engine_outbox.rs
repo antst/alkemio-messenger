@@ -1,10 +1,11 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use amsg_auth::{InMemorySecureStore, OidcConfig};
-use amsg_core::{CoreEvent, EngineConfig, MessengerEngine};
+use amsg_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
 use amsg_domain::{
-    ActorId, AuthSession, DeviceId, MatrixIdCodec, Mentions, MessageBody, MessageContent,
-    MessageId, RoomId, SendState,
+    ActorId, AuthSession, ChatFilter, DeviceId, DomainError, MatrixIdCodec, Mentions, MessageBody,
+    MessageContent, MessageId, RoomId, SendState,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,37 +13,133 @@ use tokio::net::TcpListener;
 use url::Url;
 use uuid::Uuid;
 
-#[tokio::test]
-async fn optimistic_outbox_writes_local_echo_and_promotes_to_confirmed_event() {
-    let codec = MatrixIdCodec::new("alkem.io").unwrap();
-    let confirmed_id = MessageId(Uuid::now_v7());
-    let confirmed_event_str = codec.format_event(confirmed_id);
+#[derive(Debug, Clone)]
+struct Req {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    body: String,
+}
 
+async fn spawn_mock<F>(handler: F) -> (Url, Arc<Mutex<Vec<Req>>>)
+where
+    F: Fn(&Req) -> (u16, Vec<u8>) + Send + Sync + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = recorded.clone();
+    let handler = Arc::new(handler);
 
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
-            let ev_str = confirmed_event_str.clone();
+            let rec = rec_clone.clone();
+            let handler = handler.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 16 * 1024];
-                let _ = socket.read(&mut buf).await;
-                let body = serde_json::to_vec(&json!({ "event_id": ev_str })).unwrap();
+                let mut buf = vec![0u8; 32 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut auth = None;
+                let mut content_len = 0usize;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = body_part.to_string();
+                while body.len() < content_len {
+                    let Ok(m) = socket.read(&mut buf).await else {
+                        break;
+                    };
+                    if m == 0 {
+                        break;
+                    }
+                    body.push_str(&String::from_utf8_lossy(&buf[..m]));
+                }
+                let r = Req {
+                    method,
+                    path,
+                    auth,
+                    body,
+                };
+                rec.lock().unwrap().push(r.clone());
+                let (status, resp_body) = handler(&r);
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
                 );
                 let _ = socket.write_all(header.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
+                let _ = socket.write_all(&resp_body).await;
             });
         }
     });
 
+    (Url::parse(&format!("http://{addr}")).unwrap(), recorded)
+}
+
+#[tokio::test]
+async fn complete_login_verifies_identity_via_whoami_without_caller_actor_uuid() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let user_str = codec.format_user(actor);
+    let device_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let device_for_handler = device_holder.clone();
+    let base_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let base_for_handler = base_holder.clone();
+
+    let (base, recorded) = spawn_mock(move |req| {
+        let base_url = base_for_handler.lock().unwrap().clone().unwrap();
+        if req.path == "/_matrix/client/v1/auth_metadata" {
+            let body = serde_json::to_vec(&json!({
+                "issuer": base_url,
+                "authorization_endpoint": format!("{base_url}oauth2/auth"),
+                "token_endpoint": format!("{base_url}oauth2/token")
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.path == "/oauth2/token" {
+            let body = serde_json::to_vec(&json!({
+                "access_token": "tok-verified",
+                "token_type": "Bearer",
+                "expires_in": 600,
+                "refresh_token": "ref-verified"
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.path == "/_matrix/client/v3/account/whoami" {
+            assert_eq!(req.auth.as_deref(), Some("Bearer tok-verified"));
+            let dev = device_for_handler.lock().unwrap().clone().unwrap();
+            let body = serde_json::to_vec(&json!({
+                "user_id": user_str,
+                "device_id": dev
+            }))
+            .unwrap();
+            (200, body)
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    *base_holder.lock().unwrap() = Some(base.to_string());
+
     let tmp = tempfile::tempdir().unwrap();
-    let base = Url::parse(&format!("http://{addr}")).unwrap();
     let config = EngineConfig::new(
         base.clone(),
         base.join("/graphql").unwrap(),
@@ -50,20 +147,92 @@ async fn optimistic_outbox_writes_local_echo_and_promotes_to_confirmed_event() {
         tmp.path().to_path_buf(),
         OidcConfig::default(),
     );
+    let engine = MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap();
 
+    // Unauthenticated reads must fail before login.
+    assert!(matches!(
+        engine.cached_conversations(&ChatFilter::All, false),
+        Err(DomainError::Unauthenticated(_))
+    ));
+
+    let login_req = engine.begin_login().await.unwrap();
+    *device_holder.lock().unwrap() = Some(login_req.device_id.0.clone());
+
+    let session = engine
+        .complete_login("auth-code-1", &login_req.state)
+        .await
+        .unwrap();
+    assert_eq!(session.actor_id, actor);
+    assert_eq!(session.device_id, login_req.device_id);
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == "/oauth2/token" && r.body.contains("code=auth-code-1"))
+    );
+}
+
+#[tokio::test]
+async fn outbox_failure_marks_echo_failed_and_media_retry_reuses_uploaded_mxc() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let confirmed_id = MessageId(Uuid::now_v7());
+    let confirmed_str = codec.format_event(confirmed_id);
+    let media_id = Uuid::new_v4();
+    let mxc_str = format!("mxc://alkem.io/{media_id}");
+
+    let fail_send = Arc::new(AtomicBool::new(true));
+    let fail_send_clone = fail_send.clone();
+    let upload_count = Arc::new(AtomicUsize::new(0));
+    let upload_count_clone = upload_count.clone();
+
+    let (base, _) = spawn_mock(move |req| {
+        if req.method == "POST" && req.path.starts_with("/_matrix/media/v3/upload") {
+            upload_count_clone.fetch_add(1, Ordering::SeqCst);
+            let body = serde_json::to_vec(&json!({ "content_uri": mxc_str })).unwrap();
+            (200, body)
+        } else if req.method == "PUT" && req.path.contains("/send/m.room.message/") {
+            if fail_send_clone.load(Ordering::SeqCst) {
+                (
+                    500,
+                    b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"transient\"}".to_vec(),
+                )
+            } else {
+                let body = serde_json::to_vec(&json!({ "event_id": confirmed_str })).unwrap();
+                (200, body)
+            }
+        } else if req.path == "/_matrix/client/v3/logout" {
+            (200, b"{}".to_vec())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let upload_file = tmp.path().join("photo.png");
+    std::fs::write(&upload_file, b"fake-png-data").unwrap();
+
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
     let engine = MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap();
     let mut events = engine.subscribe();
 
-    let actor = ActorId(Uuid::new_v4());
+    let actor1 = ActorId(Uuid::new_v4());
     engine
         .login_with_session(AuthSession {
             homeserver_url: base.clone(),
             graphql_url: base.join("/graphql").unwrap(),
             server_name: "alkem.io".into(),
-            actor_id: actor,
-            matrix_user_id: codec.format_user(actor),
-            device_id: DeviceId("dev-core-test".into()),
-            access_token: "test-tok".into(),
+            actor_id: actor1,
+            matrix_user_id: codec.format_user(actor1),
+            device_id: DeviceId("dev-1".into()),
+            access_token: "tok-1".into(),
             refresh_token: None,
             expires_at_unix_secs: None,
         })
@@ -72,41 +241,66 @@ async fn optimistic_outbox_writes_local_echo_and_promotes_to_confirmed_event() {
 
     let room_id = RoomId(Uuid::new_v4());
     let receipt = engine
-        .enqueue_text_message(
+        .enqueue_media_message(EnqueueMediaRequest {
             room_id,
-            MessageBody {
-                plain: "Hello Telegram-style outbox!".into(),
+            local_path: upload_file.to_string_lossy().to_string(),
+            filename: "photo.png".into(),
+            mime_type: "image/png".into(),
+            caption: Some(MessageBody {
+                plain: "Check this".into(),
                 html: None,
                 mentions: Mentions::default(),
-            },
-            None,
-            None,
-        )
+            }),
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: None,
+        })
         .await
         .unwrap();
 
-    // Wait briefly for the background outbox worker to promote the local echo.
+    // Wait for upload to succeed and send to fail -> echo must show SendState::Failed.
+    let mut saw_failed = false;
+    for _ in 0..30 {
+        let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+        if tl.len() == 1 && tl[0].send_state == SendState::Failed {
+            saw_failed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_failed,
+        "failed media echo did not transition to SendState::Failed"
+    );
+    assert_eq!(upload_count.load(Ordering::SeqCst), 1);
+
+    // Allow send to succeed and retry the failed outbox item -> MUST NOT upload a second time!
+    fail_send.store(false, Ordering::SeqCst);
+    engine.retry_outbox_item(receipt.txn_id).await.unwrap();
+
     let mut promoted = false;
-    for _ in 0..20 {
+    for _ in 0..30 {
         let tl = engine.cached_timeline(room_id, None, 10).unwrap();
         if tl.len() == 1 && tl[0].id == confirmed_id && tl[0].send_state == SendState::Sent {
             match &tl[0].content {
-                MessageContent::Text(b) => assert_eq!(b.plain, "Hello Telegram-style outbox!"),
-                other => panic!("unexpected content: {other:?}"),
+                MessageContent::Image { media, .. } => {
+                    assert_eq!(media.mxc_uri, format!("mxc://alkem.io/{media_id}"));
+                }
+                other => panic!("expected Image, got {other:?}"),
             }
             promoted = true;
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-
-    assert!(
-        promoted,
-        "local echo {} was not promoted to confirmed server event",
-        receipt.local_echo_id.0
+    assert!(promoted, "retried media echo was not promoted to Sent");
+    assert_eq!(
+        upload_count.load(Ordering::SeqCst),
+        1,
+        "media retry re-uploaded file instead of reusing persisted MXC URI"
     );
 
-    // Ensure at least one TimelineUpdated event was broadcast.
+    // Verify TimelineUpdated broadcast occurred.
     let mut saw_timeline = false;
     while let Ok(ev) = events.try_recv() {
         if matches!(ev, CoreEvent::TimelineUpdated { room_id: rid } if rid == room_id) {
@@ -114,4 +308,155 @@ async fn optimistic_outbox_writes_local_echo_and_promotes_to_confirmed_event() {
         }
     }
     assert!(saw_timeline);
+
+    // Logout must isolate account state and block cached reads.
+    engine.logout().await.unwrap();
+    assert!(matches!(
+        engine.cached_timeline(room_id, None, 10),
+        Err(DomainError::Unauthenticated(_))
+    ));
+
+    // Logging in as a second actor must NOT see actor1's cached timeline.
+    let actor2 = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor2,
+            matrix_user_id: codec.format_user(actor2),
+            device_id: DeviceId("dev-2".into()),
+            access_token: "tok-2".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .cached_timeline(room_id, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn call_rejoin_cancels_previous_delay_and_leave_failure_retains_handle() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let delay1 = Uuid::new_v4().to_string();
+    let delay2 = Uuid::new_v4().to_string();
+    let d1 = delay1.clone();
+    let d2 = delay2.clone();
+    let join_num = Arc::new(AtomicUsize::new(0));
+    let join_num_clone = join_num.clone();
+    let fail_leave = Arc::new(AtomicBool::new(true));
+    let fail_leave_clone = fail_leave.clone();
+    let base_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let base_for_handler = base_holder.clone();
+
+    let (base, recorded) = spawn_mock(move |req| {
+        let base_url = base_for_handler.lock().unwrap().clone().unwrap();
+        if req.path == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports" {
+            let body = serde_json::to_vec(&json!({
+                "rtc_transports": [{ "type": "livekit", "livekit_service_url": base_url }]
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.path.ends_with("/openid/request_token") {
+            let body = serde_json::to_vec(&json!({
+                "access_token": "oid",
+                "token_type": "Bearer",
+                "matrix_server_name": "alkem.io",
+                "expires_in": 3600
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.path == "/sfu/get" {
+            let body = serde_json::to_vec(&json!({
+                "url": "wss://livekit.alkem.io",
+                "jwt": "lk-jwt"
+            }))
+            .unwrap();
+            (200, body)
+        } else if req
+            .path
+            .contains("/delayed_event/org.matrix.msc3401.call.member/")
+        {
+            let idx = join_num_clone.fetch_add(1, Ordering::SeqCst);
+            let did = if idx == 0 { d1.clone() } else { d2.clone() };
+            (
+                200,
+                serde_json::to_vec(&json!({ "delay_id": did })).unwrap(),
+            )
+        } else if req.path.contains("/state/org.matrix.msc3401.call.member/") {
+            if req.body == "{}" && fail_leave_clone.load(Ordering::SeqCst) {
+                (500, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec())
+            } else {
+                (
+                    200,
+                    b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec(),
+                )
+            }
+        } else if req.path
+            == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{d1}/cancel")
+        {
+            (200, b"{}".to_vec())
+        } else if req.path
+            == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{d2}/send")
+        {
+            if fail_leave_clone.load(Ordering::SeqCst) {
+                (500, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec())
+            } else {
+                (200, b"{}".to_vec())
+            }
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    *base_holder.lock().unwrap() = Some(base.to_string());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine = MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-call".into()),
+            access_token: "tok-call".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let room_id = RoomId(Uuid::new_v4());
+    let c1 = engine.join_call(room_id, "call-1").await.unwrap();
+    assert_eq!(c1.delayed_leave_id.as_deref(), Some(delay1.as_str()));
+
+    let c2 = engine.join_call(room_id, "call-2").await.unwrap();
+    assert_eq!(c2.delayed_leave_id.as_deref(), Some(delay2.as_str()));
+    assert!(recorded.lock().unwrap().iter().any(|r| {
+        r.path
+            == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay1}/cancel")
+    }));
+
+    assert!(engine.leave_call(room_id).await.is_err());
+    fail_leave.store(false, Ordering::SeqCst);
+    engine.leave_call(room_id).await.unwrap();
+    assert!(recorded.lock().unwrap().iter().any(|r| {
+        r.path
+            == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay2}/send")
+    }));
 }

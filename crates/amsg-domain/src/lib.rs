@@ -13,7 +13,7 @@ pub use hierarchy::{
 pub use ids::{ActorId, DeviceId, MatrixIdCodec, MediaId, MessageId, RoomId};
 pub use message::{
     CallSummary, MediaAttachment, Mentions, MessageBody, MessageContent, ReactionGroup,
-    ReplyPreview, SearchHit, SendState, ThreadSummary, TimelineItem,
+    ReplyPreview, SearchHit, SearchResults, SendState, ThreadSummary, TimelineItem, TimelinePage,
 };
 pub use ops::{
     CallParticipant, Draft, HierarchyScope, LiveKitJoinCredentials, MediaVariant, OutboxItem,

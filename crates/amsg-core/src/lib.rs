@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use amsg_auth::{
@@ -12,18 +12,21 @@ use amsg_domain::{
     HierarchyScope, LiveKitJoinCredentials, MatrixIdCodec, MediaAttachment, MediaVariant,
     MessageBody, MessageContent, MessageId, OutboxItem, OutboxPayload, OutboxState, PresenceState,
     PushSubscriptionInfo, PushTransport, RoomId, RoomMember, RoomMemberRole, RoomSummary,
-    SendState, SyncStatus, TimelineItem, UserDirectoryEntry, ViewerProfile,
+    SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage, UserDirectoryEntry,
+    ViewerProfile,
 };
 use amsg_graphql::AlkemioGraphqlClient;
-use amsg_matrix::{MatrixAdapter, SearchResults, SendMediaRequest, TimelinePage};
+use amsg_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
 use amsg_store::LocalStore;
 use tokio::sync::{Notify, RwLock, broadcast, watch};
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use url::Url;
 use uuid::Uuid;
 
 const DEFAULT_MEDIA_CACHE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 const CALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const SYNC_ROOM_HISTORY_LIMIT: u32 = 30;
 
 /// Granular reactive events pushed from `MessengerEngine` to native UI shells.
 #[derive(Debug, Clone)]
@@ -82,28 +85,36 @@ impl EngineConfig {
 struct ActiveRuntime {
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
+    store: Arc<LocalStore>,
     actor_id: ActorId,
+}
+
+struct WorkerHandle {
+    stop_tx: watch::Sender<bool>,
+    join: JoinHandle<()>,
 }
 
 struct ActiveCall {
     creds: LiveKitJoinCredentials,
-    stop_tx: watch::Sender<bool>,
+    heartbeat: Option<WorkerHandle>,
 }
 
 /// Platform-independent Alkemio Messenger core ("TDLib in Rust").
-/// Owns local SQLite state, optimistic outbox, LRU media cache, Sliding Sync loop,
-/// Matrix + GraphQL coordination, LiveKit call heartbeats, and reactive events.
+/// Owns account-scoped local SQLite state, crash-safe optimistic outbox, LRU media cache,
+/// Sliding Sync loop, Matrix + GraphQL coordination, LiveKit call heartbeats, and reactive events.
 pub struct MessengerEngine {
     config: EngineConfig,
     http: reqwest::Client,
     oidc: OidcClient,
     tokens: Arc<TokenManager>,
-    store: Arc<LocalStore>,
+    /// Account-scoped store mirror for synchronous <16ms cached UI reads.
+    /// Populated only after authenticated session activation and cleared on logout.
+    active_store: StdRwLock<Option<Arc<LocalStore>>>,
     runtime: RwLock<Option<Arc<ActiveRuntime>>>,
     pending_auth: RwLock<Option<(AuthMetadata, AuthorizationRequest)>>,
-    sync_stop: RwLock<Option<watch::Sender<bool>>>,
+    sync_worker: RwLock<Option<WorkerHandle>>,
     outbox_notify: Arc<Notify>,
-    outbox_stop: RwLock<Option<watch::Sender<bool>>>,
+    outbox_worker: RwLock<Option<WorkerHandle>>,
     active_calls: RwLock<HashMap<RoomId, ActiveCall>>,
     push_subscription_id: RwLock<Option<Uuid>>,
     events: broadcast::Sender<CoreEvent>,
@@ -111,15 +122,6 @@ pub struct MessengerEngine {
 
 impl MessengerEngine {
     pub fn new(config: EngineConfig, secure_store: Arc<dyn SecureStore>) -> DomainResult<Self> {
-        let store = Arc::new(LocalStore::open(
-            &config.data_dir,
-            config.media_cache_max_bytes,
-        )?);
-        let recovered = store.recover_in_flight_outbox()?;
-        if recovered > 0 {
-            debug!(recovered, "recovered in-flight outbox items on startup");
-        }
-
         let http = reqwest::Client::new();
         let oidc = OidcClient::new(http.clone());
         let tokens = Arc::new(TokenManager::new(
@@ -134,12 +136,12 @@ impl MessengerEngine {
             http,
             oidc,
             tokens,
-            store,
+            active_store: StdRwLock::new(None),
             runtime: RwLock::new(None),
             pending_auth: RwLock::new(None),
-            sync_stop: RwLock::new(None),
+            sync_worker: RwLock::new(None),
             outbox_notify: Arc::new(Notify::new()),
-            outbox_stop: RwLock::new(None),
+            outbox_worker: RwLock::new(None),
             active_calls: RwLock::new(HashMap::new()),
             push_subscription_id: RwLock::new(None),
             events,
@@ -148,10 +150,6 @@ impl MessengerEngine {
 
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.events.subscribe()
-    }
-
-    pub fn store(&self) -> &Arc<LocalStore> {
-        &self.store
     }
 
     // ---- Authentication & Session Lifecycle ----
@@ -169,11 +167,12 @@ impl MessengerEngine {
         Ok(req)
     }
 
+    /// Completes OAuth 2.0 PKCE sign-in and verifies the authenticated Matrix user & device
+    /// via `GET /_matrix/client/v3/account/whoami` before activating the session.
     pub async fn complete_login(
         &self,
         code: &str,
         returned_state: &str,
-        actor_id: ActorId,
     ) -> DomainResult<AuthSession> {
         let (metadata, pending) = self
             .pending_auth
@@ -191,15 +190,33 @@ impl MessengerEngine {
             .exchange_code(&metadata, &self.config.oidc, code, &pending.pkce_verifier)
             .await?;
 
-        let now = now_secs();
         let codec = MatrixIdCodec::new(&self.config.server_name)?;
+        let whoami = fetch_whoami(
+            &self.http,
+            &self.config.homeserver_url,
+            &codec,
+            &token_resp.access_token,
+        )
+        .await?;
+
+        if let Some(ref server_device) = whoami.device_id
+            && server_device != &pending.device_id
+        {
+            return Err(DomainError::Unauthenticated(format!(
+                "whoami device mismatch: expected {}, got {}",
+                pending.device_id.as_str(),
+                server_device.as_str()
+            )));
+        }
+
+        let now = now_secs();
         let session = AuthSession {
             homeserver_url: self.config.homeserver_url.clone(),
             graphql_url: self.config.graphql_url.clone(),
             server_name: self.config.server_name.clone(),
-            actor_id,
-            matrix_user_id: codec.format_user(actor_id),
-            device_id: pending.device_id,
+            actor_id: whoami.actor_id,
+            matrix_user_id: whoami.matrix_user_id,
+            device_id: whoami.device_id.unwrap_or(pending.device_id),
             access_token: token_resp.access_token,
             refresh_token: token_resp.refresh_token,
             expires_at_unix_secs: token_resp.expires_in.map(|s| now + s as i64),
@@ -223,9 +240,30 @@ impl MessengerEngine {
     }
 
     async fn activate_session(&self, session: AuthSession) -> DomainResult<()> {
+        // Ensure any previous session's background workers are fully drained first.
+        self.stop_workers().await;
+
         self.tokens.set_session(session.clone()).await?;
 
-        let matrix_dir = self.config.data_dir.join("matrix-store");
+        let account_dir = self
+            .config
+            .data_dir
+            .join("accounts")
+            .join(session.actor_id.0.to_string());
+        let store = Arc::new(LocalStore::open(
+            &account_dir,
+            self.config.media_cache_max_bytes,
+        )?);
+        let recovered = store.recover_in_flight_outbox()?;
+        if recovered > 0 {
+            debug!(
+                actor = %session.actor_id.0,
+                recovered,
+                "recovered in-flight outbox items on session activation"
+            );
+        }
+
+        let matrix_dir = account_dir.join("matrix-store");
         let token_provider: Arc<dyn TokenProvider> = self.tokens.clone();
         let matrix = Arc::new(
             MatrixAdapter::connect(
@@ -245,9 +283,13 @@ impl MessengerEngine {
         let rt = Arc::new(ActiveRuntime {
             matrix,
             graphql,
+            store: store.clone(),
             actor_id: session.actor_id,
         });
         *self.runtime.write().await = Some(rt.clone());
+        if let Ok(mut guard) = self.active_store.write() {
+            *guard = Some(store);
+        }
         self.spawn_outbox_worker(rt).await;
 
         let _ = self.events.send(CoreEvent::SessionChanged {
@@ -260,58 +302,86 @@ impl MessengerEngine {
 
     pub async fn start_sync(&self) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        if self.sync_stop.read().await.is_some() {
+        if self.sync_worker.read().await.is_some() {
             return Ok(());
         }
 
         let (stop_tx, stop_rx) = watch::channel(false);
-        *self.sync_stop.write().await = Some(stop_tx);
-
         let matrix = rt.matrix.clone();
-        let store = self.store.clone();
+        let store = rt.store.clone();
         let events = self.events.clone();
 
-        tokio::spawn(async move {
+        let join = tokio::spawn(async move {
+            let matrix_for_cb = matrix.clone();
+            let events_status = events.clone();
             matrix
                 .run_sliding_sync_loop(
                     stop_rx,
-                    |status| {
-                        let _ = events.send(CoreEvent::SyncStatusChanged(status));
+                    move |status| {
+                        let _ = events_status.send(CoreEvent::SyncStatusChanged(status));
                     },
-                    |rooms, changed_rooms| {
-                        for room in &rooms {
-                            if let Err(err) = store.upsert_room(room) {
-                                warn!(error = %err, "failed to persist synced room");
+                    move |rooms, changed_rooms| {
+                        let matrix_inner = matrix_for_cb.clone();
+                        let store_inner = store.clone();
+                        let events_inner = events.clone();
+                        async move {
+                            for room in &rooms {
+                                if let Err(err) = store_inner.upsert_room(room) {
+                                    warn!(error = %err, "failed to persist synced room");
+                                }
                             }
-                        }
-                        if let Ok(cached) = store.list_conversations(&ChatFilter::All, false) {
-                            let _ = events.send(CoreEvent::RoomsUpdated(cached));
-                        }
-                        for rid in changed_rooms {
-                            let _ = events.send(CoreEvent::TimelineUpdated { room_id: rid });
+                            if let Ok(cached) =
+                                store_inner.list_conversations(&ChatFilter::All, false)
+                            {
+                                let _ = events_inner.send(CoreEvent::RoomsUpdated(cached));
+                            }
+                            // Persist incoming timeline updates BEFORE notifying listeners so
+                            // `cached_timeline` reflects fresh messages, edits, reactions & redactions.
+                            for rid in changed_rooms {
+                                match matrix_inner
+                                    .fetch_messages(rid, None, SYNC_ROOM_HISTORY_LIMIT)
+                                    .await
+                                {
+                                    Ok(page) => {
+                                        if let Err(err) =
+                                            store_inner.upsert_messages_batch(&page.items)
+                                        {
+                                            warn!(room = %rid.0, error = %err, "failed to persist synced messages");
+                                        }
+                                        let _ = events_inner
+                                            .send(CoreEvent::TimelineUpdated { room_id: rid });
+                                    }
+                                    Err(err) => {
+                                        warn!(room = %rid.0, error = %err, "failed to fetch synced room messages");
+                                    }
+                                }
+                            }
                         }
                     },
                 )
                 .await;
         });
 
+        *self.sync_worker.write().await = Some(WorkerHandle { stop_tx, join });
         Ok(())
     }
 
     pub async fn stop_sync(&self) {
-        if let Some(tx) = self.sync_stop.write().await.take() {
-            let _ = tx.send(true);
+        if let Some(worker) = self.sync_worker.write().await.take() {
+            let _ = worker.stop_tx.send(true);
+            let _ = worker.join.await;
         }
     }
 
-    // ---- Instant Local-First Reads (TDLib pattern) ----
+    // ---- Instant Account-Scoped Local-First Reads (TDLib pattern) ----
 
     pub fn cached_conversations(
         &self,
         filter: &ChatFilter,
         include_archived: bool,
     ) -> DomainResult<Vec<RoomSummary>> {
-        self.store.list_conversations(filter, include_archived)
+        self.require_store()?
+            .list_conversations(filter, include_archived)
     }
 
     pub fn cached_timeline(
@@ -320,7 +390,8 @@ impl MessengerEngine {
         before_ts_ms: Option<i64>,
         limit: usize,
     ) -> DomainResult<Vec<TimelineItem>> {
-        self.store.list_timeline(room_id, before_ts_ms, limit)
+        self.require_store()?
+            .list_timeline(room_id, before_ts_ms, limit)
     }
 
     pub fn cached_thread(
@@ -329,37 +400,40 @@ impl MessengerEngine {
         thread_root_id: MessageId,
         limit: usize,
     ) -> DomainResult<Vec<TimelineItem>> {
-        self.store.list_thread(room_id, thread_root_id, limit)
+        self.require_store()?
+            .list_thread(room_id, thread_root_id, limit)
     }
 
     pub fn load_hierarchy_scope(&self, scope_id: Option<Uuid>) -> DomainResult<HierarchyScope> {
-        self.store.load_hierarchy_scope(scope_id)
+        self.require_store()?.load_hierarchy_scope(scope_id)
     }
 
     pub fn get_draft(&self, room_id: RoomId) -> DomainResult<Option<Draft>> {
-        self.store.get_draft(room_id)
+        self.require_store()?.get_draft(room_id)
     }
 
     pub fn save_draft(&self, draft: &Draft) -> DomainResult<()> {
-        self.store.save_draft(draft)?;
-        if let Ok(rooms) = self.store.list_conversations(&ChatFilter::All, false) {
+        let store = self.require_store()?;
+        store.save_draft(draft)?;
+        if let Ok(rooms) = store.list_conversations(&ChatFilter::All, false) {
             let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
         }
         Ok(())
     }
 
     pub fn clear_draft(&self, room_id: RoomId) -> DomainResult<()> {
-        self.store.clear_draft(room_id)?;
-        if let Ok(rooms) = self.store.list_conversations(&ChatFilter::All, false) {
+        let store = self.require_store()?;
+        store.clear_draft(room_id)?;
+        if let Ok(rooms) = store.list_conversations(&ChatFilter::All, false) {
             let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
         }
         Ok(())
     }
 
-    // ---- Optimistic Outbox Send, Edit, React, Redact, Media ----
+    // ---- Atomic Optimistic Outbox Send, Edit, React, Redact, Media ----
 
-    /// Enqueues a text/reply/thread message into the persistent outbox and writes an
-    /// immediate `LocalEcho` into SQLite so the UI renders it instantaneously.
+    /// Atomically enqueues a text/reply/thread message into the persistent outbox, writes
+    /// its immediate `LocalEcho` into SQLite, and clears the draft.
     pub async fn enqueue_text_message(
         &self,
         room_id: RoomId,
@@ -409,9 +483,7 @@ impl MessengerEngine {
             created_at_ms: now,
         };
 
-        self.store.upsert_message(&echo)?;
-        self.store.enqueue_outbox(&item)?;
-        self.store.clear_draft(room_id)?;
+        rt.store.enqueue_outbox_with_echo(&item, &echo, true)?;
 
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
@@ -420,14 +492,54 @@ impl MessengerEngine {
         Ok(item)
     }
 
+    /// Atomically enqueues a media upload+send with an immediate `LocalEcho` in the timeline.
     pub async fn enqueue_media_message(
         &self,
         req: EnqueueMediaRequest,
     ) -> DomainResult<OutboxItem> {
-        let _ = self.require_runtime().await?;
+        let rt = self.require_runtime().await?;
         let now = now_ms();
         let txn_id = Uuid::new_v4();
         let echo_id = MessageId(Uuid::now_v7());
+
+        let placeholder_media = MediaAttachment {
+            mxc_uri: format!("local://{}", req.local_path),
+            filename: Some(req.filename.clone()),
+            mime_type: Some(req.mime_type.clone()),
+            size_bytes: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            thumbnail_mxc_uri: None,
+        };
+        let echo_content = media_content_for_mime(
+            &req.mime_type,
+            req.is_voice_note,
+            req.caption.clone(),
+            placeholder_media,
+        );
+
+        let echo = TimelineItem {
+            id: echo_id,
+            matrix_event_id: format!("${}", echo_id.0),
+            room_id: req.room_id,
+            sender_id: rt.actor_id,
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: now,
+            content: echo_content,
+            is_edited: false,
+            reply_to: req.reply_to.map(|target| amsg_domain::ReplyPreview {
+                target_message_id: target,
+                sender_id: rt.actor_id,
+                sender_name: None,
+                snippet: String::new(),
+            }),
+            thread_root_id: req.thread_root,
+            thread_summary: None,
+            reactions: Vec::new(),
+            send_state: SendState::LocalEcho,
+        };
 
         let item = OutboxItem {
             txn_id,
@@ -441,6 +553,8 @@ impl MessengerEngine {
                 is_voice_note: req.is_voice_note,
                 reply_to: req.reply_to,
                 thread_root: req.thread_root,
+                uploaded_mxc: None,
+                uploaded_size: None,
             },
             state: OutboxState::Pending,
             attempts: 0,
@@ -448,7 +562,10 @@ impl MessengerEngine {
             created_at_ms: now,
         };
 
-        self.store.enqueue_outbox(&item)?;
+        rt.store.enqueue_outbox_with_echo(&item, &echo, false)?;
+        let _ = self.events.send(CoreEvent::TimelineUpdated {
+            room_id: req.room_id,
+        });
         let _ = self.events.send(CoreEvent::OutboxUpdated {
             room_id: req.room_id,
         });
@@ -457,14 +574,18 @@ impl MessengerEngine {
     }
 
     pub async fn retry_outbox_item(&self, txn_id: Uuid) -> DomainResult<()> {
-        self.store.retry_outbox_item(txn_id)?;
-        self.outbox_notify.notify_one();
+        let rt = self.require_runtime().await?;
+        if let Some(room_id) = rt.store.retry_outbox_with_echo(txn_id)? {
+            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+            let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
+            self.outbox_notify.notify_one();
+        }
         Ok(())
     }
 
     pub async fn cancel_outbox_item(&self, txn_id: Uuid) -> DomainResult<()> {
-        if let Some(removed) = self.store.remove_outbox_item(txn_id)? {
-            let _ = self.store.delete_message(removed.local_echo_id);
+        let rt = self.require_runtime().await?;
+        if let Some(removed) = rt.store.cancel_outbox_with_echo(txn_id)? {
             let _ = self.events.send(CoreEvent::TimelineUpdated {
                 room_id: removed.room_id,
             });
@@ -521,9 +642,7 @@ impl MessengerEngine {
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
         let page = rt.matrix.fetch_messages(room_id, from_token, limit).await?;
-        for item in &page.items {
-            self.store.upsert_message(item)?;
-        }
+        rt.store.upsert_messages_batch(&page.items)?;
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         Ok(page)
     }
@@ -550,9 +669,7 @@ impl MessengerEngine {
             .matrix
             .fetch_thread_replies(room_id, root_id, from_token, limit)
             .await?;
-        for item in &page.items {
-            self.store.upsert_message(item)?;
-        }
+        rt.store.upsert_messages_batch(&page.items)?;
         Ok(page)
     }
 
@@ -596,19 +713,19 @@ impl MessengerEngine {
             .await
     }
 
-    // ---- Media Pipeline (LRU Cache + Authenticated Fetch) ----
+    // ---- Media Pipeline (Account-Scoped LRU Cache + Authenticated Fetch) ----
 
     pub async fn fetch_media_path(
         &self,
         mxc_uri: &str,
         variant: MediaVariant,
     ) -> DomainResult<PathBuf> {
-        if let Some(cached) = self.store.get_cached_media(mxc_uri, variant)? {
+        let rt = self.require_runtime().await?;
+        if let Some(cached) = rt.store.get_cached_media(mxc_uri, variant)? {
             return Ok(cached);
         }
-        let rt = self.require_runtime().await?;
         let (bytes, _ct) = rt.matrix.download_media(mxc_uri, variant).await?;
-        self.store.put_cached_media(mxc_uri, variant, &bytes)
+        rt.store.put_cached_media(mxc_uri, variant, &bytes)
     }
 
     // ---- DM & Group Conversation Management ----
@@ -703,10 +820,10 @@ impl MessengerEngine {
     pub async fn set_room_pinned(&self, room_id: RoomId, pinned: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
         rt.matrix.set_room_pinned(room_id, pinned).await?;
-        if let Some(mut room) = self.store.get_room(room_id)? {
+        if let Some(mut room) = rt.store.get_room(room_id)? {
             room.is_pinned = pinned;
-            self.store.upsert_room(&room)?;
-            if let Ok(all) = self.store.list_conversations(&ChatFilter::All, false) {
+            rt.store.upsert_room(&room)?;
+            if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
                 let _ = self.events.send(CoreEvent::RoomsUpdated(all));
             }
         }
@@ -716,10 +833,10 @@ impl MessengerEngine {
     pub async fn set_room_archived(&self, room_id: RoomId, archived: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
         rt.matrix.set_room_archived(room_id, archived).await?;
-        if let Some(mut room) = self.store.get_room(room_id)? {
+        if let Some(mut room) = rt.store.get_room(room_id)? {
             room.is_archived = archived;
-            self.store.upsert_room(&room)?;
-            if let Ok(all) = self.store.list_conversations(&ChatFilter::All, false) {
+            rt.store.upsert_room(&room)?;
+            if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
                 let _ = self.events.send(CoreEvent::RoomsUpdated(all));
             }
         }
@@ -742,12 +859,25 @@ impl MessengerEngine {
         call_id: &str,
     ) -> DomainResult<LiveKitJoinCredentials> {
         let rt = self.require_runtime().await?;
+
+        // Clean up any prior call in this room (stop its heartbeat and cancel its old
+        // MSC4140 delayed-leave timer) so the old timer cannot clear the new call's state key.
+        if let Some(prev) = self.active_calls.write().await.remove(&room_id) {
+            if let Some(hb) = prev.heartbeat {
+                let _ = hb.stop_tx.send(true);
+                let _ = hb.join.await;
+            }
+            if let Some(ref old_delay_id) = prev.creds.delayed_leave_id {
+                let _ = rt.matrix.cancel_call_leave(old_delay_id).await;
+            }
+        }
+
         let creds = rt.matrix.join_call(room_id, call_id).await?;
 
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        if let Some(delay_id) = creds.delayed_leave_id.clone() {
+        let heartbeat = if let Some(delay_id) = creds.delayed_leave_id.clone() {
+            let (stop_tx, mut stop_rx) = watch::channel(false);
             let matrix = rt.matrix.clone();
-            tokio::spawn(async move {
+            let join = tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = tokio::time::sleep(CALL_HEARTBEAT_INTERVAL) => {
@@ -755,25 +885,26 @@ impl MessengerEngine {
                                 warn!(error = %err, delay_id, "MSC4140 call heartbeat failed");
                             }
                         }
-                        _ = stop_rx.changed() => {
-                            if *stop_rx.borrow() {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
                                 break;
                             }
                         }
                     }
                 }
             });
-        }
+            Some(WorkerHandle { stop_tx, join })
+        } else {
+            None
+        };
 
-        if let Some(prev) = self.active_calls.write().await.insert(
+        self.active_calls.write().await.insert(
             room_id,
             ActiveCall {
                 creds: creds.clone(),
-                stop_tx,
+                heartbeat,
             },
-        ) {
-            let _ = prev.stop_tx.send(true);
-        }
+        );
 
         let _ = self.events.send(CoreEvent::CallStateChanged {
             room_id,
@@ -784,12 +915,18 @@ impl MessengerEngine {
 
     pub async fn leave_call(&self, room_id: RoomId) -> DomainResult<()> {
         let active = self.active_calls.write().await.remove(&room_id);
-        let Some(call) = active else {
+        let Some(mut call) = active else {
             return Ok(());
         };
-        let _ = call.stop_tx.send(true);
-        if let Ok(rt) = self.require_runtime().await {
-            rt.matrix.leave_call(&call.creds).await?;
+        if let Some(hb) = call.heartbeat.take() {
+            let _ = hb.stop_tx.send(true);
+            let _ = hb.join.await;
+        }
+        let rt = self.require_runtime().await?;
+        if let Err(err) = rt.matrix.leave_call(&call.creds).await {
+            // Retain the call handle so callers can retry remote cleanup.
+            self.active_calls.write().await.insert(room_id, call);
+            return Err(err);
         }
         let _ = self.events.send(CoreEvent::CallStateChanged {
             room_id,
@@ -828,25 +965,33 @@ impl MessengerEngine {
         Ok(())
     }
 
+    /// Clean sign-out:
+    /// 1. Signals AND awaits Sliding Sync and Outbox workers to terminate completely
+    /// 2. Leaves active calls and awaits call heartbeat tasks
+    /// 3. Unsubscribes native push and revokes the Matrix device grant
+    /// 4. Serializes credential cleanup with `TokenManager` and drops account-scoped store
     pub async fn logout(&self) -> DomainResult<()> {
-        self.stop_sync().await;
-        if let Some(tx) = self.outbox_stop.write().await.take() {
-            let _ = tx.send(true);
-        }
+        self.stop_workers().await;
 
-        // Leave any active calls cleanly.
         let calls: Vec<RoomId> = self.active_calls.read().await.keys().copied().collect();
         for room_id in calls {
             let _ = self.leave_call(room_id).await;
         }
+        // Drop any remaining local call handles whose remote cleanup failed during logout.
+        self.active_calls.write().await.clear();
 
         let active = self.runtime.write().await.take();
+        if let Ok(mut guard) = self.active_store.write() {
+            *guard = None;
+        }
+
         if let Some(rt) = active {
             if let Some(sub_id) = self.push_subscription_id.write().await.take() {
                 let _ = rt.graphql.unsubscribe_push(sub_id).await;
             }
             let _ = rt.matrix.logout().await;
         }
+
         self.tokens.clear_session().await?;
         let _ = self.events.send(CoreEvent::SessionChanged {
             authenticated: false,
@@ -854,32 +999,43 @@ impl MessengerEngine {
         Ok(())
     }
 
-    // ---- Internal Outbox Worker ----
+    // ---- Internal Workers ----
+
+    async fn stop_workers(&self) {
+        self.stop_sync().await;
+        if let Some(worker) = self.outbox_worker.write().await.take() {
+            let _ = worker.stop_tx.send(true);
+            self.outbox_notify.notify_waiters();
+            let _ = worker.join.await;
+        }
+    }
 
     async fn spawn_outbox_worker(&self, rt: Arc<ActiveRuntime>) {
-        if let Some(prev) = self.outbox_stop.write().await.take() {
-            let _ = prev.send(true);
+        if let Some(prev) = self.outbox_worker.write().await.take() {
+            let _ = prev.stop_tx.send(true);
+            self.outbox_notify.notify_waiters();
+            let _ = prev.join.await;
         }
         let (stop_tx, mut stop_rx) = watch::channel(false);
-        *self.outbox_stop.write().await = Some(stop_tx);
 
-        let store = self.store.clone();
         let notify = self.outbox_notify.clone();
         let events = self.events.clone();
 
-        tokio::spawn(async move {
+        let join = tokio::spawn(async move {
             loop {
-                drain_outbox_once(&store, &rt, &events).await;
+                drain_outbox_once(&rt, &events).await;
                 tokio::select! {
                     _ = notify.notified() => {}
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
                             break;
                         }
                     }
                 }
             }
         });
+
+        *self.outbox_worker.write().await = Some(WorkerHandle { stop_tx, join });
     }
 
     async fn require_runtime(&self) -> DomainResult<Arc<ActiveRuntime>> {
@@ -889,31 +1045,37 @@ impl MessengerEngine {
             .clone()
             .ok_or_else(|| DomainError::Unauthenticated("not signed in".into()))
     }
+
+    fn require_store(&self) -> DomainResult<Arc<LocalStore>> {
+        self.active_store
+            .read()
+            .map_err(|_| DomainError::Storage("active store lock poisoned".into()))?
+            .clone()
+            .ok_or_else(|| DomainError::Unauthenticated("not signed in".into()))
+    }
 }
 
-async fn drain_outbox_once(
-    store: &LocalStore,
-    rt: &ActiveRuntime,
-    events: &broadcast::Sender<CoreEvent>,
-) {
-    let Ok(pending) = store.list_pending_outbox() else {
+async fn drain_outbox_once(rt: &ActiveRuntime, events: &broadcast::Sender<CoreEvent>) {
+    let Ok(pending) = rt.store.list_pending_outbox() else {
         return;
     };
 
     for item in pending {
-        if store.mark_outbox_sending(item.txn_id).is_err() {
-            continue;
+        // Atomic pending -> sending claim; skips cancelled or already-claimed rows.
+        match rt.store.claim_outbox_item(item.txn_id) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => {
+                warn!(txn_id = %item.txn_id, error = %err, "failed to claim outbox item");
+                continue;
+            }
         }
 
         let result = dispatch_outbox_item(rt, &item).await;
         match result {
-            Ok(confirmed_id) => {
-                if let OutboxPayload::Text {
-                    ref body,
-                    reply_to,
-                    thread_root,
-                } = item.payload
-                {
+            Ok((confirmed_id, confirmed_content)) => {
+                if let Some(content) = confirmed_content {
+                    let (reply_to, thread_root) = extract_item_relations(&item.payload);
                     let confirmed = TimelineItem {
                         id: confirmed_id,
                         matrix_event_id: rt.matrix.codec().format_event(confirmed_id),
@@ -922,7 +1084,7 @@ async fn drain_outbox_once(
                         sender_name: None,
                         sender_avatar_mxc: None,
                         timestamp_ms: now_ms(),
-                        content: MessageContent::Text(body.clone()),
+                        content,
                         is_edited: false,
                         reply_to: reply_to.map(|target| amsg_domain::ReplyPreview {
                             target_message_id: target,
@@ -935,13 +1097,26 @@ async fn drain_outbox_once(
                         reactions: Vec::new(),
                         send_state: SendState::Sent,
                     };
-                    let _ = store.promote_local_echo(item.local_echo_id, &confirmed);
+                    if let Err(err) = rt.store.complete_outbox_with_confirmed(
+                        item.txn_id,
+                        item.local_echo_id,
+                        &confirmed,
+                    ) {
+                        warn!(txn_id = %item.txn_id, error = %err, "failed to commit confirmed outbox promotion");
+                    }
+                } else {
+                    let _ = rt.store.cancel_outbox_with_echo(item.txn_id);
                 }
-                let _ = store.remove_outbox_item(item.txn_id);
             }
             Err(err) => {
                 warn!(txn_id = %item.txn_id, error = %err, "outbox send failed");
-                let _ = store.mark_outbox_failed(item.txn_id, &err.to_string());
+                if let Err(store_err) = rt.store.mark_outbox_failed_with_echo(
+                    item.txn_id,
+                    item.local_echo_id,
+                    &err.to_string(),
+                ) {
+                    warn!(txn_id = %item.txn_id, error = %store_err, "failed to persist outbox failure");
+                }
                 let _ = events.send(CoreEvent::Error {
                     message: format!("Failed to send message: {err}"),
                 });
@@ -957,45 +1132,56 @@ async fn drain_outbox_once(
     }
 }
 
-async fn dispatch_outbox_item(rt: &ActiveRuntime, item: &OutboxItem) -> DomainResult<MessageId> {
+async fn dispatch_outbox_item(
+    rt: &ActiveRuntime,
+    item: &OutboxItem,
+) -> DomainResult<(MessageId, Option<MessageContent>)> {
     match &item.payload {
         OutboxPayload::Text {
             body,
             reply_to,
             thread_root,
         } => {
-            rt.matrix
+            let id = rt
+                .matrix
                 .send_text_with_txn(item.room_id, item.txn_id, body, *reply_to, *thread_root)
-                .await
+                .await?;
+            Ok((id, Some(MessageContent::Text(body.clone()))))
         }
         OutboxPayload::Edit {
             target_message_id,
             new_body,
         } => {
-            rt.matrix
+            let id = rt
+                .matrix
                 .edit_text_with_txn(item.room_id, item.txn_id, *target_message_id, new_body)
-                .await
+                .await?;
+            Ok((id, None))
         }
         OutboxPayload::Reaction {
             target_message_id,
             key,
         } => {
-            rt.matrix
+            let id = rt
+                .matrix
                 .send_reaction_with_txn(item.room_id, item.txn_id, *target_message_id, key)
-                .await
+                .await?;
+            Ok((id, None))
         }
         OutboxPayload::Redaction {
             target_message_id,
             reason,
         } => {
-            rt.matrix
+            let id = rt
+                .matrix
                 .redact_with_txn(
                     item.room_id,
                     item.txn_id,
                     *target_message_id,
                     reason.as_deref(),
                 )
-                .await
+                .await?;
+            Ok((id, None))
         }
         OutboxPayload::Media {
             local_path,
@@ -1005,12 +1191,36 @@ async fn dispatch_outbox_item(rt: &ActiveRuntime, item: &OutboxItem) -> DomainRe
             is_voice_note,
             reply_to,
             thread_root,
+            uploaded_mxc,
+            uploaded_size,
         } => {
-            let bytes = tokio::fs::read(local_path)
-                .await
-                .map_err(|e| DomainError::Storage(format!("read upload file {local_path}: {e}")))?;
-            let size = bytes.len() as u64;
-            let mxc_uri = rt.matrix.upload_media(filename, mime_type, bytes).await?;
+            // Reuse persisted MXC URI on retries so the Matrix event body stays identical
+            // under the original `txn_id` (matching `server-go`'s `request_hash` check).
+            let (mxc_uri, size) = match (uploaded_mxc, uploaded_size) {
+                (Some(uri), Some(sz)) => (uri.clone(), *sz),
+                _ => {
+                    let bytes = tokio::fs::read(local_path).await.map_err(|e| {
+                        DomainError::Storage(format!("read upload file {local_path}: {e}"))
+                    })?;
+                    let sz = bytes.len() as u64;
+                    let uri = rt.matrix.upload_media(filename, mime_type, bytes).await?;
+                    let persisted_payload = OutboxPayload::Media {
+                        local_path: local_path.clone(),
+                        filename: filename.clone(),
+                        mime_type: mime_type.clone(),
+                        caption: caption.clone(),
+                        is_voice_note: *is_voice_note,
+                        reply_to: *reply_to,
+                        thread_root: *thread_root,
+                        uploaded_mxc: Some(uri.clone()),
+                        uploaded_size: Some(sz),
+                    };
+                    rt.store
+                        .update_outbox_payload(item.txn_id, &persisted_payload)?;
+                    (uri, sz)
+                }
+            };
+
             let msgtype = if mime_type.starts_with("image/") {
                 "m.image"
             } else if mime_type.starts_with("video/") {
@@ -1030,7 +1240,8 @@ async fn dispatch_outbox_item(rt: &ActiveRuntime, item: &OutboxItem) -> DomainRe
                 duration_ms: None,
                 thumbnail_mxc_uri: None,
             };
-            rt.matrix
+            let id = rt
+                .matrix
                 .send_media_with_txn(SendMediaRequest {
                     room_id: item.room_id,
                     txn_id: item.txn_id,
@@ -1041,8 +1252,49 @@ async fn dispatch_outbox_item(rt: &ActiveRuntime, item: &OutboxItem) -> DomainRe
                     reply_to: *reply_to,
                     thread_root: *thread_root,
                 })
-                .await
+                .await?;
+
+            let confirmed_content =
+                media_content_for_mime(mime_type, *is_voice_note, caption.clone(), attachment);
+            Ok((id, Some(confirmed_content)))
         }
+    }
+}
+
+fn media_content_for_mime(
+    mime_type: &str,
+    is_voice_note: bool,
+    caption: Option<MessageBody>,
+    media: MediaAttachment,
+) -> MessageContent {
+    if mime_type.starts_with("image/") {
+        MessageContent::Image { caption, media }
+    } else if mime_type.starts_with("video/") {
+        MessageContent::Video { caption, media }
+    } else if mime_type.starts_with("audio/") || is_voice_note {
+        MessageContent::Audio {
+            caption,
+            media,
+            is_voice_note,
+        }
+    } else {
+        MessageContent::File { caption, media }
+    }
+}
+
+fn extract_item_relations(payload: &OutboxPayload) -> (Option<MessageId>, Option<MessageId>) {
+    match payload {
+        OutboxPayload::Text {
+            reply_to,
+            thread_root,
+            ..
+        }
+        | OutboxPayload::Media {
+            reply_to,
+            thread_root,
+            ..
+        } => (*reply_to, *thread_root),
+        _ => (None, None),
     }
 }
 

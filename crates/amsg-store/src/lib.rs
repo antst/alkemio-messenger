@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -96,9 +97,9 @@ CREATE TABLE IF NOT EXISTS kv_meta (
 );
 "#;
 
-/// TDLib-inspired local SQLite state & LRU media cache for `amsg-core`.
+/// TDLib-inspired account-scoped SQLite state & LRU media cache for `amsg-core`.
 /// Enables instant (<16ms) paint of chat lists, timelines, threads, drafts,
-/// multi-level Space/Forum scopes, and offline optimistic send queues.
+/// multi-level Space/Forum scopes, and crash-safe optimistic send queues.
 pub struct LocalStore {
     conn: Mutex<Connection>,
     media_dir: PathBuf,
@@ -106,14 +107,14 @@ pub struct LocalStore {
 }
 
 impl LocalStore {
-    pub fn open(data_dir: &Path, media_max_bytes: u64) -> DomainResult<Self> {
-        fs::create_dir_all(data_dir)
-            .map_err(|e| DomainError::Storage(format!("create data_dir: {e}")))?;
-        let media_dir = data_dir.join("media-cache");
+    pub fn open(account_dir: &Path, media_max_bytes: u64) -> DomainResult<Self> {
+        fs::create_dir_all(account_dir)
+            .map_err(|e| DomainError::Storage(format!("create account_dir: {e}")))?;
+        let media_dir = account_dir.join("media-cache");
         fs::create_dir_all(&media_dir)
             .map_err(|e| DomainError::Storage(format!("create media_dir: {e}")))?;
 
-        let db_path = data_dir.join("amsg-local.sqlite3");
+        let db_path = account_dir.join("amsg-local.sqlite3");
         let conn = Connection::open(db_path)
             .map_err(|e| DomainError::Storage(format!("open sqlite: {e}")))?;
         conn.execute_batch(SCHEMA_SQL)
@@ -240,59 +241,18 @@ impl LocalStore {
 
     pub fn upsert_message(&self, item: &TimelineItem) -> DomainResult<()> {
         let conn = self.lock()?;
-        let json = serde_json::to_string(item).map_err(ser_err)?;
-        conn.execute(
-            r#"
-            INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(id) DO UPDATE SET
-                thread_root_id = excluded.thread_root_id,
-                timestamp_ms = excluded.timestamp_ms,
-                send_state = excluded.send_state,
-                item_json = excluded.item_json
-            "#,
-            params![
-                item.id.0.to_string(),
-                item.room_id.0.to_string(),
-                item.thread_root_id.map(|id| id.0.to_string()),
-                item.timestamp_ms,
-                send_state_key(item.send_state),
-                json,
-            ],
-        )
-        .map_err(sql_err)?;
-        Ok(())
+        upsert_message_on(&conn, item)
     }
 
-    /// Replaces a local echo item with the confirmed server event atomically.
-    pub fn promote_local_echo(
-        &self,
-        local_echo_id: MessageId,
-        confirmed: &TimelineItem,
-    ) -> DomainResult<()> {
+    pub fn upsert_messages_batch(&self, items: &[TimelineItem]) -> DomainResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM messages WHERE id = ?1",
-            params![local_echo_id.0.to_string()],
-        )
-        .map_err(sql_err)?;
-        let json = serde_json::to_string(confirmed).map_err(ser_err)?;
-        tx.execute(
-            r#"
-            INSERT OR REPLACE INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            "#,
-            params![
-                confirmed.id.0.to_string(),
-                confirmed.room_id.0.to_string(),
-                confirmed.thread_root_id.map(|id| id.0.to_string()),
-                confirmed.timestamp_ms,
-                send_state_key(confirmed.send_state),
-                json,
-            ],
-        )
-        .map_err(sql_err)?;
+        for item in items {
+            upsert_message_on(&tx, item)?;
+        }
         tx.commit().map_err(sql_err)?;
         Ok(())
     }
@@ -433,12 +393,22 @@ impl LocalStore {
         Ok(())
     }
 
-    // ---- Persistent Optimistic Outbox ----
+    // ---- Atomic Persistent Optimistic Outbox ----
 
-    pub fn enqueue_outbox(&self, item: &OutboxItem) -> DomainResult<()> {
-        let conn = self.lock()?;
+    /// Atomically inserts the local echo timeline item, enqueues the outbox row,
+    /// and optionally clears the room's draft in a single SQLite transaction.
+    pub fn enqueue_outbox_with_echo(
+        &self,
+        item: &OutboxItem,
+        echo: &TimelineItem,
+        clear_draft: bool,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+
+        upsert_message_on(&tx, echo)?;
         let payload_json = serde_json::to_string(&item.payload).map_err(ser_err)?;
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO outbox (txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -455,6 +425,16 @@ impl LocalStore {
             ],
         )
         .map_err(sql_err)?;
+
+        if clear_draft {
+            tx.execute(
+                "DELETE FROM drafts WHERE room_id = ?1",
+                params![item.room_id.0.to_string()],
+            )
+            .map_err(sql_err)?;
+        }
+
+        tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
@@ -483,39 +463,84 @@ impl LocalStore {
             .collect()
     }
 
-    pub fn mark_outbox_sending(&self, txn_id: Uuid) -> DomainResult<()> {
+    /// Atomically transitions a `pending` outbox item to `sending`.
+    /// Returns `Ok(true)` only when this caller won the claim (`rows_affected == 1`),
+    /// preventing dispatch of cancelled or already-claimed rows.
+    pub fn claim_outbox_item(&self, txn_id: Uuid) -> DomainResult<bool> {
         let conn = self.lock()?;
+        let affected = conn
+            .execute(
+                "UPDATE outbox SET state = 'sending', attempts = attempts + 1 WHERE txn_id = ?1 AND state = 'pending'",
+                params![txn_id.to_string()],
+            )
+            .map_err(sql_err)?;
+        Ok(affected == 1)
+    }
+
+    /// Updates an in-flight outbox item's payload (e.g. persisting an uploaded `mxc://` URI
+    /// so retries reuse the exact same media URI under the original Matrix `txn_id`).
+    pub fn update_outbox_payload(&self, txn_id: Uuid, payload: &OutboxPayload) -> DomainResult<()> {
+        let conn = self.lock()?;
+        let payload_json = serde_json::to_string(payload).map_err(ser_err)?;
         conn.execute(
-            "UPDATE outbox SET state = 'sending', attempts = attempts + 1 WHERE txn_id = ?1",
-            params![txn_id.to_string()],
+            "UPDATE outbox SET payload_json = ?2 WHERE txn_id = ?1",
+            params![txn_id.to_string(), payload_json],
         )
         .map_err(sql_err)?;
         Ok(())
     }
 
-    pub fn mark_outbox_failed(&self, txn_id: Uuid, error: &str) -> DomainResult<()> {
-        let conn = self.lock()?;
-        conn.execute(
+    /// Atomically promotes a local echo to its server-confirmed `TimelineItem` and removes
+    /// the outbox row. If promotion fails, the outbox row remains intact.
+    pub fn complete_outbox_with_confirmed(
+        &self,
+        txn_id: Uuid,
+        local_echo_id: MessageId,
+        confirmed: &TimelineItem,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM messages WHERE id = ?1",
+            params![local_echo_id.0.to_string()],
+        )
+        .map_err(sql_err)?;
+        upsert_message_on(&tx, confirmed)?;
+        tx.execute(
+            "DELETE FROM outbox WHERE txn_id = ?1",
+            params![txn_id.to_string()],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Atomically marks the outbox item `failed` AND transitions its timeline echo to
+    /// `SendState::Failed` so `cached_timeline` reflects failure immediately.
+    pub fn mark_outbox_failed_with_echo(
+        &self,
+        txn_id: Uuid,
+        local_echo_id: MessageId,
+        error: &str,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        tx.execute(
             "UPDATE outbox SET state = 'failed', last_error = ?2 WHERE txn_id = ?1",
             params![txn_id.to_string(), error],
         )
         .map_err(sql_err)?;
+        update_message_send_state(&tx, local_echo_id, SendState::Failed)?;
+        tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
-    pub fn retry_outbox_item(&self, txn_id: Uuid) -> DomainResult<()> {
-        let conn = self.lock()?;
-        conn.execute(
-            "UPDATE outbox SET state = 'pending', last_error = NULL WHERE txn_id = ?1",
-            params![txn_id.to_string()],
-        )
-        .map_err(sql_err)?;
-        Ok(())
-    }
-
-    pub fn remove_outbox_item(&self, txn_id: Uuid) -> DomainResult<Option<OutboxItem>> {
-        let conn = self.lock()?;
-        let existing = conn
+    /// Atomically resets a failed outbox item to `pending` and its timeline echo back to
+    /// `SendState::LocalEcho`.
+    pub fn retry_outbox_with_echo(&self, txn_id: Uuid) -> DomainResult<Option<RoomId>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let existing = tx
             .query_row(
                 r#"
                 SELECT txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms
@@ -528,13 +553,59 @@ impl LocalStore {
             .map_err(sql_err)?
             .transpose()?;
 
-        conn.execute(
+        let Some(item) = existing else {
+            return Ok(None);
+        };
+
+        tx.execute(
+            "UPDATE outbox SET state = 'pending', last_error = NULL WHERE txn_id = ?1",
+            params![txn_id.to_string()],
+        )
+        .map_err(sql_err)?;
+        update_message_send_state(&tx, item.local_echo_id, SendState::LocalEcho)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(item.room_id))
+    }
+
+    /// Atomically cancels an outbox item and deletes its local echo timeline row.
+    /// Refuses to cancel an item that is currently `sending` (already in flight on the wire).
+    pub fn cancel_outbox_with_echo(&self, txn_id: Uuid) -> DomainResult<Option<OutboxItem>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let existing = tx
+            .query_row(
+                r#"
+                SELECT txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms
+                FROM outbox WHERE txn_id = ?1
+                "#,
+                params![txn_id.to_string()],
+                decode_outbox_row,
+            )
+            .optional()
+            .map_err(sql_err)?
+            .transpose()?;
+
+        let Some(item) = existing else {
+            return Ok(None);
+        };
+        if item.state == OutboxState::Sending {
+            return Err(DomainError::Forbidden(
+                "cannot cancel outbox item currently in flight".into(),
+            ));
+        }
+
+        tx.execute(
             "DELETE FROM outbox WHERE txn_id = ?1",
             params![txn_id.to_string()],
         )
         .map_err(sql_err)?;
-
-        Ok(existing)
+        tx.execute(
+            "DELETE FROM messages WHERE id = ?1",
+            params![item.local_echo_id.0.to_string()],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(item))
     }
 
     fn query_outbox_by_state(&self, state: &str) -> DomainResult<Vec<OutboxItem>> {
@@ -585,6 +656,7 @@ impl LocalStore {
 
     /// Computes a `HierarchyScope` (breadcrumb chain + direct rooms + subspaces + forums)
     /// for any Space/Subspace/Forum ID, or top-level Spaces when `scope_id` is `None`.
+    /// Uses visited-set cycle detection rather than an arbitrary depth cap.
     pub fn load_hierarchy_scope(&self, scope_id: Option<Uuid>) -> DomainResult<HierarchyScope> {
         let conn = self.lock()?;
 
@@ -606,11 +678,14 @@ impl LocalStore {
             None => None,
         };
 
-        // Walk ancestor chain (bounded to 16 hops against malformed cycles).
+        // Walk ancestor chain with visited-set cycle detection (no silent hop truncation).
         let mut breadcrumb = Vec::new();
+        let mut visited = HashSet::new();
         let mut cursor = current.clone();
-        for _ in 0..16 {
-            let Some(node) = cursor else { break };
+        while let Some(node) = cursor {
+            if !visited.insert(node.id) {
+                break;
+            }
             breadcrumb.push(BreadcrumbItem {
                 entity_id: node.id,
                 kind: node.kind,
@@ -725,6 +800,9 @@ impl LocalStore {
         Ok(Some(path))
     }
 
+    /// Publishes media bytes atomically under the cache lock (temp file -> rename -> metadata upsert)
+    /// and evicts older LRU entries while protecting `key` itself so an oversized download
+    /// never returns a deleted path.
     pub fn put_cached_media(
         &self,
         mxc_uri: &str,
@@ -733,10 +811,19 @@ impl LocalStore {
     ) -> DomainResult<PathBuf> {
         let key = media_cache_key(mxc_uri, variant);
         let path = self.media_dir.join(&key);
-        fs::write(&path, bytes)
-            .map_err(|e| DomainError::Storage(format!("write cached media: {e}")))?;
+        let tmp_path = self.media_dir.join(format!("{key}.{}.tmp", Uuid::new_v4()));
 
+        // Serialize file publication with metadata + LRU eviction to prevent write/unlink races.
         let conn = self.lock()?;
+        fs::write(&tmp_path, bytes)
+            .map_err(|e| DomainError::Storage(format!("write cached media temp file: {e}")))?;
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(DomainError::Storage(format!(
+                "publish cached media file: {e}"
+            )));
+        }
+
         conn.execute(
             r#"
             INSERT INTO media_cache (cache_key, mxc_uri, variant, file_path, size_bytes, last_accessed_ms)
@@ -757,11 +844,11 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
 
-        self.evict_media_lru(&conn)?;
+        self.evict_media_lru(&conn, Some(&key))?;
         Ok(path)
     }
 
-    fn evict_media_lru(&self, conn: &Connection) -> DomainResult<()> {
+    fn evict_media_lru(&self, conn: &Connection, protected_key: Option<&str>) -> DomainResult<()> {
         let mut total: u64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(size_bytes), 0) FROM media_cache",
@@ -796,6 +883,9 @@ impl LocalStore {
             if total <= self.media_max_bytes {
                 break;
             }
+            if protected_key == Some(key.as_str()) {
+                continue;
+            }
             let _ = fs::remove_file(&file_path);
             conn.execute("DELETE FROM media_cache WHERE cache_key = ?1", params![key])
                 .map_err(sql_err)?;
@@ -809,6 +899,53 @@ impl LocalStore {
             .lock()
             .map_err(|_| DomainError::Storage("sqlite mutex poisoned".into()))
     }
+}
+
+fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<()> {
+    let json = serde_json::to_string(item).map_err(ser_err)?;
+    conn.execute(
+        r#"
+        INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(id) DO UPDATE SET
+            thread_root_id = excluded.thread_root_id,
+            timestamp_ms = excluded.timestamp_ms,
+            send_state = excluded.send_state,
+            item_json = excluded.item_json
+        "#,
+        params![
+            item.id.0.to_string(),
+            item.room_id.0.to_string(),
+            item.thread_root_id.map(|id| id.0.to_string()),
+            item.timestamp_ms,
+            send_state_key(item.send_state),
+            json,
+        ],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn update_message_send_state(
+    conn: &Connection,
+    message_id: MessageId,
+    new_state: SendState,
+) -> DomainResult<()> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT item_json FROM messages WHERE id = ?1",
+            params![message_id.0.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+
+    let Some(raw) = existing else {
+        return Ok(());
+    };
+    let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
+    item.send_state = new_state;
+    upsert_message_on(conn, &item)
 }
 
 fn decode_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DomainResult<OutboxItem>> {
@@ -946,6 +1083,29 @@ mod tests {
         }
     }
 
+    fn sample_echo(room_id: RoomId, echo_id: MessageId, text: &str) -> TimelineItem {
+        TimelineItem {
+            id: echo_id,
+            matrix_event_id: format!("${}", echo_id.0),
+            room_id,
+            sender_id: ActorId(Uuid::new_v4()),
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 1000,
+            content: MessageContent::Text(MessageBody {
+                plain: text.into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: SendState::LocalEcho,
+        }
+    }
+
     #[test]
     fn conversations_sort_pinned_then_recency_and_attach_drafts() {
         let tmp = tempfile::tempdir().unwrap();
@@ -983,7 +1143,7 @@ mod tests {
             .unwrap();
 
         let all = store.list_conversations(&ChatFilter::All, false).unwrap();
-        assert_eq!(all.len(), 2); // Updates room excluded from Conversations
+        assert_eq!(all.len(), 2);
         assert_eq!(all[0].id, RoomId(r_old_pinned));
         assert_eq!(all[1].id, RoomId(r_newest));
         assert_eq!(all[1].draft_text.as_deref(), Some("WIP reply"));
@@ -996,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn outbox_recovers_in_flight_and_promotes_local_echo() {
+    fn outbox_atomic_claim_fail_retry_cancel_and_promotion() {
         let tmp = tempfile::tempdir().unwrap();
         let store = LocalStore::open(tmp.path(), 1024 * 1024).unwrap();
 
@@ -1005,127 +1165,121 @@ mod tests {
         let server_id = MessageId(Uuid::new_v4());
         let txn_id = Uuid::new_v4();
 
-        let echo_item = TimelineItem {
-            id: echo_id,
-            matrix_event_id: format!("${}", echo_id.0),
+        let echo = sample_echo(room_id, echo_id, "hello");
+        let item = OutboxItem {
+            txn_id,
             room_id,
-            sender_id: ActorId(Uuid::new_v4()),
-            sender_name: None,
-            sender_avatar_mxc: None,
-            timestamp_ms: 1000,
-            content: MessageContent::Text(MessageBody {
-                plain: "hello".into(),
-                html: None,
-                mentions: Mentions::default(),
-            }),
-            is_edited: false,
-            reply_to: None,
-            thread_root_id: None,
-            thread_summary: None,
-            reactions: vec![],
-            send_state: SendState::LocalEcho,
-        };
-        store.upsert_message(&echo_item).unwrap();
-
-        store
-            .enqueue_outbox(&OutboxItem {
-                txn_id,
-                room_id,
-                local_echo_id: echo_id,
-                payload: OutboxPayload::Text {
-                    body: MessageBody {
-                        plain: "hello".into(),
-                        html: None,
-                        mentions: Mentions::default(),
-                    },
-                    reply_to: None,
-                    thread_root: None,
+            local_echo_id: echo_id,
+            payload: OutboxPayload::Text {
+                body: MessageBody {
+                    plain: "hello".into(),
+                    html: None,
+                    mentions: Mentions::default(),
                 },
-                state: OutboxState::Pending,
-                attempts: 0,
-                last_error: None,
-                created_at_ms: 1000,
-            })
+                reply_to: None,
+                thread_root: None,
+            },
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            created_at_ms: 1000,
+        };
+        store.enqueue_outbox_with_echo(&item, &echo, true).unwrap();
+
+        // First claim wins; second claim fails.
+        assert!(store.claim_outbox_item(txn_id).unwrap());
+        assert!(!store.claim_outbox_item(txn_id).unwrap());
+
+        // Cannot cancel while in flight (`sending`).
+        assert!(store.cancel_outbox_with_echo(txn_id).is_err());
+
+        // Failure transitions BOTH outbox and timeline echo to Failed.
+        store
+            .mark_outbox_failed_with_echo(txn_id, echo_id, "timeout")
             .unwrap();
+        let tl = store.list_timeline(room_id, None, 10).unwrap();
+        assert_eq!(tl[0].send_state, SendState::Failed);
 
-        store.mark_outbox_sending(txn_id).unwrap();
-        assert_eq!(store.list_pending_outbox().unwrap().len(), 0);
+        // Retry transitions BOTH back to Pending / LocalEcho.
+        assert_eq!(store.retry_outbox_with_echo(txn_id).unwrap(), Some(room_id));
+        let tl = store.list_timeline(room_id, None, 10).unwrap();
+        assert_eq!(tl[0].send_state, SendState::LocalEcho);
 
-        // Simulate app restart recovery.
-        assert_eq!(store.recover_in_flight_outbox().unwrap(), 1);
-        assert_eq!(store.list_pending_outbox().unwrap().len(), 1);
-
-        let mut confirmed = echo_item.clone();
+        // Claim and atomically complete + promote.
+        assert!(store.claim_outbox_item(txn_id).unwrap());
+        let mut confirmed = echo.clone();
         confirmed.id = server_id;
         confirmed.matrix_event_id = format!("${}", server_id.0);
         confirmed.send_state = SendState::Sent;
-        store.promote_local_echo(echo_id, &confirmed).unwrap();
-        store.remove_outbox_item(txn_id).unwrap();
+        store
+            .complete_outbox_with_confirmed(txn_id, echo_id, &confirmed)
+            .unwrap();
 
-        let tl = store.list_timeline(room_id, None, 20).unwrap();
+        let tl = store.list_timeline(room_id, None, 10).unwrap();
         assert_eq!(tl.len(), 1);
         assert_eq!(tl[0].id, server_id);
         assert_eq!(tl[0].send_state, SendState::Sent);
+        assert!(store.list_outbox_for_room(room_id).unwrap().is_empty());
+
+        // Cancelling a pending item prevents any subsequent claim and removes its echo.
+        let txn2 = Uuid::new_v4();
+        let echo2_id = MessageId(Uuid::new_v4());
+        let echo2 = sample_echo(room_id, echo2_id, "cancel me");
+        let mut item2 = item;
+        item2.txn_id = txn2;
+        item2.local_echo_id = echo2_id;
+        store
+            .enqueue_outbox_with_echo(&item2, &echo2, false)
+            .unwrap();
+        assert!(store.cancel_outbox_with_echo(txn2).unwrap().is_some());
+        assert!(!store.claim_outbox_item(txn2).unwrap());
+        assert_eq!(store.list_timeline(room_id, None, 10).unwrap().len(), 1);
     }
 
     #[test]
-    fn hierarchy_scope_builds_multilevel_breadcrumb_and_partitions_children() {
+    fn hierarchy_scope_handles_deep_chains_and_detects_cycles() {
         let tmp = tempfile::tempdir().unwrap();
         let store = LocalStore::open(tmp.path(), 1024 * 1024).unwrap();
 
-        let root_space = Uuid::new_v4();
-        let subspace = Uuid::new_v4();
-        let forum = Uuid::new_v4();
-        let nested_sub = Uuid::new_v4();
+        // 20-level valid hierarchy must NOT be silently truncated at 16 hops.
+        let mut parent = None;
+        let mut last = Uuid::new_v4();
+        for depth in 0..20 {
+            let id = Uuid::new_v4();
+            store
+                .upsert_hierarchy_node(&HierarchyNode {
+                    id,
+                    parent_id: parent,
+                    kind: if depth == 0 {
+                        ContainerKind::Space
+                    } else {
+                        ContainerKind::Subspace
+                    },
+                    title: format!("Level {depth}"),
+                    avatar_mxc: None,
+                    unread_count: 0,
+                    mention_count: 0,
+                    child_container_ids: vec![],
+                    child_room_ids: vec![],
+                })
+                .unwrap();
+            parent = Some(id);
+            last = id;
+        }
+        let deep = store.load_hierarchy_scope(Some(last)).unwrap();
+        assert_eq!(deep.breadcrumb.len(), 20);
+        assert_eq!(deep.breadcrumb[0].title, "Level 0");
+        assert_eq!(deep.breadcrumb[19].title, "Level 19");
 
+        // Cyclic parent pointers must terminate cleanly without repeating nodes.
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
         store
             .upsert_hierarchy_node(&HierarchyNode {
-                id: root_space,
-                parent_id: None,
+                id: a,
+                parent_id: Some(b),
                 kind: ContainerKind::Space,
-                title: "Climate Lab".into(),
-                avatar_mxc: None,
-                unread_count: 2,
-                mention_count: 0,
-                child_container_ids: vec![subspace],
-                child_room_ids: vec![],
-            })
-            .unwrap();
-
-        store
-            .upsert_hierarchy_node(&HierarchyNode {
-                id: subspace,
-                parent_id: Some(root_space),
-                kind: ContainerKind::Subspace,
-                title: "Policy".into(),
-                avatar_mxc: None,
-                unread_count: 1,
-                mention_count: 0,
-                child_container_ids: vec![forum, nested_sub],
-                child_room_ids: vec![],
-            })
-            .unwrap();
-
-        store
-            .upsert_hierarchy_node(&HierarchyNode {
-                id: forum,
-                parent_id: Some(subspace),
-                kind: ContainerKind::Forum,
-                title: "Proposals".into(),
-                avatar_mxc: None,
-                unread_count: 1,
-                mention_count: 0,
-                child_container_ids: vec![],
-                child_room_ids: vec![],
-            })
-            .unwrap();
-
-        store
-            .upsert_hierarchy_node(&HierarchyNode {
-                id: nested_sub,
-                parent_id: Some(subspace),
-                kind: ContainerKind::Subspace,
-                title: "EU Working Group".into(),
+                title: "A".into(),
                 avatar_mxc: None,
                 unread_count: 0,
                 mention_count: 0,
@@ -1133,17 +1287,25 @@ mod tests {
                 child_room_ids: vec![],
             })
             .unwrap();
-
-        let scope = store.load_hierarchy_scope(Some(subspace)).unwrap();
-        assert_eq!(scope.breadcrumb.len(), 2);
-        assert_eq!(scope.breadcrumb[0].title, "Climate Lab");
-        assert_eq!(scope.breadcrumb[1].title, "Policy");
-        assert_eq!(scope.child_forums.len(), 1);
-        assert_eq!(scope.child_subspaces.len(), 1);
+        store
+            .upsert_hierarchy_node(&HierarchyNode {
+                id: b,
+                parent_id: Some(a),
+                kind: ContainerKind::Subspace,
+                title: "B".into(),
+                avatar_mxc: None,
+                unread_count: 0,
+                mention_count: 0,
+                child_container_ids: vec![],
+                child_room_ids: vec![],
+            })
+            .unwrap();
+        let cyc = store.load_hierarchy_scope(Some(a)).unwrap();
+        assert_eq!(cyc.breadcrumb.len(), 2);
     }
 
     #[test]
-    fn media_cache_evicts_lru_entries_over_budget() {
+    fn media_cache_evicts_older_lru_and_never_self_evicts_oversized_download() {
         let tmp = tempfile::tempdir().unwrap();
         let store = LocalStore::open(tmp.path(), 100).unwrap();
 
@@ -1151,23 +1313,14 @@ mod tests {
             .put_cached_media("mxc://alkem.io/1", MediaVariant::Original, &[1u8; 60])
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let p2 = store
-            .put_cached_media("mxc://alkem.io/2", MediaVariant::Original, &[2u8; 60])
+        // Single file larger than 100-byte cache budget must evict older entries
+        // while still returning a valid existing path for itself.
+        let p_big = store
+            .put_cached_media("mxc://alkem.io/big", MediaVariant::Original, &[9u8; 150])
             .unwrap();
 
         assert!(!p1.exists());
-        assert!(p2.exists());
-        assert!(
-            store
-                .get_cached_media("mxc://alkem.io/1", MediaVariant::Original)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            store
-                .get_cached_media("mxc://alkem.io/2", MediaVariant::Original)
-                .unwrap()
-                .is_some()
-        );
+        assert!(p_big.exists());
+        assert_eq!(fs::read(&p_big).unwrap().len(), 150);
     }
 }

@@ -1,6 +1,6 @@
 use amsg_domain::{
     ActorId, DomainResult, MatrixIdCodec, MediaAttachment, MessageBody, MessageId, PresenceState,
-    RoomId, TimelineItem,
+    RoomId, TimelineItem, TimelinePage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -8,12 +8,6 @@ use uuid::Uuid;
 
 use crate::events::decode_timeline_event;
 use crate::http::MatrixHttp;
-
-#[derive(Debug, Clone)]
-pub struct TimelinePage {
-    pub items: Vec<TimelineItem>,
-    pub next_batch: Option<String>,
-}
 
 #[derive(Deserialize)]
 struct EventIdResp {
@@ -105,15 +99,10 @@ impl<'a> MessagingOps<'a> {
         if let Some(ref filename) = req.media.filename {
             content["filename"] = json!(filename);
         }
-        if let Some(cap) = req.caption
-            && let Some(ref html) = cap.html
-        {
-            content["format"] = json!("org.matrix.custom.html");
-            content["formatted_body"] = json!(html);
-        }
-        if req.is_voice_note {
-            content["org.matrix.msc3245.voice"] = json!({});
-        }
+        // Note: `alkem-io/server-go`'s strict media decoder (`send_content.go`) currently rejects
+        // `format`, `formatted_body`, and `org.matrix.msc3245.voice` (tracked in server-go#266).
+        // Omit them so media sends always conform to the pinned backend allowlist.
+        let _ = req.is_voice_note;
         attach_relations(self.codec, &mut content, req.reply_to, req.thread_root);
         self.send_event(req.room_id, "m.room.message", req.txn_id, &content)
             .await

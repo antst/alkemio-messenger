@@ -78,7 +78,8 @@ impl<'a> CallOps<'a> {
     /// 1. Discovers `livekit_service_url` via MSC4143
     /// 2. Obtains a Matrix OpenID token & exchanges it at `lk-jwt-service/sfu/get`
     /// 3. Writes the device-owned `org.matrix.msc3401.call.member` state event
-    /// 4. Schedules an `MSC4140` delayed empty-state leave event (restarted on heartbeat)
+    /// 4. Schedules an `MSC4140` delayed empty-state leave event (propagating any error
+    ///    after rolling back the member state event so stale membership never lingers)
     pub async fn join_call(
         &self,
         room_id: RoomId,
@@ -133,7 +134,7 @@ impl<'a> CallOps<'a> {
             encode_seg(CALL_MEMBER_EVENT),
             delay_txn
         );
-        let delay_resp: Option<DelayedEventResp> = self
+        let delay_resp: DelayedEventResp = match self
             .http
             .put_json(
                 &delay_path,
@@ -144,14 +145,24 @@ impl<'a> CallOps<'a> {
                 }),
             )
             .await
-            .ok();
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                // Roll back membership state so the room is not left with an unguarded call member.
+                let _ = self
+                    .http
+                    .put_json::<_, Value>(&state_path, &json!({}))
+                    .await;
+                return Err(err);
+            }
+        };
 
         Ok(LiveKitJoinCredentials {
             room_id,
             call_id: call_id.to_string(),
             livekit_url: lk.url,
             jwt: lk.jwt,
-            delayed_leave_id: delay_resp.map(|d| d.delay_id),
+            delayed_leave_id: Some(delay_resp.delay_id),
             member_state_key: state_key,
         })
     }
@@ -159,6 +170,15 @@ impl<'a> CallOps<'a> {
     pub async fn heartbeat_delayed_leave(&self, delay_id: &str) -> DomainResult<()> {
         let path = format!(
             "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{}/restart",
+            encode_seg(delay_id)
+        );
+        let _: Value = self.http.post_json(&path, &json!({})).await?;
+        Ok(())
+    }
+
+    pub async fn cancel_delayed_leave(&self, delay_id: &str) -> DomainResult<()> {
+        let path = format!(
+            "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{}/cancel",
             encode_seg(delay_id)
         );
         let _: Value = self.http.post_json(&path, &json!({})).await?;

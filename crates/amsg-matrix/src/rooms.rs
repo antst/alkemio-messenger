@@ -103,13 +103,14 @@ impl<'a> RoomOps<'a> {
                 "group conversation requires 1 to 99 invitees".into(),
             ));
         }
-        if let Some(n) = name {
-            let len = n.chars().count();
-            if !(3..=128).contains(&len) {
-                return Err(DomainError::InvalidConfig(
-                    "group name must be 3 to 128 characters".into(),
-                ));
-            }
+        let raw_name = name.unwrap_or("");
+        let trimmed_len = raw_name.trim().chars().count();
+        let has_topic = topic.is_some_and(|t| !t.is_empty());
+        let has_metadata = !raw_name.is_empty() || has_topic || avatar_mxc.is_some();
+        if trimmed_len > 128 || (trimmed_len < 3 && has_metadata) {
+            return Err(DomainError::InvalidConfig(
+                "group metadata requires a trimmed name of 3 to 128 characters".into(),
+            ));
         }
 
         let invite: Vec<String> = invitees

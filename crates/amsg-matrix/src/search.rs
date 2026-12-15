@@ -1,16 +1,11 @@
-use amsg_domain::{ActorId, DomainResult, MatrixIdCodec, RoomId, SearchHit};
+use std::collections::HashMap;
+
+use amsg_domain::{ActorId, DomainResult, MatrixIdCodec, RoomId, SearchHit, SearchResults};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::events::decode_timeline_event;
 use crate::http::MatrixHttp;
-
-#[derive(Debug, Clone)]
-pub struct SearchResults {
-    pub hits: Vec<SearchHit>,
-    pub approximate_count: u64,
-    pub next_batch: Option<String>,
-}
 
 #[derive(Deserialize)]
 struct SearchResp {
@@ -36,11 +31,28 @@ struct SearchResultEntry {
     #[serde(default)]
     rank: f32,
     result: Value,
+    context: Option<SearchEventContext>,
+}
+
+#[derive(Deserialize)]
+struct SearchEventContext {
+    #[serde(default)]
+    events_before: Vec<Value>,
+    #[serde(default)]
+    events_after: Vec<Value>,
+    #[serde(default)]
+    profile_info: HashMap<String, SearchProfileInfo>,
+}
+
+#[derive(Deserialize)]
+struct SearchProfileInfo {
+    displayname: Option<String>,
+    avatar_url: Option<String>,
 }
 
 /// Message search over `POST /_matrix/client/v3/search` adhering strictly to
 /// `alkem-io/server-go`'s validated request schema (`room_events`, `keys: ["content.body"]`,
-/// `order_by: "recent"`).
+/// `order_by: "recent"`), while preserving returned surrounding context and sender profiles.
 pub struct SearchOps<'a> {
     pub http: &'a MatrixHttp,
     pub codec: &'a MatrixIdCodec,
@@ -100,12 +112,53 @@ impl<'a> SearchOps<'a> {
             .filter_map(|entry| {
                 let raw_room = entry.result.get("room_id")?.as_str()?;
                 let room_id = self.codec.parse_room(raw_room).ok()?;
-                let message =
+                let profiles = entry.context.as_ref().map(|c| &c.profile_info);
+
+                let mut message =
                     decode_timeline_event(self.codec, room_id, self.my_actor_id, &entry.result)?;
+                apply_profile(self.codec, &mut message, profiles);
+
+                let (events_before, events_after) = match entry.context {
+                    Some(ctx) => {
+                        let before = ctx
+                            .events_before
+                            .iter()
+                            .filter_map(|ev| {
+                                let mut item = decode_timeline_event(
+                                    self.codec,
+                                    room_id,
+                                    self.my_actor_id,
+                                    ev,
+                                )?;
+                                apply_profile(self.codec, &mut item, Some(&ctx.profile_info));
+                                Some(item)
+                            })
+                            .collect();
+                        let after = ctx
+                            .events_after
+                            .iter()
+                            .filter_map(|ev| {
+                                let mut item = decode_timeline_event(
+                                    self.codec,
+                                    room_id,
+                                    self.my_actor_id,
+                                    ev,
+                                )?;
+                                apply_profile(self.codec, &mut item, Some(&ctx.profile_info));
+                                Some(item)
+                            })
+                            .collect();
+                        (before, after)
+                    }
+                    None => (Vec::new(), Vec::new()),
+                };
+
                 Some(SearchHit {
                     room_id,
                     message,
                     rank: entry.rank,
+                    events_before,
+                    events_after,
                 })
             })
             .collect();
@@ -115,5 +168,20 @@ impl<'a> SearchOps<'a> {
             approximate_count: room_events.count,
             next_batch: room_events.next_batch,
         })
+    }
+}
+
+fn apply_profile(
+    codec: &MatrixIdCodec,
+    item: &mut amsg_domain::TimelineItem,
+    profiles: Option<&HashMap<String, SearchProfileInfo>>,
+) {
+    let Some(profiles) = profiles else {
+        return;
+    };
+    let key = codec.format_user(item.sender_id);
+    if let Some(p) = profiles.get(&key) {
+        item.sender_name = p.displayname.clone();
+        item.sender_avatar_mxc = p.avatar_url.clone();
     }
 }

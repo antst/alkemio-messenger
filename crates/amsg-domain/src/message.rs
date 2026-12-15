@@ -112,4 +112,19 @@ pub struct SearchHit {
     pub room_id: RoomId,
     pub message: TimelineItem,
     pub rank: f32,
+    pub events_before: Vec<TimelineItem>,
+    pub events_after: Vec<TimelineItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelinePage {
+    pub items: Vec<TimelineItem>,
+    pub next_batch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    pub approximate_count: u64,
+    pub next_batch: Option<String>,
 }

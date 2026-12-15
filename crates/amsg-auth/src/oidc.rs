@@ -29,7 +29,8 @@ impl Default for OidcConfig {
     fn default() -> Self {
         Self {
             client_id: "alkemio-messenger".to_string(),
-            redirect_uri: Url::parse("io.alkem.amsg:/callback").expect("valid default redirect"),
+            redirect_uri: Url::parse("io.alkem.messenger:/callback")
+                .expect("valid default redirect"),
             audiences: vec!["urn:alkemio:matrix".into(), "alkemio-web".into()],
         }
     }

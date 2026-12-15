@@ -1,20 +1,24 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use amsg_auth::TokenProvider;
 use amsg_domain::{
-    ActorId, DeviceId, DomainResult, MatrixIdCodec, MediaVariant, Mentions, MessageBody, MessageId,
-    RoomId,
+    ActorId, AuthSession, DeviceId, DomainResult, MatrixIdCodec, MediaAttachment, MediaVariant,
+    Mentions, MessageBody, MessageId, RoomId, SyncStatus,
 };
+use amsg_matrix::MatrixAdapter;
 use amsg_matrix::calls::CallOps;
-use amsg_matrix::http::MatrixHttp;
+use amsg_matrix::http::{MatrixHttp, fetch_whoami};
 use amsg_matrix::media::MediaOps;
-use amsg_matrix::messaging::MessagingOps;
+use amsg_matrix::messaging::{MessagingOps, SendMediaRequest};
 use amsg_matrix::rooms::RoomOps;
 use amsg_matrix::search::SearchOps;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use url::Url;
 use uuid::Uuid;
 
@@ -25,8 +29,37 @@ impl TokenProvider for StaticToken {
     async fn access_token(&self) -> DomainResult<String> {
         Ok(self.0.clone())
     }
-    async fn force_refresh(&self) -> DomainResult<String> {
+    async fn refresh_rejected(&self, _rejected_token: &str) -> DomainResult<String> {
         Ok(self.0.clone())
+    }
+}
+
+struct RotatingToken {
+    current: Mutex<String>,
+    rotations: AtomicUsize,
+}
+
+impl RotatingToken {
+    fn new(initial: &str) -> Self {
+        Self {
+            current: Mutex::new(initial.to_string()),
+            rotations: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl TokenProvider for RotatingToken {
+    async fn access_token(&self) -> DomainResult<String> {
+        Ok(self.current.lock().unwrap().clone())
+    }
+    async fn refresh_rejected(&self, rejected_token: &str) -> DomainResult<String> {
+        let mut guard = self.current.lock().unwrap();
+        if *guard == rejected_token {
+            let n = self.rotations.fetch_add(1, Ordering::SeqCst) + 1;
+            *guard = format!("rotated-token-{n}");
+        }
+        Ok(guard.clone())
     }
 }
 
@@ -99,8 +132,15 @@ where
                 };
                 recorded.lock().unwrap().push(req.clone());
                 let (status, ct, resp_body) = handler(&req);
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    500 => "Internal Server Error",
+                    _ => "Status",
+                };
                 let header = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     resp_body.len()
                 );
                 let _ = socket.write_all(header.as_bytes()).await;
@@ -113,9 +153,55 @@ where
 }
 
 #[tokio::test]
+async fn whoami_resolves_verified_actor_and_device() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let user_str = codec.format_user(actor);
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.method == "GET" && req.path == "/_matrix/client/v3/account/whoami" {
+            let body = serde_json::to_vec(&json!({
+                "user_id": user_str,
+                "device_id": "dev-verified"
+            }))
+            .unwrap();
+            (200, "application/json", body)
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let whoami = fetch_whoami(&reqwest::Client::new(), &base, &codec, "tok-who")
+        .await
+        .unwrap();
+    assert_eq!(whoami.actor_id, actor);
+    assert_eq!(
+        whoami.device_id.as_ref().map(DeviceId::as_str),
+        Some("dev-verified")
+    );
+    assert_eq!(
+        recorded.lock().unwrap()[0].auth.as_deref(),
+        Some("Bearer tok-who")
+    );
+}
+
+#[tokio::test]
 async fn media_download_uses_bearer_header_never_query_token() {
-    let (base, recorded) =
-        spawn_mock_server(|_req| (200, "image/png", b"png-bytes".to_vec())).await;
+    let media_uuid = Uuid::new_v4();
+    let expected_path = format!(
+        "/_matrix/client/v1/media/thumbnail/alkem.io/{media_uuid}?width=320&height=240&method=scale"
+    );
+    let expected_clone = expected_path.clone();
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.method == "GET" && req.path == expected_clone {
+            (200, "image/png", b"png-bytes".to_vec())
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
 
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
     let http = MatrixHttp::new(
@@ -128,7 +214,6 @@ async fn media_download_uses_bearer_header_never_query_token() {
         codec: &codec,
     };
 
-    let media_uuid = Uuid::new_v4();
     let mxc = format!("mxc://alkem.io/{media_uuid}");
     let (bytes, ct) = media_ops
         .download(
@@ -146,25 +231,29 @@ async fn media_download_uses_bearer_header_never_query_token() {
 
     let reqs = recorded.lock().unwrap();
     assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].path, expected_path);
     assert_eq!(reqs[0].auth.as_deref(), Some("Bearer tok-123"));
     assert!(!reqs[0].path.contains("access_token"));
-    assert!(
-        reqs[0]
-            .path
-            .contains("/_matrix/client/v1/media/thumbnail/alkem.io/")
-    );
-    assert!(reqs[0].path.contains("width=320&height=240&method=scale"));
 }
 
 #[tokio::test]
-async fn send_threaded_reply_uses_explicit_txn_id_and_strict_schema() {
+async fn send_threaded_reply_and_media_conform_strictly_to_server_go_allowlist() {
     let returned_event = MessageId(Uuid::new_v4());
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
     let returned_str = codec.format_event(returned_event);
+    let room_id = RoomId(Uuid::new_v4());
+    let root_id = MessageId(Uuid::new_v4());
+    let txn_text = Uuid::new_v4();
+    let txn_media = Uuid::new_v4();
 
-    let (base, recorded) = spawn_mock_server(move |_req| {
-        let body = serde_json::to_vec(&json!({ "event_id": returned_str })).unwrap();
-        (200, "application/json", body)
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.method == "PUT" && req.path.contains("/send/m.room.message/") {
+            let body = serde_json::to_vec(&json!({ "event_id": returned_str })).unwrap();
+            (200, "application/json", body)
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
     })
     .await;
 
@@ -179,14 +268,10 @@ async fn send_threaded_reply_uses_explicit_txn_id_and_strict_schema() {
         my_actor_id: ActorId(Uuid::new_v4()),
     };
 
-    let room_id = RoomId(Uuid::new_v4());
-    let root_id = MessageId(Uuid::new_v4());
-    let txn_id = Uuid::new_v4();
-
     let sent = ops
         .send_text(
             room_id,
-            txn_id,
+            txn_text,
             &MessageBody {
                 plain: "thread reply".into(),
                 html: None,
@@ -197,45 +282,141 @@ async fn send_threaded_reply_uses_explicit_txn_id_and_strict_schema() {
         )
         .await
         .unwrap();
-
     assert_eq!(sent, returned_event);
+
+    let media_uuid = Uuid::new_v4();
+    let attachment = MediaAttachment {
+        mxc_uri: format!("mxc://alkem.io/{media_uuid}"),
+        filename: Some("voice.ogg".into()),
+        mime_type: Some("audio/ogg".into()),
+        size_bytes: Some(1234),
+        width: None,
+        height: None,
+        duration_ms: Some(4200),
+        thumbnail_mxc_uri: None,
+    };
+    ops.send_media(SendMediaRequest {
+        room_id,
+        txn_id: txn_media,
+        msgtype: "m.audio",
+        media: &attachment,
+        caption: Some(&MessageBody {
+            plain: "voice caption".into(),
+            html: Some("<b>ignored for strict backend</b>".into()),
+            mentions: Mentions::default(),
+        }),
+        is_voice_note: true,
+        reply_to: None,
+        thread_root: None,
+    })
+    .await
+    .unwrap();
+
     let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+
+    // Request 1: strict thread reply
     assert_eq!(reqs[0].method, "PUT");
+    assert_eq!(reqs[0].auth.as_deref(), Some("Bearer tok-abc"));
     assert!(
         reqs[0]
             .path
-            .ends_with(&format!("/send/m.room.message/{txn_id}"))
+            .ends_with(&format!("/send/m.room.message/{txn_text}"))
     );
-    let payload: Value = serde_json::from_str(&reqs[0].body).unwrap();
-    assert_eq!(payload["m.relates_to"]["rel_type"], "m.thread");
+    let payload0: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    let keys0: HashSet<&str> = payload0
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys0, HashSet::from(["msgtype", "body", "m.relates_to"]));
+    assert_eq!(payload0["m.relates_to"]["rel_type"], "m.thread");
     assert_eq!(
-        payload["m.relates_to"]["event_id"],
+        payload0["m.relates_to"]["event_id"],
         codec.format_event(root_id)
     );
-    assert_eq!(payload["m.relates_to"]["is_falling_back"], true);
+    assert_eq!(payload0["m.relates_to"]["is_falling_back"], true);
+
+    // Request 2: strict media payload (MUST NOT include org.matrix.msc3245.voice, format, formatted_body)
+    assert_eq!(reqs[1].method, "PUT");
+    assert!(
+        reqs[1]
+            .path
+            .ends_with(&format!("/send/m.room.message/{txn_media}"))
+    );
+    let payload1: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    let keys1: HashSet<&str> = payload1
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys1,
+        HashSet::from(["msgtype", "body", "url", "info", "filename"])
+    );
+    assert!(payload1.get("org.matrix.msc3245.voice").is_none());
+    assert!(payload1.get("format").is_none());
+    assert!(payload1.get("formatted_body").is_none());
 }
 
 #[tokio::test]
-async fn search_and_room_creation_follow_strict_server_go_rules() {
+async fn search_preserves_context_and_room_creation_matches_backend_validation() {
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
     let created_room = RoomId(Uuid::new_v4());
     let created_room_str = codec.format_room(created_room);
+    let peer = ActorId(Uuid::new_v4());
+    let peer_str = codec.format_user(peer);
+    let hit_ev = MessageId(Uuid::new_v4());
+    let before_ev = MessageId(Uuid::new_v4());
+    let hit_ev_str = codec.format_event(hit_ev);
+    let before_ev_str = codec.format_event(before_ev);
 
     let (base, recorded) = spawn_mock_server(move |req| {
-        if req.path.contains("/createRoom") {
+        if req.method == "POST" && req.path == "/_matrix/client/v3/createRoom" {
             let body = serde_json::to_vec(&json!({ "room_id": created_room_str })).unwrap();
             (200, "application/json", body)
-        } else {
+        } else if req.method == "POST" && req.path == "/_matrix/client/v3/search" {
             let body = serde_json::to_vec(&json!({
                 "search_categories": {
                     "room_events": {
-                        "count": 0,
-                        "results": []
+                        "count": 1,
+                        "results": [{
+                            "rank": 1.5,
+                            "result": {
+                                "type": "m.room.message",
+                                "room_id": created_room_str,
+                                "event_id": hit_ev_str,
+                                "sender": peer_str,
+                                "origin_server_ts": 2000,
+                                "content": { "msgtype": "m.text", "body": "budget approved" }
+                            },
+                            "context": {
+                                "events_before": [{
+                                    "type": "m.room.message",
+                                    "room_id": created_room_str,
+                                    "event_id": before_ev_str,
+                                    "sender": peer_str,
+                                    "origin_server_ts": 1000,
+                                    "content": { "msgtype": "m.text", "body": "reviewing budget" }
+                                }],
+                                "events_after": [],
+                                "profile_info": {
+                                    peer_str.clone(): {
+                                        "displayname": "Maya",
+                                        "avatar_url": "mxc://alkem.io/01960f0c-6c2d-7a2b-8f1e-123456789abc"
+                                    }
+                                }
+                            }
+                        }]
                     }
                 }
             }))
             .unwrap();
             (200, "application/json", body)
+        } else {
+            (404, "application/json", b"{}".to_vec())
         }
     })
     .await;
@@ -252,20 +433,28 @@ async fn search_and_room_creation_follow_strict_server_go_rules() {
         codec: &codec,
         my_actor_id: my_actor,
     };
-    // Invalid short group name must fail locally before hitting network.
+    // Invalid short/whitespace name or topic without valid name must fail locally.
     assert!(
         room_ops
-            .create_group(Some("ab"), None, &[ActorId(Uuid::new_v4())], None)
+            .create_group(Some("   ab "), None, &[peer], None)
             .await
             .is_err()
     );
+    assert!(
+        room_ops
+            .create_group(None, Some("topic without name"), &[peer], None)
+            .await
+            .is_err()
+    );
+    assert!(
+        room_ops
+            .create_group(None, None, &[peer], Some("mxc://alkem.io/avatar"))
+            .await
+            .is_err()
+    );
+
     let created = room_ops
-        .create_group(
-            Some("Core Team"),
-            Some("Daily chat"),
-            &[ActorId(Uuid::new_v4())],
-            None,
-        )
+        .create_group(Some("Core Team"), Some("Daily chat"), &[peer], None)
         .await
         .unwrap();
     assert_eq!(created, created_room);
@@ -279,9 +468,17 @@ async fn search_and_room_creation_follow_strict_server_go_rules() {
         .search_messages("budget", None, 20, None)
         .await
         .unwrap();
-    assert_eq!(res.approximate_count, 0);
+    assert_eq!(res.approximate_count, 1);
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.hits[0].message.sender_name.as_deref(), Some("Maya"));
+    assert_eq!(res.hits[0].events_before.len(), 1);
+    assert_eq!(
+        res.hits[0].events_before[0].sender_name.as_deref(),
+        Some("Maya")
+    );
 
     let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
     let search_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
     assert_eq!(
         search_body["search_categories"]["room_events"]["keys"],
@@ -294,14 +491,18 @@ async fn search_and_room_creation_follow_strict_server_go_rules() {
 }
 
 #[tokio::test]
-async fn matrix_rtc_livekit_call_join_heartbeat_leave_flow() {
+async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_failure() {
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let delay_uuid = Uuid::new_v4().to_string();
+    let delay_uuid_clone = delay_uuid.clone();
+    let fail_delayed = Arc::new(AtomicUsize::new(0));
+    let fail_delayed_clone = fail_delayed.clone();
     let base_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let base_for_handler = base_holder.clone();
 
     let (base, recorded) = spawn_mock_server(move |req| {
         let base_url = base_for_handler.lock().unwrap().clone().unwrap();
-        if req.path.contains("/rtc/transports") {
+        if req.method == "GET" && req.path == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports" {
             let body = serde_json::to_vec(&json!({
                 "rtc_transports": [{
                     "type": "livekit",
@@ -310,7 +511,7 @@ async fn matrix_rtc_livekit_call_join_heartbeat_leave_flow() {
             }))
             .unwrap();
             (200, "application/json", body)
-        } else if req.path.contains("/openid/request_token") {
+        } else if req.method == "POST" && req.path.ends_with("/openid/request_token") {
             let body = serde_json::to_vec(&json!({
                 "access_token": "oid-tok",
                 "token_type": "Bearer",
@@ -319,21 +520,31 @@ async fn matrix_rtc_livekit_call_join_heartbeat_leave_flow() {
             }))
             .unwrap();
             (200, "application/json", body)
-        } else if req.path.contains("/sfu/get") {
+        } else if req.method == "POST" && req.path == "/sfu/get" {
             let body = serde_json::to_vec(&json!({
                 "url": "wss://livekit.alkem.io",
                 "jwt": "lk-jwt-token"
             }))
             .unwrap();
             (200, "application/json", body)
-        } else if req.path.contains("/delayed_event/") {
+        } else if req.method == "PUT" && req.path.contains("/state/org.matrix.msc3401.call.member/") {
+            (200, "application/json", b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec())
+        } else if req.method == "PUT" && req.path.contains("/unstable/org.matrix.msc4140/rooms/") && req.path.contains("/delayed_event/org.matrix.msc3401.call.member/") {
+            if fail_delayed_clone.load(Ordering::SeqCst) > 0 {
+                return (500, "application/json", b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"delayed store down\"}".to_vec());
+            }
             let body = serde_json::to_vec(&json!({
-                "delay_id": "delay-99"
+                "delay_id": delay_uuid_clone
             }))
             .unwrap();
             (200, "application/json", body)
-        } else {
+        } else if req.method == "POST" && (req.path == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_uuid_clone}/restart")
+            || req.path == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_uuid_clone}/cancel")
+            || req.path == format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_uuid_clone}/send"))
+        {
             (200, "application/json", b"{}".to_vec())
+        } else {
+            (404, "application/json", b"{\"errcode\":\"M_UNRECOGNIZED\"}".to_vec())
         }
     })
     .await;
@@ -356,27 +567,110 @@ async fn matrix_rtc_livekit_call_join_heartbeat_leave_flow() {
     let creds = calls.join_call(room_id, "call-1").await.unwrap();
     assert_eq!(creds.livekit_url, "wss://livekit.alkem.io");
     assert_eq!(creds.jwt, "lk-jwt-token");
-    assert_eq!(creds.delayed_leave_id.as_deref(), Some("delay-99"));
+    assert_eq!(creds.delayed_leave_id.as_deref(), Some(delay_uuid.as_str()));
 
-    calls.heartbeat_delayed_leave("delay-99").await.unwrap();
+    calls.heartbeat_delayed_leave(&delay_uuid).await.unwrap();
+    calls.cancel_delayed_leave(&delay_uuid).await.unwrap();
     calls.leave_call(&creds).await.unwrap();
 
-    let paths: Vec<String> = recorded
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|r| r.path.clone())
-        .collect();
-    assert!(paths.iter().any(|p| p.contains("/rtc/transports")));
-    assert!(paths.iter().any(|p| p.contains("/sfu/get")));
+    // Verify failure during delayed-leave scheduling rolls back call.member state with empty `{}`.
+    fail_delayed.store(1, Ordering::SeqCst);
+    assert!(calls.join_call(room_id, "call-2").await.is_err());
+    let last_req = recorded.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last_req.method, "PUT");
     assert!(
-        paths
-            .iter()
-            .any(|p| p.contains("/delayed_events/delay-99/restart"))
+        last_req
+            .path
+            .contains("/state/org.matrix.msc3401.call.member/")
     );
-    assert!(
-        paths
-            .iter()
-            .any(|p| p.contains("/delayed_events/delay-99/send"))
-    );
+    assert_eq!(last_req.body, "{}");
+}
+
+#[tokio::test]
+async fn sliding_sync_renews_bearer_from_token_provider_after_401() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let tokens = Arc::new(RotatingToken::new("stale-token"));
+    let saw_rotated = Arc::new(AtomicUsize::new(0));
+    let saw_rotated_clone = saw_rotated.clone();
+
+    let (base, _) = spawn_mock_server(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            let body = serde_json::to_vec(&json!({
+                "versions": ["v1.11"],
+                "unstable_features": { "org.matrix.simplified_msc3575": true }
+            }))
+            .unwrap();
+            (200, "application/json", body)
+        } else if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            if req.auth.as_deref() == Some("Bearer stale-token") {
+                (
+                    401,
+                    "application/json",
+                    b"{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}".to_vec(),
+                )
+            } else if req.auth.as_deref() == Some("Bearer rotated-token-1") {
+                saw_rotated_clone.fetch_add(1, Ordering::SeqCst);
+                let body = serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "all_conversations": { "count": 0 } },
+                    "rooms": {}
+                }))
+                .unwrap();
+                (200, "application/json", body)
+            } else {
+                (
+                    401,
+                    "application/json",
+                    b"{\"errcode\":\"M_UNKNOWN_TOKEN\"}".to_vec(),
+                )
+            }
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let session = AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: actor,
+        matrix_user_id: codec.format_user(actor),
+        device_id: DeviceId("dev-sync-rotate".into()),
+        access_token: "stale-token".into(),
+        refresh_token: None,
+        expires_at_unix_secs: None,
+    };
+
+    let adapter = MatrixAdapter::connect(&session, tmp.path(), reqwest::Client::new(), tokens)
+        .await
+        .unwrap();
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let stop_on_sync = stop_tx.clone();
+    let loop_handle = tokio::spawn(async move {
+        adapter
+            .run_sliding_sync_loop(
+                stop_rx,
+                move |status| {
+                    if matches!(status, SyncStatus::Syncing) {
+                        let _ = stop_on_sync.send(true);
+                    }
+                },
+                |_rooms, _changed| async {},
+            )
+            .await;
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), loop_handle)
+        .await
+        .expect("sliding sync did not reconnect with rotated bearer in time")
+        .unwrap();
+
+    assert!(saw_rotated.load(Ordering::SeqCst) >= 1);
 }

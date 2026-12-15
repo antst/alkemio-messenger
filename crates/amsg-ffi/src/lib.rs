@@ -12,6 +12,7 @@ use amsg_domain::{
     TimelineItem, UserDirectoryEntry,
 };
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
 use url::Url;
 use uuid::Uuid;
 
@@ -433,6 +434,8 @@ pub struct FfiSearchHit {
     pub room_id: String,
     pub message: FfiTimelineItem,
     pub rank: f32,
+    pub events_before: Vec<FfiTimelineItem>,
+    pub events_after: Vec<FfiTimelineItem>,
 }
 
 impl From<SearchHit> for FfiSearchHit {
@@ -441,6 +444,8 @@ impl From<SearchHit> for FfiSearchHit {
             room_id: h.room_id.0.to_string(),
             message: h.message.into(),
             rank: h.rank,
+            events_before: h.events_before.into_iter().map(Into::into).collect(),
+            events_after: h.events_after.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -642,6 +647,27 @@ impl From<LiveKitJoinCredentials> for FfiLiveKitJoin {
     }
 }
 
+/// Cancellable event subscription handle returned to native UI shells.
+/// Calling `cancel()` or dropping the handle stops the forwarding task and releases
+/// the native callback immediately (preventing callback accumulation or leaks).
+#[derive(uniffi::Object)]
+pub struct FfiSubscription {
+    stop_tx: watch::Sender<bool>,
+}
+
+#[uniffi::export]
+impl FfiSubscription {
+    pub fn cancel(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+impl Drop for FfiSubscription {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct AmsgClient {
     engine: Arc<MessengerEngine>,
@@ -686,22 +712,37 @@ impl AmsgClient {
         }))
     }
 
-    /// Attaches a native UI listener (`@Observable` / `StateFlow`) to the engine's reactive stream.
-    pub async fn attach_listener(&self, listener: Box<dyn FfiEventListener>) {
+    /// Subscribes a native UI listener (`@Observable` / `StateFlow`) to the engine's reactive
+    /// stream and returns a cancellable `FfiSubscription` handle.
+    pub async fn subscribe_events(
+        &self,
+        listener: Box<dyn FfiEventListener>,
+    ) -> Arc<FfiSubscription> {
         let mut rx = self.engine.subscribe();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if let Some(mapped) = map_core_event(ev) {
-                            listener.on_event(mapped);
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
                         }
                     }
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => break,
+                    msg = rx.recv() => {
+                        match msg {
+                            Ok(ev) => {
+                                if let Some(mapped) = map_core_event(ev) {
+                                    listener.on_event(mapped);
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
                 }
             }
         });
+        Arc::new(FfiSubscription { stop_tx })
     }
 
     // ---- Auth & Sync ----
@@ -715,14 +756,10 @@ impl AmsgClient {
         })
     }
 
-    pub async fn complete_login(
-        &self,
-        code: String,
-        state: String,
-        actor_uuid: String,
-    ) -> Result<(), FfiError> {
-        let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
-        self.engine.complete_login(&code, &state, actor_id).await?;
+    /// Completes OAuth 2.0 PKCE login and resolves the verified Matrix user & device via
+    /// `GET /_matrix/client/v3/account/whoami`.
+    pub async fn complete_login(&self, code: String, state: String) -> Result<(), FfiError> {
+        self.engine.complete_login(&code, &state).await?;
         Ok(())
     }
 
