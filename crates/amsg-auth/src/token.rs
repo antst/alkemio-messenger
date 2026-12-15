@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,6 +43,33 @@ impl TokenProvider for ScopedTokenProvider {
     }
 }
 
+/// Non-refreshing bearer provider used for best-effort sign-out cleanup (`logout`,
+/// `unsubscribePush`, `leave_call`) so sign-out NEVER blocks on a stalled OAuth token endpoint.
+pub struct StaticTokenProvider {
+    token: String,
+}
+
+impl StaticTokenProvider {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self {
+            token: token.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl TokenProvider for StaticTokenProvider {
+    async fn access_token(&self) -> DomainResult<String> {
+        Ok(self.token.clone())
+    }
+
+    async fn refresh_rejected(&self, _rejected_token: &str) -> DomainResult<String> {
+        Err(DomainError::Unauthenticated(
+            "static token provider does not refresh".into(),
+        ))
+    }
+}
+
 type RefreshResultRx = watch::Receiver<Option<DomainResult<String>>>;
 
 /// Session + generation + active single-flight refresh published atomically under one lock
@@ -61,7 +89,9 @@ struct TokenManagerInner {
     /// endpoint can never block `set_session`, `clear_session`, account switching, or logout.
     store_lock: Mutex<()>,
     oidc: OidcClient,
-    metadata: RwLock<Option<AuthMetadata>>,
+    /// OIDC discovery cache strictly keyed by `homeserver_url` and populated only when
+    /// the discovering generation is still active, preventing cross-provider token leakage.
+    metadata_by_homeserver: RwLock<HashMap<Url, AuthMetadata>>,
     config: OidcConfig,
     store: Arc<dyn SecureStore>,
 }
@@ -83,15 +113,19 @@ impl TokenManager {
                 state: RwLock::new(TokenState::default()),
                 store_lock: Mutex::new(()),
                 oidc,
-                metadata: RwLock::new(None),
+                metadata_by_homeserver: RwLock::new(HashMap::new()),
                 config,
                 store,
             }),
         }
     }
 
-    pub async fn set_metadata(&self, metadata: AuthMetadata) {
-        *self.inner.metadata.write().await = Some(metadata);
+    pub async fn set_metadata(&self, homeserver_url: Url, metadata: AuthMetadata) {
+        self.inner
+            .metadata_by_homeserver
+            .write()
+            .await
+            .insert(homeserver_url, metadata);
     }
 
     /// Persists a new session to `SecureStore` first, then atomically updates both
@@ -156,7 +190,7 @@ impl TokenManager {
         st.session = None;
         st.inflight_refresh = None;
         drop(st);
-        *self.inner.metadata.write().await = None;
+        self.inner.metadata_by_homeserver.write().await.clear();
         Ok(())
     }
 
@@ -260,26 +294,37 @@ async fn fetch_rotated_tokens(
     inner: &TokenManagerInner,
     homeserver_url: &Url,
     refresh_token: &str,
-) -> DomainResult<TokenResponse> {
-    let cached_metadata = { inner.metadata.read().await.clone() };
-    let metadata = match cached_metadata {
-        Some(m) => m,
+) -> DomainResult<(TokenResponse, Option<AuthMetadata>)> {
+    let cached_metadata = {
+        inner
+            .metadata_by_homeserver
+            .read()
+            .await
+            .get(homeserver_url)
+            .cloned()
+    };
+    let (metadata, newly_discovered) = match cached_metadata {
+        Some(m) => (m, None),
         None => {
+            // Do NOT cache discovered metadata yet — cache only after verifying
+            // `st.generation == expected_gen` so a superseded session's discovery
+            // can never pollute a newer session's metadata cache.
             let discovered = inner.oidc.discover(homeserver_url).await?;
-            *inner.metadata.write().await = Some(discovered.clone());
-            discovered
+            (discovered.clone(), Some(discovered))
         }
     };
 
-    inner
+    let rotated = inner
         .oidc
         .refresh(&metadata, &inner.config, refresh_token)
-        .await
+        .await?;
+    Ok((rotated, newly_discovered))
 }
 
 /// Runs the Hydra refresh-token exchange in a detached task so cancelling any waiting caller
 /// never discards a rotated refresh token before persistence, while verifying `expected_gen`
-/// under `store_lock` so a superseded session never overwrites a newer account's credentials.
+/// under `store_lock` so a superseded session never overwrites a newer account's credentials
+/// or discovery metadata.
 async fn run_detached_refresh(
     inner: Arc<TokenManagerInner>,
     expected_gen: u64,
@@ -297,10 +342,18 @@ async fn run_detached_refresh(
     }
     st.inflight_refresh = None;
 
-    let rotated = match fetch_res {
+    let (rotated, newly_discovered) = match fetch_res {
         Ok(r) => r,
         Err(err) => return Err(err),
     };
+
+    if let Some(meta) = newly_discovered {
+        inner
+            .metadata_by_homeserver
+            .write()
+            .await
+            .insert(homeserver_url, meta);
+    }
 
     let Some(mut session) = st.session.clone() else {
         return Err(DomainError::Unauthenticated("no active session".into()));

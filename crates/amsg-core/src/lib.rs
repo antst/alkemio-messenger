@@ -4,7 +4,8 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use amsg_auth::{
-    AuthMetadata, AuthorizationRequest, OidcClient, OidcConfig, SecureStore, TokenManager,
+    AuthMetadata, AuthorizationRequest, OidcClient, OidcConfig, SecureStore, StaticTokenProvider,
+    TokenManager,
 };
 use amsg_domain::{
     ActorId, AuthSession, ChatFilter, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
@@ -166,7 +167,9 @@ impl MessengerEngine {
 
     pub async fn begin_login(&self) -> DomainResult<AuthorizationRequest> {
         let metadata = self.oidc.discover(&self.config.homeserver_url).await?;
-        self.tokens.set_metadata(metadata.clone()).await;
+        self.tokens
+            .set_metadata(self.config.homeserver_url.clone(), metadata.clone())
+            .await;
 
         let device_id = DeviceId::generate();
         let req = self
@@ -242,24 +245,37 @@ impl MessengerEngine {
 
     pub async fn restore_session(&self) -> DomainResult<Option<AuthSession>> {
         let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+        // If a session is already active in memory, return it directly without re-reading
+        // an older SecureStore snapshot or bumping generation (preserving any in-flight
+        // Hydra refresh-token rotation).
+        if self.runtime.read().await.is_some()
+            && let Some(active) = self.tokens.current_session().await
+        {
+            return Ok(Some(active));
+        }
         let Some(session) = self.tokens.read_stored_session()? else {
             return Ok(None);
         };
-        self.activate_session_locked(lifecycle_guard, session.clone())
+        let activated = self
+            .activate_session_locked(lifecycle_guard, session, false)
             .await?;
-        Ok(Some(session))
+        Ok(Some(activated))
     }
 
     async fn activate_session(&self, session: AuthSession) -> DomainResult<()> {
         let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
-        self.activate_session_locked(lifecycle_guard, session).await
+        let _ = self
+            .activate_session_locked(lifecycle_guard, session, true)
+            .await?;
+        Ok(())
     }
 
     async fn activate_session_locked(
         &self,
         lifecycle_guard: OwnedMutexGuard<()>,
         session: AuthSession,
-    ) -> DomainResult<()> {
+        persist_to_store: bool,
+    ) -> DomainResult<AuthSession> {
         // 1. Perform ALL fallible setup BEFORE mutating credentials or stopping the active
         //    session's workers: open account store, tag its owner metadata, run legacy root
         //    migration (which touches only the legacy root DB, never an active account store),
@@ -286,11 +302,11 @@ impl MessengerEngine {
         let matrix_dir = account_dir.join("matrix-store");
         let codec = MatrixAdapter::validate_store(&session, &matrix_dir).await?;
 
-        // 2+3. Execute the commit (`TokenManager::set_session`) AND the entire post-commit
-        //      switchover inside a detached task that owns `lifecycle_guard`. Even if the
-        //      caller drops/cancels the `activate_session` future while old workers are
-        //      draining, the switchover runs to completion under `lifecycle_lock` so the
-        //      engine can NEVER strand an old runtime paired with invalidated credentials.
+        // 2+3. Execute the commit (`set_session` or `restore_session`) AND the entire
+        //      post-commit switchover inside a detached task that owns `lifecycle_guard`.
+        //      Even if the caller drops/cancels the `activate_session` future while old
+        //      workers are draining, the switchover runs to completion under `lifecycle_lock`
+        //      so the engine can NEVER strand an old runtime paired with invalidated credentials.
         let tokens = self.tokens.clone();
         let sync_worker = self.sync_worker.clone();
         let outbox_worker = self.outbox_worker.clone();
@@ -304,16 +320,25 @@ impl MessengerEngine {
         let commit_task = tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
 
-            let generation = tokens.set_session(session.clone()).await?;
+            let (committed_session, generation) = if persist_to_store {
+                let g = tokens.set_session(session.clone()).await?;
+                (session, g)
+            } else {
+                let (latest, g) = tokens
+                    .restore_session()
+                    .await?
+                    .ok_or_else(|| DomainError::Unauthenticated("stored session cleared".into()))?;
+                (latest, g)
+            };
             let scoped_tokens = tokens.scoped_provider(generation);
 
-            // Infallible post-commit switchover (zero `?` returns after `set_session`):
+            // Infallible post-commit switchover (zero `?` returns after credential commit):
             stop_workers(&sync_worker, &outbox_worker, &outbox_notify).await;
 
             match store.recover_in_flight_outbox() {
                 Ok(recovered) if recovered > 0 => {
                     debug!(
-                        actor = %session.actor_id.0,
+                        actor = %committed_session.actor_id.0,
                         recovered,
                         "recovered in-flight outbox items on session activation"
                     );
@@ -321,7 +346,7 @@ impl MessengerEngine {
                 Ok(_) => {}
                 Err(err) => {
                     warn!(
-                        actor = %session.actor_id.0,
+                        actor = %committed_session.actor_id.0,
                         error = %err,
                         "best-effort in-flight outbox recovery failed"
                     );
@@ -329,7 +354,7 @@ impl MessengerEngine {
             }
 
             let matrix = Arc::new(MatrixAdapter::from_validated(
-                &session,
+                &committed_session,
                 &matrix_dir,
                 http.clone(),
                 scoped_tokens.clone(),
@@ -341,7 +366,7 @@ impl MessengerEngine {
                 matrix,
                 graphql,
                 store: store.clone(),
-                actor_id: session.actor_id,
+                actor_id: committed_session.actor_id,
             });
 
             *runtime.write().await = Some(rt.clone());
@@ -353,7 +378,7 @@ impl MessengerEngine {
             let _ = events.send(CoreEvent::SessionChanged {
                 authenticated: true,
             });
-            Ok(())
+            Ok(committed_session)
         });
 
         commit_task
@@ -1103,35 +1128,81 @@ impl MessengerEngine {
     /// Serialized sign-out:
     /// 1. Acquires `lifecycle_lock` so no concurrent `start_sync`/`activate_session` can race
     /// 2. Signals AND awaits Sliding Sync, Outbox, and Call Heartbeat workers
-    /// 3. Unsubscribes native push and revokes the Matrix device grant
-    /// 4. Invalidates the session generation in `TokenManager` and drops account-scoped state
+    /// 3. Immediately wipes local credentials, runtime, and account store (NEVER waiting on
+    ///    any stalled OAuth refresh)
+    /// 4. Performs best-effort remote cleanup (call leave, push unsubscribe, Matrix `/logout`)
+    ///    using a static, non-refreshing snapshot of the captured bearer token
     pub async fn logout(&self) -> DomainResult<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         self.stop_workers_locked().await;
 
-        let _call_guard = self.call_lock.lock().await;
-        let calls: Vec<RoomId> = self.active_calls.read().await.keys().copied().collect();
-        for room_id in calls {
-            let _ = self.leave_call_locked(room_id).await;
-        }
-        self.active_calls.write().await.clear();
+        let captured_session = self.tokens.current_session().await;
 
-        let active = self.runtime.write().await.take();
+        let _call_guard = self.call_lock.lock().await;
+        let drained_calls: Vec<ActiveCall> = self
+            .active_calls
+            .write()
+            .await
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for mut call in drained_calls {
+            if let Some(hb) = call.heartbeat.take() {
+                let _ = hb.stop_tx.send(true);
+                let _ = hb.join.await;
+            }
+            if let Some(ref session) = captured_session
+                && let Ok(codec) = MatrixIdCodec::new(&session.server_name)
+            {
+                let static_tokens = Arc::new(StaticTokenProvider::new(&session.access_token));
+                let cleanup_matrix = MatrixAdapter::from_validated(
+                    session,
+                    &self.config.data_dir,
+                    self.http.clone(),
+                    static_tokens,
+                    codec,
+                );
+                let _ = cleanup_matrix.leave_call(&call.creds).await;
+            }
+        }
+
+        let _ = self.runtime.write().await.take();
         if let Ok(mut guard) = self.active_store.write() {
             *guard = None;
         }
+        let push_sub_id = self.push_subscription_id.write().await.take();
 
-        if let Some(rt) = active {
-            if let Some(sub_id) = self.push_subscription_id.write().await.take() {
-                let _ = rt.graphql.unsubscribe_push(sub_id).await;
-            }
-            let _ = rt.matrix.logout().await;
-        }
-
+        // Wipe local credentials & invalidate generation immediately without waiting on
+        // any stalled OAuth refresh.
         self.tokens.clear_session().await?;
         let _ = self.events.send(CoreEvent::SessionChanged {
             authenticated: false,
         });
+
+        // Best-effort remote push unsubscribe + Matrix device revocation using the static
+        // captured bearer (never triggers or awaits token refresh).
+        if let Some(session) = captured_session {
+            let static_tokens: Arc<dyn amsg_auth::TokenProvider> =
+                Arc::new(StaticTokenProvider::new(&session.access_token));
+            if let Some(sub_id) = push_sub_id {
+                let cleanup_gql = AlkemioGraphqlClient::new(
+                    self.http.clone(),
+                    self.config.graphql_url.clone(),
+                    static_tokens.clone(),
+                );
+                let _ = cleanup_gql.unsubscribe_push(sub_id).await;
+            }
+            if let Ok(codec) = MatrixIdCodec::new(&session.server_name) {
+                let cleanup_matrix = MatrixAdapter::from_validated(
+                    &session,
+                    &self.config.data_dir,
+                    self.http.clone(),
+                    static_tokens,
+                    codec,
+                );
+                let _ = cleanup_matrix.logout().await;
+            }
+        }
         Ok(())
     }
 

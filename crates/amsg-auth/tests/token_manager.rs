@@ -457,3 +457,147 @@ async fn stalled_refresh_does_not_block_switch_and_cancelled_caller_persists_rot
     assert_eq!(stored.access_token, "tok-b");
     assert_eq!(stored.refresh_token.as_deref(), Some("refresh-b"));
 }
+
+#[tokio::test]
+async fn superseded_discovery_never_routes_new_session_refresh_to_old_provider() {
+    let a_discover_started = Arc::new(tokio::sync::Notify::new());
+    let a_discover_started_clone = a_discover_started.clone();
+    let release_a_discover = Arc::new(tokio::sync::Notify::new());
+    let release_a_discover_clone = release_a_discover.clone();
+    let a_token_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let a_token_bodies_clone = a_token_bodies.clone();
+
+    // Provider A: stalls on OIDC discovery and records any token-endpoint requests.
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let base_a = Url::parse(&format!("http://{addr_a}")).unwrap();
+    let base_a_str = format!("http://{addr_a}");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener_a.accept().await else {
+                break;
+            };
+            let started = a_discover_started_clone.clone();
+            let release = release_a_discover_clone.clone();
+            let bodies = a_token_bodies_clone.clone();
+            let base_url = base_a_str.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let req_line = head.lines().next().unwrap_or("");
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, resp_bytes) = if path == "/_matrix/client/v1/auth_metadata" {
+                    started.notify_waiters();
+                    release.notified().await;
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "issuer": format!("{base_url}/"),
+                            "authorization_endpoint": format!("{base_url}/oauth2/auth"),
+                            "token_endpoint": format!("{base_url}/oauth2/token")
+                        }))
+                        .unwrap(),
+                    )
+                } else if path == "/oauth2/token" {
+                    bodies.lock().unwrap().push(body_part.to_string());
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "access_token": "provider-a-tok",
+                            "token_type": "Bearer",
+                            "expires_in": 600,
+                            "refresh_token": "provider-a-ref"
+                        }))
+                        .unwrap(),
+                    )
+                } else {
+                    (404, b"{}".to_vec())
+                };
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_bytes.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&resp_bytes).await;
+            });
+        }
+    });
+
+    // Provider B: independent homeserver that must receive Session B's refresh token.
+    let (base_b, _, _, recorded_b) = spawn_oidc_mock().await;
+
+    let store = Arc::new(InMemorySecureStore::default());
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        store,
+    ));
+
+    let actor_a = ActorId(Uuid::new_v4());
+    let gen_a = mgr
+        .set_session(AuthSession {
+            homeserver_url: base_a.clone(),
+            graphql_url: base_a.join("/graphql").unwrap(),
+            server_name: "a.alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: format!("@{}:a.alkem.io", actor_a.0),
+            device_id: DeviceId("dev-a".into()),
+            access_token: "expired-a".into(),
+            refresh_token: Some("secret-refresh-a".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    let provider_a = mgr.scoped_provider(gen_a);
+
+    // Start refresh on Provider A so discovery is pending.
+    let _pending_a = tokio::spawn(async move { provider_a.access_token().await });
+    a_discover_started.notified().await;
+
+    // Switch to Provider B while Provider A's discovery is still in flight.
+    let actor_b = ActorId(Uuid::new_v4());
+    let gen_b = mgr
+        .set_session(AuthSession {
+            homeserver_url: base_b.clone(),
+            graphql_url: base_b.join("/graphql").unwrap(),
+            server_name: "b.alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: format!("@{}:b.alkem.io", actor_b.0),
+            device_id: DeviceId("dev-b".into()),
+            access_token: "expired-b".into(),
+            refresh_token: Some("secret-refresh-b".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    let provider_b = mgr.scoped_provider(gen_b);
+
+    // Release Provider A's superseded discovery; it MUST NOT overwrite Provider B's metadata!
+    release_a_discover.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // Refreshing Session B MUST go strictly to Provider B, NEVER leaking `secret-refresh-b` to A.
+    let tok_b = provider_b.access_token().await.unwrap();
+    assert_eq!(tok_b, "rotated-access-1");
+    assert!(
+        recorded_b
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.form.get("refresh_token").map(String::as_str) == Some("secret-refresh-b"))
+    );
+    assert!(
+        !a_token_bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.contains("secret-refresh-b")),
+        "Session B's refresh token leaked to superseded Provider A!"
+    );
+}

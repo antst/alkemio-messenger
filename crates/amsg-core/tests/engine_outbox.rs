@@ -1524,7 +1524,7 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
                         200,
                         b"{\"event_id\":\"$01960f0c-6c2d-7a2b-8f1e-123456789abc\"}".to_vec(),
                     )
-                } else if r.path.contains("/typing/") {
+                } else if r.path.contains("/typing/") || r.path == "/_matrix/client/v3/logout" {
                     (200, b"{}".to_vec())
                 } else {
                     (404, b"{}".to_vec())
@@ -1835,7 +1835,7 @@ async fn stalled_token_refresh_does_not_block_account_switch_and_stop_sync_prese
                             .unwrap(),
                         )
                     }
-                } else if r.path.contains("/typing/") {
+                } else if r.path.contains("/typing/") || r.path == "/_matrix/client/v3/logout" {
                     (200, b"{}".to_vec())
                 } else {
                     (404, b"{}".to_vec())
@@ -1876,16 +1876,18 @@ async fn stalled_token_refresh_does_not_block_account_switch_and_stop_sync_prese
         .await
         .unwrap();
 
-    // Part A: sync hits 401 -> provider accepts `ref-1` -> caller stops sync BEFORE response
-    // returns -> `stop_sync()` finishes immediately, detached rotation STILL persists `rotated-tok-1`
-    // + `rotated-ref-1`, and restarting sync uses `rotated-tok-1` without reusing `ref-1`!
+    // Part A: sync hits 401 -> provider accepts `ref-1` -> caller stops sync AND calls
+    // `restore_session()` while the rotation is in flight -> `stop_sync()` finishes immediately,
+    // `restore_session()` preserves the active generation/in-flight rotation (does NOT overwrite
+    // or discard `rotated-ref-1`), and restarting sync uses `rotated-tok-1` without reusing `ref-1`!
     engine.start_sync().await.unwrap();
     refresh_accepted.notified().await;
     tokio::time::timeout(std::time::Duration::from_secs(2), engine.stop_sync())
         .await
         .expect("stop_sync blocked on in-flight token refresh");
+    assert!(engine.restore_session().await.unwrap().is_some());
 
-    // Release the provider's response AFTER `stop_sync()` already finished!
+    // Release the provider's response AFTER `stop_sync()` and `restore_session()` finished!
     release_refresh.notify_waiters();
 
     engine.start_sync().await.unwrap();
@@ -1897,7 +1899,7 @@ async fn stalled_token_refresh_does_not_block_account_switch_and_stop_sync_prese
     }
     assert!(
         saw_rotated_sync.load(Ordering::SeqCst),
-        "restarted sync did not receive rotated token persisted after stop_sync"
+        "restarted sync did not receive rotated token persisted after stop_sync + restore_session"
     );
     assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
 
@@ -1916,7 +1918,7 @@ async fn stalled_token_refresh_does_not_block_account_switch_and_stop_sync_prese
             matrix_user_id: codec.format_user(actor2),
             device_id: DeviceId("dev-actor2".into()),
             access_token: "tok-actor-2".into(),
-            refresh_token: None,
+            refresh_token: Some("ref-actor-2".into()),
             expires_at_unix_secs: None,
         }),
     )
@@ -1932,6 +1934,24 @@ async fn stalled_token_refresh_does_not_block_account_switch_and_stop_sync_prese
             .iter()
             .any(|r| r.path.contains("/typing/") && r.auth.as_deref() == Some("Bearer tok-actor-2"))
     );
+
+    // Part C: actor2's sync hits 401 and stalls in `/oauth2/token` (`ref-actor-2`) ->
+    // `logout()` MUST complete immediately without waiting on the stalled token endpoint,
+    // clearing local credentials and sending `/_matrix/client/v3/logout` with captured bearer!
+    engine.start_sync().await.unwrap();
+    refresh_accepted.notified().await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), engine.logout())
+        .await
+        .expect("logout froze on stalled token refresh")
+        .unwrap();
+    assert!(matches!(
+        engine.cached_conversations(&ChatFilter::All, false),
+        Err(DomainError::Unauthenticated(_))
+    ));
+    assert!(recorded.lock().unwrap().iter().any(|r| {
+        r.path == "/_matrix/client/v3/logout" && r.auth.as_deref() == Some("Bearer tok-actor-2")
+    }));
 
     release_refresh.notify_waiters();
 }
