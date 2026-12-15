@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use amsg_auth::OidcConfig;
 use amsg_cli::file_store::{FileSecureStore, ProfileBinding, ProfileLock};
-use amsg_cli::harness::{LiveE2eConfig, default_graphql_url, default_server_name, run_live_e2e};
+use amsg_cli::harness::{
+    LiveE2eConfig, default_graphql_url, default_server_name, logout_with_retry, run_live_e2e,
+};
 use amsg_cli::loopback::LoopbackCallbackServer;
 use amsg_core::{CoreEvent, EngineConfig, MessengerEngine};
 use amsg_domain::{
@@ -34,28 +36,67 @@ impl CliGlobals {
     }
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = run().await {
+fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let (globals, rest) = match parse_globals(&raw_args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let Some((cmd, cmd_args)) = rest.split_first() else {
+        print_usage();
+        return;
+    };
+
+    if matches!(cmd.as_str(), "help" | "-h" | "--help") {
+        print_usage();
+        return;
+    }
+
+    // Acquire the OS profile lock OUTSIDE the Tokio runtime for every profile-touching
+    // subcommand so the lock is NEVER released until AFTER `drop(rt)` shuts down all
+    // detached background tasks (including any in-flight `TokenManager` refresh write).
+    let needs_profile_lock = cmd.as_str() != "e2e-headless";
+    let _profile_lock = if needs_profile_lock {
+        match ProfileLock::acquire(&globals.data_dir) {
+            Ok(lock) => Some(lock),
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: build tokio runtime: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let result = rt.block_on(dispatch(globals, cmd, cmd_args));
+    // Wait for all Tokio worker threads / detached credential writes to settle BEFORE
+    // `_profile_lock` is dropped at the end of `main()`.
+    rt.shutdown_timeout(Duration::from_secs(10));
+    drop(_profile_lock);
+
+    if let Err(err) = result {
         eprintln!("error: {err}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> DomainResult<()> {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let (globals, rest) = parse_globals(&raw_args)?;
-
-    let Some((cmd, cmd_args)) = rest.split_first() else {
-        print_usage();
-        return Ok(());
-    };
-
-    match cmd.as_str() {
-        "help" | "-h" | "--help" => {
-            print_usage();
-            Ok(())
-        }
+async fn dispatch(globals: CliGlobals, cmd: &str, cmd_args: &[String]) -> DomainResult<()> {
+    match cmd {
         "login" => cmd_login(globals, cmd_args).await,
         "whoami" => cmd_whoami(globals).await,
         "sync" => cmd_sync(globals, cmd_args).await,
@@ -157,15 +198,18 @@ fn require_value(args: &[String], idx: usize, flag: &str) -> DomainResult<String
         .ok_or_else(|| DomainError::InvalidConfig(format!("missing value for {flag}")))
 }
 
-struct LockedProfile {
-    _lock: ProfileLock,
+struct ProfileContext {
     store: Arc<FileSecureStore>,
     engine: MessengerEngine,
 }
 
-fn build_locked_engine(globals: &CliGlobals, redirect_uri: Url) -> DomainResult<LockedProfile> {
-    let lock = ProfileLock::acquire(&globals.data_dir)?;
-    let store = Arc::new(FileSecureStore::new(globals.data_dir.join("secrets.json"))?);
+fn build_profile(globals: &CliGlobals, redirect_uri: Url) -> DomainResult<ProfileContext> {
+    // Bind `FileSecureStore` to `globals.binding()` so writing/deleting `amsg.auth.session.v1`
+    // atomically writes/removes `amsg.cli.profile_binding.v1` in a single rename(2).
+    let store = Arc::new(FileSecureStore::new_with_binding(
+        globals.data_dir.join("secrets.json"),
+        Some(globals.binding()),
+    )?);
     let engine = MessengerEngine::new(
         EngineConfig::new(
             globals.homeserver_url.clone(),
@@ -180,17 +224,13 @@ fn build_locked_engine(globals: &CliGlobals, redirect_uri: Url) -> DomainResult<
         ),
         store.clone(),
     )?;
-    Ok(LockedProfile {
-        _lock: lock,
-        store,
-        engine,
-    })
+    Ok(ProfileContext { store, engine })
 }
 
-async fn restore_locked_engine(globals: &CliGlobals) -> DomainResult<LockedProfile> {
+async fn restore_profile(globals: &CliGlobals) -> DomainResult<(ProfileContext, String)> {
     let redirect =
         Url::parse("http://127.0.0.1/callback").expect("valid default loopback redirect");
-    let profile = build_locked_engine(globals, redirect)?;
+    let profile = build_profile(globals, redirect)?;
 
     // Reject cross-server/client mismatches BEFORE restoring or making any HTTP call so a
     // saved bearer token can never be sent to a different `--homeserver` or `--graphql` URL.
@@ -212,7 +252,8 @@ async fn restore_locked_engine(globals: &CliGlobals) -> DomainResult<LockedProfi
         ));
     }
 
-    Ok(profile)
+    let device_id = session.device_id.as_str().to_string();
+    Ok((profile, device_id))
 }
 
 async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
@@ -236,7 +277,7 @@ async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
 
     let loopback = LoopbackCallbackServer::bind().await?;
     let redirect_uri = loopback.redirect_uri().clone();
-    let profile = build_locked_engine(&globals, redirect_uri)?;
+    let profile = build_profile(&globals, redirect_uri)?;
     let auth_req = profile.engine.begin_login().await?;
 
     println!("Open this URL in your browser to sign in:");
@@ -251,7 +292,6 @@ async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         .wait_for_callback(&auth_req.state, Duration::from_secs(timeout_secs))
         .await?;
     let session = profile.engine.complete_login(&cb.code, &cb.state).await?;
-    profile.store.save_binding(&globals.binding())?;
 
     println!("Signed in successfully:");
     println!("  actor_id:       {}", session.actor_id.0);
@@ -269,7 +309,7 @@ async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
 }
 
 async fn cmd_whoami(globals: CliGlobals) -> DomainResult<()> {
-    let profile = restore_locked_engine(&globals).await?;
+    let (profile, _) = restore_profile(&globals).await?;
     let viewer = profile.engine.viewer().await?;
     println!("actor_id:               {}", viewer.actor_id.0);
     println!("matrix_user_id:         {}", viewer.matrix_user_id);
@@ -298,7 +338,7 @@ async fn cmd_sync(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         i += 1;
     }
 
-    let profile = restore_locked_engine(&globals).await?;
+    let (profile, _) = restore_profile(&globals).await?;
     let mut events = profile.engine.subscribe();
     profile.engine.start_sync().await?;
     println!("Sliding Sync started (press Ctrl-C to stop)...");
@@ -338,7 +378,7 @@ async fn cmd_sync(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
 }
 
 async fn cmd_rooms(globals: CliGlobals) -> DomainResult<()> {
-    let profile = restore_locked_engine(&globals).await?;
+    let (profile, _) = restore_profile(&globals).await?;
     let rooms = profile
         .engine
         .cached_conversations(&ChatFilter::All, false)?;
@@ -372,7 +412,7 @@ async fn cmd_timeline(globals: CliGlobals, args: &[String]) -> DomainResult<()> 
             .map_err(|_| DomainError::InvalidConfig("invalid --limit".into()))?;
     }
 
-    let profile = restore_locked_engine(&globals).await?;
+    let (profile, _) = restore_profile(&globals).await?;
     let page = profile
         .engine
         .fetch_room_history(room_id, None, limit)
@@ -423,7 +463,7 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         i += 1;
     }
 
-    let profile = restore_locked_engine(&globals).await?;
+    let (profile, _) = restore_profile(&globals).await?;
     let mut events = profile.engine.subscribe();
     let body = MessageBody {
         plain: text,
@@ -435,25 +475,33 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
         .enqueue_text_message(room_id, body, reply_to, thread_root)
         .await?;
 
-    // Wait for the outbox worker to report terminal delivery outcome for this room.
+    // Check the exact projection containing the echo (`cached_thread` for threaded replies,
+    // `cached_timeline` for main-timeline messages) and wait for outbox worker completion.
+    let lookup_echo = || -> DomainResult<Option<SendState>> {
+        let items = match thread_root {
+            Some(root_id) => profile.engine.cached_thread(room_id, root_id, 50)?,
+            None => profile.engine.cached_timeline(room_id, None, 50)?,
+        };
+        Ok(items
+            .iter()
+            .find(|m| m.id == item.local_echo_id)
+            .map(|m| m.send_state))
+    };
+
     let wait_res = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
+            match lookup_echo()? {
+                None => return Ok(SendState::Sent),
+                Some(SendState::Failed) => return Ok(SendState::Failed),
+                Some(SendState::Sent) => return Ok(SendState::Sent),
+                Some(SendState::LocalEcho) => {}
+            }
             match events.recv().await {
                 Ok(CoreEvent::OutboxUpdated { room_id: ev_room })
                 | Ok(CoreEvent::TimelineUpdated { room_id: ev_room })
-                    if ev_room == room_id =>
-                {
-                    let timeline = profile.engine.cached_timeline(room_id, None, 50)?;
-                    match timeline.iter().find(|m| m.id == item.local_echo_id) {
-                        None => return Ok(SendState::Sent),
-                        Some(echo) if echo.send_state == SendState::Failed => {
-                            return Ok(SendState::Failed);
-                        }
-                        Some(_) => continue,
-                    }
-                }
-                Ok(_) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    if ev_room == room_id => {}
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     return Ok(SendState::LocalEcho);
                 }
@@ -487,7 +535,7 @@ async fn cmd_create_dm(globals: CliGlobals, args: &[String]) -> DomainResult<()>
         DomainError::InvalidConfig("usage: amsg-cli create-dm <peer-uuid>".into())
     })?;
     let peer = ActorId(parse_uuid(peer_raw, "peer_id")?);
-    let profile = restore_locked_engine(&globals).await?;
+    let (profile, _) = restore_profile(&globals).await?;
     let room_id = profile.engine.create_direct(peer).await?;
     println!("Created DM room_id={}", room_id.0);
     Ok(())
@@ -501,7 +549,7 @@ async fn cmd_create_group(globals: CliGlobals, args: &[String]) -> DomainResult<
     for raw in &args[1..] {
         members.push(ActorId(parse_uuid(raw, "member_id")?));
     }
-    let profile = restore_locked_engine(&globals).await?;
+    let (profile, _) = restore_profile(&globals).await?;
     let room_id = profile
         .engine
         .create_group(Some(name.as_str()), None, &members, None)
@@ -514,7 +562,7 @@ async fn cmd_search(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     let query = args
         .first()
         .ok_or_else(|| DomainError::InvalidConfig("usage: amsg-cli search <query>".into()))?;
-    let profile = restore_locked_engine(&globals).await?;
+    let (profile, _) = restore_profile(&globals).await?;
     let res = profile
         .engine
         .search_messages(query, None, 20, None)
@@ -529,9 +577,12 @@ async fn cmd_search(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
 }
 
 async fn cmd_logout(globals: CliGlobals) -> DomainResult<()> {
-    let profile = restore_locked_engine(&globals).await?;
-    profile.engine.logout().await?;
-    profile.store.clear_binding()?;
+    let (profile, device_id) = restore_profile(&globals).await?;
+    if let Err(err) = logout_with_retry(&profile.engine).await {
+        return Err(DomainError::Unavailable(format!(
+            "local credentials cleared, but remote revocation failed after retries for device_id={device_id} ({err}); revoke this device via account management if needed"
+        )));
+    }
     println!("Logged out cleanly.");
     Ok(())
 }
@@ -539,7 +590,9 @@ async fn cmd_logout(globals: CliGlobals) -> DomainResult<()> {
 async fn cmd_e2e_headless(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     let mut email = std::env::var("AMSG_LIVE_EMAIL").unwrap_or_else(|_| "admin@alkem.io".into());
     let mut password = std::env::var("AMSG_LIVE_PASSWORD").ok();
-    let mut test_push = true;
+    let mut test_push = std::env::var("AMSG_LIVE_TEST_PUSH")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut timeout_secs: u64 = 30;
 
     let mut i = 0;
@@ -552,6 +605,9 @@ async fn cmd_e2e_headless(globals: CliGlobals, args: &[String]) -> DomainResult<
             "--password" => {
                 i += 1;
                 password = Some(require_value(args, i, "--password")?);
+            }
+            "--test-push" => {
+                test_push = true;
             }
             "--no-push" => {
                 test_push = false;
@@ -591,15 +647,30 @@ async fn cmd_e2e_headless(globals: CliGlobals, args: &[String]) -> DomainResult<
         timeout: Duration::from_secs(timeout_secs),
     })
     .await;
-    let _ = std::fs::remove_dir_all(&run_dir);
 
-    let report = report?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|e| DomainError::Protocol(format!("serialize report: {e}")))?
-    );
-    Ok(())
+    match report {
+        Ok(report) => {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| DomainError::Protocol(format!("serialize report: {e}")))?
+            );
+            Ok(())
+        }
+        Err(err) => {
+            // Only remove the temporary directory when remote cleanup did not fail.
+            if !err.to_string().contains("remote logout cleanup") {
+                let _ = std::fs::remove_dir_all(&run_dir);
+            } else {
+                eprintln!(
+                    "note: preserved temp run directory at {} for diagnostics",
+                    run_dir.display()
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 fn parse_uuid(raw: &str, label: &str) -> DomainResult<Uuid> {
@@ -628,6 +699,6 @@ SUBCOMMANDS:
   create-group <name> [member-uuid...]
   search <query>
   logout
-  e2e-headless --email <email> --password <password> [--no-push] [--timeout-secs N]"
+  e2e-headless --email <email> --password <password> [--test-push] [--timeout-secs N]"
     );
 }

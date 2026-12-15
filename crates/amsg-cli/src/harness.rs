@@ -12,6 +12,8 @@ use crate::file_store::FileSecureStore;
 use crate::headless_oauth::drive_headless_oauth;
 use crate::loopback::LoopbackCallbackServer;
 
+const SHARED_DEFAULT_ACCOUNT: &str = "admin@alkem.io";
+
 #[derive(Debug, Clone)]
 pub struct LiveE2eConfig {
     pub homeserver_url: Url,
@@ -21,6 +23,9 @@ pub struct LiveE2eConfig {
     pub email: String,
     pub password: String,
     pub data_dir: PathBuf,
+    /// Opt-in push subscription probe. Requires a dedicated test identity (not the shared
+    /// default `admin@alkem.io`) because `server-go` `SubscribePush` calls `TrimPush` at the
+    /// user's device cap and can evict an existing subscription that logout cannot restore.
     pub test_push: bool,
     pub timeout: Duration,
 }
@@ -61,7 +66,51 @@ pub fn default_graphql_url(homeserver_url: &Url) -> DomainResult<Url> {
         .map_err(|e| DomainError::InvalidConfig(format!("derive graphql url: {e}")))
 }
 
+/// Guards against running the live push probe (`subscribePush` -> `TrimPush`) on the shared
+/// default admin account, which could evict another active device subscription.
+pub fn validate_push_probe_account(test_push: bool, email: &str) -> DomainResult<()> {
+    if test_push && email.trim().eq_ignore_ascii_case(SHARED_DEFAULT_ACCOUNT) {
+        return Err(DomainError::InvalidConfig(format!(
+            "refusing to run push probe on shared default account {SHARED_DEFAULT_ACCOUNT} \
+             (SubscribePush calls TrimPush and may evict an existing device); \
+             pass a dedicated test identity via --email / AMSG_LIVE_EMAIL or disable the push probe"
+        )));
+    }
+    Ok(())
+}
+
+/// Retries `engine.logout()` on transient errors while keeping the same in-memory
+/// `MessengerEngine` (and its `pending_matrix_logouts` / `pending_push_unsubscribes` state)
+/// alive so temporary network blips never strand a server-side device grant.
+pub async fn logout_with_retry(engine: &MessengerEngine) -> DomainResult<()> {
+    let backoffs = [
+        Duration::from_millis(250),
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+    ];
+    let mut attempt = 0;
+    loop {
+        match engine.logout().await {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable_logout_err(&err) && attempt < backoffs.len() => {
+                tokio::time::sleep(backoffs[attempt]).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn is_retryable_logout_err(err: &DomainError) -> bool {
+    matches!(
+        err,
+        DomainError::Network(_) | DomainError::Unavailable(_) | DomainError::RateLimited { .. }
+    )
+}
+
 pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
+    validate_push_probe_account(cfg.test_push, &cfg.email)?;
+
     let mut steps = Vec::new();
 
     // 1. Bind RFC 8252 loopback callback listener (`http://127.0.0.1:<port>/callback`).
@@ -159,40 +208,43 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
     let session = engine
         .complete_login(&callback.code, &callback.state)
         .await?;
+    let device_id = session.device_id.as_str().to_string();
     let has_refresh = session.refresh_token.is_some();
     if !has_refresh {
-        let _ = engine.logout().await;
-        return Err(DomainError::Protocol(
-            "token exchange did not return a refresh_token".into(),
-        ));
+        return Err(fail_with_cleanup(
+            &engine,
+            &device_id,
+            DomainError::Protocol("token exchange did not return a refresh_token".into()),
+        )
+        .await);
     }
     steps.push(StepReport {
         name: "complete_login_whoami".into(),
         status: "PASS".into(),
         detail: format!(
             "actor={} matrix_user={} device={} refresh_token_present=true",
-            session.actor_id.0,
-            session.matrix_user_id,
-            session.device_id.as_str()
+            session.actor_id.0, session.matrix_user_id, device_id
         ),
     });
 
     // Once the server-side device grant is active, run all post-login checks inside a helper
-    // so ANY error still attempts remote `engine.logout()` before returning and before the
-    // caller removes the temporary profile directory.
-    let post_login_res = run_authenticated_steps(&engine, &cfg, &session, &mut steps).await;
-    let rotated = match post_login_res {
+    // so ANY error retries remote `engine.logout()` on this live engine and surfaces any
+    // incomplete revocation explicitly.
+    let rotated = match run_authenticated_steps(&engine, &cfg, &session, &mut steps).await {
         Ok(rotated) => rotated,
         Err(err) => {
             engine.stop_sync().await;
-            let _ = engine.logout().await;
-            return Err(err);
+            return Err(fail_with_cleanup(&engine, &device_id, err).await);
         }
     };
 
     // 10. Clean logout (Matrix /v3/logout + push unsubscribe + local session wipe)
     //     and verify Matrix token (HTTP 401) + refresh token (HTTP 400 error=invalid_grant).
-    engine.logout().await?;
+    if let Err(err) = logout_with_retry(&engine).await {
+        return Err(DomainError::Unavailable(format!(
+            "remote logout cleanup incomplete for device_id={device_id}: {err}"
+        )));
+    }
     let restored = engine.restore_session().await?;
     if restored.is_some() {
         return Err(DomainError::Storage(
@@ -243,6 +295,19 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
         client_id: cfg.client_id,
         steps,
     })
+}
+
+async fn fail_with_cleanup(
+    engine: &MessengerEngine,
+    device_id: &str,
+    primary_err: DomainError,
+) -> DomainError {
+    match logout_with_retry(engine).await {
+        Ok(()) => primary_err,
+        Err(cleanup_err) => DomainError::Unavailable(format!(
+            "{primary_err}; WARNING: remote logout cleanup also failed for device_id={device_id} ({cleanup_err})"
+        )),
+    }
 }
 
 async fn run_authenticated_steps(
@@ -322,7 +387,7 @@ async fn run_authenticated_steps(
         ),
     });
 
-    // 9. Push subscription verification (fails strictly when `cfg.test_push == true`).
+    // 9. Opt-in push subscription verification (only allowed on dedicated test identity).
     if cfg.test_push {
         let synthetic_token = format!("amsg-e2e-apns-{}", uuid::Uuid::new_v4().simple());
         let info = engine
@@ -401,6 +466,20 @@ mod tests {
             default_graphql_url(&prod).unwrap().as_str(),
             "https://alkem.io/graphql"
         );
+    }
+
+    #[test]
+    fn push_probe_requires_dedicated_non_default_identity() {
+        validate_push_probe_account(false, "admin@alkem.io").unwrap();
+        assert!(matches!(
+            validate_push_probe_account(true, "admin@alkem.io"),
+            Err(DomainError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_push_probe_account(true, " ADMIN@ALKEM.IO "),
+            Err(DomainError::InvalidConfig(_))
+        ));
+        validate_push_probe_account(true, "e2e-push-bot@alkem.io").unwrap();
     }
 
     #[tokio::test]

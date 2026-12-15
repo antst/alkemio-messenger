@@ -14,6 +14,9 @@ use uuid::Uuid;
 /// AMSG_LIVE_PASSWORD=... \
 /// cargo test -p amsg-cli --test live_e2e -- --ignored --nocapture
 /// ```
+///
+/// To include the push subscription probe, set `AMSG_LIVE_TEST_PUSH=1` AND pass a
+/// dedicated non-default test identity in `AMSG_LIVE_EMAIL` (never `admin@alkem.io`).
 #[tokio::test]
 #[ignore = "requires a live alkem-io/server-go stack with alkemio-messenger OIDC client (#263)"]
 async fn live_server_go_oidc_and_sync_e2e() {
@@ -33,6 +36,9 @@ async fn live_server_go_oidc_and_sync_e2e() {
     let email = std::env::var("AMSG_LIVE_EMAIL").unwrap_or_else(|_| "admin@alkem.io".to_string());
     let password = std::env::var("AMSG_LIVE_PASSWORD")
         .expect("set AMSG_LIVE_PASSWORD to run live_server_go_oidc_and_sync_e2e");
+    let test_push = std::env::var("AMSG_LIVE_TEST_PUSH")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     let data_dir = std::env::temp_dir().join(format!("amsg-live-e2e-{}", Uuid::new_v4()));
     let report = run_live_e2e(LiveE2eConfig {
@@ -43,16 +49,28 @@ async fn live_server_go_oidc_and_sync_e2e() {
         email,
         password,
         data_dir: data_dir.clone(),
-        test_push: true,
+        test_push,
         timeout: Duration::from_secs(30),
     })
     .await;
-    let _ = std::fs::remove_dir_all(&data_dir);
 
-    let report = report.expect("live server-go e2e failed");
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).expect("serialize live report")
-    );
-    assert!(report.passed);
+    match report {
+        Ok(report) => {
+            let _ = std::fs::remove_dir_all(&data_dir);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).expect("serialize live report")
+            );
+            assert!(report.passed);
+        }
+        Err(err) => {
+            if !err.to_string().contains("remote logout cleanup") {
+                let _ = std::fs::remove_dir_all(&data_dir);
+            }
+            panic!(
+                "live server-go e2e failed (data_dir={}): {err}",
+                data_dir.display()
+            );
+        }
+    }
 }

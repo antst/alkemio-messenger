@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use amsg_auth::SecureStore;
-use amsg_domain::{DomainError, DomainResult};
+use amsg_domain::{AuthSession, DomainError, DomainResult};
 use serde::{Deserialize, Serialize};
 
+const SESSION_STORE_KEY: &str = "amsg.auth.session.v1";
 const PROFILE_BINDING_KEY: &str = "amsg.cli.profile_binding.v1";
 
 /// Persisted server/client identity bound to a CLI profile so a saved bearer token
@@ -68,15 +69,27 @@ impl ProfileLock {
 /// File-backed `SecureStore` for CLI sessions and dev/QA harnesses.
 ///
 /// Persists secrets as JSON in `<data_dir>/secrets.json` using atomic temp-file
-/// write-and-rename and `0600` permissions on Unix. Production native shells
-/// MUST use OS keychains (`FfiSecureStore`), not this CLI adapter.
+/// write-and-rename and `0600` permissions on Unix. When configured with a
+/// `ProfileBinding`, writing or deleting `amsg.auth.session.v1` atomically commits
+/// or removes `amsg.cli.profile_binding.v1` in the same `rename(2)` so the session
+/// and its server/client binding can never diverge on disk.
+///
+/// Production native shells MUST use OS keychains (`FfiSecureStore`), not this CLI adapter.
 pub struct FileSecureStore {
     path: PathBuf,
+    binding: Option<ProfileBinding>,
     lock: Mutex<()>,
 }
 
 impl FileSecureStore {
     pub fn new(path: impl Into<PathBuf>) -> DomainResult<Self> {
+        Self::new_with_binding(path, None)
+    }
+
+    pub fn new_with_binding(
+        path: impl Into<PathBuf>,
+        binding: Option<ProfileBinding>,
+    ) -> DomainResult<Self> {
         let path = path.into();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -90,18 +103,13 @@ impl FileSecureStore {
         }
         Ok(Self {
             path,
+            binding,
             lock: Mutex::new(()),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub fn save_binding(&self, binding: &ProfileBinding) -> DomainResult<()> {
-        let raw = serde_json::to_string(binding)
-            .map_err(|e| DomainError::Storage(format!("serialize profile binding: {e}")))?;
-        self.set(PROFILE_BINDING_KEY, &raw)
     }
 
     pub fn load_binding(&self) -> DomainResult<Option<ProfileBinding>> {
@@ -113,16 +121,18 @@ impl FileSecureStore {
         Ok(Some(binding))
     }
 
-    pub fn clear_binding(&self) -> DomainResult<()> {
-        self.delete(PROFILE_BINDING_KEY)
-    }
-
     /// Rejects restoring a saved session when the caller's target server/client differs
     /// from the profile's bound server/client.
+    ///
+    /// For legacy profiles created before `PROFILE_BINDING_KEY` existed, falls back to
+    /// inspecting the saved `AuthSession`'s embedded `homeserver_url`, `graphql_url`,
+    /// and `server_name` so existing sessions can still be restored or logged out safely.
     pub fn verify_binding(&self, expected: &ProfileBinding) -> DomainResult<()> {
-        match self.load_binding()? {
-            Some(bound) if bound == *expected => Ok(()),
-            Some(bound) => Err(DomainError::InvalidConfig(format!(
+        if let Some(bound) = self.load_binding()? {
+            if bound == *expected {
+                return Ok(());
+            }
+            return Err(DomainError::InvalidConfig(format!(
                 "profile server mismatch: saved session is bound to homeserver={} graphql={} server_name={} client_id={}, \
                  but command requested homeserver={} graphql={} server_name={} client_id={}; use a separate --data-dir or log out first",
                 bound.homeserver_url,
@@ -133,11 +143,34 @@ impl FileSecureStore {
                 expected.graphql_url,
                 expected.server_name,
                 expected.client_id
-            ))),
-            None => Err(DomainError::Unauthenticated(
-                "profile has no server binding — run `amsg-cli login` first".into(),
-            )),
+            )));
         }
+
+        // Legacy profile recovery: validate embedded session URLs before allowing restore/logout.
+        if let Some(raw_session) = self.get(SESSION_STORE_KEY)? {
+            let session: AuthSession = serde_json::from_str(&raw_session)
+                .map_err(|e| DomainError::Storage(format!("corrupt legacy saved session: {e}")))?;
+            if session.homeserver_url.as_str() == expected.homeserver_url
+                && session.graphql_url.as_str() == expected.graphql_url
+                && session.server_name == expected.server_name
+            {
+                return Ok(());
+            }
+            return Err(DomainError::InvalidConfig(format!(
+                "legacy profile server mismatch: saved session belongs to homeserver={} graphql={} server_name={}, \
+                 but command requested homeserver={} graphql={} server_name={}; pass matching flags or use a separate --data-dir",
+                session.homeserver_url,
+                session.graphql_url,
+                session.server_name,
+                expected.homeserver_url,
+                expected.graphql_url,
+                expected.server_name
+            )));
+        }
+
+        Err(DomainError::Unauthenticated(
+            "no saved session found — run `amsg-cli login` first".into(),
+        ))
     }
 
     fn read_map(&self) -> DomainResult<BTreeMap<String, String>> {
@@ -234,6 +267,14 @@ impl SecureStore for FileSecureStore {
             .map_err(|_| DomainError::Storage("file secure store lock poisoned".into()))?;
         let mut map = self.read_map()?;
         map.insert(key.to_string(), value.to_string());
+        // Atomically commit the session and its profile binding in one rename(2).
+        if key == SESSION_STORE_KEY
+            && let Some(ref binding) = self.binding
+        {
+            let raw = serde_json::to_string(binding)
+                .map_err(|e| DomainError::Storage(format!("serialize profile binding: {e}")))?;
+            map.insert(PROFILE_BINDING_KEY.to_string(), raw);
+        }
         self.write_map(&map)
     }
 
@@ -243,7 +284,13 @@ impl SecureStore for FileSecureStore {
             .lock()
             .map_err(|_| DomainError::Storage("file secure store lock poisoned".into()))?;
         let mut map = self.read_map()?;
-        if map.remove(key).is_some() {
+        let removed_primary = map.remove(key).is_some();
+        let removed_binding = if key == SESSION_STORE_KEY {
+            map.remove(PROFILE_BINDING_KEY).is_some()
+        } else {
+            false
+        };
+        if removed_primary || removed_binding {
             self.write_map(&map)?;
         }
         Ok(())
@@ -253,6 +300,8 @@ impl SecureStore for FileSecureStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use amsg_domain::{ActorId, DeviceId};
+    use url::Url;
 
     #[test]
     fn persists_overwrites_deletes_and_sets_0600_mode() {
@@ -285,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_lock_prevents_concurrent_access_and_binding_rejects_server_mismatch() {
+    fn profile_lock_atomic_binding_and_legacy_recovery() {
         let dir = std::env::temp_dir().join(format!("amsg-cli-lock-{}", uuid::Uuid::new_v4()));
         let lock1 = ProfileLock::acquire(&dir).unwrap();
         assert!(matches!(
@@ -295,14 +344,18 @@ mod tests {
         drop(lock1);
         let _lock2 = ProfileLock::acquire(&dir).unwrap();
 
-        let store = FileSecureStore::new(dir.join("secrets.json")).unwrap();
         let bound = ProfileBinding {
             homeserver_url: "http://localhost:3620/".into(),
             graphql_url: "http://localhost:3620/graphql".into(),
             server_name: "localhost:3620".into(),
             client_id: "alkemio-messenger".into(),
         };
-        store.save_binding(&bound).unwrap();
+
+        // 1. Atomic commit: writing SESSION_STORE_KEY writes PROFILE_BINDING_KEY together
+        let store =
+            FileSecureStore::new_with_binding(dir.join("secrets.json"), Some(bound.clone()))
+                .unwrap();
+        store.set(SESSION_STORE_KEY, "{\"dummy\":true}").unwrap();
         store.verify_binding(&bound).unwrap();
 
         let different_graphql = ProfileBinding {
@@ -311,6 +364,37 @@ mod tests {
         };
         assert!(matches!(
             store.verify_binding(&different_graphql),
+            Err(DomainError::InvalidConfig(_))
+        ));
+
+        // Deleting SESSION_STORE_KEY clears PROFILE_BINDING_KEY atomically
+        store.delete(SESSION_STORE_KEY).unwrap();
+        assert_eq!(store.load_binding().unwrap(), None);
+
+        // 2. Legacy profile (session without PROFILE_BINDING_KEY) recovers when URLs match
+        //    and still rejects mismatched servers.
+        let legacy_store = FileSecureStore::new(dir.join("secrets.json")).unwrap();
+        let legacy_session = AuthSession {
+            homeserver_url: Url::parse("http://localhost:3620/").unwrap(),
+            graphql_url: Url::parse("http://localhost:3620/graphql").unwrap(),
+            server_name: "localhost:3620".into(),
+            actor_id: ActorId(uuid::Uuid::new_v4()),
+            matrix_user_id: "@test:localhost:3620".into(),
+            device_id: DeviceId("dev-1".into()),
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at_unix_secs: None,
+        };
+        legacy_store
+            .set(
+                SESSION_STORE_KEY,
+                &serde_json::to_string(&legacy_session).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(legacy_store.load_binding().unwrap(), None);
+        legacy_store.verify_binding(&bound).unwrap();
+        assert!(matches!(
+            legacy_store.verify_binding(&different_graphql),
             Err(DomainError::InvalidConfig(_))
         ));
 
