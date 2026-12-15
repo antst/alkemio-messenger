@@ -1,0 +1,311 @@
+use std::sync::Arc;
+
+use amsg_auth::TokenProvider;
+use amsg_domain::{
+    ActorId, DomainError, DomainResult, PushSubscriptionInfo, PushTransport, RoomCapabilities,
+    RoomId, ViewerProfile,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use url::Url;
+use uuid::Uuid;
+
+/// Typed Alkemio GraphQL client sharing the same Bearer `TokenProvider` as `amsg-matrix`.
+/// Covers viewer state, native APNs/FCM push subscriptions, room capabilities,
+/// virtual contributor conversation reset, and future non-chat Alkemio modules.
+#[derive(Clone)]
+pub struct AlkemioGraphqlClient {
+    http: reqwest::Client,
+    endpoint: Url,
+    tokens: Arc<dyn TokenProvider>,
+}
+
+#[derive(Serialize)]
+struct GraphqlRequest<'a> {
+    query: &'a str,
+    variables: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct GraphqlEnvelope<T> {
+    data: Option<T>,
+    errors: Option<Vec<GraphqlError>>,
+}
+
+#[derive(Deserialize)]
+struct GraphqlError {
+    message: String,
+}
+
+impl AlkemioGraphqlClient {
+    pub fn new(http: reqwest::Client, endpoint: Url, tokens: Arc<dyn TokenProvider>) -> Self {
+        Self {
+            http,
+            endpoint,
+            tokens,
+        }
+    }
+
+    pub async fn viewer(&self) -> DomainResult<ViewerProfile> {
+        const QUERY: &str = r#"
+            query AmsgViewer {
+                viewer {
+                    actor { id }
+                    matrix { userId }
+                    unread { notifications }
+                    secondFactorRequirement { covered satisfied }
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            viewer: ViewerNode,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ViewerNode {
+            actor: Option<IdOnly>,
+            matrix: Option<MatrixNode>,
+            unread: Option<UnreadNode>,
+            second_factor_requirement: Option<SecondFactorNode>,
+        }
+        #[derive(Deserialize)]
+        struct IdOnly {
+            id: Uuid,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MatrixNode {
+            user_id: String,
+        }
+        #[derive(Deserialize)]
+        struct UnreadNode {
+            notifications: u32,
+        }
+        #[derive(Deserialize)]
+        struct SecondFactorNode {
+            covered: bool,
+            satisfied: bool,
+        }
+
+        let data: Data = self.execute(QUERY, json!({})).await?;
+        let actor_id = data
+            .viewer
+            .actor
+            .map(|a| ActorId(a.id))
+            .ok_or_else(|| DomainError::Unauthenticated("viewer has no actor".into()))?;
+        let matrix_user_id = data
+            .viewer
+            .matrix
+            .map(|m| m.user_id)
+            .unwrap_or_default();
+        let unread_notifications = data.viewer.unread.map(|u| u.notifications).unwrap_or(0);
+        let second_factor_required = data
+            .viewer
+            .second_factor_requirement
+            .map(|s| s.covered && !s.satisfied)
+            .unwrap_or(false);
+
+        Ok(ViewerProfile {
+            actor_id,
+            matrix_user_id,
+            unread_notifications,
+            second_factor_required,
+        })
+    }
+
+    /// Registers an APNs or FCM native push token via `server-go`'s existing `subscribePush` mutation.
+    pub async fn subscribe_push(
+        &self,
+        transport: PushTransport,
+        device_token: &str,
+        user_agent: Option<&str>,
+    ) -> DomainResult<PushSubscriptionInfo> {
+        const MUTATION: &str = r#"
+            mutation AmsgSubscribePush($transport: String!, $endpoint: String!, $userAgent: String) {
+                subscribePush(transport: $transport, endpoint: $endpoint, userAgent: $userAgent) {
+                    id
+                    transport
+                    status
+                    userAgent
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            subscribe_push: SubNode,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SubNode {
+            id: Uuid,
+            transport: String,
+            status: String,
+            user_agent: Option<String>,
+        }
+
+        let data: Data = self
+            .execute(
+                MUTATION,
+                json!({
+                    "transport": transport.as_alkemio_wire(),
+                    "endpoint": device_token,
+                    "userAgent": user_agent,
+                }),
+            )
+            .await?;
+
+        Ok(PushSubscriptionInfo {
+            id: data.subscribe_push.id.to_string(),
+            transport: data.subscribe_push.transport,
+            status: data.subscribe_push.status,
+            user_agent: data.subscribe_push.user_agent,
+        })
+    }
+
+    pub async fn unsubscribe_push(&self, subscription_id: Uuid) -> DomainResult<bool> {
+        const MUTATION: &str = r#"
+            mutation AmsgUnsubscribePush($id: UUID!) {
+                unsubscribePush(id: $id)
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            unsubscribe_push: bool,
+        }
+
+        let data: Data = self
+            .execute(MUTATION, json!({ "id": subscription_id }))
+            .await?;
+        Ok(data.unsubscribe_push)
+    }
+
+    pub async fn reset_push_badge_count(&self) -> DomainResult<bool> {
+        const MUTATION: &str = r#"
+            mutation AmsgResetPushBadgeCount {
+                resetPushBadgeCount
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            reset_push_badge_count: bool,
+        }
+
+        let data: Data = self.execute(MUTATION, json!({})).await?;
+        Ok(data.reset_push_badge_count)
+    }
+
+    /// Resets a direct conversation with a Virtual Contributor (AI agent).
+    pub async fn reset_conversation(&self, room_id: RoomId) -> DomainResult<()> {
+        const MUTATION: &str = r#"
+            mutation AmsgResetConversation($id: UUID!) {
+                resetConversation(id: $id) { id }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        struct Data {}
+
+        let _: Data = self.execute(MUTATION, json!({ "id": room_id.0 })).await?;
+        Ok(())
+    }
+
+    /// Queries Alkemio-computed room capabilities (`Room.can`).
+    pub async fn room_capabilities(&self, room_id: RoomId) -> DomainResult<RoomCapabilities> {
+        const QUERY: &str = r#"
+            query AmsgRoomCan($id: ID!) {
+                node(id: $id) {
+                    ... on Room {
+                        can { createMessage react deleteAny }
+                    }
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        struct Data {
+            node: Option<RoomNode>,
+        }
+        #[derive(Deserialize)]
+        struct RoomNode {
+            can: Option<CanNode>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CanNode {
+            create_message: bool,
+            react: bool,
+            delete_any: bool,
+        }
+
+        let data: Data = self
+            .execute(QUERY, json!({ "id": room_id.0.to_string() }))
+            .await?;
+
+        let can = data
+            .node
+            .and_then(|n| n.can)
+            .ok_or_else(|| DomainError::NotFound(format!("room {}", room_id.0)))?;
+
+        Ok(RoomCapabilities {
+            can_send_message: can.create_message,
+            can_react: can.react,
+            can_delete_any: can.delete_any,
+            ..RoomCapabilities::default()
+        })
+    }
+
+    async fn execute<T: for<'de> Deserialize<'de>>(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> DomainResult<T> {
+        let token = self.tokens.access_token().await?;
+        let resp = self
+            .http
+            .post(self.endpoint.clone())
+            .bearer_auth(token)
+            .json(&GraphqlRequest { query, variables })
+            .send()
+            .await
+            .map_err(|e| DomainError::Network(format!("graphql request failed: {e}")))?;
+
+        match resp.status().as_u16() {
+            401 => return Err(DomainError::Unauthenticated("graphql bearer rejected".into())),
+            403 => return Err(DomainError::SecondFactorRequired),
+            503 => return Err(DomainError::Unavailable("graphql backend unavailable".into())),
+            s if !(200..300).contains(&s) => {
+                return Err(DomainError::Protocol(format!("graphql HTTP {s}")));
+            }
+            _ => {}
+        }
+
+        let envelope: GraphqlEnvelope<T> = resp
+            .json()
+            .await
+            .map_err(|e| DomainError::Protocol(format!("invalid graphql JSON: {e}")))?;
+
+        if let Some(errors) = envelope.errors
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .into_iter()
+                .map(|e| e.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(DomainError::Protocol(format!("graphql error: {msg}")));
+        }
+
+        envelope
+            .data
+            .ok_or_else(|| DomainError::Protocol("graphql response missing data".into()))
+    }
+}

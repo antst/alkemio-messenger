@@ -1,0 +1,115 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{ActorId, MessageId, RoomId};
+
+/// Structured mentions placeholder aligned with `alkem-io/server-go#232`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Mentions {
+    pub user_ids: Vec<ActorId>,
+    pub room: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageBody {
+    pub plain: String,
+    pub html: Option<String>,
+    pub mentions: Mentions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaAttachment {
+    pub mxc_uri: String,
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub thumbnail_mxc_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageContent {
+    Text(MessageBody),
+    Image {
+        caption: Option<MessageBody>,
+        media: MediaAttachment,
+    },
+    File {
+        caption: Option<MessageBody>,
+        media: MediaAttachment,
+    },
+    Audio {
+        caption: Option<MessageBody>,
+        media: MediaAttachment,
+        is_voice_note: bool,
+    },
+    Video {
+        caption: Option<MessageBody>,
+        media: MediaAttachment,
+    },
+    Call(CallSummary),
+    Redacted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSummary {
+    pub call_id: String,
+    pub active_participants: Vec<ActorId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyPreview {
+    pub target_message_id: MessageId,
+    pub sender_id: ActorId,
+    pub sender_name: Option<String>,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub reply_count: u32,
+    pub latest_reply_id: Option<MessageId>,
+    pub latest_reply_ts_ms: Option<i64>,
+    pub has_unread: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionGroup {
+    pub key: String,
+    pub count: u32,
+    pub reacted_by_me: bool,
+    pub my_reaction_event_id: Option<MessageId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SendState {
+    LocalEcho,
+    Sent,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineItem {
+    pub id: MessageId,
+    pub matrix_event_id: String,
+    pub room_id: RoomId,
+    pub sender_id: ActorId,
+    pub sender_name: Option<String>,
+    pub sender_avatar_mxc: Option<String>,
+    pub timestamp_ms: i64,
+    pub content: MessageContent,
+    pub is_edited: bool,
+    pub reply_to: Option<ReplyPreview>,
+    pub thread_root_id: Option<MessageId>,
+    pub thread_summary: Option<ThreadSummary>,
+    pub reactions: Vec<ReactionGroup>,
+    pub send_state: SendState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub room_id: RoomId,
+    pub message: TimelineItem,
+    pub rank: f32,
+}

@@ -1,0 +1,18 @@
+[package]
+name = "amsg-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+amsg-auth.workspace = true
+amsg-domain.workspace = true
+amsg-graphql.workspace = true
+amsg-matrix.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true

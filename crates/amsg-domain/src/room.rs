@@ -1,0 +1,61 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{ActorId, MessageId, RoomContext, RoomId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoomKind {
+    Direct,
+    Group,
+    Updates,
+    Comments,
+    Discussion,
+}
+
+impl RoomKind {
+    /// MVP scope includes Direct and Group conversations; content rooms are
+    /// modeled now and surfaced when the Spaces/Forums hierarchy UI is enabled.
+    pub fn is_conversation(self) -> bool {
+        matches!(self, Self::Direct | Self::Group)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresenceState {
+    Online,
+    Unavailable,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoomCapabilities {
+    pub can_send_message: bool,
+    pub can_react: bool,
+    pub can_delete_any: bool,
+    pub can_invite: bool,
+    pub can_kick_ban: bool,
+    pub can_edit_info: bool,
+    pub can_reset_conversation: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSummary {
+    pub id: RoomId,
+    pub matrix_room_id: String,
+    pub kind: RoomKind,
+    pub title: String,
+    pub topic: Option<String>,
+    pub avatar_mxc: Option<String>,
+    pub unread_count: u32,
+    pub highlight_count: u32,
+    pub last_message_id: Option<MessageId>,
+    pub last_message_preview: Option<String>,
+    pub last_message_ts_ms: Option<i64>,
+    pub typing_actors: Vec<ActorId>,
+    pub is_pinned: bool,
+    pub is_muted: bool,
+    pub is_archived: bool,
+    pub draft_text: Option<String>,
+    pub peer_presence: Option<PresenceState>,
+    pub context: Option<RoomContext>,
+    pub capabilities: RoomCapabilities,
+}
