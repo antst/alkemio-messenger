@@ -114,21 +114,36 @@ fn push_lock_for(locks: &PushLocks, actor_id: ActorId) -> Arc<Mutex<()>> {
         .clone()
 }
 
+enum SlotState {
+    Idle,
+    Running(InFlightResultRx),
+    /// Permanently stores a terminal outcome (`Ok(())` or non-retryable `Err(Unauthenticated)`
+    /// that removed the entry from its queue) so any overlapping follower that snapshotted the
+    /// entry before removal still receives the exact terminal result instead of `Ok(())`.
+    Done(DomainResult<()>),
+}
+
+enum ClaimOutcome {
+    Claimed(InFlightCompletionGuard),
+    Running(InFlightResultRx),
+    Done(DomainResult<()>),
+}
+
 struct InFlightSlot {
-    active: StdMutex<Option<InFlightResultRx>>,
+    state: StdMutex<SlotState>,
 }
 
 impl InFlightSlot {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            active: StdMutex::new(None),
+            state: StdMutex::new(SlotState::Idle),
         })
     }
 
     fn new_claimed() -> (Arc<Self>, InFlightCompletionGuard) {
         let (tx, rx) = watch::channel(None);
         let slot = Arc::new(Self {
-            active: StdMutex::new(Some(rx)),
+            state: StdMutex::new(SlotState::Running(rx)),
         });
         let guard = InFlightCompletionGuard {
             slot: slot.clone(),
@@ -137,19 +152,22 @@ impl InFlightSlot {
         (slot, guard)
     }
 
-    /// Attempts to claim execution of this entry; returns `Err(rx)` if another task is
-    /// already running it so same-actor / logged-out callers can coalesce onto its outcome.
-    fn try_claim(self: &Arc<Self>) -> Result<InFlightCompletionGuard, InFlightResultRx> {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rx) = guard.as_ref() {
-            return Err(rx.clone());
+    /// Attempts to claim execution of this entry; returns `Running(rx)` if another task is
+    /// actively executing it, or `Done(res)` if a prior runner already reached a terminal result.
+    fn try_claim(self: &Arc<Self>) -> ClaimOutcome {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            SlotState::Idle => {
+                let (tx, rx) = watch::channel(None);
+                *guard = SlotState::Running(rx);
+                ClaimOutcome::Claimed(InFlightCompletionGuard {
+                    slot: self.clone(),
+                    tx: Some(tx),
+                })
+            }
+            SlotState::Running(rx) => ClaimOutcome::Running(rx.clone()),
+            SlotState::Done(res) => ClaimOutcome::Done(res.clone()),
         }
-        let (tx, rx) = watch::channel(None);
-        *guard = Some(rx);
-        Ok(InFlightCompletionGuard {
-            slot: self.clone(),
-            tx: Some(tx),
-        })
     }
 }
 
@@ -159,10 +177,16 @@ struct InFlightCompletionGuard {
 }
 
 impl InFlightCompletionGuard {
-    fn finish(mut self, res: &DomainResult<()>) {
+    /// Finishes the run. Pass `terminal = true` whenever the entry was removed from its queue
+    /// (`Ok(())` or non-retryable `Err(Unauthenticated)`) so followers never miss the outcome.
+    fn finish(mut self, res: &DomainResult<()>, terminal: bool) {
         {
-            let mut guard = self.slot.active.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = None;
+            let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = if terminal {
+                SlotState::Done(res.clone())
+            } else {
+                SlotState::Idle
+            };
         }
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(res.clone()));
@@ -173,8 +197,8 @@ impl InFlightCompletionGuard {
 impl Drop for InFlightCompletionGuard {
     fn drop(&mut self) {
         if self.tx.is_some() {
-            let mut guard = self.slot.active.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = None;
+            let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = SlotState::Idle;
             let _ = self.tx.take();
         }
     }
@@ -235,6 +259,11 @@ pub struct MessengerEngine {
     /// Serializes call join/rejoin/leave operations so concurrent joins cannot arm
     /// duplicate MSC4140 timers for the same device state key.
     call_lock: Mutex<()>,
+    /// Engine-wide lock serializing `register_push_token` (`subscribePush` + immediate orphan
+    /// cleanup) across accounts because `server-go` upserts by device endpoint (`push.sql:16`);
+    /// displaced/logout `unsubscribePush` NEVER acquires this lock so a stalled old unsubscribe
+    /// cannot block a new account's `register_push_token()` or `logout()`.
+    push_register_lock: Arc<Mutex<()>>,
     /// Per-actor push locks serializing `subscribePush` with delayed logout / displaced
     /// `unsubscribePush` for the SAME actor, so a stalled GraphQL unsubscribe for an old
     /// account can NEVER block a newer account's `register_push_token()` or `logout()`.
@@ -284,6 +313,7 @@ impl MessengerEngine {
             tokens,
             lifecycle_lock: Arc::new(Mutex::new(())),
             call_lock: Mutex::new(()),
+            push_register_lock: Arc::new(Mutex::new(())),
             push_locks: Arc::new(StdRwLock::new(HashMap::new())),
             active_store: Arc::new(StdRwLock::new(None)),
             runtime: Arc::new(RwLock::new(None)),
@@ -580,7 +610,7 @@ impl MessengerEngine {
                         &completed_bg,
                     )
                     .await;
-                    in_flight_guard.finish(&res);
+                    in_flight_guard.finish(&res, res.is_ok());
                     if let Err(err) = res {
                         warn!(
                             actor = %sub_key.0.0,
@@ -1375,6 +1405,12 @@ impl MessengerEngine {
         device_token: &str,
         user_agent: Option<&str>,
     ) -> DomainResult<PushSubscriptionInfo> {
+        // Strict lock order: `push_register_lock -> push_locks[actor] -> runtime -> push_subscription_id`.
+        // Holding `push_register_lock` across `subscribePush` + immediate orphan cleanup prevents
+        // an older account's late `subscribePush` from overwriting a new account's endpoint binding
+        // on `server-go` (`push.sql:16`) and lets logged-out retry `logout()` wait for in-flight
+        // registrations, WITHOUT ever blocking on a different actor's stalled `unsubscribePush`.
+        let _reg_guard = self.push_register_lock.lock().await;
         let (rt, _push_guard) = loop {
             let rt = self.require_runtime().await?;
             let lock = push_lock_for(&self.push_locks, rt.actor_id);
@@ -1570,178 +1606,192 @@ impl MessengerEngine {
         // `lifecycle_lock` is now released: local sign-out is complete and the next sign-in
         // can proceed immediately even if remote revocation below is slow or stalled.
 
-        let mut revocation_err: Option<DomainError> = None;
-
-        // Phase 1: Matrix call-leave & device logout (outside `lifecycle_lock` and `push_locks`).
-        // - Synchronously await ONLY the current actor's pending Matrix logouts (or all pending
-        //   entries when logged out), concurrently via `JoinSet` — COALESCING onto any already
-        //   in-flight logout so a follow-up `logout()` NEVER falsely returns `Ok(())` while
-        //   Matrix revocation is still running or failing.
-        // - Any other actor's idle pending Matrix logouts are retried in detached background
-        //   tasks so a stalled prior account can NEVER block a newer account's `logout()`.
-        let (sync_matrix, bg_matrix) = {
-            let pending = self.pending_matrix_logouts.lock().await;
-            let mut sync_items = Vec::new();
-            let mut bg_items = Vec::new();
-            for item in pending.iter() {
-                if current_actor.is_none() || current_actor == Some(item.session.actor_id) {
-                    sync_items.push(item.clone());
-                } else if let Ok(guard) = item.in_flight.try_claim() {
-                    bg_items.push((item.clone(), guard));
-                }
-            }
-            (sync_items, bg_items)
-        };
-        for (item, guard) in bg_matrix {
-            let http = self.http.clone();
-            let data_dir = self.config.data_dir.clone();
-            let pending_matrix = self.pending_matrix_logouts.clone();
-            let pending_push = self.pending_push_unsubscribes.clone();
-            tokio::spawn(async move {
-                let res = execute_pending_matrix_logout(
-                    &item,
-                    &http,
-                    &data_dir,
-                    &pending_matrix,
-                    &pending_push,
-                )
-                .await;
-                guard.finish(&res);
-            });
-        }
-        let mut matrix_join = JoinSet::new();
-        for item in sync_matrix {
-            let http = self.http.clone();
-            let data_dir = self.config.data_dir.clone();
-            let pending_matrix = self.pending_matrix_logouts.clone();
-            let pending_push = self.pending_push_unsubscribes.clone();
-            matrix_join.spawn(async move {
-                run_or_coalesce_matrix_logout(item, http, data_dir, pending_matrix, pending_push)
-                    .await
-            });
-        }
-        while let Some(res) = matrix_join.join_next().await {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if revocation_err.is_none() {
-                        revocation_err = Some(err);
+        // Run Phase 1 (Matrix call-leave & device logout) and Phase 2 (GraphQL `unsubscribePush`)
+        // CONCURRENTLY via `tokio::join!` so a stalled Matrix OAuth retry after a lost response
+        // NEVER blocks GraphQL `unsubscribePush` from immediately using a still-usable bearer
+        // (server-go#263 D7).
+        let matrix_phase = async {
+            let mut matrix_err: Option<DomainError> = None;
+            let (sync_matrix, bg_matrix) = {
+                let pending = self.pending_matrix_logouts.lock().await;
+                let mut sync_items = Vec::new();
+                let mut bg_items = Vec::new();
+                for item in pending.iter() {
+                    if current_actor.is_none() || current_actor == Some(item.session.actor_id) {
+                        sync_items.push(item.clone());
+                    } else if let ClaimOutcome::Claimed(guard) = item.in_flight.try_claim() {
+                        bg_items.push((item.clone(), guard));
                     }
                 }
-                Err(err) => {
-                    if revocation_err.is_none() {
-                        revocation_err =
-                            Some(DomainError::Protocol(format!("matrix logout task: {err}")));
-                    }
-                }
-            }
-        }
-
-        // Phase 2: GraphQL `unsubscribePush` cleanup.
-        // - If `current_actor` is known, synchronize briefly ONLY on `push_locks[actor]` so
-        //   an in-flight `register_push_token` for THIS actor finishes its orphan cleanup first,
-        //   while a stalled GraphQL call for any OTHER actor NEVER blocks this logout!
-        // - Synchronously awaits ONLY the current actor's entries (or all pending entries when
-        //   logged out) concurrently via `JoinSet`, coalescing onto any already in-flight entry;
-        //   other actors' idle entries retry in detached background tasks.
-        let (sync_push, bg_push) = {
-            let _actor_push_guard = match current_actor {
-                Some(actor_id) => {
-                    let lock = push_lock_for(&self.push_locks, actor_id);
-                    Some(lock.lock_owned().await)
-                }
-                None => None,
+                (sync_items, bg_items)
             };
-            let active_sub = self.push_subscription_id.read().await;
-            let mut pending = self.pending_push_unsubscribes.lock().await;
-            let mut completed = self.completed_orphan_unsubscribes.lock().await;
-            let mut sync_items = Vec::new();
-            let mut bg_items = Vec::new();
-            pending.retain(|sub_key, entry| {
-                if completed.remove(sub_key) || *active_sub == Some(*sub_key) {
-                    false
-                } else {
-                    if current_actor.is_none() || current_actor == Some(sub_key.0) {
-                        sync_items.push((
-                            *sub_key,
-                            entry.seq,
-                            entry.tokens.clone(),
-                            entry.in_flight.clone(),
-                        ));
-                    } else if let Ok(guard) = entry.in_flight.try_claim() {
-                        bg_items.push((*sub_key, entry.seq, entry.tokens.clone(), guard));
+            for (item, guard) in bg_matrix {
+                let http = self.http.clone();
+                let data_dir = self.config.data_dir.clone();
+                let pending_matrix = self.pending_matrix_logouts.clone();
+                let pending_push = self.pending_push_unsubscribes.clone();
+                tokio::spawn(async move {
+                    let res = execute_pending_matrix_logout(
+                        &item,
+                        &http,
+                        &data_dir,
+                        &pending_matrix,
+                        &pending_push,
+                    )
+                    .await;
+                    let terminal = matches!(res, Ok(()) | Err(DomainError::Unauthenticated(_)));
+                    guard.finish(&res, terminal);
+                });
+            }
+            let mut matrix_join = JoinSet::new();
+            for item in sync_matrix {
+                let http = self.http.clone();
+                let data_dir = self.config.data_dir.clone();
+                let pending_matrix = self.pending_matrix_logouts.clone();
+                let pending_push = self.pending_push_unsubscribes.clone();
+                matrix_join.spawn(async move {
+                    run_or_coalesce_matrix_logout(
+                        item,
+                        http,
+                        data_dir,
+                        pending_matrix,
+                        pending_push,
+                    )
+                    .await
+                });
+            }
+            while let Some(res) = matrix_join.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if matrix_err.is_none() {
+                            matrix_err = Some(err);
+                        }
                     }
-                    true
-                }
-            });
-            (sync_items, bg_items)
-        };
-        for (sub_key, item_seq, tokens_for_id, guard) in bg_push {
-            let http = self.http.clone();
-            let gql = self.config.graphql_url.clone();
-            let push_locks = self.push_locks.clone();
-            let push_sub = self.push_subscription_id.clone();
-            let pending_push = self.pending_push_unsubscribes.clone();
-            let completed = self.completed_orphan_unsubscribes.clone();
-            tokio::spawn(async move {
-                let res = execute_pending_push_unsubscribe(
-                    sub_key,
-                    item_seq,
-                    &tokens_for_id,
-                    &http,
-                    &gql,
-                    &push_locks,
-                    &push_sub,
-                    &pending_push,
-                    &completed,
-                )
-                .await;
-                guard.finish(&res);
-            });
-        }
-        let mut push_join = JoinSet::new();
-        for (sub_key, item_seq, tokens_for_id, in_flight) in sync_push {
-            let http = self.http.clone();
-            let gql = self.config.graphql_url.clone();
-            let push_locks = self.push_locks.clone();
-            let push_sub = self.push_subscription_id.clone();
-            let pending_push = self.pending_push_unsubscribes.clone();
-            let completed = self.completed_orphan_unsubscribes.clone();
-            push_join.spawn(async move {
-                run_or_coalesce_push_unsubscribe(
-                    sub_key,
-                    item_seq,
-                    tokens_for_id,
-                    in_flight,
-                    http,
-                    gql,
-                    push_locks,
-                    push_sub,
-                    pending_push,
-                    completed,
-                )
-                .await
-            });
-        }
-        while let Some(res) = push_join.join_next().await {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if revocation_err.is_none() {
-                        revocation_err = Some(err);
-                    }
-                }
-                Err(err) => {
-                    if revocation_err.is_none() {
-                        revocation_err = Some(DomainError::Protocol(format!(
-                            "push unsubscribe task: {err}"
-                        )));
+                    Err(err) => {
+                        if matrix_err.is_none() {
+                            matrix_err =
+                                Some(DomainError::Protocol(format!("matrix logout task: {err}")));
+                        }
                     }
                 }
             }
-        }
+            matrix_err
+        };
 
-        if let Some(err) = revocation_err {
+        let push_phase = async {
+            let mut push_err: Option<DomainError> = None;
+            // Synchronize briefly before snapshotting `pending_push_unsubscribes`:
+            // - For `Some(actor_id)`: wait on `push_locks[actor_id]` so THIS actor's in-flight
+            //   `register_push_token` finishes orphan cleanup first without waiting on any other
+            //   actor's stalled `unsubscribePush`.
+            // - For `None` (follow-up retry after local sign-out): wait on `push_register_lock`
+            //   so any still-in-flight `register_push_token` finishes its orphan cleanup/queuing
+            //   before the retry snapshots the queue (never blocking on stalled `unsubscribePush`).
+            let (sync_push, bg_push) = {
+                let (_reg_guard, _actor_push_guard) = match current_actor {
+                    Some(actor_id) => {
+                        let lock = push_lock_for(&self.push_locks, actor_id);
+                        (None, Some(lock.lock_owned().await))
+                    }
+                    None => (
+                        Some(self.push_register_lock.clone().lock_owned().await),
+                        None,
+                    ),
+                };
+                let active_sub = self.push_subscription_id.read().await;
+                let mut pending = self.pending_push_unsubscribes.lock().await;
+                let mut completed = self.completed_orphan_unsubscribes.lock().await;
+                let mut sync_items = Vec::new();
+                let mut bg_items = Vec::new();
+                pending.retain(|sub_key, entry| {
+                    if completed.remove(sub_key) || *active_sub == Some(*sub_key) {
+                        false
+                    } else {
+                        if current_actor.is_none() || current_actor == Some(sub_key.0) {
+                            sync_items.push((
+                                *sub_key,
+                                entry.seq,
+                                entry.tokens.clone(),
+                                entry.in_flight.clone(),
+                            ));
+                        } else if let ClaimOutcome::Claimed(guard) = entry.in_flight.try_claim() {
+                            bg_items.push((*sub_key, entry.seq, entry.tokens.clone(), guard));
+                        }
+                        true
+                    }
+                });
+                (sync_items, bg_items)
+            };
+            for (sub_key, item_seq, tokens_for_id, guard) in bg_push {
+                let http = self.http.clone();
+                let gql = self.config.graphql_url.clone();
+                let push_locks = self.push_locks.clone();
+                let push_sub = self.push_subscription_id.clone();
+                let pending_push = self.pending_push_unsubscribes.clone();
+                let completed = self.completed_orphan_unsubscribes.clone();
+                tokio::spawn(async move {
+                    let res = execute_pending_push_unsubscribe(
+                        sub_key,
+                        item_seq,
+                        &tokens_for_id,
+                        &http,
+                        &gql,
+                        &push_locks,
+                        &push_sub,
+                        &pending_push,
+                        &completed,
+                    )
+                    .await;
+                    guard.finish(&res, res.is_ok());
+                });
+            }
+            let mut push_join = JoinSet::new();
+            for (sub_key, item_seq, tokens_for_id, in_flight) in sync_push {
+                let http = self.http.clone();
+                let gql = self.config.graphql_url.clone();
+                let push_locks = self.push_locks.clone();
+                let push_sub = self.push_subscription_id.clone();
+                let pending_push = self.pending_push_unsubscribes.clone();
+                let completed = self.completed_orphan_unsubscribes.clone();
+                push_join.spawn(async move {
+                    run_or_coalesce_push_unsubscribe(
+                        sub_key,
+                        item_seq,
+                        tokens_for_id,
+                        in_flight,
+                        http,
+                        gql,
+                        push_locks,
+                        push_sub,
+                        pending_push,
+                        completed,
+                    )
+                    .await
+                });
+            }
+            while let Some(res) = push_join.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if push_err.is_none() {
+                            push_err = Some(err);
+                        }
+                    }
+                    Err(err) => {
+                        if push_err.is_none() {
+                            push_err = Some(DomainError::Protocol(format!(
+                                "push unsubscribe task: {err}"
+                            )));
+                        }
+                    }
+                }
+            }
+            push_err
+        };
+
+        let (matrix_err, push_err) = tokio::join!(matrix_phase, push_phase);
+        if let Some(err) = matrix_err.or(push_err) {
             return Err(err);
         }
         Ok(())
@@ -2281,14 +2331,14 @@ async fn run_or_coalesce_matrix_logout(
 ) -> DomainResult<()> {
     loop {
         match item.in_flight.try_claim() {
-            Ok(guard) => {
+            ClaimOutcome::Claimed(guard) => {
                 let still_queued = pending_matrix_logouts
                     .lock()
                     .await
                     .iter()
                     .any(|e| e.seq == item.seq);
                 if !still_queued {
-                    guard.finish(&Ok(()));
+                    guard.finish(&Ok(()), true);
                     return Ok(());
                 }
                 let res = execute_pending_matrix_logout(
@@ -2299,15 +2349,17 @@ async fn run_or_coalesce_matrix_logout(
                     &pending_push_unsubscribes,
                 )
                 .await;
-                guard.finish(&res);
+                let terminal = matches!(res, Ok(()) | Err(DomainError::Unauthenticated(_)));
+                guard.finish(&res, terminal);
                 return res;
             }
-            Err(rx) => {
+            ClaimOutcome::Running(rx) => {
                 if let Some(res) = wait_inflight_result(rx).await {
                     return res;
                 }
                 // Prior runner was cancelled before settling — loop to claim & execute!
             }
+            ClaimOutcome::Done(res) => return res,
         }
     }
 }
@@ -2392,13 +2444,13 @@ async fn run_or_coalesce_push_unsubscribe(
 ) -> DomainResult<()> {
     loop {
         match in_flight.try_claim() {
-            Ok(guard) => {
+            ClaimOutcome::Claimed(guard) => {
                 let latest_tokens = {
                     let pending = pending_push_unsubscribes.lock().await;
                     match pending.get(&sub_key) {
                         Some(entry) if entry.seq == item_seq => entry.tokens.clone(),
                         _ => {
-                            guard.finish(&Ok(()));
+                            guard.finish(&Ok(()), true);
                             return Ok(());
                         }
                     }
@@ -2416,15 +2468,16 @@ async fn run_or_coalesce_push_unsubscribe(
                     &completed_orphan_unsubscribes,
                 )
                 .await;
-                guard.finish(&res);
+                guard.finish(&res, res.is_ok());
                 return res;
             }
-            Err(rx) => {
+            ClaimOutcome::Running(rx) => {
                 if let Some(res) = wait_inflight_result(rx).await {
                     return res;
                 }
                 // Prior runner was cancelled before settling — loop to claim & execute!
             }
+            ClaimOutcome::Done(res) => return res,
         }
     }
 }
