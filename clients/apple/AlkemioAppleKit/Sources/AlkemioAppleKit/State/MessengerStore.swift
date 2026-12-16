@@ -97,6 +97,11 @@ public final class MessengerStore {
     private var activeSignOutTask: Task<Error?, Never>?
     private var signOutTaskEpoch: UInt64 = 0
     private var signOutCompletionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    /// Tracks all in-flight profile/avatar async calls holding a reference to `client` so
+    /// `retireCurrentClient()` waits for them to unwind and release the engine after shutdown
+    /// cancels them in Rust, preventing `EngineDirLock` / `StoreWriterLease` contention.
+    private var activeProfileOperations: Set<UUID> = []
+    private var profileCompletionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private let retireTimeoutMs: UInt64
     private var draftSaveTask: Task<Void, Never>?
     private var typingResetTask: Task<Void, Never>?
@@ -129,6 +134,9 @@ public final class MessengerStore {
     /// Monotonically increasing profile save counter so saves stay serialized across sheet
     /// reopenings and late completions never clear a newer save's loading state.
     private var profileSaveEpoch: UInt64 = 0
+    /// Monotonically increasing counter incremented whenever an own-profile save commits,
+    /// allowing any read that started before the commit to detect it crossed the save.
+    private var profileSaveCompletedEpoch: UInt64 = 0
     /// Search hit pinned into `timeline` so background refreshes do not erase an older jumped-to hit.
     private var pinnedSearchMessage: FfiTimelineItem?
     /// Current cached timeline window size for `selectedRoomId`; grows as the user paginates
@@ -451,14 +459,61 @@ public final class MessengerStore {
                 )
             }
         }
-        guard let existing = client else { return }
+        var existing: AlkemioClientProtocol? = client
+        guard let target = existing else { return }
         let elapsedMs = (DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000
         let remainingMs = budgetMs > elapsedMs ? (budgetMs - elapsedMs) : 1
-        try await existing.shutdown(timeoutMs: remainingMs)
+        try await target.shutdown(timeoutMs: remainingMs)
         activeSubscriptionEpoch &+= 1
         eventSubscription?.cancel()
         eventSubscription = nil
         client = nil
+        existing = nil
+        // `existing.shutdown(...)` has already signalled Rust cancellation on all in-flight
+        // profile reads/saves and avatar hydrations. Wait within the remaining retirement budget
+        // for those Swift tasks to unwind and drop their strong `AlkemioClient` references so
+        // `EngineDirLock` and `StoreWriterLease` are guaranteed released before opening a new client.
+        if !activeProfileOperations.isEmpty {
+            let postShutdownElapsedMs = (DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000
+            let profileRemainingMs =
+                budgetMs > postShutdownElapsedMs ? (budgetMs - postShutdownElapsedMs) : 1
+            let waiterId = UUID()
+            let drained = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                if activeProfileOperations.isEmpty {
+                    cont.resume(returning: true)
+                    return
+                }
+                profileCompletionWaiters[waiterId] = cont
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: profileRemainingMs &* 1_000_000)
+                    if let pending = self?.profileCompletionWaiters.removeValue(forKey: waiterId) {
+                        pending.resume(returning: false)
+                    }
+                }
+            }
+            if !drained {
+                throw FfiError.Network(
+                    message: "Timed out waiting for active profile requests to release previous engine; try again in a moment"
+                )
+            }
+        }
+    }
+
+    private func beginProfileOperation() -> UUID {
+        let id = UUID()
+        activeProfileOperations.insert(id)
+        return id
+    }
+
+    private func endProfileOperation(_ id: UUID) {
+        activeProfileOperations.remove(id)
+        if activeProfileOperations.isEmpty && !profileCompletionWaiters.isEmpty {
+            let waiters = profileCompletionWaiters.values
+            profileCompletionWaiters.removeAll()
+            for cont in waiters {
+                cont.resume(returning: true)
+            }
+        }
     }
 
     /// User choice when graceful termination encounters a Keychain persistence failure.
@@ -551,6 +606,7 @@ public final class MessengerStore {
         profileRequestEpoch &+= 1
         myProfileEpoch &+= 1
         profileSaveEpoch &+= 1
+        profileSaveCompletedEpoch &+= 1
     }
 
     // MARK: - Core Event Handling
@@ -1253,11 +1309,19 @@ public final class MessengerStore {
 
     public func loadMyProfile() async {
         guard let client, sessionState == .signedIn else { return }
+        let opId = beginProfileOperation()
+        defer { endProfileOperation(opId) }
         let capturedSession = sessionEpoch
         let capturedSave = profileSaveEpoch
+        let capturedSaveCompleted = profileSaveCompletedEpoch
         do {
             var profile = try await client.getMyProfile()
-            guard sessionEpoch == capturedSession, profileSaveEpoch == capturedSave else { return }
+            guard sessionEpoch == capturedSession,
+                  profileSaveEpoch == capturedSave,
+                  profileSaveCompletedEpoch == capturedSaveCompleted
+            else {
+                return
+            }
             if profile.avatarMxcUri == nil,
                let prev = myProfile,
                prev.id == profile.id,
@@ -1285,7 +1349,10 @@ public final class MessengerStore {
 
     public func openActorProfile(actorId: String) async {
         guard let client, sessionState == .signedIn else { return }
+        let opId = beginProfileOperation()
+        defer { endProfileOperation(opId) }
         let capturedSession = sessionEpoch
+        let capturedSaveCompleted = profileSaveCompletedEpoch
         profileRequestEpoch &+= 1
         let capturedProfile = profileRequestEpoch
         inspectedProfile = myProfile?.id == actorId ? myProfile : nil
@@ -1299,6 +1366,15 @@ public final class MessengerStore {
             guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
                 return
             }
+            // If an own-profile save committed while this read was in flight, do not let the
+            // older read overwrite `myProfile` or regress a reopened self-profile sheet!
+            if profile.isSelf && profileSaveCompletedEpoch != capturedSaveCompleted {
+                if let latestSelf = myProfile, latestSelf.id == profile.id {
+                    inspectedProfile = latestSelf
+                }
+                isLoadingProfile = false
+                return
+            }
             if profile.avatarMxcUri == nil,
                let prev = inspectedProfile,
                prev.id == profile.id,
@@ -1308,7 +1384,7 @@ public final class MessengerStore {
             }
             inspectedProfile = profile
             var capturedSelfEpoch: UInt64? = nil
-            if myProfile?.id == profile.id {
+            if profile.isSelf || myProfile?.id == profile.id {
                 myProfileEpoch &+= 1
                 capturedSelfEpoch = myProfileEpoch
                 myProfile = profile
@@ -1333,7 +1409,10 @@ public final class MessengerStore {
 
     public func openMyProfile() async {
         guard let client, sessionState == .signedIn else { return }
+        let opId = beginProfileOperation()
+        defer { endProfileOperation(opId) }
         let capturedSession = sessionEpoch
+        let capturedSaveCompleted = profileSaveCompletedEpoch
         profileRequestEpoch &+= 1
         let capturedProfile = profileRequestEpoch
         inspectedProfile = myProfile
@@ -1344,6 +1423,15 @@ public final class MessengerStore {
         do {
             var profile = try await client.getMyProfile()
             guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
+                return
+            }
+            // If an own-profile save committed while this read was in flight, reject the stale
+            // read so it can never overwrite `myProfile` or regress the reopened sheet.
+            if profileSaveCompletedEpoch != capturedSaveCompleted {
+                if let latestSelf = myProfile {
+                    inspectedProfile = latestSelf
+                }
+                isLoadingProfile = false
                 return
             }
             if profile.avatarMxcUri == nil,
@@ -1399,6 +1487,9 @@ public final class MessengerStore {
             return false
         }
 
+        let opId = beginProfileOperation()
+        defer { endProfileOperation(opId) }
+
         let previousAvatarMxc = myProfile?.avatarMxcUri ?? inspectedProfile?.avatarMxcUri
         let previousAvatarFileId = myProfile?.avatarFileId ?? inspectedProfile?.avatarFileId
 
@@ -1420,17 +1511,17 @@ public final class MessengerStore {
                 updated.avatarMxcUri = previousAvatarMxc
             }
             if profileSaveEpoch == capturedSave {
+                profileSaveCompletedEpoch &+= 1
                 myProfileEpoch &+= 1
                 myProfile = updated
                 isSavingProfile = false
+                // Reconcile even a reopened self-profile sheet (whose `profileRequestEpoch`
+                // advanced during the save) whenever the sheet is currently inspecting self!
+                if inspectedProfile?.id == updated.id {
+                    inspectedProfile = updated
+                }
             }
-            let stillSameSheet =
-                profileRequestEpoch == capturedProfile
-                && inspectedProfile?.id == updated.id
-            if stillSameSheet {
-                inspectedProfile = updated
-            }
-            return stillSameSheet
+            return profileRequestEpoch == capturedProfile && inspectedProfile?.id == updated.id
         } catch {
             guard sessionEpoch == capturedSession else { return false }
             if profileSaveEpoch == capturedSave {
@@ -1445,7 +1536,9 @@ public final class MessengerStore {
 
     /// Hydrates the server-issued Matrix `avatar_url` locator ID asynchronously without
     /// blocking initial GraphQL profile display or profile saves. Validates both request
-    /// generation and `avatarFileId` so stale lookups never restore an outdated avatar.
+    /// generation and `avatarFileId` so stale lookups never restore an outdated avatar,
+    /// and registers with `activeProfileOperations` so `retireCurrentClient()` waits for
+    /// cancellation unwind before opening a replacement engine.
     private func hydrateProfileAvatar(
         actorId: String,
         expectedAvatarFileId: String?,
@@ -1454,7 +1547,9 @@ public final class MessengerStore {
         selfProfileEpoch capturedSelfEpoch: UInt64?,
         client: AlkemioClientProtocol
     ) {
+        let opId = beginProfileOperation()
         Task { @MainActor [weak self] in
+            defer { self?.endProfileOperation(opId) }
             guard let avatarMxc = try? await client.getActorAvatarMxc(actorUuid: actorId),
                   let self,
                   self.sessionEpoch == capturedSession

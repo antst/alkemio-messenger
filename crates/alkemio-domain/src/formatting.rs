@@ -404,7 +404,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
             }
 
             let after_lt = &rest[lt_pos + 1..];
-            let Some(gt_pos) = after_lt.find('>') else {
+            let Some(gt_pos) = find_html_tag_end(after_lt) else {
                 // Malformed unclosed `<`: treat literally if not skipping.
                 if skip_tag_depth == 0 {
                     let decoded = decode_html_entities(&rest[lt_pos..]);
@@ -423,7 +423,9 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
             rest = &after_lt[gt_pos + 1..];
 
             let is_closing = raw_tag.starts_with('/');
-            let tag_body = raw_tag.trim_start_matches('/').trim_end_matches('/').trim();
+            // Preserve the complete unstripped `tag_body` (without `.trim_end_matches('/')`)
+            // so unquoted attribute values like `href=https://alkem.io/` keep their trailing `/`.
+            let tag_body = raw_tag.trim_start_matches('/').trim();
             let tag_name = tag_body
                 .split(|c: char| c.is_ascii_whitespace() || c == '/')
                 .next()
@@ -547,6 +549,23 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
     }
     flush_html_paragraph(&mut blocks, &mut cur_spans);
     Some(blocks)
+}
+
+/// Finds the closing `>` of an HTML tag while ignoring `>` inside single- or double-quoted
+/// attribute values (HTML5 attribute-value tokenization).
+fn find_html_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
 }
 
 fn flush_html_paragraph(blocks: &mut Vec<RichBlock>, spans: &mut Vec<InlineSpan>) {
@@ -862,11 +881,13 @@ mod tests {
 
     #[test]
     fn mixed_code_and_link_html_parses_exact_href_attribute_and_falls_back_when_unreadable() {
-        // `data-href` must NOT masquerade as `href`, and whitespace around `=` MUST parse!
+        // `data-href` must NOT masquerade as `href`, `>` inside a quoted attribute must NOT
+        // truncate the tag, whitespace around `=` MUST parse, and unquoted trailing `/` MUST
+        // be preserved!
         let body = MessageBody {
-            plain: "Run `make ci` and read the docs (https://alkem.io/docs)".into(),
+            plain: "Run `make ci` and read the docs (https://alkem.io/docs/)".into(),
             html: Some(
-                "<p>Run <code>make ci</code> and read <a data-href=\"https://evil.example\" title=\"href='https://fake.example'\" href = \"https://alkem.io/docs?a=1&amp;b=2\">the docs</a> or <a href=\"https://alkem.io\">https://alkem.io</a></p>"
+                "<p>Run <code>make ci</code> and read <a data-href=\"https://evil.example\" title=\"a > b href='https://fake.example'\" href = https://alkem.io/docs/>the docs</a> or <a href=\"https://alkem.io?a=1&amp;b=2\">https://alkem.io?a=1&amp;b=2</a></p>"
                     .into(),
             ),
             mentions: Mentions::default(),
@@ -879,7 +900,7 @@ mod tests {
                     InlineSpan::Text("Run ".into()),
                     InlineSpan::Code("make ci".into()),
                     InlineSpan::Text(
-                        " and read the docs (https://alkem.io/docs?a=1&b=2) or https://alkem.io"
+                        " and read the docs (https://alkem.io/docs/) or https://alkem.io?a=1&b=2"
                             .into()
                     ),
                 ],

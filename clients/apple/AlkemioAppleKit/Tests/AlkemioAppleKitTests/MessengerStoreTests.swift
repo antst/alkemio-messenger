@@ -366,6 +366,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         if !shutdownErrors.isEmpty {
             throw shutdownErrors.removeFirst()
         }
+        if let avatarMxcGate {
+            await avatarMxcGate.release()
+        }
         startedSync = false
         didShutdown = true
     }
@@ -1192,33 +1195,91 @@ final class MessengerStoreTests: XCTestCase {
 
         // Switch sheet to another actor while own-profile save is still in flight;
         // `isSavingProfile` MUST remain true across reopening my profile, refusing any concurrent
-        // second save until the first finishes!
+        // second save (bounded with a 1.0s expectation so a regression can never hang!).
         await store.openActorProfile(actorId: "actor-vc")
         XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-vc")
         XCTAssertTrue(store.isSavingProfile)
         await store.openMyProfile()
         XCTAssertTrue(store.isSavingProfile)
-        let concurrentSaveRefused = await store.updateMyProfile(
-            FfiUpdateActorProfileInput(
-                displayName: "Concurrent Clobber",
-                tagline: nil,
-                description: nil,
-                handle: nil,
-                firstName: nil,
-                lastName: nil,
-                phone: nil
-            ),
-            expectedActorId: "actor-me"
-        )
+        let concurrentRefusedExp = expectation(description: "concurrent save refused immediately")
+        var concurrentSaveRefused = true
+        Task { @MainActor in
+            concurrentSaveRefused = await store.updateMyProfile(
+                FfiUpdateActorProfileInput(
+                    displayName: "Concurrent Clobber",
+                    tagline: nil,
+                    description: nil,
+                    handle: nil,
+                    firstName: nil,
+                    lastName: nil,
+                    phone: nil
+                ),
+                expectedActorId: "actor-me"
+            )
+            concurrentRefusedExp.fulfill()
+        }
+        let waitResult = await XCTWaiter.fulfillment(of: [concurrentRefusedExp], timeout: 1.0)
+        if waitResult != .completed {
+            await saveGate.release()
+            XCTFail("concurrent updateMyProfile hung instead of returning false immediately")
+        }
         XCTAssertFalse(concurrentSaveRefused)
-        await store.openActorProfile(actorId: "actor-vc")
+
+        // While still inspecting our REOPENED self profile (whose `profileRequestEpoch` advanced
+        // during the in-flight save!), completing the save MUST reconcile the reopened sheet to
+        // show the saved displayName instead of leaving the pre-save value!
         await saveGate.release()
         let lateResult = await lateSaveTask.value
         XCTAssertFalse(lateResult)
         XCTAssertFalse(store.isSavingProfile)
         XCTAssertEqual(try XCTUnwrap(store.myProfile).displayName, "Ada Late")
-        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-vc")
+        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).displayName, "Ada Late")
         mockClient.profileUpdateGate = nil
+
+        // Also verify that if a read started during an in-flight save finishes AFTER the save
+        // commits, the crossed read is rejected and NEVER overwrites `myProfile` or the sheet!
+        let crossReadGate = AsyncGate()
+        let crossSaveGate = AsyncGate()
+        mockClient.profileUpdateGate = crossSaveGate
+        let crossSaveTask = Task { @MainActor in
+            await store.updateMyProfile(
+                FfiUpdateActorProfileInput(
+                    displayName: "Ada Crossed Save",
+                    tagline: nil,
+                    description: nil,
+                    handle: nil,
+                    firstName: nil,
+                    lastName: nil,
+                    phone: nil
+                ),
+                expectedActorId: "actor-me"
+            )
+        }
+        let enteredCrossSave = expectation(description: "cross save entered gate")
+        Task { @MainActor in
+            await crossSaveGate.waitUntilEntered()
+            enteredCrossSave.fulfill()
+        }
+        await fulfillment(of: [enteredCrossSave], timeout: 1.0)
+        mockClient.profileFetchGate = crossReadGate
+        let crossReadTask = Task { @MainActor in
+            await store.openMyProfile()
+        }
+        let enteredCrossRead = expectation(description: "cross read entered gate")
+        Task { @MainActor in
+            await crossReadGate.waitUntilEntered()
+            enteredCrossRead.fulfill()
+        }
+        await fulfillment(of: [enteredCrossRead], timeout: 1.0)
+        // Save finishes FIRST, then the read (holding pre-save snapshot) returns AFTER save!
+        await crossSaveGate.release()
+        _ = await crossSaveTask.value
+        await crossReadGate.release()
+        await crossReadTask.value
+        mockClient.profileUpdateGate = nil
+        mockClient.profileFetchGate = nil
+        XCTAssertEqual(try XCTUnwrap(store.myProfile).displayName, "Ada Crossed Save")
+        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).displayName, "Ada Crossed Save")
 
         // Stalled avatar lookup MUST NOT block opening profile or saving, and hydrates asynchronously!
         let avatarGate = AsyncGate()
@@ -1287,5 +1348,84 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNil(store.myProfile)
         XCTAssertNil(store.inspectedProfile)
         XCTAssertFalse(store.showActorProfileSheet)
+    }
+
+    func testServerSwitchWaitsForAvatarHydrationToReleaseOldClientBeforeFactory() async throws {
+        var factoryCalls = 0
+        weak var firstClientRef: MockAlkemioClient?
+        let avatarGate = AsyncGate()
+        let myProfile = FfiActorProfile(
+            id: "actor-me",
+            isSelf: true,
+            actorType: "user",
+            kind: .user,
+            handle: "ada",
+            displayName: "Ada",
+            tagline: nil,
+            description: nil,
+            avatarFileId: nil,
+            avatarMxcUri: nil,
+            locationCity: nil,
+            locationCountry: nil,
+            locationDisplay: nil,
+            firstName: nil,
+            lastName: nil,
+            email: nil,
+            phone: nil,
+            skills: [],
+            keywords: [],
+            agentKind: nil,
+            knowledgeDescription: nil,
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: false)
+        )
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-avatar-retire-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in
+                factoryCalls += 1
+                if factoryCalls == 1 {
+                    let c = MockAlkemioClient()
+                    c.myProfileResult = myProfile
+                    c.profilesById[myProfile.id] = myProfile
+                    c.avatarMxcGate = avatarGate
+                    c.avatarMxcByActorId[myProfile.id] = "mxc://alkem.io/loc-1"
+                    firstClientRef = c
+                    return c
+                }
+                // Old client MUST have been released by BOTH `store.client` AND the avatar
+                // hydration Task BEFORE the replacement client factory is invoked!
+                XCTAssertNil(firstClientRef)
+                return MockAlkemioClient()
+            }
+        )
+
+        await store.signIn(with: AppConnectionConfig())
+        await store.openMyProfile()
+        let avatarEntered = expectation(description: "avatar hydration entered gate")
+        Task { @MainActor in
+            await avatarGate.waitUntilEntered()
+            avatarEntered.fulfill()
+        }
+        await fulfillment(of: [avatarEntered], timeout: 1.0)
+
+        // Sign out and switch server while avatar hydration was gated: `shutdown()` interrupts
+        // the lookup and `retireCurrentClient()` waits for the Swift task to drop `firstClientRef`!
+        await store.signOut()
+        let altConfig = AppConnectionConfig(
+            homeserverURL: "https://alt-profile.alkem.io",
+            graphqlURL: "https://alt-profile.alkem.io/graphql",
+            serverName: "alt-profile.alkem.io",
+            oauthClientID: "alkemio-messenger",
+            oauthRedirectURI: "io.alkem.messenger:/callback"
+        )
+        await store.signIn(with: altConfig)
+        XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertEqual(factoryCalls, 2)
     }
 }

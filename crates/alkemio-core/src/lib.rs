@@ -2786,28 +2786,76 @@ impl MessengerEngine {
     /// Loads a rich Alkemio actor profile from GraphQL immediately without blocking on
     /// Matrix profile avatar hydration (call [`Self::actor_avatar_mxc`] separately to
     /// resolve the server-issued Matrix `avatar_url` locator ID).
+    ///
+    /// Interruptible by `logout()`, account switch, `shutdown()`, and `force_shutdown()`.
     pub async fn actor_profile(&self, actor_id: ActorId) -> DomainResult<ActorProfile> {
         let rt = self.require_runtime().await?;
-        let mut profile = rt.graphql.actor_profile(actor_id).await?;
-        profile.is_self = profile.id == rt.actor_id;
-        Ok(profile)
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        tokio::select! {
+            res = rt.graphql.actor_profile(actor_id) => {
+                let mut profile = res?;
+                profile.is_self = profile.id == rt.actor_id;
+                Ok(profile)
+            }
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable("profile lookup cancelled by session change".into()))
+            }
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable("profile lookup cancelled by shutdown".into()))
+            }
+        }
     }
 
     pub async fn my_profile(&self) -> DomainResult<ActorProfile> {
         let rt = self.require_runtime().await?;
-        let mut profile = rt.graphql.actor_profile(rt.actor_id).await?;
-        profile.is_self = true;
-        Ok(profile)
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        tokio::select! {
+            res = rt.graphql.actor_profile(rt.actor_id) => {
+                let mut profile = res?;
+                profile.is_self = true;
+                Ok(profile)
+            }
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable("profile lookup cancelled by session change".into()))
+            }
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable("profile lookup cancelled by shutdown".into()))
+            }
+        }
     }
 
+    /// Updates the signed-in actor's profile via GraphQL `updateActor`.
+    ///
+    /// Interruptible by `logout()`, account switch, `shutdown()`, and `force_shutdown()`;
+    /// returns a distinct `DomainError::Unavailable` message when interrupted so callers can
+    /// distinguish an interrupted save (whose mutation may have committed on the server) from
+    /// a confirmed validation/authorization rejection.
     pub async fn update_my_profile(
         &self,
         input: UpdateActorProfileInput,
     ) -> DomainResult<ActorProfile> {
         let rt = self.require_runtime().await?;
-        let mut profile = rt.graphql.update_actor_profile(rt.actor_id, &input).await?;
-        profile.is_self = true;
-        Ok(profile)
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        tokio::select! {
+            res = rt.graphql.update_actor_profile(rt.actor_id, &input) => {
+                let mut profile = res?;
+                profile.is_self = true;
+                Ok(profile)
+            }
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable(
+                    "profile update interrupted by session change; server state may already reflect your changes".into(),
+                ))
+            }
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable(
+                    "profile update interrupted by shutdown; server state may already reflect your changes".into(),
+                ))
+            }
+        }
     }
 
     /// Resolves the server-issued Matrix `avatar_url` (`mxc://<server_name>/<locator_id>`)

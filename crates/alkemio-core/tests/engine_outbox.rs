@@ -8412,11 +8412,16 @@ async fn markdown_code_blocks_format_on_send_and_edit_and_actor_profile_derives_
 }
 
 #[tokio::test]
-async fn stalled_avatar_lookup_is_interrupted_on_shutdown_and_releases_dir_lock() {
+async fn stalled_avatar_and_graphql_profile_calls_are_interrupted_on_shutdown_and_release_dir_lock()
+{
     let actor_id = Uuid::new_v4();
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
     let profile_hit = Arc::new(tokio::sync::Notify::new());
     let profile_hit_srv = profile_hit.clone();
+    let gql_read_hit = Arc::new(tokio::sync::Notify::new());
+    let gql_read_hit_srv = gql_read_hit.clone();
+    let gql_save_hit = Arc::new(tokio::sync::Notify::new());
+    let gql_save_hit_srv = gql_save_hit.clone();
     let hold_socket = Arc::new(tokio::sync::Notify::new());
     let hold_socket_srv = hold_socket.clone();
 
@@ -8430,14 +8435,51 @@ async fn stalled_avatar_lookup_is_interrupted_on_shutdown_and_releases_dir_lock(
                 break;
             };
             let hit = profile_hit_srv.clone();
+            let gql_r = gql_read_hit_srv.clone();
+            let gql_s = gql_save_hit_srv.clone();
             let hold = hold_socket_srv.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&buf[..n]);
-                if head.starts_with("GET /_matrix/client/v3/profile/") {
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw_bytes.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
+                let first = raw.lines().next().unwrap_or("");
+                if first.starts_with("GET /_matrix/client/v3/profile/") {
                     hit.notify_one();
-                    // Deliberately stall the response forever until test finishes.
+                    hold.notified().await;
+                } else if first.starts_with("POST /graphql") && raw.contains("AlkemioActorProfile")
+                {
+                    gql_r.notify_one();
+                    hold.notified().await;
+                } else if first.starts_with("POST /graphql") && raw.contains("AlkemioUpdateActor") {
+                    gql_s.notify_one();
                     hold.notified().await;
                 } else {
                     let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
@@ -8477,16 +8519,35 @@ async fn stalled_avatar_lookup_is_interrupted_on_shutdown_and_releases_dir_lock(
         .await
         .unwrap();
 
-    // Launch avatar lookup holding an `Arc<MessengerEngine>` (mirroring UniFFI async task).
-    let eng_for_avatar = engine.clone();
+    // Launch stalled avatar lookup, GraphQL profile read, AND GraphQL profile save holding
+    // `Arc<MessengerEngine>` (mirroring UniFFI async tasks).
+    let eng_avatar = engine.clone();
     let avatar_task =
-        tokio::spawn(async move { eng_for_avatar.actor_avatar_mxc(ActorId(actor_id)).await });
+        tokio::spawn(async move { eng_avatar.actor_avatar_mxc(ActorId(actor_id)).await });
+    let eng_read = engine.clone();
+    let read_task = tokio::spawn(async move { eng_read.my_profile().await });
+    let eng_save = engine.clone();
+    let save_task = tokio::spawn(async move {
+        eng_save
+            .update_my_profile(alkemio_domain::UpdateActorProfileInput {
+                display_name: Some("Stalled Save".into()),
+                ..alkemio_domain::UpdateActorProfileInput::default()
+            })
+            .await
+    });
+
     tokio::time::timeout(std::time::Duration::from_secs(3), profile_hit.notified())
         .await
         .expect("timed out waiting for stalled profile request");
+    tokio::time::timeout(std::time::Duration::from_secs(3), gql_read_hit.notified())
+        .await
+        .expect("timed out waiting for stalled GraphQL profile read");
+    tokio::time::timeout(std::time::Duration::from_secs(3), gql_save_hit.notified())
+        .await
+        .expect("timed out waiting for stalled GraphQL profile save");
 
-    // Graceful shutdown interrupts the stalled avatar lookup immediately so `avatar_task`
-    // drops its `Arc<MessengerEngine>` and releases `EngineDirLock` for a replacement engine!
+    // Graceful shutdown interrupts ALL three stalled tasks immediately so they drop their
+    // `Arc<MessengerEngine>` handles and release `EngineDirLock` for a replacement engine!
     tokio::time::timeout(std::time::Duration::from_secs(3), engine.shutdown())
         .await
         .expect("shutdown timed out")
@@ -8496,6 +8557,19 @@ async fn stalled_avatar_lookup_is_interrupted_on_shutdown_and_releases_dir_lock(
         .expect("stalled avatar lookup was not interrupted by shutdown")
         .unwrap();
     assert!(matches!(avatar_res, Err(DomainError::Unavailable(_))));
+    let read_res = tokio::time::timeout(std::time::Duration::from_secs(2), read_task)
+        .await
+        .expect("stalled GraphQL profile read was not interrupted by shutdown")
+        .unwrap();
+    assert!(matches!(read_res, Err(DomainError::Unavailable(_))));
+    let save_res = tokio::time::timeout(std::time::Duration::from_secs(2), save_task)
+        .await
+        .expect("stalled GraphQL profile save was not interrupted by shutdown")
+        .unwrap();
+    assert!(matches!(
+        save_res,
+        Err(DomainError::Unavailable(msg)) if msg.contains("may already reflect your changes")
+    ));
 
     drop(engine);
 
