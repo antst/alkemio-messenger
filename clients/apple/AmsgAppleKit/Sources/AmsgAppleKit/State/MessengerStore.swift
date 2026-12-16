@@ -87,6 +87,8 @@ public final class MessengerStore {
 
     private var client: AmsgClientProtocol?
     private var eventSubscription: FfiSubscriptionProtocol?
+    private var activeSignOutTask: Task<Error?, Never>?
+    private var signOutTaskEpoch: UInt64 = 0
     private var draftSaveTask: Task<Void, Never>?
     private var typingResetTask: Task<Void, Never>?
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
@@ -207,22 +209,26 @@ public final class MessengerStore {
         let activeConfig = candidateConfig ?? connectionConfig
         let previousConfig = connectionConfig
         let switchedServer = activeConfig != connectionConfig
+        var switchedToCandidateConfig = false
 
-        if switchedServer {
-            activeSubscriptionEpoch &+= 1
-            eventSubscription?.cancel()
-            eventSubscription = nil
-            // Release the signed-out client BEFORE constructing the replacement so its
-            // single-writer `EngineDirLock` and `StoreWriterLease` are released first.
-            client = nil
-            connectionConfig = activeConfig
-        }
         sessionState = .signingIn
         errorBanner = nil
 
         do {
             guard let expectedRedirectURI = URL(string: activeConfig.oauthRedirectURI) else {
                 throw OAuthAuthorizerError.malformedCallback("invalid configured redirect URI")
+            }
+            if switchedServer {
+                // Wait for any in-flight remote `signOut()` and cleanly retire the previous
+                // engine through `shutdown()` BEFORE releasing its single-writer leases or
+                // switching `connectionConfig`. If retirement fails (pending revocation or
+                // sticky quit warning), the old engine stays intact and switch is rejected.
+                try await retireCurrentClient()
+                guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
+                    return
+                }
+                connectionConfig = activeConfig
+                switchedToCandidateConfig = true
             }
             let client = try ensureClient()
             let request = try await client.beginLogin()
@@ -253,20 +259,33 @@ public final class MessengerStore {
             }
         } catch OAuthAuthorizerError.cancelled {
             if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
-                if switchedServer {
-                    client = nil
-                    connectionConfig = previousConfig
+                if switchedToCandidateConfig {
+                    do {
+                        try await retireCurrentClient()
+                        connectionConfig = previousConfig
+                    } catch {
+                        // Candidate engine still holds pending login revocations or a sticky
+                        // ambiguous warning: keep it active so retries and app quit still run them.
+                        errorBanner = describeError(error)
+                    }
                 }
                 sessionState = .signedOut
             }
         } catch {
             if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
-                if switchedServer {
-                    client = nil
-                    connectionConfig = previousConfig
+                var displayError = describeError(error)
+                if switchedToCandidateConfig {
+                    do {
+                        try await retireCurrentClient()
+                        connectionConfig = previousConfig
+                    } catch let retireError {
+                        // Candidate engine still holds pending login revocations or a sticky
+                        // ambiguous warning: keep it active so retries and app quit still run them.
+                        displayError = "\(displayError) (\(describeError(retireError)))"
+                    }
                 }
                 sessionState = .signedOut
-                errorBanner = describeError(error)
+                errorBanner = displayError
             }
         }
     }
@@ -327,10 +346,15 @@ public final class MessengerStore {
         errorBanner = nil
 
         var remoteRevocationWarning: String?
-        if let client {
-            do {
-                try await client.logout()
-            } catch let ffiErr as FfiError {
+        if let logoutTask = startLogoutTask() {
+            signOutTaskEpoch &+= 1
+            let myTaskEpoch = signOutTaskEpoch
+            activeSignOutTask = logoutTask
+            let logoutErr = await logoutTask.value
+            if signOutTaskEpoch == myTaskEpoch {
+                activeSignOutTask = nil
+            }
+            if let ffiErr = logoutErr as? FfiError {
                 if case .Storage = ffiErr {
                     // Rust `logout()` deletes Keychain credentials FIRST; a storage failure means
                     // local credentials and runtime are still intact. Do NOT pretend sign-out worked.
@@ -341,9 +365,9 @@ public final class MessengerStore {
                 }
                 remoteRevocationWarning =
                     "Signed out locally, but remote revocation failed: \(describeError(ffiErr))"
-            } catch {
+            } else if let logoutErr {
                 remoteRevocationWarning =
-                    "Signed out locally, but remote revocation failed: \(describeError(error))"
+                    "Signed out locally, but remote revocation failed: \(describeError(logoutErr))"
             }
         }
 
@@ -356,6 +380,41 @@ public final class MessengerStore {
         if let remoteRevocationWarning, sessionState == .signedOut {
             errorBanner = remoteRevocationWarning
         }
+    }
+
+    /// Launches `client.logout()` inside a task that explicitly drops its captured client
+    /// reference in `defer` BEFORE `await task.value` resumes any waiter (`signOut()` or
+    /// `retireCurrentClient()`), so server switching never races a lingering `signOut()` ref.
+    private func startLogoutTask() -> Task<Error?, Never>? {
+        guard let target = client else { return nil }
+        return Task {
+            var captured: AmsgClientProtocol? = target
+            defer { captured = nil }
+            do {
+                try await captured?.logout()
+                return nil
+            } catch {
+                return error
+            }
+        }
+    }
+
+    /// Waits for any in-flight remote `signOut()` and gracefully shuts down the current
+    /// engine before releasing it so:
+    /// 1. `signOut()` has already dropped its strong reference to the old client before ARC
+    ///    releases its single-writer `EngineDirLock` and `StoreWriterLease`, and
+    /// 2. Any pending aborted-login revocations or sticky ambiguous quit warnings are drained
+    ///    (or keep the engine retained on failure) rather than silently discarded.
+    private func retireCurrentClient() async throws {
+        if let signOutTask = activeSignOutTask {
+            _ = await signOutTask.value
+        }
+        guard let existing = client else { return }
+        try await existing.shutdown(timeoutMs: 5_000)
+        activeSubscriptionEpoch &+= 1
+        eventSubscription?.cancel()
+        eventSubscription = nil
+        client = nil
     }
 
     /// User choice when graceful termination encounters a Keychain persistence failure.

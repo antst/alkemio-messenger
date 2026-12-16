@@ -60,6 +60,7 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     var loggedOut = false
     var completeLoginDelayNs: UInt64 = 0
     var completeLoginCancelledByLogout = false
+    var completeLoginError: Error?
     var logoutError: Error?
     var logoutDelayNs: UInt64 = 0
     var emitSessionClearedMidLogout = false
@@ -128,6 +129,9 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
         }
         if completeLoginCancelledByLogout {
             throw FfiError.Unauthenticated(message: "login cancelled by concurrent logout")
+        }
+        if let completeLoginError {
+            throw completeLoginError
         }
     }
     func createDirect(peerActorUuid: String) async throws -> String { "dm-\(peerActorUuid)" }
@@ -731,5 +735,86 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertEqual(store.sessionState, .signedIn)
         XCTAssertEqual(store.connectionConfig, altConfig)
+    }
+
+    /// Round 23 Findings 1 & 2:
+    /// 1. Switching servers immediately after `SessionChanged(false)` while remote `signOut()`
+    ///    is still running MUST await `signOut()` and retire+deallocate the old client BEFORE
+    ///    constructing the replacement engine.
+    /// 2. When a candidate server's `completeLogin()` fails and `shutdown()` fails (pending
+    ///    revocation / sticky ambiguous warning), the candidate client MUST be retained so
+    ///    subsequent `store.shutdown()` / app quit still surfaces those obligations!
+    func testServerSwitchAwaitsSignOutAndRetainsFailedCandidateWithPendingObligations() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("amsg-retire-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        weak var firstClientRef: MockAmsgClient?
+        var secondClient: MockAmsgClient?
+        var factoryCalls = 0
+        var firstDeallocatedBeforeSecondFactory = false
+
+        let store = MessengerStore(
+            dataDir: tmpDir.path,
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in
+                factoryCalls += 1
+                if factoryCalls == 2 {
+                    firstDeallocatedBeforeSecondFactory = (firstClientRef == nil)
+                }
+                let created = MockAmsgClient()
+                if factoryCalls == 1 {
+                    created.emitSessionClearedMidLogout = true
+                    created.logoutDelayNs = 80_000_000
+                    firstClientRef = created
+                } else {
+                    // Candidate fails completeLogin AND still holds pending revocation/sticky warning!
+                    created.completeLoginError = FfiError.Network(message: "whoami failed")
+                    created.shutdownErrors = [
+                        FfiError.Network(message: "pending login revocation or sticky quit warning"),
+                        FfiError.Network(message: "still unconfirmed"),
+                    ]
+                    secondClient = created
+                }
+                return created
+            }
+        )
+
+        // 1. Sign in on initial server, then trigger slow remote signOut that emits
+        //    `SessionChanged(false)` immediately so UI enters `.signedOut` before logout returns.
+        await store.signIn()
+        XCTAssertEqual(store.sessionState, .signedIn)
+        let signOutTask = Task { await store.signOut() }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertEqual(store.sessionState, .signedOut)
+
+        // Switch server WHILE `signOut()` is still suspended in remote logout!
+        let altConfig = AppConnectionConfig(
+            homeserverURL: "https://alt2.alkem.io",
+            graphqlURL: "https://alt2.alkem.io/graphql",
+            serverName: "alt2.alkem.io",
+            oauthClientID: "alkemio-messenger",
+            oauthRedirectURI: "io.alkem.messenger:/callback"
+        )
+        await store.signIn(with: altConfig)
+        await signOutTask.value
+
+        XCTAssertTrue(
+            firstDeallocatedBeforeSecondFactory,
+            "server switch during in-flight signOut must wait for signOut and deallocate old client before factory"
+        )
+        XCTAssertEqual(store.sessionState, .signedOut)
+        // Candidate's shutdown failed during error cleanup -> candidate MUST stay retained
+        // so app quit (`store.shutdown()`) still surfaces the pending revocation / sticky warning!
+        XCTAssertNotNil(secondClient)
+        XCTAssertEqual(store.connectionConfig, altConfig)
+        do {
+            try await store.shutdown(timeoutMs: 1_000)
+            XCTFail("expected retained candidate client to surface pending shutdown obligation")
+        } catch {
+            // Expected!
+        }
     }
 }
