@@ -736,11 +736,6 @@ private struct MacComposerTextView: NSViewRepresentable {
         textView.textContainerInset = NSSize(width: 0, height: 2)
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
-        if #available(macOS 15.0, *) {
-            // Suppress macOS Apple Intelligence inline Writing Tools floating pill, which
-            // overlaps the emoji button immediately to the left of the compact chat composer.
-            textView.writingToolsBehavior = .none
-        }
         textView.sendKeyBehavior = sendKeyBehavior
         textView.onSend = onSend
         textView.onPasteAttachments = onPasteAttachments

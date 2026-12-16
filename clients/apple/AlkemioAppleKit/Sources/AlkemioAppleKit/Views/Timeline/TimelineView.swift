@@ -297,7 +297,7 @@ public struct TimelineView: View {
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(alignment: .bottom, spacing: 10) {
                 Button {
                     if let roomId = store.selectedRoomId {
                         pendingPickerTarget = (roomId: roomId, sessionEpoch: store.sessionEpoch)
@@ -312,49 +312,53 @@ public struct TimelineView: View {
                 .buttonStyle(.plain)
                 .help("Attach file or image")
 
-                Button {
-                    showComposerEmojiPicker.toggle()
-                } label: {
-                    Image(systemName: "face.smiling")
-                        .font(.system(size: 17))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .help("Insert emoji")
-                .popover(isPresented: $showComposerEmojiPicker, arrowEdge: .top) {
-                    EmojiPickerView { emoji in
-                        composerInsertion = ComposerInsertionRequest(text: emoji)
+                HStack(alignment: .bottom, spacing: 6) {
+                    ComposerTextInput(
+                        placeholder: staged.isEmpty ? "Write a message…" : "Add a caption…",
+                        text: Binding(
+                            get: { store.composerText },
+                            set: { store.onComposerTextChanged($0) }
+                        ),
+                        contextID: store.selectedRoomId ?? "",
+                        sendKeyBehavior: store.sendKeyBehavior,
+                        maxLines: 6,
+                        fontSize: 14,
+                        insertionRequest: composerInsertion,
+                        onPasteAttachments: { pasted in
+                            store.stagePastedAttachments(pasted)
+                        }
+                    ) {
+                        Task { await store.submitComposerMessage() }
+                    }
+
+                    Button {
+                        showComposerEmojiPicker.toggle()
+                    } label: {
+                        Image(systemName: "face.smiling")
+                            .font(.system(size: 17))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Insert emoji")
+                    .popover(isPresented: $showComposerEmojiPicker, arrowEdge: .top) {
+                        EmojiPickerView { emoji in
+                            composerInsertion = ComposerInsertionRequest(text: emoji)
+                            showComposerEmojiPicker = false
+                        }
+                    }
+                    .onDisappear {
+                        showComposerEmojiPicker = false
+                    }
+                    .onChange(of: store.selectedRoomId) { _, _ in
                         showComposerEmojiPicker = false
                     }
                 }
-                .onDisappear {
-                    showComposerEmojiPicker = false
-                }
-                .onChange(of: store.selectedRoomId) { _, _ in
-                    showComposerEmojiPicker = false
-                }
-
-                ComposerTextInput(
-                    placeholder: staged.isEmpty ? "Write a message…" : "Add a caption…",
-                    text: Binding(
-                        get: { store.composerText },
-                        set: { store.onComposerTextChanged($0) }
-                    ),
-                    contextID: store.selectedRoomId ?? "",
-                    sendKeyBehavior: store.sendKeyBehavior,
-                    maxLines: 6,
-                    fontSize: 14,
-                    insertionRequest: composerInsertion,
-                    onPasteAttachments: { pasted in
-                        store.stagePastedAttachments(pasted)
-                    }
-                ) {
-                    Task { await store.submitComposerMessage() }
-                }
-                .padding(.horizontal, 12)
+                .padding(.leading, 22)
+                .padding(.trailing, 10)
                 .padding(.vertical, 8)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+                .padding(.leading, 8)
 
                 Button {
                     Task { await store.submitComposerMessage() }

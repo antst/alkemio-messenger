@@ -172,57 +172,61 @@ public struct InspectorView: View {
                 .buttonStyle(.plain)
                 .help("Attach file or image to thread")
 
-                Button {
-                    showThreadEmojiPicker.toggle()
-                } label: {
-                    Image(systemName: "face.smiling")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 26)
-                }
-                .buttonStyle(.plain)
-                .help("Insert emoji")
-                .popover(isPresented: $showThreadEmojiPicker, arrowEdge: .top) {
-                    EmojiPickerView { emoji in
-                        threadInsertion = ComposerInsertionRequest(text: emoji)
+                HStack(alignment: .bottom, spacing: 4) {
+                    ComposerTextInput(
+                        placeholder: threadStaged.isEmpty ? "Reply in thread…" : "Add a caption…",
+                        text: Binding(
+                            get: { store.threadComposerText },
+                            set: { store.onThreadComposerTextChanged($0) }
+                        ),
+                        contextID: "\(store.selectedRoomId ?? "")|\(rootId)",
+                        sendKeyBehavior: store.sendKeyBehavior,
+                        maxLines: 4,
+                        fontSize: 13,
+                        insertionRequest: threadInsertion,
+                        onPasteAttachments: { pasted in
+                            guard let roomId = store.selectedRoomId else { return }
+                            store.stagePastedAttachments(
+                                pasted,
+                                targetRoomId: roomId,
+                                threadRootId: rootId
+                            )
+                        }
+                    ) {
+                        Task { await store.sendThreadReply() }
+                    }
+
+                    Button {
+                        showThreadEmojiPicker.toggle()
+                    } label: {
+                        Image(systemName: "face.smiling")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Insert emoji")
+                    .popover(isPresented: $showThreadEmojiPicker, arrowEdge: .top) {
+                        EmojiPickerView { emoji in
+                            threadInsertion = ComposerInsertionRequest(text: emoji)
+                            showThreadEmojiPicker = false
+                        }
+                    }
+                    .onDisappear {
+                        showThreadEmojiPicker = false
+                    }
+                    .onChange(of: store.selectedRoomId) { _, _ in
+                        showThreadEmojiPicker = false
+                    }
+                    .onChange(of: rootId) { _, _ in
                         showThreadEmojiPicker = false
                     }
                 }
-                .onDisappear {
-                    showThreadEmojiPicker = false
-                }
-                .onChange(of: store.selectedRoomId) { _, _ in
-                    showThreadEmojiPicker = false
-                }
-                .onChange(of: rootId) { _, _ in
-                    showThreadEmojiPicker = false
-                }
-
-                ComposerTextInput(
-                    placeholder: threadStaged.isEmpty ? "Reply in thread…" : "Add a caption…",
-                    text: Binding(
-                        get: { store.threadComposerText },
-                        set: { store.onThreadComposerTextChanged($0) }
-                    ),
-                    contextID: "\(store.selectedRoomId ?? "")|\(rootId)",
-                    sendKeyBehavior: store.sendKeyBehavior,
-                    maxLines: 4,
-                    fontSize: 13,
-                    insertionRequest: threadInsertion,
-                    onPasteAttachments: { pasted in
-                        guard let roomId = store.selectedRoomId else { return }
-                        store.stagePastedAttachments(
-                            pasted,
-                            targetRoomId: roomId,
-                            threadRootId: rootId
-                        )
-                    }
-                ) {
-                    Task { await store.sendThreadReply() }
-                }
-                .padding(.horizontal, 10)
+                .padding(.leading, 20)
+                .padding(.trailing, 8)
                 .padding(.vertical, 7)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                .padding(.leading, 6)
                 Button {
                     Task { await store.sendThreadReply() }
                 } label: {
