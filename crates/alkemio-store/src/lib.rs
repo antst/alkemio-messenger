@@ -413,14 +413,16 @@ impl LocalStore {
     /// already-cached timeline copy to `MessageContent::Redacted`, and immediately clears
     /// `last_message_preview` on any matching room so neither stalled reconciliation nor an
     /// in-flight pre-redaction `/messages` response can restore deleted text.
-    pub fn record_redactions(&self, redacted: &[(RoomId, MessageId)]) -> DomainResult<bool> {
+    /// Returns the deduplicated list of `RoomId`s whose cached timeline messages were mutated.
+    pub fn record_redactions(&self, redacted: &[(RoomId, MessageId)]) -> DomainResult<Vec<RoomId>> {
         if redacted.is_empty() {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let now = now_ms();
-        let mut changed = false;
+        let mut mutated_timeline_rooms: Vec<RoomId> = Vec::new();
+        let mut seen_rooms: HashSet<RoomId> = HashSet::new();
         for (room_id, event_id) in redacted {
             let room_key = room_id.0.to_string();
             let event_key = event_id.0.to_string();
@@ -449,6 +451,9 @@ impl LocalStore {
                     params![updated_msg, event_key],
                 )
                 .map_err(sql_err)?;
+                if seen_rooms.insert(*room_id) {
+                    mutated_timeline_rooms.push(*room_id);
+                }
             }
 
             let raw_room: Option<String> = tx
@@ -471,11 +476,10 @@ impl LocalStore {
                     params![updated_json, now, room_key],
                 )
                 .map_err(sql_err)?;
-                changed = true;
             }
         }
         tx.commit().map_err(sql_err)?;
-        Ok(changed)
+        Ok(mutated_timeline_rooms)
     }
 
     // ---- Sync Reconciliation Cursors ----
@@ -1047,7 +1051,13 @@ impl LocalStore {
         } else {
             allocate_membership_gen(&tx)?
         };
-        let json = serde_json::to_string(room).map_err(ser_err)?;
+        let mut sanitized = room.clone();
+        if let Some(last_id) = sanitized.last_message_id
+            && is_event_redacted_on(&tx, &room_key, &last_id.0.to_string())?
+        {
+            sanitized.last_message_preview = None;
+        }
+        let json = serde_json::to_string(&sanitized).map_err(ser_err)?;
         tx.execute(
             r#"
             INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
@@ -1064,12 +1074,12 @@ impl LocalStore {
             "#,
             params![
                 room_key,
-                room_kind_key(room.kind),
-                room.is_pinned as i64,
-                room.is_muted as i64,
-                room.is_archived as i64,
-                room.unread_count as i64,
-                room.last_message_ts_ms,
+                room_kind_key(sanitized.kind),
+                sanitized.is_pinned as i64,
+                sanitized.is_muted as i64,
+                sanitized.is_archived as i64,
+                sanitized.unread_count as i64,
+                sanitized.last_message_ts_ms,
                 json,
                 now_ms(),
                 new_membership_gen,
@@ -1149,20 +1159,48 @@ impl LocalStore {
 
     pub fn upsert_message(&self, item: &TimelineItem) -> DomainResult<()> {
         let conn = self.lock()?;
-        upsert_message_on(&conn, item)
+        let _ = upsert_message_on(&conn, item)?;
+        Ok(())
     }
 
-    pub fn upsert_messages_batch(&self, items: &[TimelineItem]) -> DomainResult<()> {
+    /// Upserts a batch of timeline items and returns the tombstone-sanitized items actually
+    /// persisted so callers (e.g. `fetch_room_history`, `fetch_thread_replies`) never return
+    /// pre-redaction bodies that contradict the local cache.
+    pub fn upsert_messages_batch(&self, items: &[TimelineItem]) -> DomainResult<Vec<TimelineItem>> {
         if items.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
+        let mut sanitized = Vec::with_capacity(items.len());
         for item in items {
-            upsert_message_on(&tx, item)?;
+            sanitized.push(upsert_message_on(&tx, item)?);
         }
         tx.commit().map_err(sql_err)?;
-        Ok(())
+        Ok(sanitized)
+    }
+
+    /// Applies persisted event-level redaction tombstones to a slice of timeline items
+    /// without mutating the `messages` table (used for read-only views like `fetch_room_threads`).
+    pub fn sanitize_timeline_items(
+        &self,
+        items: &[TimelineItem],
+    ) -> DomainResult<Vec<TimelineItem>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let mut copy = item.clone();
+            if copy.content != MessageContent::Redacted
+                && is_event_redacted_on(&conn, &copy.room_id.0.to_string(), &copy.id.0.to_string())?
+            {
+                copy.content = MessageContent::Redacted;
+            }
+            out.push(copy);
+        }
+        Ok(out)
     }
 
     pub fn delete_message(&self, message_id: MessageId) -> DomainResult<()> {
@@ -1900,7 +1938,7 @@ fn is_event_redacted_on(conn: &Connection, room_key: &str, event_key: &str) -> D
     Ok(found.is_some())
 }
 
-fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<()> {
+fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<TimelineItem> {
     let room_key = item.room_id.0.to_string();
     let event_key = item.id.0.to_string();
     let mut effective_item = item.clone();
@@ -1950,7 +1988,7 @@ fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<()>
             .map_err(sql_err)?;
         }
     }
-    Ok(())
+    Ok(effective_item)
 }
 
 fn update_message_send_state(
@@ -1972,7 +2010,8 @@ fn update_message_send_state(
     };
     let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
     item.send_state = new_state;
-    upsert_message_on(conn, &item)
+    let _ = upsert_message_on(conn, &item)?;
+    Ok(())
 }
 
 fn decode_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DomainResult<OutboxItem>> {

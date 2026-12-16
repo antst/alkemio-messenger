@@ -22,6 +22,7 @@ use alkemio_domain::{
 use alkemio_graphql::AlkemioGraphqlClient;
 use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
 use alkemio_store::{LocalStore, ReconcileCommitOutcome};
+use futures_util::stream::{self, StreamExt};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
@@ -1824,9 +1825,16 @@ impl MessengerEngine {
                             if let Err(err) = store_inner.sync_rooms(&batch.rooms) {
                                 warn!(error = %err, "failed to reconcile synced rooms");
                             }
-                            if let Err(err) = store_inner.record_redactions(&batch.redacted_events)
-                            {
-                                warn!(error = %err, "failed to record Sliding Sync redactions");
+                            match store_inner.record_redactions(&batch.redacted_events) {
+                                Ok(mutated_rooms) => {
+                                    for room_id in mutated_rooms {
+                                        let _ = events_inner
+                                            .send(CoreEvent::TimelineUpdated { room_id });
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "failed to record Sliding Sync redactions");
+                                }
                             }
                             if let Ok(cached) =
                                 store_inner.list_conversations(&ChatFilter::All, false)
@@ -2478,10 +2486,11 @@ impl MessengerEngine {
         limit: u32,
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
-        let page = rt.matrix.fetch_messages(room_id, from_token, limit).await?;
+        let mut page = rt.matrix.fetch_messages(room_id, from_token, limit).await?;
         // Persist fetched history pages without touching `room_sync_state` or
-        // `room_dirty_targets` so manual pagination never drops pending sync work.
-        rt.store.upsert_messages_batch(&page.items)?;
+        // `room_dirty_targets` so manual pagination never drops pending sync work,
+        // and return the tombstone-sanitized items matching the local cache.
+        page.items = rt.store.upsert_messages_batch(&page.items)?;
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         Ok(page)
     }
@@ -2493,7 +2502,9 @@ impl MessengerEngine {
         limit: u32,
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
-        rt.matrix.fetch_threads(room_id, from_token, limit).await
+        let mut page = rt.matrix.fetch_threads(room_id, from_token, limit).await?;
+        page.items = rt.store.sanitize_timeline_items(&page.items)?;
+        Ok(page)
     }
 
     pub async fn fetch_thread_replies(
@@ -2504,11 +2515,11 @@ impl MessengerEngine {
         limit: u32,
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
-        let page = rt
+        let mut page = rt
             .matrix
             .fetch_thread_replies(room_id, root_id, from_token, limit)
             .await?;
-        rt.store.upsert_messages_batch(&page.items)?;
+        page.items = rt.store.upsert_messages_batch(&page.items)?;
         Ok(page)
     }
 
@@ -3824,28 +3835,19 @@ async fn reconcile_dirty_rooms(
     }
     let started = std::time::Instant::now();
     let total_rooms = dirty_rooms.len();
-    let sem = Arc::new(tokio::sync::Semaphore::new(CONCURRENT_RECONCILE_ROOMS));
-    let mut set = tokio::task::JoinSet::new();
-
-    for room_id in dirty_rooms {
-        let matrix = matrix.clone();
-        let store = store.clone();
-        let events = events.clone();
-        let sem = sem.clone();
-        set.spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return RoomReconcileStatus::Failed;
-            };
-            reconcile_single_room(&matrix, &store, &events, room_id).await
-        });
-    }
+    // Run room reconciliations inline via `buffer_unordered` (instead of detached `JoinSet`
+    // tasks) so cancellation can ONLY occur at `.await` points and NEVER releases the
+    // caller's `reconcile_lock` while a spawned child task is still inside synchronous SQLite code.
     let mut had_failures = false;
     let mut any_completed = false;
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(RoomReconcileStatus::Completed) => any_completed = true,
-            Ok(RoomReconcileStatus::Skipped) => {}
-            Ok(RoomReconcileStatus::Failed) | Err(_) => had_failures = true,
+    let mut stream = stream::iter(dirty_rooms)
+        .map(|room_id| reconcile_single_room(matrix, store, events, room_id))
+        .buffer_unordered(CONCURRENT_RECONCILE_ROOMS);
+    while let Some(status) = stream.next().await {
+        match status {
+            RoomReconcileStatus::Completed => any_completed = true,
+            RoomReconcileStatus::Skipped => {}
+            RoomReconcileStatus::Failed => had_failures = true,
         }
     }
     let remaining_dirty = store.has_dirty_rooms().unwrap_or(had_failures);

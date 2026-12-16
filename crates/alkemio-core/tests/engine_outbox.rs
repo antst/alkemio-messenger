@@ -10263,3 +10263,269 @@ async fn manual_reconcile_cancels_on_same_actor_relogin_and_cannot_commit_stale_
     }
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn redaction_tombstones_govern_upsert_room_history_apis_and_timeline_events() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let room_str = codec.format_room(room_id);
+    let actor = ActorId(Uuid::new_v4());
+    let user_str = codec.format_user(actor);
+    let ev1 = MessageId(Uuid::now_v7());
+    let redact_ev = MessageId(Uuid::now_v7());
+    let ev1_str = codec.format_event(ev1);
+    let redact_ev_str = codec.format_event(redact_ev);
+
+    let sync_step = Arc::new(AtomicUsize::new(0));
+    let sync_step_srv = sync_step.clone();
+    let deliver_redaction = Arc::new(AtomicBool::new(false));
+    let deliver_redaction_srv = deliver_redaction.clone();
+    let fail_messages = Arc::new(AtomicBool::new(true));
+    let fail_messages_srv = fail_messages.clone();
+
+    let (base, _) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            let body = serde_json::to_vec(&json!({
+                "versions": ["v1.11"],
+                "unstable_features": { "org.matrix.simplified_msc3575": true }
+            }))
+            .unwrap();
+            (200, body)
+        } else if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            let step = sync_step_srv.fetch_add(1, Ordering::SeqCst);
+            if step == 0 {
+                let body = serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {
+                        room_str.clone(): {
+                            "name": "Tombstone Full Room",
+                            "initial": true,
+                            "required_state": [{
+                                "type": "m.room.create",
+                                "state_key": "",
+                                "sender": user_str,
+                                "origin_server_ts": 1000,
+                                "event_id": "$01960f0c-6c2d-7a2b-8f1e-000000000401",
+                                "content": {}
+                            }],
+                            "timeline": [{
+                                "type": "m.room.message",
+                                "event_id": ev1_str,
+                                "sender": user_str,
+                                "origin_server_ts": 1000,
+                                "content": { "msgtype": "m.text", "body": "classified" }
+                            }]
+                        }
+                    }
+                }))
+                .unwrap();
+                (200, body)
+            } else if deliver_redaction_srv.swap(false, Ordering::SeqCst) {
+                let body = serde_json::to_vec(&json!({
+                    "pos": format!("{}", step + 1),
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {
+                        room_str.clone(): {
+                            "timeline": [{
+                                "type": "m.room.redaction",
+                                "event_id": redact_ev_str,
+                                "sender": user_str,
+                                "origin_server_ts": 2000,
+                                "redacts": ev1_str,
+                                "content": {}
+                            }]
+                        }
+                    }
+                }))
+                .unwrap();
+                (200, body)
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let body = serde_json::to_vec(&json!({
+                    "pos": format!("{}", step + 1),
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {}
+                }))
+                .unwrap();
+                (200, body)
+            }
+        } else if req.method == "GET" && req.path.contains("/messages?") {
+            if fail_messages_srv.load(Ordering::SeqCst) {
+                return (503, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec());
+            }
+            // Stale pre-redaction history page still containing "classified"!
+            let body = serde_json::to_vec(&json!({
+                "chunk": [{
+                    "type": "m.room.message",
+                    "event_id": ev1_str,
+                    "sender": user_str,
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "classified" }
+                }]
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.method == "GET"
+            && (req.path.contains("/relations/") || req.path.contains("/threads"))
+        {
+            let body = serde_json::to_vec(&json!({
+                "chunk": [{
+                    "type": "m.room.message",
+                    "event_id": ev1_str,
+                    "sender": user_str,
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "classified" }
+                }]
+            }))
+            .unwrap();
+            (200, body)
+        } else {
+            (200, b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-tomb-full".into()),
+            access_token: "tok-tomb-full".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+
+    // Seed cached timeline message before redaction arrives while /messages returns 503.
+    acct_store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: ev1,
+            matrix_event_id: codec.format_event(ev1),
+            room_id,
+            sender_id: actor,
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 1000,
+            content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+                plain: "classified".into(),
+                html: None,
+                mentions: alkemio_domain::Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
+
+    let mut events = engine.subscribe();
+    engine.start_sync().await.unwrap();
+
+    // Wait for batch-1 room summary with preview "classified".
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(rooms) = engine.cached_conversations(&alkemio_domain::ChatFilter::All, false)
+            && let Some(r) = rooms.iter().find(|r| r.id == room_id)
+            && r.last_message_preview.as_deref() == Some("classified")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Capture a stale summary BEFORE redaction (simulating concurrent pin/archive read).
+    let mut stale_pinned = acct_store.get_room(room_id).unwrap().unwrap();
+    stale_pinned.is_pinned = true;
+
+    // Drain prior events, then deliver Sliding Sync redaction while /messages returns 503:
+    // MUST emit TimelineUpdated { room_id } AND coerce cached message to Redacted immediately!
+    while events.try_recv().is_ok() {}
+    deliver_redaction.store(true, Ordering::SeqCst);
+
+    let tl_event = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Ok(alkemio_core::CoreEvent::TimelineUpdated { room_id: rid }) =
+                events.recv().await
+                && rid == room_id
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(
+        tl_event.is_ok(),
+        "Sliding Sync redaction must emit TimelineUpdated for mutated cached message even while /messages fails"
+    );
+    let cached = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert!(matches!(
+        cached[0].content,
+        alkemio_domain::MessageContent::Redacted
+    ));
+
+    // Finding 1: Stale upsert_room (pin/archive) MUST NOT restore deleted preview.
+    acct_store.upsert_room(&stale_pinned).unwrap();
+    let after_pin = acct_store.get_room(room_id).unwrap().unwrap();
+    assert!(after_pin.is_pinned);
+    assert_eq!(after_pin.last_message_preview, None);
+
+    // Finding 3: History / thread APIs MUST return tombstone-sanitized Redacted items even
+    // when server serves a stale pre-redaction payload.
+    engine.stop_sync().await;
+    fail_messages.store(false, Ordering::SeqCst);
+    let hist = engine.fetch_room_history(room_id, None, 10).await.unwrap();
+    assert!(matches!(
+        hist.items[0].content,
+        alkemio_domain::MessageContent::Redacted
+    ));
+    let replies = engine
+        .fetch_thread_replies(room_id, ev1, None, 10)
+        .await
+        .unwrap();
+    assert!(matches!(
+        replies.items[0].content,
+        alkemio_domain::MessageContent::Redacted
+    ));
+    let threads = engine.fetch_room_threads(room_id, None, 10).await.unwrap();
+    assert!(matches!(
+        threads.items[0].content,
+        alkemio_domain::MessageContent::Redacted
+    ));
+
+    engine.shutdown().await.unwrap();
+}
