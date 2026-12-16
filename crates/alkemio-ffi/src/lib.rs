@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_auth::{OidcConfig, SecureStore};
@@ -18,6 +18,22 @@ use url::Url;
 use uuid::Uuid;
 
 uniffi::setup_scaffolding!();
+
+static TRACING_INIT: Once = Once::new();
+
+fn init_tracing() {
+    TRACING_INIT.call_once(|| {
+        let filter = tracing_subscriber::EnvFilter::try_from_env("ALKEMIO_LOG")
+            .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
+            .unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("alkemio_matrix=info,alkemio_core=info,warn")
+            });
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(true)
+            .try_init();
+    });
+}
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
@@ -947,6 +963,7 @@ impl AlkemioClient {
         config: FfiEngineConfig,
         secure_store: Box<dyn FfiSecureStore>,
     ) -> Result<Arc<Self>, FfiError> {
+        init_tracing();
         let homeserver_url =
             Url::parse(&config.homeserver_url).map_err(|e| FfiError::InvalidArgument {
                 message: format!("invalid homeserver_url: {e}"),

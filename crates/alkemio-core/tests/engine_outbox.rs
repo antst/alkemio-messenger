@@ -612,13 +612,19 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
         .unwrap();
+    // Seed a prior synced anchor (`ev1`) so this exercises incremental multi-page catch-up
+    // across `page1` (ev3, ev2) -> `page2` (ev1).
+    acct_store
+        .complete_room_reconcile(room_id, &[], Some(ev1), &[])
+        .unwrap();
     acct_store.mark_rooms_dirty(&[room_id]).unwrap();
 
     // First reconcile hits 503 -> room MUST remain dirty.
     engine.reconcile_pending_rooms().await.unwrap();
     assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
 
-    // Second reconcile backfills BOTH pages (ev1, ev2, ev3) and clears dirty flag.
+    // Second reconcile catches up BOTH pages (ev3, ev2, ev1) until reaching anchor `ev1`
+    // and clears dirty flag.
     engine.reconcile_pending_rooms().await.unwrap();
     assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
     let tl = engine.cached_timeline(room_id, None, 10).unwrap();
@@ -626,6 +632,17 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
     assert_eq!(tl[0].id, ev1);
     assert_eq!(tl[1].id, ev2);
     assert_eq!(tl[2].id, ev3);
+
+    // Cold initial reconcile (`stop_at == None`) fetches ONLY 1 recent page instead of
+    // crawling multi-year history (older pages load lazily on scroll via `fetch_room_history`).
+    acct_store.clear_room_sync_state(room_id).unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
+    assert_eq!(
+        acct_store.get_last_synced_event_id(room_id).unwrap(),
+        Some(ev3)
+    );
 }
 
 #[tokio::test]
@@ -658,7 +675,7 @@ async fn sync_to_cache_refreshes_older_edited_message_and_drops_departed_rooms()
             if step == 0 {
                 let body = serde_json::to_vec(&json!({
                     "pos": "1",
-                    "lists": { "all_conversations": { "count": 1 } },
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
                     "rooms": {
                         room_str.clone(): {
                             "name": "Sync Test",
@@ -686,7 +703,7 @@ async fn sync_to_cache_refreshes_older_edited_message_and_drops_departed_rooms()
             } else if step == 1 {
                 let body = serde_json::to_vec(&json!({
                     "pos": "2",
-                    "lists": { "all_conversations": { "count": 1 } },
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
                     "rooms": {
                         room_str.clone(): {
                             "timeline": [{
@@ -714,7 +731,7 @@ async fn sync_to_cache_refreshes_older_edited_message_and_drops_departed_rooms()
                 // -> must drop room and clear sync state.
                 let body = serde_json::to_vec(&json!({
                     "pos": "3",
-                    "lists": { "all_conversations": { "count": 0 } },
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 0 } },
                     "rooms": {
                         room_str.clone(): {
                             "required_state": [{
@@ -734,7 +751,7 @@ async fn sync_to_cache_refreshes_older_edited_message_and_drops_departed_rooms()
                 // Keep sync quiet while assertions finish.
                 let body = serde_json::to_vec(&json!({
                     "pos": "4",
-                    "lists": { "all_conversations": { "count": 0 } },
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 0 } },
                     "rooms": {}
                 }))
                 .unwrap();
@@ -1457,7 +1474,7 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
                             200,
                             serde_json::to_vec(&json!({
                                 "pos": "1",
-                                "lists": { "all_conversations": { "count": 1 } },
+                                "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
                                 "rooms": {
                                     room_str: {
                                         "name": "Sync Block",
@@ -1481,7 +1498,7 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
                             200,
                             serde_json::to_vec(&json!({
                                 "pos": "2",
-                                "lists": { "all_conversations": { "count": 1 } },
+                                "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
                                 "rooms": {}
                             }))
                             .unwrap(),
@@ -1853,7 +1870,7 @@ async fn stalled_token_refresh_does_not_block_account_switch_and_stop_sync_prese
                             200,
                             serde_json::to_vec(&json!({
                                 "pos": "1",
-                                "lists": { "all_conversations": { "count": 0 } },
+                                "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 0 } },
                                 "rooms": {}
                             }))
                             .unwrap(),

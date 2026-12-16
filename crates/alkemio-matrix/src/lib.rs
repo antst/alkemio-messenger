@@ -20,7 +20,7 @@ use matrix_sdk::ruma::{DeviceId as RumaDeviceId, OwnedUserId};
 use matrix_sdk::{Client, Room, RoomState, SessionMeta, SessionTokens};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 use uuid::Uuid;
 
@@ -49,6 +49,13 @@ pub struct SyncUpdateBatch {
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
 const SLIDING_SYNC_BATCH_SIZE: u32 = 50;
 
+#[derive(Debug, Clone)]
+struct LatestPreview {
+    id: MessageId,
+    preview: String,
+    ts_ms: i64,
+}
+
 /// Matrix transport adapter combining:
 /// 1. `matrix-sdk` (E2EE disabled) for SQLite sync state & Simplified Sliding Sync (`MSC3575`),
 ///    rebuilt with the latest `TokenProvider` bearer on reconnect so token rotation never stalls sync.
@@ -64,6 +71,10 @@ pub struct MatrixAdapter {
     matrix_user_id: String,
     device_id: DeviceId,
     typing_by_room: Arc<RwLock<HashMap<RoomId, Vec<ActorId>>>>,
+    typing_dirty_rooms: Arc<AsyncMutex<HashSet<RoomId>>>,
+    /// Latest message preview observed in Sliding Sync (`timeline_limit: 1`) so chat list
+    /// rows render previews immediately on batch 1 without waiting for `/messages` history.
+    latest_preview_by_room: Arc<RwLock<HashMap<RoomId, LatestPreview>>>,
     /// Collects `(RoomId, target MessageId)` for edits, reactions, and redactions observed
     /// in Sliding Sync so reconciliation refreshes older cached target events via `/event/{id}`.
     pending_target_refreshes: Arc<AsyncMutex<HashSet<(RoomId, MessageId)>>>,
@@ -137,6 +148,8 @@ impl MatrixAdapter {
             matrix_user_id: session.matrix_user_id.clone(),
             device_id: session.device_id.clone(),
             typing_by_room: Arc::new(RwLock::new(HashMap::new())),
+            typing_dirty_rooms: Arc::new(AsyncMutex::new(HashSet::new())),
+            latest_preview_by_room: Arc::new(RwLock::new(HashMap::new())),
             pending_target_refreshes: Arc::new(AsyncMutex::new(HashSet::new())),
             pending_relation_links: Arc::new(AsyncMutex::new(Vec::new())),
         }
@@ -188,9 +201,11 @@ impl MatrixAdapter {
             .map_err(|e| DomainError::Unauthenticated(format!("restore matrix session: {e}")))?;
 
         let typing_map = self.typing_by_room.clone();
+        let typing_dirty = self.typing_dirty_rooms.clone();
         let codec = self.codec.clone();
         client.add_event_handler(move |ev: SyncTypingEvent, room: Room| {
             let typing_map = typing_map.clone();
+            let typing_dirty = typing_dirty.clone();
             let codec = codec.clone();
             async move {
                 let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
@@ -203,15 +218,18 @@ impl MatrixAdapter {
                     .filter_map(|u| codec.parse_user(u.as_str()).ok())
                     .collect();
                 typing_map.write().await.insert(room_id, actors);
+                typing_dirty.lock().await.insert(room_id);
             }
         });
 
         let target_refreshes = self.pending_target_refreshes.clone();
         let relation_links = self.pending_relation_links.clone();
+        let latest_previews = self.latest_preview_by_room.clone();
         let codec_targets = self.codec.clone();
         client.add_event_handler(move |raw: Raw<AnySyncTimelineEvent>, room: Room| {
             let target_refreshes = target_refreshes.clone();
             let relation_links = relation_links.clone();
+            let latest_previews = latest_previews.clone();
             let codec = codec_targets.clone();
             async move {
                 let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
@@ -228,6 +246,15 @@ impl MatrixAdapter {
                 }
                 if let Some(target_id) = events::extract_mutated_target_event(&codec, &val) {
                     target_refreshes.lock().await.insert((room_id, target_id));
+                }
+                if let Some(preview) = extract_latest_preview(&codec, &val) {
+                    let mut guard = latest_previews.write().await;
+                    let should_update = guard
+                        .get(&room_id)
+                        .is_none_or(|cur| preview.ts_ms >= cur.ts_ms);
+                    if should_update {
+                        guard.insert(room_id, preview);
+                    }
                 }
             }
         });
@@ -295,27 +322,41 @@ impl MatrixAdapter {
             },
         };
 
-        // Exclude `m.space` on the wire (ADR-0009): MVP defaults strictly to Conversations
-        // (DMs & Groups); non-conversation rooms carrying `io.alkemio.room_context` are
-        // additionally filtered out in `snapshot_rooms_from` until user opt-in (`server-go#283`).
-        let mut filters = ListFilters::default();
-        filters.not_room_types = vec![RoomTypeFilter::from(Some(RoomType::Space))];
+        // Split into priority `direct_messages` (`is_dm: true`) and `group_conversations`
+        // (`is_dm: false`), both excluding `m.space` on the wire (ADR-0009), so DMs always
+        // arrive on Request #1 without being queued behind non-excluded space content rooms.
+        // Non-conversation rooms carrying `io.alkemio.room_context` are additionally filtered
+        // out in `snapshot_rooms_incremental` until user opt-in (`server-go#283`).
+        let required_state = vec![
+            (StateEventType::RoomCreate, "".into()),
+            (StateEventType::RoomMember, "$ME".into()),
+            (StateEventType::RoomName, "".into()),
+            (StateEventType::RoomAvatar, "".into()),
+            (StateEventType::RoomTopic, "".into()),
+            (StateEventType::RoomPowerLevels, "".into()),
+            (StateEventType::RoomEncryption, "".into()),
+            (StateEventType::from(ROOM_CONTEXT_STATE_TYPE), "".into()),
+        ];
 
-        // Growing mode pages in batches without capping the user's room list at a fixed ceiling.
-        let all_rooms = SlidingSyncList::builder("all_conversations")
+        let mut dm_filters = ListFilters::default();
+        dm_filters.is_dm = Some(true);
+        dm_filters.not_room_types = vec![RoomTypeFilter::from(Some(RoomType::Space))];
+
+        let direct_messages = SlidingSyncList::builder("direct_messages")
             .sync_mode(SlidingSyncMode::new_growing(SLIDING_SYNC_BATCH_SIZE))
-            .filters(Some(filters))
+            .filters(Some(dm_filters))
             .timeline_limit(1)
-            .required_state(vec![
-                (StateEventType::RoomCreate, "".into()),
-                (StateEventType::RoomMember, "$ME".into()),
-                (StateEventType::RoomName, "".into()),
-                (StateEventType::RoomAvatar, "".into()),
-                (StateEventType::RoomTopic, "".into()),
-                (StateEventType::RoomPowerLevels, "".into()),
-                (StateEventType::RoomEncryption, "".into()),
-                (StateEventType::from(ROOM_CONTEXT_STATE_TYPE), "".into()),
-            ]);
+            .required_state(required_state.clone());
+
+        let mut group_filters = ListFilters::default();
+        group_filters.is_dm = Some(false);
+        group_filters.not_room_types = vec![RoomTypeFilter::from(Some(RoomType::Space))];
+
+        let group_conversations = SlidingSyncList::builder("group_conversations")
+            .sync_mode(SlidingSyncMode::new_growing(SLIDING_SYNC_BATCH_SIZE))
+            .filters(Some(group_filters))
+            .timeline_limit(1)
+            .required_state(required_state);
 
         let mut account_data =
             matrix_sdk::ruma::api::client::sync::sync_events::v5::request::AccountData::default();
@@ -332,7 +373,8 @@ impl MatrixAdapter {
         client
             .sliding_sync(id)
             .map_err(|e| DomainError::Protocol(format!("sliding sync init failed: {e}")))?
-            .add_list(all_rooms)
+            .add_list(direct_messages)
+            .add_list(group_conversations)
             .with_account_data_extension(account_data)
             .with_receipt_extension(receipts)
             .with_typing_extension(typing)
@@ -389,6 +431,7 @@ impl MatrixAdapter {
                 }
             };
 
+            let client_started = std::time::Instant::now();
             let client = tokio::select! {
                 res = self.build_sdk_client(&active_token) => match res {
                     Ok(c) => c,
@@ -413,7 +456,9 @@ impl MatrixAdapter {
                     continue;
                 }
             };
+            let client_init_ms = client_started.elapsed().as_millis();
 
+            let sync_build_started = std::time::Instant::now();
             let sync = tokio::select! {
                 res = Self::build_sliding_sync(&client, "alkemio-main") => match res {
                     Ok(s) => s,
@@ -441,13 +486,24 @@ impl MatrixAdapter {
                     continue;
                 }
             };
+            info!(
+                client_init_ms,
+                sync_build_ms = sync_build_started.elapsed().as_millis(),
+                "sliding sync initialized"
+            );
 
             let mut needs_token_refresh = false;
             {
                 let stream = sync.sync();
                 pin_mut!(stream);
+                // Per-connection incremental projection cache so each sync tick only re-projects
+                // newly joined or changed rooms (`O(delta)` instead of re-querying SQLite state
+                // for every room on every growing batch or live message).
+                let mut projected_cache: HashMap<RoomId, Option<RoomSummary>> = HashMap::new();
+                let mut tick_index: u64 = 0;
 
                 loop {
+                    let wait_started = std::time::Instant::now();
                     tokio::select! {
                         changed = shutdown.changed() => {
                             if changed.is_err() || *shutdown.borrow() {
@@ -458,13 +514,33 @@ impl MatrixAdapter {
                         next = stream.next() => {
                             match next {
                                 Some(Ok(summary)) => {
+                                    tick_index += 1;
+                                    let sync_wait_ms = wait_started.elapsed().as_millis();
                                     backoff_ms = 1_000;
                                     on_status(SyncStatus::Syncing);
-                                    let rooms = self.snapshot_rooms_from(&client, false).await;
+                                    let snap_started = std::time::Instant::now();
+                                    let mut dirty_projection: HashSet<RoomId> = summary
+                                        .rooms
+                                        .iter()
+                                        .filter_map(|r| self.codec.parse_room(r.as_str()).ok())
+                                        .collect();
+                                    {
+                                        let mut typing_dirty = self.typing_dirty_rooms.lock().await;
+                                        dirty_projection.extend(typing_dirty.drain());
+                                    }
+                                    let (rooms, sdk_rooms_count) = self
+                                        .snapshot_rooms_incremental(
+                                            &client,
+                                            &mut projected_cache,
+                                            &dirty_projection,
+                                            false,
+                                        )
+                                        .await;
+                                    let snapshot_ms = snap_started.elapsed().as_millis();
                                     let joined_set: HashSet<RoomId> =
                                         rooms.iter().map(|r| r.id).collect();
-                                    // Filter changed rooms to joined rooms so leaves/kicks never
-                                    // recreate sync cursors for departed rooms.
+                                    // Filter changed rooms to joined conversations so leaves/kicks
+                                    // and content rooms never enqueue unnecessary reconciliation.
                                     let changed_ids: Vec<RoomId> = summary
                                         .rooms
                                         .iter()
@@ -485,6 +561,16 @@ impl MatrixAdapter {
                                             .filter(|(rid, _, _)| joined_set.contains(rid))
                                             .collect()
                                     };
+                                    info!(
+                                        tick = tick_index,
+                                        sync_wait_ms,
+                                        snapshot_ms,
+                                        sdk_rooms = sdk_rooms_count,
+                                        summary_rooms = summary.rooms.len(),
+                                        conversations = rooms.len(),
+                                        changed_conversations = changed_ids.len(),
+                                        "sliding sync tick processed"
+                                    );
                                     on_update(SyncUpdateBatch {
                                         rooms,
                                         changed_rooms: changed_ids,
@@ -547,30 +633,44 @@ impl MatrixAdapter {
         }
     }
 
-    async fn snapshot_rooms_from(
+    async fn snapshot_rooms_incremental(
         &self,
         client: &Client,
+        cache: &mut HashMap<RoomId, Option<RoomSummary>>,
+        dirty_rooms: &HashSet<RoomId>,
         include_non_conversations: bool,
-    ) -> Vec<RoomSummary> {
-        let mut out = Vec::new();
-        for room in client.rooms() {
+    ) -> (Vec<RoomSummary>, usize) {
+        let all_sdk_rooms = client.rooms();
+        let sdk_count = all_sdk_rooms.len();
+        let mut live_joined = HashSet::with_capacity(sdk_count);
+
+        for room in all_sdk_rooms {
             if room.state() != RoomState::Joined || room.is_space() {
                 continue;
             }
-            let Some(summary) = self.project_room(&room).await else {
+            let Ok(id) = self.codec.parse_room(room.room_id().as_str()) else {
                 continue;
             };
-            if !include_non_conversations && !summary.kind.is_conversation() {
-                continue;
+            live_joined.insert(id);
+            if !cache.contains_key(&id) || dirty_rooms.contains(&id) {
+                let projected = self.project_room(&room).await;
+                cache.insert(id, projected);
             }
-            out.push(summary);
         }
+        cache.retain(|rid, _| live_joined.contains(rid));
+
+        let mut out: Vec<RoomSummary> = cache
+            .values()
+            .filter_map(|opt| opt.as_ref())
+            .filter(|summary| include_non_conversations || summary.kind.is_conversation())
+            .cloned()
+            .collect();
         out.sort_by(|a, b| {
             b.is_pinned
                 .cmp(&a.is_pinned)
                 .then_with(|| b.last_message_ts_ms.cmp(&a.last_message_ts_ms))
         });
-        out
+        (out, sdk_count)
     }
 
     async fn project_room(&self, room: &Room) -> Option<RoomSummary> {
@@ -603,10 +703,17 @@ impl MatrixAdapter {
             .unwrap_or_else(|_| raw_id.to_string());
 
         let unread = room.unread_notification_counts();
-        let last_message_ts_ms = room
+        let preview = self.latest_preview_by_room.read().await.get(&id).cloned();
+        let sdk_ts_ms = room
             .latest_event_timestamp()
             .map(|ts| i64::from(ts.0))
             .or_else(|| room.recency_stamp().map(|s| u64::from(s) as i64));
+        let last_message_ts_ms = match (sdk_ts_ms, preview.as_ref().map(|p| p.ts_ms)) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
 
         let typing_actors = self
             .typing_by_room
@@ -625,8 +732,8 @@ impl MatrixAdapter {
             avatar_mxc: room.avatar_url().map(|u| u.to_string()),
             unread_count: unread.notification_count as u32,
             highlight_count: unread.highlight_count as u32,
-            last_message_id: None,
-            last_message_preview: None,
+            last_message_id: preview.as_ref().map(|p| p.id),
+            last_message_preview: preview.map(|p| p.preview),
             last_message_ts_ms,
             typing_actors,
             is_pinned: room.is_favourite(),
@@ -958,6 +1065,56 @@ impl MatrixAdapter {
             .await?;
         Ok(())
     }
+}
+
+fn extract_latest_preview(codec: &MatrixIdCodec, raw: &Value) -> Option<LatestPreview> {
+    if raw.get("type").and_then(Value::as_str) != Some("m.room.message") {
+        return None;
+    }
+    let content = raw.get("content")?;
+    // Ignore edit-replacement events here; their target refresh updates the edited message.
+    if content
+        .get("m.relates_to")
+        .and_then(|r| r.get("rel_type"))
+        .and_then(Value::as_str)
+        == Some("m.replace")
+    {
+        return None;
+    }
+    let event_id_str = raw.get("event_id").and_then(Value::as_str)?;
+    let id = codec.parse_event(event_id_str).ok()?;
+    let ts_ms = raw.get("origin_server_ts").and_then(Value::as_i64)?;
+    let msgtype = content.get("msgtype").and_then(Value::as_str).unwrap_or("");
+    let body = content
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let preview = match msgtype {
+        "m.image" => {
+            if body.is_empty() {
+                "Photo".to_string()
+            } else {
+                format!("Photo: {body}")
+            }
+        }
+        "m.video" => "Video".to_string(),
+        "m.audio" => "Audio".to_string(),
+        "m.file" => {
+            if body.is_empty() {
+                "File".to_string()
+            } else {
+                format!("File: {body}")
+            }
+        }
+        _ => {
+            if body.is_empty() {
+                return None;
+            }
+            body.lines().next().unwrap_or(body).to_string()
+        }
+    };
+    Some(LatestPreview { id, preview, ts_ms })
 }
 
 async fn wait_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay_ms: u64) -> bool {

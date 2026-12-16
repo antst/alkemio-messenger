@@ -19,6 +19,7 @@ alkemio-core.workspace = true
 alkemio-domain.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uniffi = { workspace = true, features = ["cli"] }
 url.workspace = true
 uuid.workspace = true

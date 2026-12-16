@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -251,17 +251,26 @@ impl LocalStore {
 
         let joined_ids: HashSet<String> = joined_rooms.iter().map(|r| r.id.0.to_string()).collect();
 
-        let existing_ids: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT id FROM rooms").map_err(sql_err)?;
-            stmt.query_map([], |r| r.get::<_, String>(0))
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?
+        let existing_rows: HashMap<String, RoomSummary> = {
+            let mut stmt = tx
+                .prepare("SELECT id, summary_json FROM rooms")
+                .map_err(sql_err)?;
+            let mut map = HashMap::new();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sql_err)?;
+            for row in rows {
+                let (id, raw_json) = row.map_err(sql_err)?;
+                if let Ok(parsed) = serde_json::from_str::<RoomSummary>(&raw_json) {
+                    map.insert(id, parsed);
+                }
+            }
+            map
         };
 
         let mut removed = 0usize;
-        for id in existing_ids {
-            if !joined_ids.contains(&id) {
+        for id in existing_rows.keys() {
+            if !joined_ids.contains(id) {
                 tx.execute("DELETE FROM rooms WHERE id = ?1", params![id])
                     .map_err(sql_err)?;
                 tx.execute(
@@ -285,7 +294,23 @@ impl LocalStore {
 
         let now = now_ms();
         for room in joined_rooms {
-            let json = serde_json::to_string(room).map_err(ser_err)?;
+            let mut merged = room.clone();
+            if let Some(prev) = existing_rows.get(&room.id.0.to_string()) {
+                if merged.last_message_id.is_none() {
+                    merged.last_message_id = prev.last_message_id;
+                }
+                if merged.last_message_preview.is_none() {
+                    merged.last_message_preview = prev.last_message_preview.clone();
+                }
+                merged.last_message_ts_ms =
+                    match (merged.last_message_ts_ms, prev.last_message_ts_ms) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+            }
+            let json = serde_json::to_string(&merged).map_err(ser_err)?;
             tx.execute(
                 r#"
                 INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms)
@@ -301,13 +326,13 @@ impl LocalStore {
                     updated_at_ms = excluded.updated_at_ms
                 "#,
                 params![
-                    room.id.0.to_string(),
-                    room_kind_key(room.kind),
-                    room.is_pinned as i64,
-                    room.is_muted as i64,
-                    room.is_archived as i64,
-                    room.unread_count as i64,
-                    room.last_message_ts_ms,
+                    merged.id.0.to_string(),
+                    room_kind_key(merged.kind),
+                    merged.is_pinned as i64,
+                    merged.is_muted as i64,
+                    merged.is_archived as i64,
+                    merged.unread_count as i64,
+                    merged.last_message_ts_ms,
                     json,
                     now,
                 ],

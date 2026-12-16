@@ -694,7 +694,10 @@ async fn sliding_sync_renews_bearer_from_token_provider_after_401() {
                 saw_rotated_clone.fetch_add(1, Ordering::SeqCst);
                 let body = serde_json::to_vec(&json!({
                     "pos": "1",
-                    "lists": { "all_conversations": { "count": 0 } },
+                    "lists": {
+                        "direct_messages": { "count": 0 },
+                        "group_conversations": { "count": 0 }
+                    },
                     "rooms": {}
                 }))
                 .unwrap();
@@ -771,6 +774,10 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
     let space_wire_h = space_wire.clone();
     let actor_wire_h = actor_wire.clone();
 
+    let msg_id = MessageId(Uuid::now_v7());
+    let msg_wire = codec.format_event(msg_id);
+    let msg_wire_h = msg_wire.clone();
+
     let (base, recorded) = spawn_mock_server(move |req| {
         if req.path == "/_matrix/client/versions" {
             let body = serde_json::to_vec(&json!({
@@ -786,7 +793,11 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
             let body = serde_json::to_vec(&json!({
                 "pos": "1",
                 "lists": {
-                    "all_conversations": {
+                    "direct_messages": {
+                        "count": 0,
+                        "ops": []
+                    },
+                    "group_conversations": {
                         "count": 2,
                         "ops": [{
                             "op": "SYNC",
@@ -825,7 +836,18 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
                                 "content": { "membership": "join" }
                             }
                         ],
-                        "timeline": []
+                        "timeline": [
+                            {
+                                "type": "m.room.message",
+                                "sender": actor_wire_h,
+                                "event_id": msg_wire_h,
+                                "origin_server_ts": 2500,
+                                "content": {
+                                    "msgtype": "m.text",
+                                    "body": "Hello from batch 1\nsecond line"
+                                }
+                            }
+                        ]
                     },
                     content_wire_h.clone(): {
                         "initial": true,
@@ -898,7 +920,7 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
     .await
     .unwrap();
 
-    let seen_rooms: Arc<Mutex<Vec<RoomId>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_rooms: Arc<Mutex<Vec<alkemio_domain::RoomSummary>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_rooms_cb = seen_rooms.clone();
     let (stop_tx, stop_rx) = watch::channel(false);
     let stop_on_batch = stop_tx.clone();
@@ -911,7 +933,7 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
                     let seen_rooms_cb = seen_rooms_cb.clone();
                     let stop_on_batch = stop_on_batch.clone();
                     async move {
-                        *seen_rooms_cb.lock().unwrap() = batch.rooms.iter().map(|r| r.id).collect();
+                        *seen_rooms_cb.lock().unwrap() = batch.rooms;
                         let _ = stop_on_batch.send(true);
                     }
                 },
@@ -924,7 +946,8 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
         .expect("sliding sync did not deliver initial batch in time")
         .unwrap();
 
-    // Verify wire request excludes `m.space` via `not_room_types`
+    // Verify wire request splits priority `direct_messages` (`is_dm: true`) and
+    // `group_conversations` (`is_dm: false`), both excluding `m.space`.
     let reqs = recorded.lock().unwrap();
     let sync_req = reqs
         .iter()
@@ -935,14 +958,33 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
         .expect("expected sliding sync request");
     let sync_body: Value = serde_json::from_str(&sync_req.body).unwrap();
     assert_eq!(
-        sync_body["lists"]["all_conversations"]["filters"]["not_room_types"],
+        sync_body["lists"]["direct_messages"]["filters"]["is_dm"],
+        json!(true)
+    );
+    assert_eq!(
+        sync_body["lists"]["direct_messages"]["filters"]["not_room_types"],
+        json!(["m.space"])
+    );
+    assert_eq!(
+        sync_body["lists"]["group_conversations"]["filters"]["is_dm"],
+        json!(false)
+    );
+    assert_eq!(
+        sync_body["lists"]["group_conversations"]["filters"]["not_room_types"],
         json!(["m.space"])
     );
 
-    // Verify only the Conversation room survived; the `io.alkemio.room_context` content room
-    // was filtered out!
+    // Verify only the Conversation room survived AND its preview was populated directly from
+    // Sliding Sync's `timeline_limit: 1` event!
     let rooms = seen_rooms.lock().unwrap();
-    assert_eq!(*rooms, vec![conv_room]);
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(rooms[0].id, conv_room);
+    assert_eq!(rooms[0].last_message_id, Some(msg_id));
+    assert_eq!(
+        rooms[0].last_message_preview.as_deref(),
+        Some("Hello from batch 1")
+    );
+    assert_eq!(rooms[0].last_message_ts_ms, Some(2500));
 }
 
 #[tokio::test]

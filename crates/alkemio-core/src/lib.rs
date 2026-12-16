@@ -24,13 +24,14 @@ use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
 use alkemio_store::LocalStore;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 use uuid::Uuid;
 
 const DEFAULT_MEDIA_CACHE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 const CALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-const RECONCILE_PAGE_LIMIT: u32 = 100;
+const RECONCILE_PAGE_LIMIT: u32 = 50;
+const CONCURRENT_RECONCILE_ROOMS: usize = 4;
 
 /// Granular reactive events pushed from `MessengerEngine` to native UI shells.
 #[derive(Debug, Clone)]
@@ -1735,9 +1736,42 @@ impl MessengerEngine {
             if start_rx.await.is_err() || shut_down_sync.load(Ordering::Acquire) {
                 return;
             }
-            let matrix_for_cb = matrix.clone();
+            // Run room reconciliation in a dedicated child worker woken by `Notify` so
+            // Sliding Sync ticks NEVER block waiting on `/messages` or `/event` HTTP calls.
+            let reconcile_notify = Arc::new(Notify::new());
+            let reconcile_notify_bg = reconcile_notify.clone();
+            let matrix_rec = matrix.clone();
+            let store_rec = store.clone();
+            let events_rec = events.clone();
+            let mut stop_rx_rec = stop_rx.clone();
+            let reconciler_handle = tokio::spawn(async move {
+                loop {
+                    if *stop_rx_rec.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut stop_rx_rec) => break,
+                        _ = reconcile_notify_bg.notified() => {
+                            if *stop_rx_rec.borrow() {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = reconcile_dirty_rooms(&matrix_rec, &store_rec, &events_rec) => {}
+                                _ = wait_for_shutdown(&mut stop_rx_rec) => {
+                                    debug!("aborting in-flight room reconciliation on sync shutdown; dirty markers preserved");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            // Resume any dirty rooms persisted before a prior shutdown immediately.
+            reconcile_notify.notify_one();
+
             let events_status = events.clone();
-            let stop_rx_for_cb = stop_rx.clone();
+            let reconcile_notify_cb = reconcile_notify.clone();
             matrix
                 .run_sliding_sync_loop(
                     stop_rx,
@@ -1745,13 +1779,13 @@ impl MessengerEngine {
                         let _ = events_status.send(CoreEvent::SyncStatusChanged(status));
                     },
                     move |batch| {
-                        let matrix_inner = matrix_for_cb.clone();
                         let store_inner = store.clone();
                         let events_inner = events.clone();
-                        let mut shutdown_cb = stop_rx_for_cb.clone();
+                        let notify_inner = reconcile_notify_cb.clone();
                         async move {
                             // Persist room state, relation links, and dirty markers synchronously
-                            // FIRST so aborting reconciliation on shutdown preserves all pending work.
+                            // FIRST so aborting reconciliation on shutdown preserves all pending work,
+                            // then return immediately so Sliding Sync never stalls behind `/messages`.
                             if let Err(err) = store_inner.sync_rooms(&batch.rooms) {
                                 warn!(error = %err, "failed to reconcile synced rooms");
                             }
@@ -1771,16 +1805,16 @@ impl MessengerEngine {
                             if let Err(err) = store_inner.mark_dirty_targets(&batch.dirty_targets) {
                                 warn!(error = %err, "failed to mark mutated target events dirty");
                             }
-                            tokio::select! {
-                                _ = reconcile_dirty_rooms(&matrix_inner, &store_inner, &events_inner) => {}
-                                _ = wait_for_shutdown(&mut shutdown_cb) => {
-                                    debug!("aborting in-flight room reconciliation on sync shutdown; dirty markers preserved");
-                                }
+                            if !batch.changed_rooms.is_empty() || !batch.dirty_targets.is_empty() {
+                                notify_inner.notify_one();
                             }
                         }
                     },
                 )
                 .await;
+
+            reconcile_notify.notify_waiters();
+            let _ = reconciler_handle.await;
         });
 
         *sync_slot = Some(WorkerHandle { stop_tx, join });
@@ -3695,180 +3729,213 @@ async fn wait_for_shutdown(stop_rx: &mut watch::Receiver<bool>) {
 /// and only then emits `CoreEvent::TimelineUpdated`. Any transient fetch failure leaves the
 /// room dirty so it is retried automatically on the next sync tick.
 async fn reconcile_dirty_rooms(
-    matrix: &MatrixAdapter,
-    store: &LocalStore,
+    matrix: &Arc<MatrixAdapter>,
+    store: &Arc<LocalStore>,
     events: &broadcast::Sender<CoreEvent>,
 ) {
     let Ok(dirty_rooms) = store.list_dirty_rooms() else {
         return;
     };
+    if dirty_rooms.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let total_rooms = dirty_rooms.len();
+    let sem = Arc::new(tokio::sync::Semaphore::new(CONCURRENT_RECONCILE_ROOMS));
+    let mut set = tokio::task::JoinSet::new();
 
     for room_id in dirty_rooms {
-        // Skip and drop sync state for rooms we are no longer joined to.
-        if store.get_room(room_id).ok().flatten().is_none() {
-            let _ = store.clear_room_sync_state(room_id);
-            continue;
-        }
+        let matrix = matrix.clone();
+        let store = store.clone();
+        let events = events.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            reconcile_single_room(&matrix, &store, &events, room_id).await;
+        });
+    }
+    while set.join_next().await.is_some() {}
+    info!(
+        rooms = total_rooms,
+        elapsed_ms = started.elapsed().as_millis(),
+        "reconcile_dirty_rooms finished"
+    );
+}
 
-        let stop_at = store.get_last_synced_event_id(room_id).ok().flatten();
-        let mut collected: Vec<TimelineItem> = Vec::new();
-        let mut backfill_targets: Vec<MessageId> = Vec::new();
-        let mut backfill_links: Vec<(RoomId, MessageId, MessageId)> = Vec::new();
-        let mut backfill_redacted_reactions: Vec<MessageId> = Vec::new();
-        let mut from_token: Option<String> = None;
-        let mut newest_event_id: Option<MessageId> = None;
-        let mut failed = false;
-        let mut departed = false;
+async fn reconcile_single_room(
+    matrix: &MatrixAdapter,
+    store: &LocalStore,
+    events: &broadcast::Sender<CoreEvent>,
+    room_id: RoomId,
+) {
+    // Skip and drop sync state for rooms we are no longer joined to.
+    if store.get_room(room_id).ok().flatten().is_none() {
+        let _ = store.clear_room_sync_state(room_id);
+        return;
+    }
 
-        loop {
-            match matrix
-                .fetch_messages_with_targets(room_id, from_token.as_deref(), RECONCILE_PAGE_LIMIT)
-                .await
-            {
-                Ok(backfill) => {
-                    if newest_event_id.is_none() {
-                        newest_event_id = backfill.page.items.last().map(|m| m.id);
-                    }
-                    let reached_anchor = stop_at
-                        .is_some_and(|anchor| backfill.page.items.iter().any(|m| m.id == anchor));
-                    collected.extend(backfill.page.items);
-                    backfill_targets.extend(backfill.mutated_targets);
-                    backfill_links.extend(
-                        backfill
-                            .relation_links
-                            .into_iter()
-                            .map(|(rel_id, target_id)| (room_id, rel_id, target_id)),
-                    );
-                    backfill_redacted_reactions.extend(backfill.redacted_reactions);
+    let stop_at = store.get_last_synced_event_id(room_id).ok().flatten();
+    let mut collected: Vec<TimelineItem> = Vec::new();
+    let mut backfill_targets: Vec<MessageId> = Vec::new();
+    let mut backfill_links: Vec<(RoomId, MessageId, MessageId)> = Vec::new();
+    let mut backfill_redacted_reactions: Vec<MessageId> = Vec::new();
+    let mut from_token: Option<String> = None;
+    let mut newest_event_id: Option<MessageId> = None;
+    let mut failed = false;
+    let mut departed = false;
 
-                    if reached_anchor || backfill.page.next_batch.is_none() {
-                        break;
-                    }
-                    from_token = backfill.page.next_batch;
-                }
-                Err(DomainError::Forbidden(_) | DomainError::NotFound(_)) => {
-                    departed = true;
-                    break;
-                }
-                Err(err) => {
-                    warn!(room = %room_id.0, error = %err, "room timeline reconcile failed; will retry on next sync");
-                    failed = true;
-                    break;
-                }
-            }
-        }
-
-        if departed {
-            let _ = store.clear_room_sync_state(room_id);
-            continue;
-        }
-        if failed {
-            continue;
-        }
-
-        // Persist relation links observed during catch-up backfill BEFORE resolving
-        // redacted reaction targets (since `server-go` returns `content: {}` for
-        // redacted reactions).
-        if let Err(err) = store.record_relation_targets(&backfill_links) {
-            warn!(room = %room_id.0, error = %err, "failed to record backfill relation links");
-        }
-
-        // Refresh every older cached message mutated by edits, reactions, or redactions
-        // discovered either via Sliding Sync (`room_dirty_targets`) OR during catch-up
-        // `/messages` backfill (`backfill_targets` & `backfill_redacted_reactions`).
-        // For redacted reactions (where `server-go` returns `content: {}`), recover the
-        // parent message from `room_relation_targets`, or fall back to refreshing cached
-        // reacted messages in the room when the reaction was never individually observed.
-        let persisted_dirty_targets = store.list_dirty_targets(room_id).unwrap_or_default();
-        let mut queue: VecDeque<MessageId> = VecDeque::new();
-        let mut queued_or_seen: HashSet<MessageId> = HashSet::new();
-        for tid in persisted_dirty_targets
-            .iter()
-            .copied()
-            .chain(backfill_targets.into_iter())
+    loop {
+        match matrix
+            .fetch_messages_with_targets(room_id, from_token.as_deref(), RECONCILE_PAGE_LIMIT)
+            .await
         {
-            if queued_or_seen.insert(tid) {
-                queue.push_back(tid);
-            }
-        }
-        for rxn_id in backfill_redacted_reactions {
-            if let Some(parent_id) = store
-                .resolve_relation_target(room_id, rxn_id)
-                .ok()
-                .flatten()
-            {
-                if queued_or_seen.insert(parent_id) {
-                    queue.push_back(parent_id);
+            Ok(backfill) => {
+                if newest_event_id.is_none() {
+                    newest_event_id = backfill.page.items.last().map(|m| m.id);
                 }
-            } else {
-                for reacted_id in store.list_reacted_message_ids(room_id).unwrap_or_default() {
-                    if queued_or_seen.insert(reacted_id) {
-                        queue.push_back(reacted_id);
-                    }
-                }
-            }
-        }
+                let reached_anchor = stop_at
+                    .is_some_and(|anchor| backfill.page.items.iter().any(|m| m.id == anchor));
+                collected.extend(backfill.page.items);
+                backfill_targets.extend(backfill.mutated_targets);
+                backfill_links.extend(
+                    backfill
+                        .relation_links
+                        .into_iter()
+                        .map(|(rel_id, target_id)| (room_id, rel_id, target_id)),
+                );
+                backfill_redacted_reactions.extend(backfill.redacted_reactions);
 
-        while let Some(target_id) = queue.pop_front() {
-            let known_parent = store
-                .resolve_relation_target(room_id, target_id)
-                .ok()
-                .flatten();
-            if let Some(parent_id) = known_parent
-                && queued_or_seen.insert(parent_id)
-            {
+                // Cold initial discovery (`stop_at == None`) fetches only the latest page so
+                // first sync never crawls multi-year histories; older pages load lazily on scroll
+                // via `fetch_room_history`. Incremental catch-up (`stop_at.is_some()`) paginates
+                // until `reached_anchor` so offline gaps are never skipped.
+                if stop_at.is_none() || reached_anchor || backfill.page.next_batch.is_none() {
+                    break;
+                }
+                from_token = backfill.page.next_batch;
+            }
+            Err(DomainError::Forbidden(_) | DomainError::NotFound(_)) => {
+                departed = true;
+                break;
+            }
+            Err(err) => {
+                warn!(room = %room_id.0, error = %err, "room timeline reconcile failed; will retry on next sync");
+                failed = true;
+                break;
+            }
+        }
+    }
+
+    if departed {
+        let _ = store.clear_room_sync_state(room_id);
+        return;
+    }
+    if failed {
+        return;
+    }
+
+    // Persist relation links observed during catch-up backfill BEFORE resolving
+    // redacted reaction targets (since `server-go` returns `content: {}` for
+    // redacted reactions).
+    if let Err(err) = store.record_relation_targets(&backfill_links) {
+        warn!(room = %room_id.0, error = %err, "failed to record backfill relation links");
+    }
+
+    // Refresh every older cached message mutated by edits, reactions, or redactions
+    // discovered either via Sliding Sync (`room_dirty_targets`) OR during catch-up
+    // `/messages` backfill (`backfill_targets` & `backfill_redacted_reactions`).
+    // For redacted reactions (where `server-go` returns `content: {}`), recover the
+    // parent message from `room_relation_targets`, or fall back to refreshing cached
+    // reacted messages in the room when the reaction was never individually observed.
+    let persisted_dirty_targets = store.list_dirty_targets(room_id).unwrap_or_default();
+    let mut queue: VecDeque<MessageId> = VecDeque::new();
+    let mut queued_or_seen: HashSet<MessageId> = HashSet::new();
+    for tid in persisted_dirty_targets
+        .iter()
+        .copied()
+        .chain(backfill_targets.into_iter())
+    {
+        if queued_or_seen.insert(tid) {
+            queue.push_back(tid);
+        }
+    }
+    for rxn_id in backfill_redacted_reactions {
+        if let Some(parent_id) = store
+            .resolve_relation_target(room_id, rxn_id)
+            .ok()
+            .flatten()
+        {
+            if queued_or_seen.insert(parent_id) {
                 queue.push_back(parent_id);
             }
-            if collected.iter().any(|m| m.id == target_id) {
-                continue;
+        } else {
+            for reacted_id in store.list_reacted_message_ids(room_id).unwrap_or_default() {
+                if queued_or_seen.insert(reacted_id) {
+                    queue.push_back(reacted_id);
+                }
             }
-            match matrix.fetch_event_info(room_id, target_id).await {
-                Ok(info) => {
-                    if let Some(item) = info.item {
-                        collected.push(item);
-                    }
-                    if let Some(parent_id) = info.parent_target
-                        && queued_or_seen.insert(parent_id)
-                    {
-                        queue.push_back(parent_id);
-                    }
-                    if info.is_redacted_reaction
-                        && known_parent.is_none()
-                        && info.parent_target.is_none()
-                    {
-                        for reacted_id in
-                            store.list_reacted_message_ids(room_id).unwrap_or_default()
-                        {
-                            if queued_or_seen.insert(reacted_id) {
-                                queue.push_back(reacted_id);
-                            }
+        }
+    }
+
+    while let Some(target_id) = queue.pop_front() {
+        let known_parent = store
+            .resolve_relation_target(room_id, target_id)
+            .ok()
+            .flatten();
+        if let Some(parent_id) = known_parent
+            && queued_or_seen.insert(parent_id)
+        {
+            queue.push_back(parent_id);
+        }
+        if collected.iter().any(|m| m.id == target_id) {
+            continue;
+        }
+        match matrix.fetch_event_info(room_id, target_id).await {
+            Ok(info) => {
+                if let Some(item) = info.item {
+                    collected.push(item);
+                }
+                if let Some(parent_id) = info.parent_target
+                    && queued_or_seen.insert(parent_id)
+                {
+                    queue.push_back(parent_id);
+                }
+                if info.is_redacted_reaction
+                    && known_parent.is_none()
+                    && info.parent_target.is_none()
+                {
+                    for reacted_id in store.list_reacted_message_ids(room_id).unwrap_or_default() {
+                        if queued_or_seen.insert(reacted_id) {
+                            queue.push_back(reacted_id);
                         }
                     }
                 }
-                Err(DomainError::NotFound(_)) => {}
-                Err(err) => {
-                    warn!(room = %room_id.0, target = %target_id.0, error = %err, "target event refresh failed; will retry");
-                    failed = true;
-                    break;
-                }
+            }
+            Err(DomainError::NotFound(_)) => {}
+            Err(err) => {
+                warn!(room = %room_id.0, target = %target_id.0, error = %err, "target event refresh failed; will retry");
+                failed = true;
+                break;
             }
         }
-
-        if failed {
-            continue;
-        }
-
-        if let Err(err) = store.complete_room_reconcile(
-            room_id,
-            &collected,
-            newest_event_id,
-            &persisted_dirty_targets,
-        ) {
-            warn!(room = %room_id.0, error = %err, "failed to persist reconciled room timeline");
-            continue;
-        }
-        let _ = events.send(CoreEvent::TimelineUpdated { room_id });
     }
+
+    if failed {
+        return;
+    }
+
+    if let Err(err) = store.complete_room_reconcile(
+        room_id,
+        &collected,
+        newest_event_id,
+        &persisted_dirty_targets,
+    ) {
+        warn!(room = %room_id.0, error = %err, "failed to persist reconciled room timeline");
+        return;
+    }
+    let _ = events.send(CoreEvent::TimelineUpdated { room_id });
 }
 
 async fn drain_outbox_once(rt: &ActiveRuntime, events: &broadcast::Sender<CoreEvent>) {
