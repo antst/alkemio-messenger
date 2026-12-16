@@ -16,27 +16,11 @@ public struct SignInView: View {
         VStack(spacing: 24) {
             Spacer()
 
-            VStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.18, green: 0.52, blue: 0.96),
-                                    Color(red: 0.11, green: 0.35, blue: 0.82),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 72, height: 72)
-                    Image(systemName: "bubble.left.and.bubble.right.fill")
-                        .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
+            VStack(spacing: 14) {
+                AlkemioAppMarkView(size: 72, cornerRadius: 18)
+                    .shadow(color: AlkemioBrand.slate.opacity(0.18), radius: 10, y: 4)
 
-                Text("Alkemio")
-                    .font(.title.weight(.semibold))
+                AlkemioWordmarkView(height: 24)
 
                 Text("Fast, calm messaging for your Alkemio conversations and spaces.")
                     .font(.subheadline)

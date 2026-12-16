@@ -84,6 +84,10 @@ public final class MessengerStore {
     /// Optional callback invoked ONLY after a connection configuration is successfully
     /// authenticated, so failed/unauthenticated server edits never overwrite saved config.
     public var onConfigCommitted: ((AppConnectionConfig) -> Void)?
+    /// User-configurable send shortcut (`Enter` vs `⌘/Ctrl+Enter`); persisted by the host app.
+    public var sendKeyBehavior: SendKeyBehavior
+    /// Called whenever `setSendKeyBehavior(_:)` updates the preference so the host app persists it.
+    public var onSendKeyBehaviorChanged: ((SendKeyBehavior) -> Void)?
 
     // MARK: - Dependencies & Internal Isolation State
 
@@ -162,6 +166,7 @@ public final class MessengerStore {
         secureStore: FfiSecureStore = KeychainSecureStore(),
         oauthAuthorizer: OAuthAuthorizer? = nil,
         featureFlags: FeatureFlags = .mvp,
+        sendKeyBehavior: SendKeyBehavior = .enter,
         retireTimeoutMs: UInt64 = 5_000,
         clientFactory: @escaping ClientFactory = { config, store in
             try AlkemioClient(config: config, secureStore: store)
@@ -172,8 +177,15 @@ public final class MessengerStore {
         self.secureStore = secureStore
         self.oauthAuthorizer = oauthAuthorizer ?? SystemBrowserOAuthAuthorizer()
         self.featureFlags = featureFlags
+        self.sendKeyBehavior = sendKeyBehavior
         self.retireTimeoutMs = retireTimeoutMs
         self.clientFactory = clientFactory
+    }
+
+    public func setSendKeyBehavior(_ behavior: SendKeyBehavior) {
+        guard sendKeyBehavior != behavior else { return }
+        sendKeyBehavior = behavior
+        onSendKeyBehaviorChanged?(behavior)
     }
 
     // MARK: - Lifecycle & Authentication
@@ -196,6 +208,12 @@ public final class MessengerStore {
         }
 
         do {
+            if client == nil && !activeProfileOperations.isEmpty {
+                try await retireCurrentClient()
+                guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
+                    return
+                }
+            }
             let client = try ensureClient()
             let restored = try await client.restoreSession()
             guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {

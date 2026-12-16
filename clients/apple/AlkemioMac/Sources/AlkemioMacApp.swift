@@ -59,14 +59,17 @@ struct AlkemioMacApp: App {
     init() {
         let dataDir = Self.resolveAppDataDir()
         let savedConfig = Self.loadSavedConfig()
+        let savedSendKeyBehavior = Self.loadSavedSendKeyBehavior()
         let store = MessengerStore(
             connectionConfig: savedConfig,
             dataDir: dataDir,
             secureStore: KeychainSecureStore(service: "io.alkem.messenger"),
             oauthAuthorizer: SystemBrowserOAuthAuthorizer(callbackScheme: "io.alkem.messenger"),
-            featureFlags: .mvp
+            featureFlags: .mvp,
+            sendKeyBehavior: savedSendKeyBehavior
         )
         store.onConfigCommitted = Self.persistConfig
+        store.onSendKeyBehaviorChanged = Self.persistSendKeyBehavior
         AlkemioMacAppDelegate.sharedStore = store
         self._store = State(initialValue: store)
     }
@@ -121,6 +124,7 @@ struct AlkemioMacApp: App {
     }
 
     private static let configDefaultsKey = "io.alkem.messenger.connectionConfig"
+    private static let sendKeyBehaviorDefaultsKey = "io.alkem.messenger.sendKeyBehavior"
 
     private static func loadSavedConfig() -> AppConnectionConfig {
         guard let data = UserDefaults.standard.data(forKey: configDefaultsKey),
@@ -135,5 +139,18 @@ struct AlkemioMacApp: App {
         if let data = try? JSONEncoder().encode(config) {
             UserDefaults.standard.set(data, forKey: configDefaultsKey)
         }
+    }
+
+    private static func loadSavedSendKeyBehavior() -> SendKeyBehavior {
+        guard let raw = UserDefaults.standard.string(forKey: sendKeyBehaviorDefaultsKey),
+              let behavior = SendKeyBehavior(rawValue: raw)
+        else {
+            return .enter
+        }
+        return behavior
+    }
+
+    private static func persistSendKeyBehavior(_ behavior: SendKeyBehavior) {
+        UserDefaults.standard.set(behavior.rawValue, forKey: sendKeyBehaviorDefaultsKey)
     }
 }

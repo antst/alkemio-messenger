@@ -128,17 +128,40 @@ fi
 echo "==> Building AlkemioMac release binary..."
 cd "$APPLE_DIR"
 swift build -c release --product AlkemioMac
-BIN_PATH="$(swift build -c release --show-bin-path)/AlkemioMac"
+BIN_DIR="$(swift build -c release --show-bin-path)"
+BIN_PATH="$BIN_DIR/AlkemioMac"
+RESOURCE_BUNDLE="$BIN_DIR/AlkemioApple_AlkemioAppleKit.bundle"
+if [[ ! -d "$RESOURCE_BUNDLE" ]]; then
+  echo "error: SwiftPM resource bundle not found at $RESOURCE_BUNDLE" >&2
+  exit 1
+fi
+
+BRAND_ICON_SRC="$APPLE_DIR/AlkemioAppleKit/Sources/AlkemioAppleKit/Resources/alkemio-icon-512.png"
+if [[ ! -f "$BRAND_ICON_SRC" ]]; then
+  echo "error: Alkemio brand icon not found at $BRAND_ICON_SRC" >&2
+  exit 1
+fi
 
 echo "==> Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/AlkemioMac"
+cp -R "$RESOURCE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
 cp "$APPLE_DIR/AlkemioMac/Sources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP_BUNDLE/Contents/Info.plist"
 plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 cp "$PROFILE_PATH" "$APP_BUNDLE/Contents/embedded.provisionprofile"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
+
+echo "==> Generating AppIcon.icns from official Alkemio icon..."
+ICONSET_DIR="$WORK_TMP/AppIcon.iconset"
+mkdir -p "$ICONSET_DIR"
+for size in 16 32 128 256 512; do
+  sips -s format png -z "$size" "$size" "$BRAND_ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+  size2x=$((size * 2))
+  sips -s format png -z "$size2x" "$size2x" "$BRAND_ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 echo "==> Signing $APP_BUNDLE with resolved entitlements ($EXPECTED_ACCESS_GROUP)..."
 codesign --force --deep --options runtime \

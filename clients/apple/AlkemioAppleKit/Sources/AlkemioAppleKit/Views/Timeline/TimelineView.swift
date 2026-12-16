@@ -233,22 +233,21 @@ public struct TimelineView: View {
                 .buttonStyle(.plain)
                 .help("Attach file or image")
 
-                TextField(
-                    "Write a message…",
+                ComposerTextInput(
+                    placeholder: "Write a message…",
                     text: Binding(
                         get: { store.composerText },
                         set: { store.onComposerTextChanged($0) }
                     ),
-                    axis: .vertical
-                )
-                .textFieldStyle(.plain)
-                .lineLimit(1...6)
+                    sendKeyBehavior: store.sendKeyBehavior,
+                    maxLines: 6,
+                    fontSize: 14
+                ) {
+                    Task { await store.submitComposerMessage() }
+                }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
-                .onSubmit {
-                    Task { await store.submitComposerMessage() }
-                }
 
                 Button {
                     Task { await store.submitComposerMessage() }
@@ -263,7 +262,7 @@ public struct TimelineView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .help("Send message")
+                .help(store.sendKeyBehavior.sendButtonTooltip)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

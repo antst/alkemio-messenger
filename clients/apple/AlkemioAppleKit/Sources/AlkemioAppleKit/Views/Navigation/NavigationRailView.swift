@@ -15,6 +15,10 @@ public struct NavigationRailView: View {
 
     public var body: some View {
         VStack(spacing: 10) {
+            AlkemioAppMarkView(size: 30, cornerRadius: 8)
+                .padding(.bottom, 4)
+                .help("Alkemio")
+
             ForEach(store.featureFlags.visibleSections) { section in
                 railButton(
                     title: section.title,

@@ -35,7 +35,10 @@ let package = Package(
         .target(
             name: "AlkemioAppleKit",
             dependencies: ["AlkemioFFI"],
-            path: "AlkemioAppleKit/Sources/AlkemioAppleKit"
+            path: "AlkemioAppleKit/Sources/AlkemioAppleKit",
+            resources: [
+                .process("Resources"),
+            ]
         ),
         // Native macOS Desktop application binary (packaged into `Alkemio.app`
         // with `Info.plist` and entitlements via `scripts/build-macos-app.sh`)

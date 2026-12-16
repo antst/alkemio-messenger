@@ -115,16 +115,19 @@ public struct InspectorView: View {
 
             Divider()
 
-            HStack(spacing: 8) {
-                TextField("Reply in thread…", text: $store.threadComposerText, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...4)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-                    .onSubmit {
-                        Task { await store.sendThreadReply() }
-                    }
+            HStack(alignment: .bottom, spacing: 8) {
+                ComposerTextInput(
+                    placeholder: "Reply in thread…",
+                    text: $store.threadComposerText,
+                    sendKeyBehavior: store.sendKeyBehavior,
+                    maxLines: 4,
+                    fontSize: 13
+                ) {
+                    Task { await store.sendThreadReply() }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
                 Button {
                     Task { await store.sendThreadReply() }
                 } label: {
@@ -135,6 +138,7 @@ public struct InspectorView: View {
                 .disabled(
                     store.threadComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
+                .help(store.sendKeyBehavior.sendButtonTooltip)
             }
             .padding(12)
         }

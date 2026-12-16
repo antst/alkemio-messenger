@@ -1591,4 +1591,149 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.sessionState, .signedIn)
         XCTAssertEqual(factoryCalls, 2)
     }
+
+    func testComposerKeyActionMatrixAndSendKeyBehaviorPersistence() throws {
+        // Return & Numpad Enter detection
+        XCTAssertTrue(ComposerKeyAction.isReturnOrEnterKey(keyCode: 36, charactersIgnoringModifiers: "\r"))
+        XCTAssertTrue(ComposerKeyAction.isReturnOrEnterKey(keyCode: 76, charactersIgnoringModifiers: "\u{0003}"))
+        XCTAssertTrue(ComposerKeyAction.isReturnOrEnterKey(keyCode: 0, charactersIgnoringModifiers: "\n"))
+        XCTAssertFalse(ComposerKeyAction.isReturnOrEnterKey(keyCode: 0, charactersIgnoringModifiers: "a"))
+
+        // Mode 1: Send with Enter (Shift+Enter inserts newline, never sends)
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [], hasMarkedText: false, behavior: .enter),
+            .send
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.shift], hasMarkedText: false, behavior: .enter),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.option], hasMarkedText: false, behavior: .enter),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.control], hasMarkedText: false, behavior: .enter),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.command], hasMarkedText: false, behavior: .enter),
+            .passThrough
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.shift, .command], hasMarkedText: false, behavior: .enter),
+            .insertNewline
+        )
+
+        // Mode 2: Send with Cmd+Enter on macOS (plain Enter & Shift+Enter insert newline)
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.command], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: true),
+            .send
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: true),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.shift], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: true),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.shift, .command], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: true),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.option], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: true),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.control], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: true),
+            .insertNewline
+        )
+
+        // Mode 2 on non-Apple platforms (Ctrl+Enter sends; plain Enter & Shift+Enter insert newline)
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.control], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: false),
+            .send
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: false),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.shift], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: false),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.command], hasMarkedText: false, behavior: .commandOrControlEnter, useCommandModifier: false),
+            .passThrough
+        )
+
+        // Active IME composition (`hasMarkedText == true`) and non-Return keys NEVER intercept
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [], hasMarkedText: true, behavior: .enter),
+            .passThrough
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: [.command], hasMarkedText: true, behavior: .commandOrControlEnter),
+            .passThrough
+        )
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: false, modifiers: [], hasMarkedText: false, behavior: .enter),
+            .passThrough
+        )
+
+        #if os(macOS)
+        // Non-semantic flags (Caps Lock, Numeric Pad, Function) must not break Enter / Cmd+Enter
+        let capsAndNumpad = ComposerKeyModifiers(nsEventFlags: [.capsLock, .numericPad, .function])
+        XCTAssertTrue(capsAndNumpad.isEmpty)
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: capsAndNumpad, hasMarkedText: false, behavior: .enter),
+            .send
+        )
+        let cmdCapsNumpad = ComposerKeyModifiers(nsEventFlags: [.command, .capsLock, .numericPad])
+        XCTAssertEqual(cmdCapsNumpad, [.command])
+        XCTAssertEqual(
+            ComposerKeyAction.resolve(isReturnOrEnterKey: true, modifiers: cmdCapsNumpad, hasMarkedText: false, behavior: .commandOrControlEnter),
+            .send
+        )
+        #endif
+
+        // Store preference persistence hook + Codable round-trip
+        var persisted: [SendKeyBehavior] = []
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-sendkey-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            sendKeyBehavior: .enter,
+            clientFactory: { _, _ in MockAlkemioClient() }
+        )
+        store.onSendKeyBehaviorChanged = { persisted.append($0) }
+        XCTAssertEqual(store.sendKeyBehavior, .enter)
+        store.setSendKeyBehavior(.enter) // idempotent no-op
+        XCTAssertTrue(persisted.isEmpty)
+        store.setSendKeyBehavior(.commandOrControlEnter)
+        XCTAssertEqual(store.sendKeyBehavior, .commandOrControlEnter)
+        XCTAssertEqual(persisted, [.commandOrControlEnter])
+        let encoded = try JSONEncoder().encode(store.sendKeyBehavior)
+        let decoded = try JSONDecoder().decode(SendKeyBehavior.self, from: encoded)
+        XCTAssertEqual(decoded, .commandOrControlEnter)
+    }
+
+    func testOfficialAlkemioBrandAssetsLoadFromBundle() {
+        for name in [
+            AlkemioBrand.appIconResourceName,
+            AlkemioBrand.lightWordmarkResourceName,
+            AlkemioBrand.darkWordmarkResourceName,
+        ] {
+            XCTAssertNotNil(
+                AlkemioBrand.pngResourceURL(named: name),
+                "Missing bundled Alkemio brand PNG resource: \(name)"
+            )
+            XCTAssertNotNil(
+                AlkemioBrand.loadImage(named: name),
+                "Failed to decode Alkemio brand PNG image: \(name)"
+            )
+        }
+    }
 }

@@ -104,6 +104,44 @@ public enum ComposerMode: Equatable, Sendable {
     case edit(target: FfiTimelineItem)
 }
 
+/// Configurable keyboard shortcut for sending messages from chat and thread composers.
+///
+/// - `enter`: `Enter` sends, `Shift+Enter` inserts a new line.
+/// - `commandOrControlEnter`: `⌘+Enter` (macOS) / `Ctrl+Enter` (Win/Linux) sends,
+///   while both `Enter` and `Shift+Enter` insert a new line.
+public enum SendKeyBehavior: String, CaseIterable, Identifiable, Codable, Sendable {
+    case enter
+    case commandOrControlEnter
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .enter:
+            return "Enter"
+        case .commandOrControlEnter:
+            #if os(macOS) || os(iOS)
+            return "⌘ + Enter"
+            #else
+            return "Ctrl + Enter"
+            #endif
+        }
+    }
+
+    public var sendButtonTooltip: String {
+        switch self {
+        case .enter:
+            return "Send message (Enter · Shift+Enter for new line)"
+        case .commandOrControlEnter:
+            #if os(macOS) || os(iOS)
+            return "Send message (⌘+Enter · Enter for new line)"
+            #else
+            return "Send message (Ctrl+Enter · Enter for new line)"
+            #endif
+        }
+    }
+}
+
 public enum SessionState: Equatable, Sendable {
     case restoring
     case signedOut
