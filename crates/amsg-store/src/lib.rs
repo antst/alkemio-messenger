@@ -5,9 +5,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use amsg_domain::{
-    ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
-    HierarchyNode, HierarchyScope, MediaVariant, MessageId, OutboxItem, OutboxPayload, OutboxState,
-    RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
+    BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode,
+    HierarchyScope, MediaVariant, MessageId, OutboxItem, OutboxPayload, OutboxState, RoomId,
+    RoomKind, RoomSummary, SendState, TimelineItem,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -237,21 +237,6 @@ impl LocalStore {
             [],
         )
         .map_err(sql_err)
-    }
-
-    pub fn set_owner_metadata(&self, owner: ActorId, deployment_key: &str) -> DomainResult<()> {
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO kv_meta (key, value) VALUES ('owner_actor_id', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![owner.0.to_string()],
-        )
-        .map_err(sql_err)?;
-        conn.execute(
-            "INSERT INTO kv_meta (key, value) VALUES ('owner_deployment_key', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![deployment_key],
-        )
-        .map_err(sql_err)?;
-        Ok(())
     }
 
     // ---- Rooms ----
@@ -1792,7 +1777,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = LocalStore::open(tmp.path(), 1024 * 1024).unwrap();
 
-        let owner = ActorId(Uuid::new_v4());
         let room_stay = Uuid::new_v4();
         let room_leave = Uuid::new_v4();
 
@@ -1819,13 +1803,6 @@ mod tests {
         let remaining = store.list_conversations(&ChatFilter::All, false).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, RoomId(room_stay));
-
-        store
-            .set_owner_metadata(
-                owner,
-                "https://alkem.io/\0https://alkem.io/graphql\0alkem.io",
-            )
-            .unwrap();
 
         // Direct O(1) lookup by `(room_id, message_id)` works for both top-level and deep thread replies.
         let top_id = MessageId(Uuid::new_v4());

@@ -55,6 +55,8 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
 
     var startedSync = false
     var loggedOut = false
+    var completeLoginDelayNs: UInt64 = 0
+    var completeLoginCancelledByLogout = false
     var logoutError: Error?
     var logoutDelayNs: UInt64 = 0
     var emitSessionClearedMidLogout = false
@@ -117,7 +119,14 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
         return Array(all.suffix(Int(limit)))
     }
     func cancelOutboxItem(txnUuid: String) async throws {}
-    func completeLogin(code: String, state: String) async throws {}
+    func completeLogin(code: String, state: String) async throws {
+        if completeLoginDelayNs > 0 {
+            try? await Task.sleep(nanoseconds: completeLoginDelayNs)
+        }
+        if completeLoginCancelledByLogout {
+            throw FfiError.Unauthenticated(message: "login cancelled by concurrent logout")
+        }
+    }
     func createDirect(peerActorUuid: String) async throws -> String { "dm-\(peerActorUuid)" }
     func createGroup(name: String?, topic: String?, inviteeUuids: [String], avatarMxc: String?) async throws -> String {
         "group-\(name ?? "unnamed")"
@@ -159,6 +168,9 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
         }
         if emitSessionClearedMidLogout {
             listener?.onEvent(event: .sessionChanged(authenticated: false))
+        }
+        if completeLoginDelayNs > 0 {
+            completeLoginCancelledByLogout = true
         }
         if logoutDelayNs > 0 {
             try? await Task.sleep(nanoseconds: logoutDelayNs)
@@ -586,13 +598,28 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.sessionState, .signedIn)
         XCTAssertEqual(mockClient.issuedSubscriptions.count, prevSubCount)
 
-        // Fresh store: signOut -> signIn with delayed subscribeEvents -> teardown mid-subscribe
+        // Fresh store: signOut mid-completeLogin (before activation) AND mid-subscribeEvents
+        let preActivateClient = MockAmsgClient()
+        preActivateClient.completeLoginDelayNs = 60_000_000
+        let preActivateStore = MessengerStore(
+            dataDir: tmpDir.path,
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in preActivateClient }
+        )
+        let pendingPreActivate = Task { await preActivateStore.signIn() }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        await preActivateStore.signOut()
+        await pendingPreActivate.value
+        XCTAssertEqual(preActivateStore.sessionState, .signedOut)
+        XCTAssertTrue(preActivateClient.issuedSubscriptions.isEmpty)
+
         let freshClient = MockAmsgClient()
         freshClient.rooms = [roomA]
         freshClient.subscribeDelaysNs = [60_000_000]
         let freshStore = MessengerStore(
             dataDir: tmpDir.path,
-            secureStore: MemorySecureStore(),
+            secureStore: InMemorySecureStore(),
             oauthAuthorizer: MockOAuthAuthorizer(),
             clientFactory: { _, _ in freshClient }
         )

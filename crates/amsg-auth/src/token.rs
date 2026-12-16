@@ -377,9 +377,10 @@ impl TokenManager {
     }
 
     /// Restores the latest persisted session under `store_lock`, verifying that its account
-    /// identity (`actor_id`, `matrix_user_id`, `device_id`, `server_name`, `homeserver_url`)
-    /// still matches `expected`. This allows picking up a fresher rotated token for the same
-    /// account while rejecting any concurrent cross-account change in a shared `SecureStore`.
+    /// and deployment identity (`actor_id`, `matrix_user_id`, `device_id`, `server_name`,
+    /// `homeserver_url`, `graphql_url`) still matches `expected`. This allows picking up a
+    /// fresher rotated token for the same account while rejecting any concurrent cross-account
+    /// or cross-deployment change in a shared `SecureStore`.
     pub async fn restore_matching_session(
         &self,
         expected: &AuthSession,
@@ -395,6 +396,7 @@ impl TokenManager {
             || latest.device_id != expected.device_id
             || latest.server_name != expected.server_name
             || latest.homeserver_url != expected.homeserver_url
+            || latest.graphql_url != expected.graphql_url
         {
             return Err(DomainError::Unauthenticated(
                 "stored session identity changed during restore".into(),

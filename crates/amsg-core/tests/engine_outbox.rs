@@ -5712,3 +5712,104 @@ async fn logout_round22_token_err_no_recovery_unconfirmed_handover_and_indirect_
         Err(DomainError::Unauthenticated(_))
     ));
 }
+
+#[tokio::test]
+async fn logout_during_inflight_complete_login_prevents_session_commit() {
+    let actor = ActorId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let matrix_user = codec.format_user(actor);
+    let expected_device: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let expected_device_srv = expected_device.clone();
+
+    let token_started = Arc::new(tokio::sync::Notify::new());
+    let release_token = Arc::new(tokio::sync::Notify::new());
+    let token_started_srv = token_started.clone();
+    let release_token_srv = release_token.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_str.clone();
+            let matrix_user = matrix_user.clone();
+            let dev_slot = expected_device_srv.clone();
+            let started = token_started_srv.clone();
+            let release = release_token_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if path == "/_matrix/client/v1/auth_metadata" {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/oauth2/auth","token_endpoint":"{base_url}/oauth2/token"}}"#
+                        ),
+                    )
+                } else if path == "/oauth2/token" {
+                    started.notify_waiters();
+                    release.notified().await;
+                    (
+                        200,
+                        r#"{"access_token":"late-login-at","token_type":"Bearer","expires_in":600,"refresh_token":"late-login-rt"}"#.to_string(),
+                    )
+                } else if path == "/_matrix/client/v3/account/whoami" {
+                    let dev = dev_slot.lock().unwrap().clone().unwrap_or_default();
+                    (
+                        200,
+                        format!(r#"{{"user_id":"{matrix_user}","device_id":"{dev}"}}"#),
+                    )
+                } else {
+                    (200, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let secure_store = Arc::new(InMemorySecureStore::default());
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            secure_store,
+        )
+        .unwrap(),
+    );
+
+    let req = engine.begin_login().await.unwrap();
+    *expected_device.lock().unwrap() = Some(req.device_id.as_str().to_string());
+
+    let eng_login = engine.clone();
+    let state = req.state.clone();
+    let login_task =
+        tokio::spawn(async move { eng_login.complete_login("auth-code", &state).await });
+
+    // Wait until `complete_login` is mid-token-exchange, then run `logout()`!
+    token_started.notified().await;
+    engine.logout().await.unwrap();
+    release_token.notify_waiters();
+
+    // `complete_login` MUST fail at the commit boundary without persisting credentials!
+    let err = login_task.await.unwrap().unwrap_err();
+    assert!(matches!(err, DomainError::Unauthenticated(_)));
+    assert!(engine.restore_session().await.unwrap().is_none());
+}

@@ -375,7 +375,11 @@ pub struct MessengerEngine {
     /// Populated only after authenticated session activation and cleared on logout.
     active_store: Arc<StdRwLock<Option<Arc<LocalStore>>>>,
     runtime: Arc<RwLock<Option<Arc<ActiveRuntime>>>>,
-    pending_auth: RwLock<Option<(AuthMetadata, AuthorizationRequest)>>,
+    pending_auth: Arc<RwLock<Option<(AuthMetadata, AuthorizationRequest, u64)>>>,
+    /// Monotonic counter incremented under `lifecycle_lock` on every committed `logout()` so
+    /// an in-flight `complete_login()` that started before `logout()` cannot commit credentials
+    /// after sign-out.
+    logout_seq: Arc<AtomicU64>,
     sync_worker: Arc<RwLock<Option<WorkerHandle>>>,
     outbox_notify: Arc<Notify>,
     outbox_worker: Arc<RwLock<Option<WorkerHandle>>>,
@@ -432,7 +436,8 @@ impl MessengerEngine {
             push_locks: Arc::new(StdRwLock::new(HashMap::new())),
             active_store: Arc::new(StdRwLock::new(None)),
             runtime: Arc::new(RwLock::new(None)),
-            pending_auth: RwLock::new(None),
+            pending_auth: Arc::new(RwLock::new(None)),
+            logout_seq: Arc::new(AtomicU64::new(0)),
             sync_worker: Arc::new(RwLock::new(None)),
             outbox_notify: Arc::new(Notify::new()),
             outbox_worker: Arc::new(RwLock::new(None)),
@@ -455,6 +460,7 @@ impl MessengerEngine {
     // ---- Authentication & Session Lifecycle ----
 
     pub async fn begin_login(&self) -> DomainResult<AuthorizationRequest> {
+        let login_logout_seq = self.logout_seq.load(Ordering::Acquire);
         let metadata = self.oidc.discover(&self.config.homeserver_url).await?;
         self.tokens
             .set_metadata(self.config.homeserver_url.clone(), metadata.clone())
@@ -465,7 +471,7 @@ impl MessengerEngine {
             .oidc
             .build_authorization_request(&metadata, &self.config.oidc, device_id)?;
 
-        *self.pending_auth.write().await = Some((metadata, req.clone()));
+        *self.pending_auth.write().await = Some((metadata, req.clone(), login_logout_seq));
         Ok(req)
     }
 
@@ -477,7 +483,7 @@ impl MessengerEngine {
         code: &str,
         returned_state: &str,
     ) -> DomainResult<AuthSession> {
-        let (metadata, pending) = self
+        let (metadata, pending, login_logout_seq) = self
             .pending_auth
             .write()
             .await
@@ -523,7 +529,24 @@ impl MessengerEngine {
             expires_at_unix_secs: token_resp.expires_in.map(|s| now + s as i64),
         };
 
-        self.activate_session(session.clone()).await?;
+        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+        if self.logout_seq.load(Ordering::Acquire) != login_logout_seq {
+            drop(lifecycle_guard);
+            let cleanup = MatrixAdapter::from_validated(
+                &session,
+                &self.config.data_dir,
+                self.http.clone(),
+                Arc::new(amsg_auth::StaticTokenProvider::new(&session.access_token)),
+                codec,
+            );
+            let _ = cleanup.logout().await;
+            return Err(DomainError::Unauthenticated(
+                "login cancelled by concurrent logout".into(),
+            ));
+        }
+        let _ = self
+            .activate_session_locked(lifecycle_guard, session.clone(), true)
+            .await?;
         Ok(session)
     }
 
@@ -567,7 +590,7 @@ impl MessengerEngine {
     ) -> DomainResult<AuthSession> {
         // 1. Perform ALL fallible setup BEFORE mutating credentials or stopping the active
         //    session's workers: enforce exact deployment match against `EngineConfig`, open
-        //    the deployment+actor-scoped account store, tag owner metadata, and validate Matrix store.
+        //    the deployment+actor-scoped account store, and validate the Matrix store.
         if session.homeserver_url != self.config.homeserver_url
             || session.graphql_url != self.config.graphql_url
             || session.server_name != self.config.server_name
@@ -593,12 +616,6 @@ impl MessengerEngine {
             &account_dir,
             self.config.media_cache_max_bytes,
         )?);
-        let deploy_key = deployment_key(
-            &session.homeserver_url,
-            &session.graphql_url,
-            &session.server_name,
-        );
-        store.set_owner_metadata(session.actor_id, &deploy_key)?;
         let matrix_dir = account_dir.join("matrix-store");
         let codec = MatrixAdapter::validate_store(&session, &matrix_dir).await?;
 
@@ -1873,6 +1890,8 @@ impl MessengerEngine {
         let outbox_notify = self.outbox_notify.clone();
         let runtime = self.runtime.clone();
         let active_store = self.active_store.clone();
+        let pending_auth = self.pending_auth.clone();
+        let logout_seq = self.logout_seq.clone();
         let active_calls = self.active_calls.clone();
         let active_push_subscriptions = self.active_push_subscriptions.clone();
         let active_unconfirmed_endpoints = self.active_unconfirmed_endpoints.clone();
@@ -1886,6 +1905,10 @@ impl MessengerEngine {
         let local_logout_task = tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
             let logout_ctx = tokens.take_session_for_logout().await?;
+            // Invalidate any pending or in-flight `begin_login`/`complete_login` BEFORE releasing
+            // `lifecycle_lock` so an in-flight code exchange can never recreate a session after logout.
+            *pending_auth.write().await = None;
+            logout_seq.fetch_add(1, Ordering::AcqRel);
             let current_actor = logout_ctx.as_ref().map(|(s, _)| s.actor_id);
 
             // Infallible local teardown (zero `?` returns after credentials are deleted):

@@ -1061,3 +1061,37 @@ async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task
     let drain_err = mgr.drain_inflight_refresh().await.unwrap_err();
     assert!(matches!(drain_err, DomainError::Storage(msg) if msg.contains("disk full")));
 }
+
+#[tokio::test]
+async fn restore_matching_session_rejects_changed_graphql_url() {
+    let store = Arc::new(InMemorySecureStore::default());
+    let mgr = TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        store.clone(),
+    );
+    let actor = ActorId(Uuid::new_v4());
+    let expected = AuthSession {
+        homeserver_url: Url::parse("https://alkem.io").unwrap(),
+        graphql_url: Url::parse("https://alkem.io/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: actor,
+        matrix_user_id: format!("@{}:alkem.io", actor.0),
+        device_id: DeviceId("dev-gql".into()),
+        access_token: "at-1".into(),
+        refresh_token: Some("rt-1".into()),
+        expires_at_unix_secs: Some(9_999_999_999),
+    };
+    let mut swapped = expected.clone();
+    swapped.graphql_url = Url::parse("https://other.alkem.io/graphql").unwrap();
+    swapped.access_token = "at-other".into();
+    let mgr_other = TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        store,
+    );
+    mgr_other.set_session(swapped).await.unwrap();
+
+    let err = mgr.restore_matching_session(&expected).await.unwrap_err();
+    assert!(matches!(err, DomainError::Unauthenticated(_)));
+}
