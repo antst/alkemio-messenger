@@ -5419,7 +5419,23 @@ async fn logout_round22_token_err_no_recovery_unconfirmed_handover_and_indirect_
             .is_err()
     );
     fail_token.store(false, Ordering::SeqCst);
-    engine.logout().await.unwrap();
+    // After an ambiguous post-dispatch `/oauth2/token` 503, the single-use refresh token is
+    // marked unusable (never replayed), so remote Matrix logout returns `Unauthenticated`
+    // while local state is cleared and ZERO GraphQL push calls are issued for `ep-tok-fail`.
+    assert!(matches!(
+        engine.logout().await,
+        Err(DomainError::Unauthenticated(_))
+    ));
+    assert_eq!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/oauth2/token" && r.body.contains("rt-tok-err"))
+            .count(),
+        1,
+        "ambiguous post-dispatch refresh token must never be replayed on logout!"
+    );
     assert!(
         !recorded
             .lock()

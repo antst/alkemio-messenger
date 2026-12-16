@@ -610,8 +610,20 @@ impl TokenManager {
         if let Some(rx) = rx {
             let _ = wait_caller_refresh(rx).await;
         }
-        if let Some(err) = self.inner.state.read().await.last_persist_error.clone() {
-            return Err(err);
+        // If an earlier rotation succeeded on Hydra but `SecureStore` persistence failed,
+        // retry persisting the retained in-memory rotated session under `store_lock` before
+        // returning so transient storage locks recover and persistent failures still surface.
+        let _store_guard = self.inner.store_lock.lock().await;
+        let mut st = self.inner.state.write().await;
+        if let Some(prev_err) = st.last_persist_error.clone() {
+            if let Some(ref session) = st.session {
+                let serialized = serde_json::to_string(session)
+                    .map_err(|e| DomainError::Storage(format!("serialize session: {e}")))?;
+                self.inner.store.set(SESSION_STORE_KEY, &serialized)?;
+                st.last_persist_error = None;
+                return Ok(());
+            }
+            return Err(prev_err);
         }
         Ok(())
     }
@@ -717,6 +729,14 @@ async fn run_detached_refresh(
         Err(FetchRotatedError::AfterDispatch(err)) => {
             if st.generation == expected_gen {
                 st.inflight_refresh = None;
+                // Hydra single-use refresh token was dispatched and its outcome is unknown/failed;
+                // erase it from the in-memory session so neither a retry nor logout can ever
+                // replay a potentially spent token.
+                if let Some(ref mut sess) = st.session
+                    && sess.refresh_token.as_deref() == Some(refresh_token.as_str())
+                {
+                    sess.refresh_token = None;
+                }
             }
             return (Err(err.clone()), RawRefreshOutcome::Failed(err));
         }
@@ -750,6 +770,12 @@ async fn run_detached_refresh(
     }
     session.expires_at_unix_secs = rotated.expires_in.map(|secs| now + secs as i64);
 
+    // Retain the accepted rotated credentials in memory BEFORE `SecureStore::set` so:
+    // - the spent refresh token can never be replayed if persistence fails,
+    // - logout still holds the live rotated bearer to revoke the grant on Matrix,
+    // - and `drain_inflight_refresh()` can retry persistence or surface `last_persist_error`.
+    st.session = Some(session.clone());
+
     let serialized = match serde_json::to_string(&session) {
         Ok(s) => s,
         Err(e) => {
@@ -763,7 +789,6 @@ async fn run_detached_refresh(
         return (Err(err), RawRefreshOutcome::Rotated(rotated, used_metadata));
     }
     st.last_persist_error = None;
-    st.session = Some(session);
 
     (
         Ok(rotated.access_token.clone()),
