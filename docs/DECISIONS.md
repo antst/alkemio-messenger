@@ -3,19 +3,19 @@
 ## ADR-0001: Native UI Shells over Shared Rust Core via UniFFI
 - **Date:** 2026-12-15
 - **Status:** Accepted
-- **Decision:** Build a complete platform-independent Rust core ("TDLib in Rust") exposed over UniFFI (`amsg-ffi`) to fully native platform UI shells: macOS (SwiftUI) -> iOS/iPadOS (SwiftUI, sharing `AmsgAppleKit`) -> Android (Jetpack Compose) -> Windows/Linux.
+- **Decision:** Build a complete platform-independent Rust core ("TDLib in Rust") exposed over UniFFI (`alkemio-ffi`) to fully native platform UI shells: macOS (SwiftUI) -> iOS/iPadOS (SwiftUI, sharing `AlkemioAppleKit`) -> Android (Jetpack Compose) -> Windows/Linux.
 - **Rationale:** Delivers Telegram-grade snappiness, OS integration (Keychain, PushKit/CallKit, TelecomManager, LiveKit native audio/video), and avoids maintaining business logic in 5 UI languages.
 
 ## ADR-0002: Selective Reuse of `matrix-sdk` (E2EE Disabled) + Custom Rust Core Crates
 - **Date:** 2026-12-15
 - **Status:** Accepted
-- **Decision:** Compile `matrix-sdk` with `default-features = false` (no E2EE/Olm/Megolm, matching `server-go`'s `io.element.e2ee.force_disable`). Use `matrix-sdk` selectively for Simplified Sliding Sync (`MSC3575`) and Ruma/state primitives, while building our own `amsg-store`, `amsg-auth`, `amsg-matrix` strict-JSON ops, `amsg-graphql`, and `amsg-core` crates.
+- **Decision:** Compile `matrix-sdk` with `default-features = false` (no E2EE/Olm/Megolm, matching `server-go`'s `io.element.e2ee.force_disable`). Use `matrix-sdk` selectively for Simplified Sliding Sync (`MSC3575`) and Ruma/state primitives, while building our own `alkemio-store`, `alkemio-auth`, `alkemio-matrix` strict-JSON ops, `alkemio-graphql`, and `alkemio-core` crates.
 - **Rationale:** Element X crates assume thick Swift/Kotlin app layers and do not cover Alkemio GraphQL, Alkemio's strict JSON/Bearer media rules, or future Calendar/Activity/Spaces modules.
 
 ## ADR-0003: Single Combined OAuth 2.0 PKCE Bearer Token for Matrix + GraphQL
 - **Date:** 2026-12-15
 - **Status:** Accepted (tracked in `alkem-io/server-go#263`)
-- **Decision:** Authenticate `amsg` via RFC 8252 OAuth 2.0 + PKCE against Ory Hydra using a single `alkemio-messenger` OIDC client carrying `matrix-device` consent + `alkemio_actor_id` claim + GraphQL bearer audience, serialized behind `amsg-auth::TokenManager`'s single-flight refresh lock.
+- **Decision:** Authenticate `amsg` via RFC 8252 OAuth 2.0 + PKCE against Ory Hydra using a single `alkemio-messenger` OIDC client carrying `matrix-device` consent + `alkemio_actor_id` claim + GraphQL bearer audience, serialized behind `alkemio-auth::TokenManager`'s single-flight refresh lock.
 - **Rationale:** `client-web` relies on an HTTP-only BFF cookie; native shells need clean Bearer auth shared across `/_matrix/client` and `/graphql`.
 
 ## ADR-0004: Reuse `server-go` Native APNs/FCM Push via GraphQL (No Sygnal Gateway)
@@ -33,7 +33,7 @@
 ## ADR-0006: Read-Only Push Verification on Lost `subscribePush` Responses (Pending `server-go#270`)
 - **Date:** 2026-12-16
 - **Status:** Accepted (server-side closure tracked in `alkem-io/server-go#270`)
-- **Decision:** On `subscribePush`, `amsg-core` embeds a globally unique `[amsg-reg:<uuid>]` tag in `userAgent`. If the HTTP response is lost before the subscription UUID is observed, logout/switch cleanup performs **read-only** `viewer.pushSubscriptions` lookup (never replaying `subscribePush`), deletes any matching non-active row via `unsubscribePush(id)`, and clears the pending record when no matching row exists.
+- **Decision:** On `subscribePush`, `alkemio-core` embeds a globally unique `[amsg-reg:<uuid>]` tag in `userAgent`. If the HTTP response is lost before the subscription UUID is observed, logout/switch cleanup performs **read-only** `viewer.pushSubscriptions` lookup (never replaying `subscribePush`), deletes any matching non-active row via `unsubscribePush(id)`, and clears the pending record when no matching row exists.
 - **Rationale:**
   - Replaying `subscribePush` during cleanup is unsafe against `server-go`'s `push.sql:16` / `notification_device.go:85` because `ON CONFLICT(endpoint)` can overwrite another account's binding and `TrimPush` can evict unrelated devices.
   - Keeping an empty `viewer.pushSubscriptions` lookup unresolved would permanently break `logout()` after any genuine pre-commit transport/5xx failure of `register_push_token`.
@@ -42,16 +42,16 @@
 ## ADR-0007: Native Alkemio GraphQL for Rich Actor Profiles & Own-Profile Editing
 - **Date:** 2026-12-16
 - **Status:** Accepted
-- **Decision:** Keep Matrix Sliding Sync (`m.room.member` / `/_matrix/client/v3/profile`) strictly as the lightweight `{displayName, avatarMxc}` projection for fast chat list rows and timeline bubbles. Route rich actor profile viewing (Users, Virtual Contributors / AI Agents, Organizations via `node(id)` / `viewer`) and own-profile editing (`updateActor`, `upsertLink`, `deleteLink`, `setLabels`) through native Alkemio GraphQL (`amsg-graphql` -> `amsg-core` -> `amsg-ffi`).
+- **Decision:** Keep Matrix Sliding Sync (`m.room.member` / `/_matrix/client/v3/profile`) strictly as the lightweight `{displayName, avatarMxc}` projection for fast chat list rows and timeline bubbles. Route rich actor profile viewing (Users, Virtual Contributors / AI Agents, Organizations via `node(id)` / `viewer`) and own-profile editing (`updateActor`, `upsertLink`, `deleteLink`, `setLabels`) through native Alkemio GraphQL (`alkemio-graphql` -> `alkemio-core` -> `alkemio-ffi`).
 - **Rationale:** Verified against `alkem-io/server-go` (`internal/adapter/graphql/schema/actors.graphql` vs `internal/adapter/matrixclient/profile_test.go`): `server-go`'s Matrix profile route is read-only (`displayname` + `avatar_url`), whereas Alkemio GraphQL already exposes full profile metadata, `can.update` / PII authz gating, Agent `modelCard`/`kind`, and `updateActor` mutations over the same combined `#263` bearer token.
 
 ## ADR-0008: 2-Mutex WAL `TokenManager`, UUID-Keyed Staged Publication & Explicit Quit Bounds
 - **Date:** 2026-12-16
 - **Status:** Accepted
 - **Decision:**
-  - `amsg-auth::TokenManager` uses a strict 2-mutex hierarchy (`admission -> state`, detached refresh tasks acquire `state` only), enforces single-writer store ownership (`StoreWriterLease` keyed by `SecureStore::writer_scope_id()` / pointer, paired with OS `flock` locks in `MessengerEngine`, `amsg-cli::ProfileLock`, and `KeychainSecureStore`), and persists self-contained `StoredSessionRecord` (`session` + `oauth_client_id`) in unique per-publication keys (`amsg.auth.session.slot.<uuid>`) selected by one authoritative selector (`amsg.auth.session.head`), with transparent read/upgrade compatibility for both legacy `v1` and fixed-slot `.a`/`.b` profiles.
+  - `alkemio-auth::TokenManager` uses a strict 2-mutex hierarchy (`admission -> state`, detached refresh tasks acquire `state` only), enforces single-writer store ownership (`StoreWriterLease` keyed by `SecureStore::writer_scope_id()` / pointer, paired with OS `flock` locks in `MessengerEngine`, `alkemio-cli::ProfileLock`, and `KeychainSecureStore`), and persists self-contained `StoredSessionRecord` (`session` + `oauth_client_id`) in unique per-publication keys (`amsg.auth.session.slot.<uuid>`) selected by one authoritative selector (`amsg.auth.session.head`), with transparent read/upgrade compatibility for both legacy `v1` and fixed-slot `.a`/`.b` profiles.
   - **Staged publication boundary (`PublishGate` CAS)**: logins and account switches stage incoming credentials into a fresh unreferenced UUID slot, atomically claim publication (`Open -> Publishing`), and then write `head`. Lock-free `force_shutdown()` ("Quit Anyway") advances `Open -> Closed` or `Publishing -> ClosingAfterPublish`: any uncommitted login stopped before publication claim stays invisible to restore, whereas a login already admitted to publication completes its irrevocable commit boundary (and is never revoked).
-  - **Selector rollback & deferred revocation**: uncertain `head` writes preserve exact rollback targets (`HeadTarget::Absent` vs `HeadTarget::Present(Head)`) so rollback never masks a valid legacy `v1` credential, and active-slot refresh WAL/commit operations never erase a pending `RestoreHead` state. If immediate rollback fails, `amsg-core` retains the rejected login grant handle until `TokenManager` confirms `RestoreHead` succeeded on disk, then promotes it into `pending_login_revocations` so neither a restorable credential is revoked nor a rolled-back live grant is leaked.
+  - **Selector rollback & deferred revocation**: uncertain `head` writes preserve exact rollback targets (`HeadTarget::Absent` vs `HeadTarget::Present(Head)`) so rollback never masks a valid legacy `v1` credential, and active-slot refresh WAL/commit operations never erase a pending `RestoreHead` state. If immediate rollback fails, `alkemio-core` retains the rejected login grant handle until `TokenManager` confirms `RestoreHead` succeeded on disk, then promotes it into `pending_login_revocations` so neither a restorable credential is revoked nor a rolled-back live grant is leaked.
   - **In-place refresh WAL**: refresh write-ahead invalidation (`refresh_token: None`) and successful rotation update the active `amsg.auth.session.slot.<uuid>` in place (keeping its slot ID and `head` untouched). Restore reads ONLY the selected slot (never scanning unreferenced slots or falling back to legacy keys once `head` exists).
   - Synchronous `SecureStore` I/O runs inside `spawn_blocking` while holding `OwnedMutexGuard<TokenState>` so Tokio shutdown timers stay responsive even if OS Keychain blocks. `FileSecureStore` is a pure atomic KV store with zero implicit profile-binding side-effects, while honoring legacy `amsg.cli.profile_binding.v1` bindings before migrating legacy `v1` CLI profiles.
   - `OidcClient::hardened()` disables redirects (`redirect::Policy::none()`), disables automatic retries (`retry::never()`), applies short-lived OAuth RPC timeouts (`10s` connect / `30s` total), and classifies ONLY HTTP `400` with parsed JSON `error == "invalid_grant"` as `TokenEndpointError::InvalidGrant`.

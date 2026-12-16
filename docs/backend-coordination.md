@@ -4,17 +4,17 @@
 
 ## 1. Combined Matrix + GraphQL OAuth Client (Needed for M1/M2)
 
-- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/263 (**Merged** on `alkem-io/server-go develop` via PR `#271`, commit `4298429`; live e2e verified with `amsg-cli`)
+- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/263 (**Merged** on `alkem-io/server-go develop` via PR `#271`, commit `4298429`; live e2e verified with `alkemio-cli`)
 - **Approved Contract (via `seed@yolo5` & `seed/messenger-login@yolo5`):**
   - Provisioned public PKCE client `alkemio-messenger` carrying Matrix (`urn:alkemio:matrix`) + GraphQL (`alkemio-web`) audiences and identity claims (`alkemio_actor_id`, `email`, `email_verified`).
   - Authorize request sends **only** `scope="urn:matrix:client:api:* urn:matrix:client:device:<fresh-uuid>"` (no `offline_access`, `openid`, `profile`, `email`, or `act-as`; the server grants `offline_access` and both audiences automatically; requesting `offline_access` fails consent with `access_denied`).
   - Redirect URIs: custom scheme `io.alkem.messenger:/callback` + desktop loopback (`http://127.0.0.1/callback`, RFC 8252 any port); shows the sign-in consent screen (`Continue to Alkemio Messenger?`) on every sign-in until verified HTTPS Universal/App Links exist.
-  - Access token lifetime 10 min; refresh token 14 days, rotating. Per prerequisite `alkem-io/server-go#267` (which supersedes the older public `develop` consent-time activation), the Matrix device becomes live at the token endpoint code exchange rather than at authorize/consent; as measured by `seed/messenger-login@yolo5` on the `#263` Hydra/Kratos prototype stack, a superseded code exchange (or revoked device / reused refresh token) returns HTTP `400` `error=invalid_grant`, which `amsg-auth` maps immediately to `DomainError::Unauthenticated` without retrying that token request (note: the Sliding Sync loop currently retries token acquisition after backoff until stopped/re-authenticated).
+  - Access token lifetime 10 min; refresh token 14 days, rotating. Per prerequisite `alkem-io/server-go#267` (which supersedes the older public `develop` consent-time activation), the Matrix device becomes live at the token endpoint code exchange rather than at authorize/consent; as measured by `seed/messenger-login@yolo5` on the `#263` Hydra/Kratos prototype stack, a superseded code exchange (or revoked device / reused refresh token) returns HTTP `400` `error=invalid_grant`, which `alkemio-auth` maps immediately to `DomainError::Unauthenticated` without retrying that token request (note: the Sliding Sync loop currently retries token acquisition after backoff until stopped/re-authenticated).
   - Logout (`POST /_matrix/client/v3/logout`) revokes the Matrix device grant immediately; the GraphQL access token expires naturally (10 min).
 - **Acceptance Sign-In Matrix Gate (approved via `seed@yolo5`):**
   - Always use the system browser (`ASWebAuthenticationSession` on macOS/iOS, Custom Tabs on Android, default browser + loopback on desktop) — **never** an embedded WebView.
   - Once running against acceptance, test **Microsoft, LinkedIn, GitHub, and Cleverbase** on real iOS and Android devices, specifically checking providers that hand off to native apps so the return callback does not strand in the default browser; report each Provider × Platform as PASS or exact failure point.
-- **Status:** Shipped on `server-go develop` (`4298429`); verified end-to-end with `amsg-cli e2e-headless` (authorize, code exchange, `whoami`, Matrix Classic + MSC4186 Sliding Sync, GraphQL `viewer` + push subscribe/unsubscribe, single-use refresh rotation, logout + `400 invalid_grant` revocation).
+- **Status:** Shipped on `server-go develop` (`4298429`); verified end-to-end with `alkemio-cli e2e-headless` (authorize, code exchange, `whoami`, Matrix Classic + MSC4186 Sliding Sync, GraphQL `viewer` + push subscribe/unsubscribe, single-use refresh rotation, logout + `400 invalid_grant` revocation).
 
 ## 2. Multi-App APNs Topic & Rich Push Payload (Needed for M3/M4)
 
@@ -37,7 +37,7 @@
 
 - **Tracking Issue:** https://github.com/alkem-io/server-go/issues/266
 - **Why:** `internal/adapter/matrixclient/send_content.go` currently rejects `org.matrix.msc3245.voice` and `format`/`formatted_body` on media messages (`DecodeStrictJSON`).
-- **Behavior in `amsg` until merged:** `amsg-matrix` strictly omits those fields on media sends so every upload/send succeeds against pinned `server-go`.
+- **Behavior in `amsg` until merged:** `alkemio-matrix` strictly omits those fields on media sends so every upload/send succeeds against pinned `server-go`.
 
 ## 5. Unified Mentions (`alkem-io/server-go#232`) (Waiting on Alkemio)
 

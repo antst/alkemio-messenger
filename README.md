@@ -1,6 +1,6 @@
-# Alkemio Messenger (`amsg`)
+# Alkemio
 
-Dedicated multiplatform native messenger for Alkemio — combining a shared **Rust core** (`matrix-rust-sdk` + typed Alkemio GraphQL + UniFFI) with **fully native UI shells** (macOS -> iOS/iPadOS -> Android -> Windows/Linux).
+Dedicated multiplatform native client for Alkemio — combining a shared **Rust core** (`matrix-rust-sdk` + typed Alkemio GraphQL + UniFFI) with **fully native UI shells** (macOS -> iOS/iPadOS -> Android -> Windows/Linux).
 
 ## Documentation
 
@@ -13,26 +13,24 @@ Dedicated multiplatform native messenger for Alkemio — combining a shared **Ru
 
 ```text
 crates/
-  amsg-domain/    # Pure Alkemio domain types (zero Matrix/GQL/FFI coupling)
-  amsg-auth/      # OAuth 2.0 / OIDC PKCE (RFC 8252) & single-flight token refresh
-  amsg-matrix/    # Matrix adapter over matrix-sdk (Simplified Sliding Sync, no E2EE)
-  amsg-graphql/   # Typed Alkemio GraphQL client sharing the bearer TokenProvider
-  amsg-core/      # Unified application facade merging Matrix + GraphQL
-  amsg-ffi/       # UniFFI bindings crate (Swift for macOS/iOS/iPadOS, Kotlin for Android)
+  alkemio-domain/   # Pure Alkemio domain types (zero Matrix/GQL/FFI coupling)
+  alkemio-store/    # Account-scoped SQLite state, outbox, drafts, hierarchy & LRU media cache
+  alkemio-auth/     # OAuth 2.0 / OIDC PKCE (RFC 8252) & single-flight token refresh
+  alkemio-matrix/   # Matrix adapter over matrix-sdk (Simplified Sliding Sync, no E2EE)
+  alkemio-graphql/  # Typed Alkemio GraphQL client sharing the bearer TokenProvider
+  alkemio-core/     # Unified application facade merging Matrix + GraphQL
+  alkemio-ffi/      # UniFFI bindings crate (Swift for macOS/iOS/iPadOS, Kotlin for Android)
+  alkemio-cli/      # Interactive CLI & live server-go E2E harness (`alkemio`)
 clients/
-  apple/          # SwiftUI macOS + iOS/iPadOS shell scaffold
+  apple/            # SwiftUI macOS + iOS/iPadOS shell (`AlkemioAppleKit`, `AlkemioMac`)
 ```
 
 ## Quickstart
 
 ```bash
-# Check & test the Rust workspace
-cargo test
+# Run full CI verification (fmt, clippy, workspace tests, Swift + Kotlin UniFFI bindings)
+make ci
 
-# Generate Swift UniFFI bindings (after building libamsg_ffi)
-cargo build -p amsg-ffi
-cargo run -p amsg-ffi --bin uniffi-bindgen -- generate \
-  --library target/debug/libamsg_ffi.so \
-  --language swift \
-  --out-dir clients/apple/Generated
+# Or run tests directly
+cargo test --workspace
 ```

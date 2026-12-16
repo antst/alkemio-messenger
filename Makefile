@@ -16,18 +16,18 @@ check:
 	cargo check --workspace --all-targets
 
 bindings-swift:
-	cargo build -p amsg-ffi
-	cargo run -p amsg-ffi --bin uniffi-bindgen -- generate \
-		--library target/debug/libamsg_ffi.so \
+	cargo build -p alkemio-ffi
+	cargo run -p alkemio-ffi --bin uniffi-bindgen -- generate \
+		--library target/debug/libalkemio_ffi.so \
 		--language swift \
 		--out-dir clients/apple/Generated
-	mkdir -p clients/apple/AmsgAppleKit/Sources/AmsgFFI
-	cp clients/apple/Generated/amsg_ffi.swift clients/apple/AmsgAppleKit/Sources/AmsgFFI/amsg_ffi.swift
+	mkdir -p clients/apple/AlkemioAppleKit/Sources/AlkemioFFI
+	cp clients/apple/Generated/alkemio_ffi.swift clients/apple/AlkemioAppleKit/Sources/AlkemioFFI/alkemio_ffi.swift
 
 bindings-kotlin:
-	cargo build -p amsg-ffi
-	cargo run -p amsg-ffi --bin uniffi-bindgen -- generate \
-		--library target/debug/libamsg_ffi.so \
+	cargo build -p alkemio-ffi
+	cargo run -p alkemio-ffi --bin uniffi-bindgen -- generate \
+		--library target/debug/libalkemio_ffi.so \
 		--language kotlin \
 		--out-dir target/uniffi-kotlin
 

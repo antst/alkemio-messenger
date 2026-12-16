@@ -106,7 +106,7 @@ Alkemio's entity tree can be 2–4+ levels deep (`Space -> Subspace -> Subspace 
 
 Telegram's open-source clients set the bar for messaging feel because of concrete architectural and UX choices. `amsg` adopts these directly:
 
-### Core Engine (`amsg-core` as Alkemio's "TDLib in Rust")
+### Core Engine (`alkemio-core` as Alkemio's "TDLib in Rust")
 - **Instant paint from SQLite (<16 ms):** Chat list rows, recent timeline windows, drafts, scroll/read anchors, and media metadata are persisted locally so cold launch and room switching never block on spinners.
 - **Persistent optimistic outbox:** Sending appends a local echo immediately (`sending` -> `sent` single check -> `read` double check) with idempotent `txn_id` retries, offline queuing, and cancel/retry actions.
 - **Progressive media & LRU disk cache:** Keyed by `mxc://` URI with blur/thumbnail preview first, byte-level upload/download progress streams, and automatic disk eviction.
@@ -122,9 +122,9 @@ Telegram's open-source clients set the bar for messaging feel because of concret
 
 ---
 
-## 6. How Rust (`amsg-core`) Powers This Across All Platforms
+## 6. How Rust (`alkemio-core`) Powers This Across All Platforms
 
-To keep SwiftUI and Jetpack Compose shells ultra-thin, `amsg-core` exposes **navigation-ready projections**:
+To keep SwiftUI and Jetpack Compose shells ultra-thin, `alkemio-core` exposes **navigation-ready projections**:
 - `NavSection` (`Chats(ChatFilter)`, `Spaces`, `Space { root_space_id }`, `Activity`, `Calls`, `Calendar`)
 - `HierarchyScope` (breadcrumb chain + direct rooms + child subspaces + child forums for any `entity_id`)
 - `RoomSummary` (with `RoomContext` breadcrumbs, unread/mention counts, local draft, typing, presence)

@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages `AmsgMac` into a signed macOS `.app` bundle (`clients/apple/dist/Alkemio Messenger.app`)
+# Packages `AlkemioMac` into a signed macOS `.app` bundle (`clients/apple/dist/Alkemio.app`)
 # embedding:
-# - `AmsgMac/Sources/Info.plist` (bundle ID `io.alkem.messenger` + custom OAuth URL scheme)
-# - `AmsgMac/Sources/AmsgMac.entitlements` with `$(AppIdentifierPrefix)` expanded from the
+# - `AlkemioMac/Sources/Info.plist` (bundle ID `io.alkem.messenger` + custom OAuth URL scheme)
+# - `AlkemioMac/Sources/AlkemioMac.entitlements` with `$(AppIdentifierPrefix)` expanded from the
 #   embedded provisioning profile (codesign does NOT expand Xcode build variables itself)
 # - `PROVISIONING_PROFILE` -> `Contents/embedded.provisionprofile` (required by macOS for
 #   Data Protection Keychain `kSecUseDataProtectionKeychain`)
 #
 # Usage on macOS:
 #   CODESIGN_IDENTITY="Apple Development: Your Name (TEAMID)" \
-#   PROVISIONING_PROFILE="/path/to/Alkemio_Messenger_Mac.provisionprofile" \
+#   PROVISIONING_PROFILE="/path/to/Alkemio_Mac.provisionprofile" \
 #   ./scripts/build-macos-app.sh
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APPLE_DIR="$ROOT_DIR/clients/apple"
-APP_BUNDLE="$APPLE_DIR/dist/Alkemio Messenger.app"
-ENTITLEMENTS_TEMPLATE="$APPLE_DIR/AmsgMac/Sources/AmsgMac.entitlements"
+APP_BUNDLE="$APPLE_DIR/dist/Alkemio.app"
+ENTITLEMENTS_TEMPLATE="$APPLE_DIR/AlkemioMac/Sources/AlkemioMac.entitlements"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 PROFILE_PATH="${PROVISIONING_PROFILE:-}"
 
@@ -41,7 +41,7 @@ WORK_TMP="$(mktemp -d)"
 trap 'rm -rf "$WORK_TMP"' EXIT
 
 PROFILE_PLIST="$WORK_TMP/profile.plist"
-RESOLVED_ENTITLEMENTS="$WORK_TMP/AmsgMac.resolved.entitlements"
+RESOLVED_ENTITLEMENTS="$WORK_TMP/AlkemioMac.resolved.entitlements"
 
 echo "==> Decoding provisioning profile and resolving AppIdentifierPrefix..."
 security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
@@ -62,21 +62,21 @@ if grep -q '\$(' "$RESOLVED_ENTITLEMENTS"; then
 fi
 plutil -lint "$RESOLVED_ENTITLEMENTS" >/dev/null
 
-if [[ ! -d "$APPLE_DIR/Frameworks/amsg_ffiFFI.xcframework" ]]; then
-  echo "==> amsg_ffiFFI.xcframework not found; running build-apple-xcframework.sh first..."
+if [[ ! -d "$APPLE_DIR/Frameworks/alkemio_ffiFFI.xcframework" ]]; then
+  echo "==> alkemio_ffiFFI.xcframework not found; running build-apple-xcframework.sh first..."
   "$ROOT_DIR/scripts/build-apple-xcframework.sh"
 fi
 
-echo "==> Building AmsgMac release binary..."
+echo "==> Building AlkemioMac release binary..."
 cd "$APPLE_DIR"
-swift build -c release --product AmsgMac
-BIN_PATH="$(swift build -c release --show-bin-path)/AmsgMac"
+swift build -c release --product AlkemioMac
+BIN_PATH="$(swift build -c release --show-bin-path)/AlkemioMac"
 
 echo "==> Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/AmsgMac"
-cp "$APPLE_DIR/AmsgMac/Sources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/AlkemioMac"
+cp "$APPLE_DIR/AlkemioMac/Sources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp "$PROFILE_PATH" "$APP_BUNDLE/Contents/embedded.provisionprofile"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 

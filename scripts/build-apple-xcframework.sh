@@ -1,25 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds `amsg-ffi` static libraries for macOS (and optionally iOS), generates Swift
-# UniFFI bindings, and packages `clients/apple/Frameworks/amsg_ffiFFI.xcframework`
-# (matching the `amsg_ffiFFI` C module declared in `amsg_ffiFFI.modulemap` and imported
-# by `amsg_ffi.swift`).
+# Builds `alkemio-ffi` static libraries for macOS (and optionally iOS), generates Swift
+# UniFFI bindings, and packages `clients/apple/Frameworks/alkemio_ffiFFI.xcframework`
+# (matching the `alkemio_ffiFFI` C module declared in `alkemio_ffiFFI.modulemap` and imported
+# by `alkemio_ffi.swift`).
 #
 # Run on macOS with Xcode command line tools installed:
-#   ./scripts/build-apple-xcframework.sh           # macOS arm64 + x86_64
-#   ./scripts/build-apple-xcframework.sh --ios     # macOS + iOS device + iOS simulator
+#   ./scripts/build-apple-xcframework.sh               # macOS arm64 + x86_64
+#   ./scripts/build-apple-xcframework.sh --macos-only  # same as default (macOS arm64 + x86_64)
+#   ./scripts/build-apple-xcframework.sh --ios         # macOS + iOS device + iOS simulator
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APPLE_DIR="$ROOT_DIR/clients/apple"
 GEN_DIR="$APPLE_DIR/Generated"
-SWIFT_SRC_DIR="$APPLE_DIR/AmsgAppleKit/Sources/AmsgFFI"
-XCFRAMEWORK_OUT="$APPLE_DIR/Frameworks/amsg_ffiFFI.xcframework"
+SWIFT_SRC_DIR="$APPLE_DIR/AlkemioAppleKit/Sources/AlkemioFFI"
+XCFRAMEWORK_OUT="$APPLE_DIR/Frameworks/alkemio_ffiFFI.xcframework"
 HEADERS_STAGE="$ROOT_DIR/target/apple-headers"
 BUILD_IOS=false
 
+# Match SwiftPM platform minimums in `clients/apple/Package.swift` so Rust/C staticlibs
+# link cleanly without macOS/iOS deployment-target mismatch warnings.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+
 for arg in "$@"; do
   case "$arg" in
+    --macos-only) BUILD_IOS=false ;;
     --ios) BUILD_IOS=true ;;
     *) echo "Unknown argument: $arg" >&2; exit 1 ;;
   esac
@@ -32,43 +39,43 @@ fi
 
 cd "$ROOT_DIR"
 
-echo "==> Building amsg-ffi for macOS (aarch64 + x86_64)..."
-cargo build --release -p amsg-ffi --target aarch64-apple-darwin
-cargo build --release -p amsg-ffi --target x86_64-apple-darwin
+echo "==> Building alkemio-ffi for macOS (aarch64 + x86_64, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
+cargo build --release -p alkemio-ffi --target aarch64-apple-darwin
+cargo build --release -p alkemio-ffi --target x86_64-apple-darwin
 
 mkdir -p "$ROOT_DIR/target/apple-universal-macos"
 lipo -create \
-  "$ROOT_DIR/target/aarch64-apple-darwin/release/libamsg_ffi.a" \
-  "$ROOT_DIR/target/x86_64-apple-darwin/release/libamsg_ffi.a" \
-  -output "$ROOT_DIR/target/apple-universal-macos/libamsg_ffi.a"
+  "$ROOT_DIR/target/aarch64-apple-darwin/release/libalkemio_ffi.a" \
+  "$ROOT_DIR/target/x86_64-apple-darwin/release/libalkemio_ffi.a" \
+  -output "$ROOT_DIR/target/apple-universal-macos/libalkemio_ffi.a"
 
 echo "==> Generating Swift UniFFI bindings..."
 mkdir -p "$GEN_DIR" "$SWIFT_SRC_DIR"
-cargo run -p amsg-ffi --bin uniffi-bindgen -- generate \
-  --library "$ROOT_DIR/target/aarch64-apple-darwin/release/libamsg_ffi.dylib" \
+cargo run -p alkemio-ffi --bin uniffi-bindgen -- generate \
+  --library "$ROOT_DIR/target/aarch64-apple-darwin/release/libalkemio_ffi.dylib" \
   --language swift \
   --out-dir "$GEN_DIR"
 
-cp "$GEN_DIR/amsg_ffi.swift" "$SWIFT_SRC_DIR/amsg_ffi.swift"
+cp "$GEN_DIR/alkemio_ffi.swift" "$SWIFT_SRC_DIR/alkemio_ffi.swift"
 
 rm -rf "$HEADERS_STAGE"
 mkdir -p "$HEADERS_STAGE"
-cp "$GEN_DIR/amsg_ffiFFI.h" "$HEADERS_STAGE/amsg_ffiFFI.h"
-cp "$GEN_DIR/amsg_ffiFFI.modulemap" "$HEADERS_STAGE/module.modulemap"
+cp "$GEN_DIR/alkemio_ffiFFI.h" "$HEADERS_STAGE/alkemio_ffiFFI.h"
+cp "$GEN_DIR/alkemio_ffiFFI.modulemap" "$HEADERS_STAGE/module.modulemap"
 
 XC_ARGS=(
-  -library "$ROOT_DIR/target/apple-universal-macos/libamsg_ffi.a"
+  -library "$ROOT_DIR/target/apple-universal-macos/libalkemio_ffi.a"
   -headers "$HEADERS_STAGE"
 )
 
 if [[ "$BUILD_IOS" == "true" ]]; then
-  echo "==> Building amsg-ffi for iOS device + simulator..."
-  cargo build --release -p amsg-ffi --target aarch64-apple-ios
-  cargo build --release -p amsg-ffi --target aarch64-apple-ios-sim
+  echo "==> Building alkemio-ffi for iOS device + simulator (IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET)..."
+  cargo build --release -p alkemio-ffi --target aarch64-apple-ios
+  cargo build --release -p alkemio-ffi --target aarch64-apple-ios-sim
   XC_ARGS+=(
-    -library "$ROOT_DIR/target/aarch64-apple-ios/release/libamsg_ffi.a"
+    -library "$ROOT_DIR/target/aarch64-apple-ios/release/libalkemio_ffi.a"
     -headers "$HEADERS_STAGE"
-    -library "$ROOT_DIR/target/aarch64-apple-ios-sim/release/libamsg_ffi.a"
+    -library "$ROOT_DIR/target/aarch64-apple-ios-sim/release/libalkemio_ffi.a"
     -headers "$HEADERS_STAGE"
   )
 fi
@@ -78,4 +85,4 @@ rm -rf "$XCFRAMEWORK_OUT"
 mkdir -p "$(dirname "$XCFRAMEWORK_OUT")"
 xcodebuild -create-xcframework "${XC_ARGS[@]}" -output "$XCFRAMEWORK_OUT"
 
-echo "==> Done! Next run ./scripts/build-macos-app.sh to package Alkemio Messenger.app"
+echo "==> Done! Next run ./scripts/build-macos-app.sh to package Alkemio.app"

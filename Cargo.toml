@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/amsg-domain",
-    "crates/amsg-store",
-    "crates/amsg-auth",
-    "crates/amsg-matrix",
-    "crates/amsg-graphql",
-    "crates/amsg-core",
-    "crates/amsg-ffi",
-    "crates/amsg-cli",
+    "crates/alkemio-domain",
+    "crates/alkemio-store",
+    "crates/alkemio-auth",
+    "crates/alkemio-matrix",
+    "crates/alkemio-graphql",
+    "crates/alkemio-core",
+    "crates/alkemio-ffi",
+    "crates/alkemio-cli",
 ]
 
 [workspace.package]
@@ -18,12 +18,12 @@ rust-version = "1.93"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-amsg-domain = { path = "crates/amsg-domain" }
-amsg-store = { path = "crates/amsg-store" }
-amsg-auth = { path = "crates/amsg-auth" }
-amsg-matrix = { path = "crates/amsg-matrix" }
-amsg-graphql = { path = "crates/amsg-graphql" }
-amsg-core = { path = "crates/amsg-core" }
+alkemio-domain = { path = "crates/alkemio-domain" }
+alkemio-store = { path = "crates/alkemio-store" }
+alkemio-auth = { path = "crates/alkemio-auth" }
+alkemio-matrix = { path = "crates/alkemio-matrix" }
+alkemio-graphql = { path = "crates/alkemio-graphql" }
+alkemio-core = { path = "crates/alkemio-core" }
 
 async-trait = "0.1"
 base64 = "0.22"

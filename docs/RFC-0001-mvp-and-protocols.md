@@ -42,7 +42,7 @@ This RFC documents the **verified protocol surface** of `alkem-io/server-go` and
 
 ### 2.2 Matrix ID Codec & Strictness Gotchas
 - Every Matrix ID encodes a canonical lowercase dashed UUID: `@<uuid>:<server>`, `!<uuid>:<server>`, `$<uuid>`, `mxc://<server>/<uuid>`.
-- **`server-go` rejects unknown JSON fields** on Matrix write routes (`DecodeStrictJSON`). `amsg-matrix` integration tests must validate request payloads against `server-go` directly (and watch for any unstable extra fields emitted by newer `matrix-sdk` versions).
+- **`server-go` rejects unknown JSON fields** on Matrix write routes (`DecodeStrictJSON`). `alkemio-matrix` integration tests must validate request payloads against `server-go` directly (and watch for any unstable extra fields emitted by newer `matrix-sdk` versions).
 
 ### 2.3 Alkemio GraphQL Surface Relevant to MVP
 - `viewer { id actor { ... } matrix { userId sessionBaseUrl expiresAt } unread { notifications byCategory { category count } } pushSubscriptions { id transport status userAgent } secondFactorRequirement { covered deadline satisfied secondWayNeeded } }`
@@ -86,7 +86,7 @@ Add a single declared `oidc.client` row `alkemio-messenger` in `db/seed/attribut
 
 *(Note: verify in `oidc_provider.go` whether `consent_ref: matrix-device` stamps `alkemio_actor_id` + `alkemio_authenticated_at` + `acr` on initial consent as well as refresh; see [`backend-coordination.md`](./backend-coordination.md) for the exact check list.)*
 
-**Zero-backend-change dev fallback:** While prototyping before `alkemio-messenger` is seeded in `server-go`, `amsg-auth` supports a dev mode that can authenticate Matrix against an existing Matrix client row (`element-x-android` / `element-web` redirect) or accept injected dev bearer tokens.
+**Zero-backend-change dev fallback:** While prototyping before `alkemio-messenger` is seeded in `server-go`, `alkemio-auth` supports a dev mode that can authenticate Matrix against an existing Matrix client row (`element-x-android` / `element-web` redirect) or accept injected dev bearer tokens.
 
 ### 3.2 Push Notifications Reuse (`APNs` & `FCM`)
 
@@ -113,7 +113,7 @@ What already works in `server-go` today:
 ### 3.3 Mentions (`alkem-io/server-go#232`)
 Per issue `#232`, `server-go` and `client-web` are converging on standard Matrix mentions (`m.mentions.user_ids` + `formatted_body` `https://matrix.to/#/@<uuid>:<server>` pill + readable plain `body`).
 - **MVP plan**: Do not implement legacy `[@Name](/user/slug)` parsing or autocomplete yet.
-- **Forward-compatible core**: `amsg-domain::MessageBody` includes `plain: String`, `html: Option<String>`, and `mentions: Mentions { user_ids: Vec<ActorId>, room: bool }`. Once `#232` lands, `amsg` wires `mentionCandidates` GraphQL autocomplete and renders/emits standard Matrix pills with zero domain refactoring.
+- **Forward-compatible core**: `alkemio-domain::MessageBody` includes `plain: String`, `html: Option<String>`, and `mentions: Mentions { user_ids: Vec<ActorId>, room: bool }`. Once `#232` lands, `amsg` wires `mentionCandidates` GraphQL autocomplete and renders/emits standard Matrix pills with zero domain refactoring.
 
 ---
 
@@ -152,10 +152,10 @@ Per issue `#232`, `server-go` and `client-web` are converging on standard Matrix
    - Native APNs (macOS + iOS) & FCM (Android) via `subscribePush` / `unsubscribePush` / `resetPushBadgeCount`.
 
 ### Explicitly Out of Scope for MVP (Architected, Not Yet Exposed in UI)
-- **Spaces & Forums hierarchy UI** (`Space -> Subspace -> Forum / Forum Category -> Updates / Comments` rooms): filtered out of the MVP UI, **but** both `amsg-domain` (`HierarchyNode`, `SpaceNode`, `ForumNode`, `RoomContext`, multi-level parent chains) and the native shell navigation architecture (left rail + tree-capable sidebar + room breadcrumbs) are built from Day 1 to support multi-level Space/Forum hierarchies without refactoring.
+- **Spaces & Forums hierarchy UI** (`Space -> Subspace -> Forum / Forum Category -> Updates / Comments` rooms): filtered out of the MVP UI, **but** both `alkemio-domain` (`HierarchyNode`, `SpaceNode`, `ForumNode`, `RoomContext`, multi-level parent chains) and the native shell navigation architecture (left rail + tree-capable sidebar + room breadcrumbs) are built from Day 1 to support multi-level Space/Forum hierarchies without refactoring.
 - **Mentions composer & legacy `[@Name](/user/slug)` rewriting** — waiting for `alkem-io/server-go#232`.
 - **End-to-end encryption** — disabled on server.
-- **Calendar, Tasks, Whiteboards, Memos** — post-MVP modules plugging into `amsg-core` + `amsg-graphql` and the navigation rail/tab bar.
+- **Calendar, Tasks, Whiteboards, Memos** — post-MVP modules plugging into `alkemio-core` + `alkemio-graphql` and the navigation rail/tab bar.
 
 ---
 
@@ -163,10 +163,10 @@ Per issue `#232`, `server-go` and `client-web` are converging on standard Matrix
 
 | Milestone | Deliverable | Exit Criteria |
 |---|---|---|
-| **M0: Foundation & Prototype** *(current)* | Architecture/RFC docs, Rust workspace (`amsg-*`), `matrix-sdk` + `amsg-graphql` + `amsg-ffi` UniFFI prototype compiling & tested. | `cargo test` passes; Swift bindings generate cleanly via `uniffi-bindgen`. |
+| **M0: Foundation & Prototype** *(current)* | Architecture/RFC docs, Rust workspace (`amsg-*`), `matrix-sdk` + `alkemio-graphql` + `alkemio-ffi` UniFFI prototype compiling & tested. | `cargo test` passes; Swift bindings generate cleanly via `uniffi-bindgen`. |
 | **M1: Auth + Live Sync + Core Engine** | Working OIDC PKCE login against dev `server-go`, Simplified Sliding Sync (`MSC3575`), DM/group room list, timeline read/send/edit/react/redact/reply/thread, media upload/download, search. | End-to-end CLI/integration test against local `server-go` dev stack passes. |
-| **M2: macOS Native Shell (MVP Alpha)** | SwiftUI macOS app over `amsg-ffi` XCFramework: Telegram-style 3-column UI, Keychain, `ASWebAuthenticationSession`, media cache/upload, threads, search, desktop notifications. | Daily-drivable macOS messenger for DMs & groups against Alkemio dev/staging. |
+| **M2: macOS Native Shell (MVP Alpha)** | SwiftUI macOS app over `alkemio-ffi` XCFramework: Telegram-style 3-column UI, Keychain, `ASWebAuthenticationSession`, media cache/upload, threads, search, desktop notifications. | Daily-drivable macOS messenger for DMs & groups against Alkemio dev/staging. |
 | **M3: Calls + Push + Polish** | MatrixRTC + LiveKit Swift SDK calls, APNs push integration (with minimal `server-go` APNs topic/call-push PR), room moderation, virtual contributor reset. | Audio/video calls work between `amsg` macOS and `client-web`/Element; pushes deliver reliably. |
-| **M4: iOS / iPadOS Shell** | Reuse `AmsgAppleKit` + `amsg-ffi` XCFramework; add iOS navigation, PushKit/CallKit, Notification Service Extension. | TestFlight build running on iPhone & iPad. |
-| **M5: Android Shell** | Jetpack Compose app over `amsg-ffi` Kotlin bindings; Custom Tabs OAuth, FCM push, LiveKit Android + TelecomManager. | Internal Android build with parity to iOS/macOS MVP. |
-| **M6: Post-MVP Evolution** | Mentions (post `#232`), Spaces hierarchy & content rooms, Windows/Linux native shells, Calendar/Teams-style workspace modules. | Incremental feature flags in `amsg-core`. |
+| **M4: iOS / iPadOS Shell** | Reuse `AlkemioAppleKit` + `alkemio-ffi` XCFramework; add iOS navigation, PushKit/CallKit, Notification Service Extension. | TestFlight build running on iPhone & iPad. |
+| **M5: Android Shell** | Jetpack Compose app over `alkemio-ffi` Kotlin bindings; Custom Tabs OAuth, FCM push, LiveKit Android + TelecomManager. | Internal Android build with parity to iOS/macOS MVP. |
+| **M6: Post-MVP Evolution** | Mentions (post `#232`), Spaces hierarchy & content rooms, Windows/Linux native shells, Calendar/Teams-style workspace modules. | Incremental feature flags in `alkemio-core`. |

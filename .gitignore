@@ -5,5 +5,5 @@ Cargo.lock
 clients/apple/.build
 clients/apple/dist
 clients/apple/Generated
-clients/apple/AmsgAppleKit/Sources/AmsgFFI/amsg_ffi.swift
+clients/apple/AlkemioAppleKit/Sources/AlkemioFFI/alkemio_ffi.swift
 *.xcframework

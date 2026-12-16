@@ -1,4 +1,4 @@
-# AGENTS.md — Alkemio Messenger (`amsg`) Engineering & Agentic Rules
+# AGENTS.md — Alkemio Engineering & Agentic Rules
 
 Read this file before making any code, architecture, or documentation change in `/home/antst/amsg`.
 
@@ -6,8 +6,8 @@ Read this file before making any code, architecture, or documentation change in 
 
 1. **Alkemio-first Rust core ("TDLib in Rust"), NOT "Element X with a Telegram skin".**
    - Reuse `matrix-sdk` selectively (Simplified Sliding Sync `MSC3575`, Ruma primitives, SQLite sync store, E2EE **disabled** to match `alkem-io/server-go`).
-   - Own and complete the platform-independent logic in our own crates (`amsg-domain`, `amsg-store`, `amsg-auth`, `amsg-matrix`, `amsg-graphql`, `amsg-core`, `amsg-ffi`).
-   - **Never leak raw `matrix-sdk`, Ruma, or GraphQL wire types across `amsg-core` or `amsg-ffi`.** All public contracts use `amsg-domain` / `amsg-ffi` DTOs.
+   - Own and complete the platform-independent logic in our own crates (`alkemio-domain`, `alkemio-store`, `alkemio-auth`, `alkemio-matrix`, `alkemio-graphql`, `alkemio-core`, `alkemio-ffi`, `alkemio-cli`).
+   - **Never leak raw `matrix-sdk`, Ruma, or GraphQL wire types across `alkemio-core` or `alkemio-ffi`.** All public contracts use `alkemio-domain` / `alkemio-ffi` DTOs.
 2. **Fully native UI shells over UniFFI.**
    - Order: **macOS** -> **iOS/iPadOS** -> **Android** -> **Windows/Linux**.
    - UI shells stay thin: reactive state, layout, animations, OS shims (`FfiSecureStore`, `ASWebAuthenticationSession`/Custom Tabs, APNs/FCM/PushKit, CallKit/TelecomManager, native LiveKit SDK).
@@ -23,21 +23,21 @@ Read this file before making any code, architecture, or documentation change in 
 ## 2. Crate Dependency Rules
 
 ```text
-amsg-domain   (pure types, zero I/O, zero network, zero Matrix/GQL/FFI deps)
+alkemio-domain   (pure types, zero I/O, zero network, zero Matrix/GQL/FFI deps)
     ▲
-    ├── amsg-store    (SQLite local state, outbox, drafts, hierarchy cache, LRU media cache)
-    ├── amsg-auth     (OIDC PKCE, SecureStore trait, single-flight TokenManager)
-    ├── amsg-matrix   (matrix-sdk + MatrixHttp strict-JSON ops, Sliding Sync, Calls)
-    └── amsg-graphql  (typed Alkemio GraphQL client over TokenProvider)
+    ├── alkemio-store    (SQLite local state, outbox, drafts, hierarchy cache, LRU media cache)
+    ├── alkemio-auth     (OIDC PKCE, SecureStore trait, single-flight TokenManager)
+    ├── alkemio-matrix   (matrix-sdk + MatrixHttp strict-JSON ops, Sliding Sync, Calls)
+    └── alkemio-graphql  (typed Alkemio GraphQL client over TokenProvider)
             ▲
-        amsg-core     (unified TDLib-style engine orchestrating all above)
+        alkemio-core     (unified TDLib-style engine orchestrating all above)
             ▲
-        amsg-ffi      (thin UniFFI proc-macro boundary -> Swift / Kotlin)
+        alkemio-ffi      (thin UniFFI proc-macro boundary -> Swift / Kotlin)
 ```
 
-- `amsg-domain` MUST NOT depend on `tokio`, `reqwest`, `rusqlite`, `matrix-sdk`, or `uniffi`.
-- `amsg-matrix` and `amsg-graphql` MUST NOT depend on each other; they share auth only through `amsg_auth::TokenProvider`.
-- Every public `amsg-ffi` change MUST verify both Swift and Kotlin `uniffi-bindgen` generation.
+- `alkemio-domain` MUST NOT depend on `tokio`, `reqwest`, `rusqlite`, `matrix-sdk`, or `uniffi`.
+- `alkemio-matrix` and `alkemio-graphql` MUST NOT depend on each other; they share auth only through `alkemio_auth::TokenProvider`.
+- Every public `alkemio-ffi` change MUST verify both Swift and Kotlin `uniffi-bindgen` generation.
 
 ## 3. Verification & Quality Gates
 
@@ -53,7 +53,7 @@ Which executes:
 3. `cargo test --workspace`
 4. `uniffi-bindgen` generation check for both Swift and Kotlin.
 
-Every protocol adapter (`amsg-matrix`, `amsg-graphql`, `amsg-auth`) MUST have automated contract tests asserting exact HTTP paths, auth headers, and strict JSON bodies.
+Every protocol adapter (`alkemio-matrix`, `alkemio-graphql`, `alkemio-auth`) MUST have automated contract tests asserting exact HTTP paths, auth headers, and strict JSON bodies.
 
 ## 4. Code Review & Sessionbus Workflow
 

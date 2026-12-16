@@ -1,0 +1,1366 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alkemio_auth::{OidcConfig, SecureStore};
+use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
+use alkemio_domain::{
+    ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
+    HierarchyNode, HierarchyScope, LiveKitJoinCredentials, MediaVariant, Mentions, MessageBody,
+    MessageContent, MessageId, OutboxItem, PresenceState, PushTransport, ReactionGroup, RoomId,
+    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchHit, SendState, SyncStatus,
+    TimelineItem, UserDirectoryEntry,
+};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
+use url::Url;
+use uuid::Uuid;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum FfiError {
+    #[error("invalid argument: {message}")]
+    InvalidArgument { message: String },
+    #[error("unauthenticated: {message}")]
+    Unauthenticated { message: String },
+    #[error("second factor required")]
+    SecondFactorRequired,
+    #[error("permission denied: {message}")]
+    Forbidden { message: String },
+    #[error("not found: {message}")]
+    NotFound { message: String },
+    #[error("network error: {message}")]
+    Network { message: String },
+    #[error("storage error: {message}")]
+    Storage { message: String },
+    #[error("rate limited: retry after {retry_after_ms}ms")]
+    RateLimited { retry_after_ms: u64 },
+    #[error("internal error: {message}")]
+    Internal { message: String },
+}
+
+impl From<DomainError> for FfiError {
+    fn from(err: DomainError) -> Self {
+        match err {
+            DomainError::InvalidId(message) | DomainError::InvalidConfig(message) => {
+                Self::InvalidArgument { message }
+            }
+            DomainError::Unauthenticated(message) => Self::Unauthenticated { message },
+            DomainError::SecondFactorRequired => Self::SecondFactorRequired,
+            DomainError::Forbidden(message) => Self::Forbidden { message },
+            DomainError::NotFound(message) => Self::NotFound { message },
+            DomainError::Network(message) | DomainError::Unavailable(message) => {
+                Self::Network { message }
+            }
+            DomainError::Storage(message) => Self::Storage { message },
+            DomainError::RateLimited { retry_after_ms } => Self::RateLimited { retry_after_ms },
+            other => Self::Internal {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+/// Platform-implemented encrypted key-value store (Apple Keychain on macOS/iOS,
+/// Android Keystore on Android, Credential Manager on Windows, Secret Service on Linux).
+#[uniffi::export(callback_interface)]
+pub trait FfiSecureStore: Send + Sync {
+    fn get(&self, key: String) -> Result<Option<String>, FfiError>;
+    fn set(&self, key: String, value: String) -> Result<(), FfiError>;
+    fn delete(&self, key: String) -> Result<(), FfiError>;
+    /// Stable identifier of the backing credential namespace (e.g.
+    /// `"keychain:<service>:<accessGroup>"`), used by `TokenManager` to enforce
+    /// single active writer ownership across instances.
+    fn writer_scope_id(&self) -> Option<String>;
+}
+
+/// Reactive callback interface implemented by SwiftUI (`@Observable`) / Jetpack Compose (`StateFlow`)
+/// shells to receive instant core updates.
+#[uniffi::export(callback_interface)]
+pub trait FfiEventListener: Send + Sync {
+    fn on_event(&self, event: FfiCoreEvent);
+}
+
+struct SecureStoreBridge(Box<dyn FfiSecureStore>);
+
+impl SecureStore for SecureStoreBridge {
+    fn get(&self, key: &str) -> DomainResult<Option<String>> {
+        self.0
+            .get(key.to_string())
+            .map_err(|e| DomainError::Storage(e.to_string()))
+    }
+
+    fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+        self.0
+            .set(key.to_string(), value.to_string())
+            .map_err(|e| DomainError::Storage(e.to_string()))
+    }
+
+    fn delete(&self, key: &str) -> DomainResult<()> {
+        self.0
+            .delete(key.to_string())
+            .map_err(|e| DomainError::Storage(e.to_string()))
+    }
+
+    fn writer_scope_id(&self) -> Option<String> {
+        self.0.writer_scope_id()
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiEngineConfig {
+    pub homeserver_url: String,
+    pub graphql_url: String,
+    pub server_name: String,
+    pub data_dir: String,
+    pub oauth_client_id: String,
+    pub oauth_redirect_uri: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLoginRequest {
+    pub authorize_url: String,
+    pub state: String,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiSyncStatus {
+    Idle,
+    Connecting,
+    Syncing,
+    Backoff { retry_in_ms: u64 },
+    Disconnected,
+}
+
+impl From<SyncStatus> for FfiSyncStatus {
+    fn from(s: SyncStatus) -> Self {
+        match s {
+            SyncStatus::Idle => Self::Idle,
+            SyncStatus::Connecting => Self::Connecting,
+            SyncStatus::Syncing => Self::Syncing,
+            SyncStatus::Backoff { retry_in_ms } => Self::Backoff { retry_in_ms },
+            SyncStatus::Disconnected => Self::Disconnected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiCoreEvent {
+    SessionChanged { authenticated: bool },
+    SyncStatusChanged { status: FfiSyncStatus },
+    RoomsUpdated { rooms: Vec<FfiRoomSummary> },
+    TimelineUpdated { room_id: String },
+    OutboxUpdated { room_id: String },
+    CallStateChanged { room_id: String, active: bool },
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiChatFilter {
+    All,
+    Unread,
+    Direct,
+    Groups,
+    CustomFolder { tag: String, title: String },
+}
+
+impl From<FfiChatFilter> for ChatFilter {
+    fn from(f: FfiChatFilter) -> Self {
+        match f {
+            FfiChatFilter::All => Self::All,
+            FfiChatFilter::Unread => Self::Unread,
+            FfiChatFilter::Direct => Self::Direct,
+            FfiChatFilter::Groups => Self::Groups,
+            FfiChatFilter::CustomFolder { tag, title } => Self::CustomFolder { tag, title },
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiRoomKind {
+    Direct,
+    Group,
+    Updates,
+    Comments,
+    Discussion,
+}
+
+impl From<RoomKind> for FfiRoomKind {
+    fn from(kind: RoomKind) -> Self {
+        match kind {
+            RoomKind::Direct => Self::Direct,
+            RoomKind::Group => Self::Group,
+            RoomKind::Updates => Self::Updates,
+            RoomKind::Comments => Self::Comments,
+            RoomKind::Discussion => Self::Discussion,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiContainerKind {
+    Space,
+    Subspace,
+    Forum,
+    ForumCategory,
+    KnowledgeBase,
+}
+
+impl From<ContainerKind> for FfiContainerKind {
+    fn from(k: ContainerKind) -> Self {
+        match k {
+            ContainerKind::Space => Self::Space,
+            ContainerKind::Subspace => Self::Subspace,
+            ContainerKind::Forum => Self::Forum,
+            ContainerKind::ForumCategory => Self::ForumCategory,
+            ContainerKind::KnowledgeBase => Self::KnowledgeBase,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiPresenceState {
+    Online,
+    Unavailable,
+    Offline,
+}
+
+impl From<FfiPresenceState> for PresenceState {
+    fn from(p: FfiPresenceState) -> Self {
+        match p {
+            FfiPresenceState::Online => Self::Online,
+            FfiPresenceState::Unavailable => Self::Unavailable,
+            FfiPresenceState::Offline => Self::Offline,
+        }
+    }
+}
+
+impl From<PresenceState> for FfiPresenceState {
+    fn from(p: PresenceState) -> Self {
+        match p {
+            PresenceState::Online => Self::Online,
+            PresenceState::Unavailable => Self::Unavailable,
+            PresenceState::Offline => Self::Offline,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiMemberRole {
+    Admin,
+    Moderator,
+    Member,
+    ReadOnly,
+}
+
+impl From<FfiMemberRole> for RoomMemberRole {
+    fn from(r: FfiMemberRole) -> Self {
+        match r {
+            FfiMemberRole::Admin => Self::Admin,
+            FfiMemberRole::Moderator => Self::Moderator,
+            FfiMemberRole::Member => Self::Member,
+            FfiMemberRole::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
+impl From<RoomMemberRole> for FfiMemberRole {
+    fn from(r: RoomMemberRole) -> Self {
+        match r {
+            RoomMemberRole::Admin => Self::Admin,
+            RoomMemberRole::Moderator => Self::Moderator,
+            RoomMemberRole::Member => Self::Member,
+            RoomMemberRole::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiPushTransport {
+    Apns,
+    Fcm,
+    WebPush,
+}
+
+impl From<FfiPushTransport> for PushTransport {
+    fn from(t: FfiPushTransport) -> Self {
+        match t {
+            FfiPushTransport::Apns => Self::Apns,
+            FfiPushTransport::Fcm => Self::Fcm,
+            FfiPushTransport::WebPush => Self::WebPush,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiSendState {
+    LocalEcho,
+    Sent,
+    Failed,
+}
+
+impl From<SendState> for FfiSendState {
+    fn from(s: SendState) -> Self {
+        match s {
+            SendState::LocalEcho => Self::LocalEcho,
+            SendState::Sent => Self::Sent,
+            SendState::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiReactionGroup {
+    pub key: String,
+    pub count: u32,
+    pub reacted_by_me: bool,
+    pub my_reaction_event_id: Option<String>,
+}
+
+impl From<ReactionGroup> for FfiReactionGroup {
+    fn from(r: ReactionGroup) -> Self {
+        Self {
+            key: r.key,
+            count: r.count,
+            reacted_by_me: r.reacted_by_me,
+            my_reaction_event_id: r.my_reaction_event_id.map(|id| id.0.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTimelineItem {
+    pub id: String,
+    pub matrix_event_id: String,
+    pub room_id: String,
+    pub sender_id: String,
+    pub sender_name: Option<String>,
+    pub timestamp_ms: i64,
+    pub body_plain: String,
+    pub body_html: Option<String>,
+    pub media_mxc_uri: Option<String>,
+    pub media_mime_type: Option<String>,
+    pub media_filename: Option<String>,
+    pub is_voice_note: bool,
+    pub is_redacted: bool,
+    pub is_edited: bool,
+    pub reply_to_id: Option<String>,
+    pub thread_root_id: Option<String>,
+    pub thread_reply_count: u32,
+    pub reactions: Vec<FfiReactionGroup>,
+    pub send_state: FfiSendState,
+}
+
+impl From<TimelineItem> for FfiTimelineItem {
+    fn from(t: TimelineItem) -> Self {
+        let (
+            body_plain,
+            body_html,
+            media_mxc_uri,
+            media_mime_type,
+            media_filename,
+            is_voice_note,
+            is_redacted,
+        ) = match t.content {
+            MessageContent::Text(b) => (b.plain, b.html, None, None, None, false, false),
+            MessageContent::Image { caption, media }
+            | MessageContent::File { caption, media }
+            | MessageContent::Video { caption, media } => (
+                caption
+                    .as_ref()
+                    .map(|c| c.plain.clone())
+                    .unwrap_or_default(),
+                caption.and_then(|c| c.html),
+                Some(media.mxc_uri),
+                media.mime_type,
+                media.filename,
+                false,
+                false,
+            ),
+            MessageContent::Audio {
+                caption,
+                media,
+                is_voice_note,
+            } => (
+                caption
+                    .as_ref()
+                    .map(|c| c.plain.clone())
+                    .unwrap_or_default(),
+                caption.and_then(|c| c.html),
+                Some(media.mxc_uri),
+                media.mime_type,
+                media.filename,
+                is_voice_note,
+                false,
+            ),
+            MessageContent::Call(c) => (
+                format!("Call {}", c.call_id),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            ),
+            MessageContent::Redacted => (String::new(), None, None, None, None, false, true),
+        };
+
+        Self {
+            id: t.id.0.to_string(),
+            matrix_event_id: t.matrix_event_id,
+            room_id: t.room_id.0.to_string(),
+            sender_id: t.sender_id.0.to_string(),
+            sender_name: t.sender_name,
+            timestamp_ms: t.timestamp_ms,
+            body_plain,
+            body_html,
+            media_mxc_uri,
+            media_mime_type,
+            media_filename,
+            is_voice_note,
+            is_redacted,
+            is_edited: t.is_edited,
+            reply_to_id: t.reply_to.map(|r| r.target_message_id.0.to_string()),
+            thread_root_id: t.thread_root_id.map(|id| id.0.to_string()),
+            thread_reply_count: t.thread_summary.map(|s| s.reply_count).unwrap_or(0),
+            reactions: t.reactions.into_iter().map(Into::into).collect(),
+            send_state: t.send_state.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTimelinePage {
+    pub items: Vec<FfiTimelineItem>,
+    pub next_batch: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSearchHit {
+    pub room_id: String,
+    pub message: FfiTimelineItem,
+    pub rank: f32,
+    pub events_before: Vec<FfiTimelineItem>,
+    pub events_after: Vec<FfiTimelineItem>,
+}
+
+impl From<SearchHit> for FfiSearchHit {
+    fn from(h: SearchHit) -> Self {
+        Self {
+            room_id: h.room_id.0.to_string(),
+            message: h.message.into(),
+            rank: h.rank,
+            events_before: h.events_before.into_iter().map(Into::into).collect(),
+            events_after: h.events_after.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSearchResults {
+    pub hits: Vec<FfiSearchHit>,
+    pub approximate_count: u64,
+    pub next_batch: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRoomSummary {
+    pub id: String,
+    pub matrix_room_id: String,
+    pub kind: FfiRoomKind,
+    pub title: String,
+    pub topic: Option<String>,
+    pub avatar_mxc: Option<String>,
+    pub unread_count: u32,
+    pub highlight_count: u32,
+    pub last_message_preview: Option<String>,
+    pub last_message_ts_ms: Option<i64>,
+    pub is_pinned: bool,
+    pub is_muted: bool,
+    pub is_archived: bool,
+    pub draft_text: Option<String>,
+}
+
+impl From<RoomSummary> for FfiRoomSummary {
+    fn from(r: RoomSummary) -> Self {
+        Self {
+            id: r.id.0.to_string(),
+            matrix_room_id: r.matrix_room_id,
+            kind: r.kind.into(),
+            title: r.title,
+            topic: r.topic,
+            avatar_mxc: r.avatar_mxc,
+            unread_count: r.unread_count,
+            highlight_count: r.highlight_count,
+            last_message_preview: r.last_message_preview,
+            last_message_ts_ms: r.last_message_ts_ms,
+            is_pinned: r.is_pinned,
+            is_muted: r.is_muted,
+            is_archived: r.is_archived,
+            draft_text: r.draft_text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiBreadcrumbItem {
+    pub entity_id: String,
+    pub kind: FfiContainerKind,
+    pub title: String,
+}
+
+impl From<BreadcrumbItem> for FfiBreadcrumbItem {
+    fn from(b: BreadcrumbItem) -> Self {
+        Self {
+            entity_id: b.entity_id.to_string(),
+            kind: b.kind.into(),
+            title: b.title,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHierarchyNode {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub kind: FfiContainerKind,
+    pub title: String,
+    pub avatar_mxc: Option<String>,
+    pub unread_count: u32,
+    pub mention_count: u32,
+}
+
+impl From<HierarchyNode> for FfiHierarchyNode {
+    fn from(n: HierarchyNode) -> Self {
+        Self {
+            id: n.id.to_string(),
+            parent_id: n.parent_id.map(|id| id.to_string()),
+            kind: n.kind.into(),
+            title: n.title,
+            avatar_mxc: n.avatar_mxc,
+            unread_count: n.unread_count,
+            mention_count: n.mention_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHierarchyScope {
+    pub current: Option<FfiHierarchyNode>,
+    pub breadcrumb: Vec<FfiBreadcrumbItem>,
+    pub direct_rooms: Vec<FfiRoomSummary>,
+    pub child_subspaces: Vec<FfiHierarchyNode>,
+    pub child_forums: Vec<FfiHierarchyNode>,
+}
+
+impl From<HierarchyScope> for FfiHierarchyScope {
+    fn from(s: HierarchyScope) -> Self {
+        Self {
+            current: s.current.map(Into::into),
+            breadcrumb: s.breadcrumb.into_iter().map(Into::into).collect(),
+            direct_rooms: s.direct_rooms.into_iter().map(Into::into).collect(),
+            child_subspaces: s.child_subspaces.into_iter().map(Into::into).collect(),
+            child_forums: s.child_forums.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRoomMember {
+    pub actor_id: String,
+    pub matrix_user_id: String,
+    pub display_name: Option<String>,
+    pub avatar_mxc: Option<String>,
+    pub role: FfiMemberRole,
+    pub presence: FfiPresenceState,
+}
+
+impl From<RoomMember> for FfiRoomMember {
+    fn from(m: RoomMember) -> Self {
+        Self {
+            actor_id: m.actor_id.0.to_string(),
+            matrix_user_id: m.matrix_user_id,
+            display_name: m.display_name,
+            avatar_mxc: m.avatar_mxc,
+            role: m.role.into(),
+            presence: m.presence.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiUserDirectoryEntry {
+    pub actor_id: String,
+    pub matrix_user_id: String,
+    pub display_name: Option<String>,
+    pub avatar_mxc: Option<String>,
+}
+
+impl From<UserDirectoryEntry> for FfiUserDirectoryEntry {
+    fn from(u: UserDirectoryEntry) -> Self {
+        Self {
+            actor_id: u.actor_id.0.to_string(),
+            matrix_user_id: u.matrix_user_id,
+            display_name: u.display_name,
+            avatar_mxc: u.avatar_mxc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSendMediaRequest {
+    pub room_uuid: String,
+    pub local_path: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub caption_plain: Option<String>,
+    pub is_voice_note: bool,
+    pub reply_to_uuid: Option<String>,
+    pub thread_root_uuid: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiOutboxReceipt {
+    pub txn_id: String,
+    pub local_echo_id: String,
+}
+
+impl From<OutboxItem> for FfiOutboxReceipt {
+    fn from(o: OutboxItem) -> Self {
+        Self {
+            txn_id: o.txn_id.to_string(),
+            local_echo_id: o.local_echo_id.0.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLiveKitJoin {
+    pub room_id: String,
+    pub call_id: String,
+    pub livekit_url: String,
+    pub jwt: String,
+}
+
+impl From<LiveKitJoinCredentials> for FfiLiveKitJoin {
+    fn from(c: LiveKitJoinCredentials) -> Self {
+        Self {
+            room_id: c.room_id.0.to_string(),
+            call_id: c.call_id,
+            livekit_url: c.livekit_url,
+            jwt: c.jwt,
+        }
+    }
+}
+
+/// Cancellable event subscription handle returned to native UI shells.
+/// Calling `cancel()` or dropping the handle signals the forwarding task asynchronously;
+/// a native `on_event` callback already executing may finish before the listener is dropped.
+#[derive(uniffi::Object)]
+pub struct FfiSubscription {
+    stop_tx: watch::Sender<bool>,
+}
+
+#[uniffi::export]
+impl FfiSubscription {
+    /// Signals asynchronous cancellation of the event forwarding task.
+    pub fn cancel(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+impl Drop for FfiSubscription {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct AlkemioClient {
+    engine: Arc<MessengerEngine>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl AlkemioClient {
+    #[uniffi::constructor]
+    pub fn new(
+        config: FfiEngineConfig,
+        secure_store: Box<dyn FfiSecureStore>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let homeserver_url =
+            Url::parse(&config.homeserver_url).map_err(|e| FfiError::InvalidArgument {
+                message: format!("invalid homeserver_url: {e}"),
+            })?;
+        let graphql_url =
+            Url::parse(&config.graphql_url).map_err(|e| FfiError::InvalidArgument {
+                message: format!("invalid graphql_url: {e}"),
+            })?;
+        let redirect_uri =
+            Url::parse(&config.oauth_redirect_uri).map_err(|e| FfiError::InvalidArgument {
+                message: format!("invalid oauth_redirect_uri: {e}"),
+            })?;
+
+        let engine_config = EngineConfig::new(
+            homeserver_url,
+            graphql_url,
+            config.server_name,
+            PathBuf::from(config.data_dir),
+            OidcConfig {
+                client_id: config.oauth_client_id,
+                redirect_uri,
+                ..OidcConfig::default()
+            },
+        );
+
+        let store: Arc<dyn SecureStore> = Arc::new(SecureStoreBridge(secure_store));
+        let engine = MessengerEngine::new(engine_config, store)?;
+        Ok(Arc::new(Self {
+            engine: Arc::new(engine),
+        }))
+    }
+
+    /// Subscribes a native UI listener (`@Observable` / `StateFlow`) to the engine's reactive
+    /// stream and returns a cancellable `FfiSubscription` handle.
+    pub async fn subscribe_events(
+        &self,
+        listener: Box<dyn FfiEventListener>,
+    ) -> Arc<FfiSubscription> {
+        let mut rx = self.engine.subscribe();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    msg = rx.recv() => {
+                        match msg {
+                            Ok(ev) => {
+                                if let Some(mapped) = map_core_event(ev) {
+                                    listener.on_event(mapped);
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+        Arc::new(FfiSubscription { stop_tx })
+    }
+
+    // ---- Auth & Sync ----
+
+    pub async fn begin_login(&self) -> Result<FfiLoginRequest, FfiError> {
+        let req = self.engine.begin_login().await?;
+        Ok(FfiLoginRequest {
+            authorize_url: req.authorize_url.to_string(),
+            state: req.state,
+            device_id: req.device_id.0,
+        })
+    }
+
+    /// Completes OAuth 2.0 PKCE login and resolves the verified Matrix user & device via
+    /// `GET /_matrix/client/v3/account/whoami`.
+    pub async fn complete_login(&self, code: String, state: String) -> Result<(), FfiError> {
+        self.engine.complete_login(&code, &state).await?;
+        Ok(())
+    }
+
+    pub async fn restore_session(&self) -> Result<bool, FfiError> {
+        Ok(self.engine.restore_session().await?.is_some())
+    }
+
+    pub async fn start_sync(&self) -> Result<(), FfiError> {
+        self.engine.start_sync().await?;
+        Ok(())
+    }
+
+    pub async fn stop_sync(&self) {
+        self.engine.stop_sync().await;
+    }
+
+    /// Reversible admission-fenced shutdown: drains in-flight login exchanges/revocations and
+    /// OAuth token rotations and retries dirty credential persistence before stopping workers.
+    /// Pass `timeout_ms` from OS termination hooks so a stalled OAuth request times out cleanly
+    /// and prompts the user (`Retry` / `Cancel` / `Quit Anyway`) while workers stay live.
+    pub async fn shutdown(&self, timeout_ms: Option<u64>) -> Result<(), FfiError> {
+        let timeout = timeout_ms.map(std::time::Duration::from_millis);
+        self.engine.shutdown_with_timeout(timeout).await?;
+        Ok(())
+    }
+
+    /// Explicit forced terminal shutdown ("Quit Anyway"): never waits on stalled network OAuth
+    /// calls or workers; closes immediately with best-effort synchronous credential flush.
+    pub async fn force_shutdown(&self) {
+        self.engine.force_shutdown().await;
+    }
+
+    // ---- Instant Local-First Reads ----
+
+    pub fn cached_conversations(
+        &self,
+        filter: FfiChatFilter,
+        include_archived: bool,
+    ) -> Result<Vec<FfiRoomSummary>, FfiError> {
+        let rooms = self
+            .engine
+            .cached_conversations(&filter.into(), include_archived)?;
+        Ok(rooms.into_iter().map(Into::into).collect())
+    }
+
+    pub fn cached_timeline(
+        &self,
+        room_uuid: String,
+        before_ts_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<FfiTimelineItem>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let items = self
+            .engine
+            .cached_timeline(room_id, before_ts_ms, limit as usize)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    pub fn cached_message(
+        &self,
+        room_uuid: String,
+        event_uuid: String,
+    ) -> Result<Option<FfiTimelineItem>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let event_id = MessageId(parse_uuid(&event_uuid, "event_uuid")?);
+        Ok(self
+            .engine
+            .cached_message(room_id, event_id)?
+            .map(Into::into))
+    }
+
+    pub fn cached_thread(
+        &self,
+        room_uuid: String,
+        thread_root_uuid: String,
+        limit: u32,
+    ) -> Result<Vec<FfiTimelineItem>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let root_id = MessageId(parse_uuid(&thread_root_uuid, "thread_root_uuid")?);
+        let items = self
+            .engine
+            .cached_thread(room_id, root_id, limit as usize)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    pub fn load_hierarchy_scope(
+        &self,
+        scope_uuid: Option<String>,
+    ) -> Result<FfiHierarchyScope, FfiError> {
+        let id = scope_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "scope_uuid"))
+            .transpose()?;
+        Ok(self.engine.load_hierarchy_scope(id)?.into())
+    }
+
+    pub fn save_draft(
+        &self,
+        room_uuid: String,
+        text: String,
+        reply_to_uuid: Option<String>,
+        thread_root_uuid: Option<String>,
+        editing_uuid: Option<String>,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let reply_to_message_id = reply_to_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "reply_to_uuid").map(MessageId))
+            .transpose()?;
+        let thread_root_id = thread_root_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "thread_root_uuid").map(MessageId))
+            .transpose()?;
+        let editing_message_id = editing_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "editing_uuid").map(MessageId))
+            .transpose()?;
+
+        self.engine.save_draft(&Draft {
+            room_id,
+            text,
+            reply_to_message_id,
+            thread_root_id,
+            editing_message_id,
+            updated_at_ms: now_ms(),
+        })?;
+        Ok(())
+    }
+
+    // ---- Messaging, Threads, Outbox & Ephemeral State ----
+
+    pub async fn send_text_message(
+        &self,
+        room_uuid: String,
+        plain: String,
+        html: Option<String>,
+        reply_to_uuid: Option<String>,
+        thread_root_uuid: Option<String>,
+    ) -> Result<FfiOutboxReceipt, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let reply_to = reply_to_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "reply_to_uuid").map(MessageId))
+            .transpose()?;
+        let thread_root = thread_root_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "thread_root_uuid").map(MessageId))
+            .transpose()?;
+
+        let body = MessageBody {
+            plain,
+            html,
+            mentions: Mentions::default(),
+        };
+        let item = self
+            .engine
+            .enqueue_text_message(room_id, body, reply_to, thread_root)
+            .await?;
+        Ok(item.into())
+    }
+
+    pub async fn send_media_file(
+        &self,
+        req: FfiSendMediaRequest,
+    ) -> Result<FfiOutboxReceipt, FfiError> {
+        let room_id = RoomId(parse_uuid(&req.room_uuid, "room_uuid")?);
+        let reply_to = req
+            .reply_to_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "reply_to_uuid").map(MessageId))
+            .transpose()?;
+        let thread_root = req
+            .thread_root_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "thread_root_uuid").map(MessageId))
+            .transpose()?;
+        let caption = req.caption_plain.map(|plain| MessageBody {
+            plain,
+            html: None,
+            mentions: Mentions::default(),
+        });
+
+        let item = self
+            .engine
+            .enqueue_media_message(EnqueueMediaRequest {
+                room_id,
+                local_path: req.local_path,
+                filename: req.filename,
+                mime_type: req.mime_type,
+                caption,
+                is_voice_note: req.is_voice_note,
+                reply_to,
+                thread_root,
+            })
+            .await?;
+        Ok(item.into())
+    }
+
+    pub async fn retry_outbox_item(&self, txn_uuid: String) -> Result<(), FfiError> {
+        let txn_id = parse_uuid(&txn_uuid, "txn_uuid")?;
+        self.engine.retry_outbox_item(txn_id).await?;
+        Ok(())
+    }
+
+    pub async fn cancel_outbox_item(&self, txn_uuid: String) -> Result<(), FfiError> {
+        let txn_id = parse_uuid(&txn_uuid, "txn_uuid")?;
+        self.engine.cancel_outbox_item(txn_id).await?;
+        Ok(())
+    }
+
+    pub async fn edit_message(
+        &self,
+        room_uuid: String,
+        target_uuid: String,
+        plain: String,
+        html: Option<String>,
+    ) -> Result<String, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let target = MessageId(parse_uuid(&target_uuid, "target_uuid")?);
+        let id = self
+            .engine
+            .edit_message(
+                room_id,
+                target,
+                MessageBody {
+                    plain,
+                    html,
+                    mentions: Mentions::default(),
+                },
+            )
+            .await?;
+        Ok(id.0.to_string())
+    }
+
+    pub async fn send_reaction(
+        &self,
+        room_uuid: String,
+        target_uuid: String,
+        emoji_key: String,
+    ) -> Result<String, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let target = MessageId(parse_uuid(&target_uuid, "target_uuid")?);
+        let id = self
+            .engine
+            .send_reaction(room_id, target, &emoji_key)
+            .await?;
+        Ok(id.0.to_string())
+    }
+
+    pub async fn redact_message(
+        &self,
+        room_uuid: String,
+        target_uuid: String,
+        reason: Option<String>,
+    ) -> Result<String, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let target = MessageId(parse_uuid(&target_uuid, "target_uuid")?);
+        let id = self
+            .engine
+            .redact_message(room_id, target, reason.as_deref())
+            .await?;
+        Ok(id.0.to_string())
+    }
+
+    pub async fn fetch_room_history(
+        &self,
+        room_uuid: String,
+        from_token: Option<String>,
+        limit: u32,
+    ) -> Result<FfiTimelinePage, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let page = self
+            .engine
+            .fetch_room_history(room_id, from_token.as_deref(), limit)
+            .await?;
+        Ok(FfiTimelinePage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_batch: page.next_batch,
+        })
+    }
+
+    pub async fn fetch_thread_replies(
+        &self,
+        room_uuid: String,
+        root_uuid: String,
+        from_token: Option<String>,
+        limit: u32,
+    ) -> Result<FfiTimelinePage, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let root_id = MessageId(parse_uuid(&root_uuid, "root_uuid")?);
+        let page = self
+            .engine
+            .fetch_thread_replies(room_id, root_id, from_token.as_deref(), limit)
+            .await?;
+        Ok(FfiTimelinePage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_batch: page.next_batch,
+        })
+    }
+
+    pub async fn set_typing(&self, room_uuid: String, typing: bool) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine.set_typing(room_id, typing).await?;
+        Ok(())
+    }
+
+    pub async fn mark_read(
+        &self,
+        room_uuid: String,
+        event_uuid: String,
+        private: bool,
+        thread_root_uuid: Option<String>,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let event_id = MessageId(parse_uuid(&event_uuid, "event_uuid")?);
+        let thread_root = thread_root_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "thread_root_uuid").map(MessageId))
+            .transpose()?;
+        self.engine
+            .mark_read(room_id, event_id, private, thread_root)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_presence(
+        &self,
+        presence: FfiPresenceState,
+        status_msg: Option<String>,
+    ) -> Result<(), FfiError> {
+        self.engine
+            .set_presence(presence.into(), status_msg.as_deref())
+            .await?;
+        Ok(())
+    }
+
+    // ---- Media Cache & Search ----
+
+    pub async fn fetch_media_path(
+        &self,
+        mxc_uri: String,
+        thumb_width: Option<u32>,
+        thumb_height: Option<u32>,
+    ) -> Result<String, FfiError> {
+        let variant = match (thumb_width, thumb_height) {
+            (Some(width), Some(height)) => MediaVariant::Thumbnail { width, height },
+            _ => MediaVariant::Original,
+        };
+        let path = self.engine.fetch_media_path(&mxc_uri, variant).await?;
+        Ok(path.to_string_lossy().to_string())
+    }
+
+    pub async fn search_messages(
+        &self,
+        term: String,
+        room_uuids: Option<Vec<String>>,
+        limit: u32,
+        next_batch: Option<String>,
+    ) -> Result<FfiSearchResults, FfiError> {
+        let parsed_rooms = room_uuids
+            .map(|list| {
+                list.iter()
+                    .map(|s| parse_uuid(s, "room_uuid").map(RoomId))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        let res = self
+            .engine
+            .search_messages(&term, parsed_rooms.as_deref(), limit, next_batch.as_deref())
+            .await?;
+        Ok(FfiSearchResults {
+            hits: res.hits.into_iter().map(Into::into).collect(),
+            approximate_count: res.approximate_count,
+            next_batch: res.next_batch,
+        })
+    }
+
+    // ---- DM & Group Management ----
+
+    pub async fn search_users(
+        &self,
+        term: String,
+        limit: u32,
+    ) -> Result<Vec<FfiUserDirectoryEntry>, FfiError> {
+        let rows = self.engine.search_users(&term, limit).await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn create_direct(&self, peer_actor_uuid: String) -> Result<String, FfiError> {
+        let peer = ActorId(parse_uuid(&peer_actor_uuid, "peer_actor_uuid")?);
+        let id = self.engine.create_direct(peer).await?;
+        Ok(id.0.to_string())
+    }
+
+    pub async fn create_group(
+        &self,
+        name: Option<String>,
+        topic: Option<String>,
+        invitee_uuids: Vec<String>,
+        avatar_mxc: Option<String>,
+    ) -> Result<String, FfiError> {
+        let invitees: Vec<ActorId> = invitee_uuids
+            .iter()
+            .map(|s| parse_uuid(s, "invitee_uuid").map(ActorId))
+            .collect::<Result<Vec<_>, _>>()?;
+        let id = self
+            .engine
+            .create_group(
+                name.as_deref(),
+                topic.as_deref(),
+                &invitees,
+                avatar_mxc.as_deref(),
+            )
+            .await?;
+        Ok(id.0.to_string())
+    }
+
+    pub async fn list_members(&self, room_uuid: String) -> Result<Vec<FfiRoomMember>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let members = self.engine.list_members(room_id).await?;
+        Ok(members.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn invite_member(
+        &self,
+        room_uuid: String,
+        actor_uuid: String,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
+        self.engine.invite_member(room_id, actor_id).await?;
+        Ok(())
+    }
+
+    pub async fn kick_member(
+        &self,
+        room_uuid: String,
+        actor_uuid: String,
+        reason: Option<String>,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
+        self.engine
+            .kick_member(room_id, actor_id, reason.as_deref())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn ban_member(
+        &self,
+        room_uuid: String,
+        actor_uuid: String,
+        reason: Option<String>,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
+        self.engine
+            .ban_member(room_id, actor_id, reason.as_deref())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn leave_room(&self, room_uuid: String) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine.leave_room(room_id).await?;
+        Ok(())
+    }
+
+    pub async fn set_room_name(&self, room_uuid: String, name: String) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine.set_room_name(room_id, &name).await?;
+        Ok(())
+    }
+
+    pub async fn set_member_role(
+        &self,
+        room_uuid: String,
+        actor_uuid: String,
+        role: FfiMemberRole,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
+        self.engine
+            .set_member_role(room_id, actor_id, role.into())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_room_pinned(&self, room_uuid: String, pinned: bool) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine.set_room_pinned(room_id, pinned).await?;
+        Ok(())
+    }
+
+    pub async fn set_room_archived(
+        &self,
+        room_uuid: String,
+        archived: bool,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine.set_room_archived(room_id, archived).await?;
+        Ok(())
+    }
+
+    pub async fn reset_virtual_contributor_conversation(
+        &self,
+        room_uuid: String,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine
+            .reset_virtual_contributor_conversation(room_id)
+            .await?;
+        Ok(())
+    }
+
+    // ---- Calls & Push ----
+
+    pub async fn join_call(
+        &self,
+        room_uuid: String,
+        call_id: String,
+    ) -> Result<FfiLiveKitJoin, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let creds = self.engine.join_call(room_id, &call_id).await?;
+        Ok(creds.into())
+    }
+
+    pub async fn leave_call(&self, room_uuid: String) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine.leave_call(room_id).await?;
+        Ok(())
+    }
+
+    pub async fn register_push_token(
+        &self,
+        transport: FfiPushTransport,
+        device_token: String,
+        user_agent: Option<String>,
+    ) -> Result<String, FfiError> {
+        let info = self
+            .engine
+            .register_push_token(transport.into(), &device_token, user_agent.as_deref())
+            .await?;
+        Ok(info.id)
+    }
+
+    pub async fn reset_push_badge(&self) -> Result<(), FfiError> {
+        self.engine.reset_push_badge().await?;
+        Ok(())
+    }
+
+    pub async fn logout(&self) -> Result<(), FfiError> {
+        self.engine.logout().await?;
+        Ok(())
+    }
+}
+
+fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
+    match ev {
+        CoreEvent::SessionChanged { authenticated } => {
+            Some(FfiCoreEvent::SessionChanged { authenticated })
+        }
+        CoreEvent::SyncStatusChanged(status) => Some(FfiCoreEvent::SyncStatusChanged {
+            status: status.into(),
+        }),
+        CoreEvent::RoomsUpdated(rooms) => Some(FfiCoreEvent::RoomsUpdated {
+            rooms: rooms.into_iter().map(Into::into).collect(),
+        }),
+        CoreEvent::TimelineUpdated { room_id } => Some(FfiCoreEvent::TimelineUpdated {
+            room_id: room_id.0.to_string(),
+        }),
+        CoreEvent::OutboxUpdated { room_id } => Some(FfiCoreEvent::OutboxUpdated {
+            room_id: room_id.0.to_string(),
+        }),
+        CoreEvent::CallStateChanged { room_id, active } => Some(FfiCoreEvent::CallStateChanged {
+            room_id: room_id.0.to_string(),
+            active,
+        }),
+        CoreEvent::Error { message } => Some(FfiCoreEvent::Error { message }),
+        CoreEvent::HierarchyUpdated(_) => None,
+    }
+}
+
+fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, FfiError> {
+    Uuid::parse_str(raw).map_err(|e| FfiError::InvalidArgument {
+        message: format!("invalid {field}: {e}"),
+    })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
