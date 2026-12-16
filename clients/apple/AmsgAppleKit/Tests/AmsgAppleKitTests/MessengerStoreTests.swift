@@ -71,6 +71,8 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     var redactedEvents: [(roomId: String, targetId: String)] = []
     var savedDrafts: [String: String] = [:]
     var listener: FfiEventListener?
+    var subscribeDelaysNs: [UInt64] = []
+    var issuedSubscriptions: [FakeSubscription] = []
     let subscription = FakeSubscription()
 
     func banMember(roomUuid: String, actorUuid: String, reason: String?) async throws {}
@@ -86,6 +88,17 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
             case .customFolder: return true
             }
         }
+    }
+    func cachedMessage(roomUuid: String, eventUuid: String) throws -> FfiTimelineItem? {
+        if let found = (timelines[roomUuid] ?? []).first(where: { $0.id == eventUuid }) {
+            return found
+        }
+        for rows in threads.values {
+            if let found = rows.first(where: { $0.roomId == roomUuid && $0.id == eventUuid }) {
+                return found
+            }
+        }
+        return nil
     }
     func cachedThread(roomUuid: String, threadRootUuid: String, limit: UInt32) throws -> [FfiTimelineItem] {
         threads[threadRootUuid] ?? []
@@ -198,8 +211,16 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     func startSync() async throws { startedSync = true }
     func stopSync() async { startedSync = false }
     func subscribeEvents(listener: FfiEventListener) async -> FfiSubscription {
+        let sub = FakeSubscription()
+        issuedSubscriptions.append(sub)
+        if !subscribeDelaysNs.isEmpty {
+            let delay = subscribeDelaysNs.removeFirst()
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+        }
         self.listener = listener
-        return subscription
+        return sub
     }
 }
 
@@ -556,5 +577,21 @@ final class MessengerStoreTests: XCTestCase {
         await slowSignOut.value
         XCTAssertEqual(store.sessionState, .signedIn)
         XCTAssertEqual(store.rooms.count, 2)
+
+        // 7. Overlapping bootstrap() whose subscribeEvents returns AFTER a newer signIn() MUST
+        //    cancel the late subscription rather than replacing the current listener!
+        mockClient.restoreResult = true
+        mockClient.subscribeDelaysNs = [60_000_000, 0]
+        let prevSubCount = mockClient.issuedSubscriptions.count
+        let slowBootstrap = Task { await store.bootstrap() }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        await store.signIn()
+        await slowBootstrap.value
+        XCTAssertEqual(mockClient.issuedSubscriptions.count, prevSubCount + 2)
+        let staleSub = mockClient.issuedSubscriptions[prevSubCount]
+        let currentSub = mockClient.issuedSubscriptions[prevSubCount + 1]
+        XCTAssertTrue(staleSub.cancelled)
+        XCTAssertFalse(currentSub.cancelled)
+        XCTAssertEqual(store.sessionState, .signedIn)
     }
 }

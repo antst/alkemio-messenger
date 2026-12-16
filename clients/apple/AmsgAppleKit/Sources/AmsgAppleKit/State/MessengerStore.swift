@@ -145,21 +145,28 @@ public final class MessengerStore {
 
     /// Attempts to restore an existing Keychain session on app launch and start Sliding Sync.
     public func bootstrap() async {
+        let startEpoch = sessionEpoch
         sessionState = .restoring
         errorBanner = nil
         do {
             let client = try ensureClient()
             let restored = try await client.restoreSession()
+            guard sessionEpoch == startEpoch, sessionState == .restoring else { return }
             if restored {
                 sessionEpoch &+= 1
-                await attachAndStartSync(client: client)
-                sessionState = .signedIn
+                let restoredEpoch = sessionEpoch
+                await attachAndStartSync(client: client, expectedSessionEpoch: restoredEpoch)
+                if sessionEpoch == restoredEpoch {
+                    sessionState = .signedIn
+                }
             } else {
                 sessionState = .signedOut
             }
         } catch {
-            sessionState = .signedOut
-            errorBanner = describeError(error)
+            if sessionEpoch == startEpoch, sessionState == .restoring {
+                sessionState = .signedOut
+                errorBanner = describeError(error)
+            }
         }
     }
 
@@ -196,9 +203,12 @@ public final class MessengerStore {
             )
             try await client.completeLogin(code: callback.code, state: callback.state)
             sessionEpoch &+= 1
+            let loginEpoch = sessionEpoch
             onConfigCommitted?(activeConfig)
-            await attachAndStartSync(client: client)
-            sessionState = .signedIn
+            await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
+            if sessionEpoch == loginEpoch {
+                sessionState = .signedIn
+            }
         } catch OAuthAuthorizerError.cancelled {
             connectionConfig = previousConfig
             client = previousClient
@@ -225,9 +235,12 @@ public final class MessengerStore {
             let client = try ensureClient()
             try await client.completeLogin(code: payload.code, state: payload.state)
             sessionEpoch &+= 1
+            let loginEpoch = sessionEpoch
             onConfigCommitted?(connectionConfig)
-            await attachAndStartSync(client: client)
-            sessionState = .signedIn
+            await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
+            if sessionEpoch == loginEpoch {
+                sessionState = .signedIn
+            }
         } catch {
             errorBanner = describeError(error)
         }
@@ -453,9 +466,9 @@ public final class MessengerStore {
         }
     }
 
-    /// Reconciles `pinnedSearchMessage` against the freshest local SQLite row — checking both
-    /// the loaded newest window and (for older or threaded search hits outside that window) a
-    /// targeted SQLite lookup so redactions/edits are never masked by a stale search snapshot.
+    /// Reconciles `pinnedSearchMessage` against the exact cached SQLite row by `(roomId, eventId)`
+    /// so redactions/edits are never masked by a stale search snapshot regardless of timeline window
+    /// size, timestamp ties, or thread depth.
     private func applyPinnedSearchMessage(
         client: AmsgClientProtocol,
         roomId: String,
@@ -468,32 +481,11 @@ public final class MessengerStore {
             pinnedSearchMessage = fresher
             return window
         }
-        var resolved = pinned
-        if let rootId = pinned.threadRootId {
-            if let threadRows = try? client.cachedThread(
-                roomUuid: roomId,
-                threadRootUuid: rootId,
-                limit: 200
-            ),
-               let fresher = threadRows.first(where: { $0.id == pinned.id })
-            {
-                resolved = fresher
-                pinnedSearchMessage = fresher
-            }
-        } else {
-            let beforeTs: Int64? = pinned.timestampMs < Int64.max ? (pinned.timestampMs + 1) : nil
-            if let nearby = try? client.cachedTimeline(
-                roomUuid: roomId,
-                beforeTsMs: beforeTs,
-                limit: 20
-            ),
-               let fresher = nearby.first(where: { $0.id == pinned.id })
-            {
-                resolved = fresher
-                pinnedSearchMessage = fresher
-            }
+        if let fresher = try? client.cachedMessage(roomUuid: roomId, eventUuid: pinned.id) {
+            pinnedSearchMessage = fresher
+            return mergeTimelineItems(existing: [fresher], incoming: window)
         }
-        return mergeTimelineItems(existing: [resolved], incoming: window)
+        return mergeTimelineItems(existing: [pinned], incoming: window)
     }
 
     public func hydrateRoomHistory(roomId: String, paginateOlder: Bool) async {
@@ -1055,18 +1047,29 @@ public final class MessengerStore {
         return created
     }
 
-    private func attachAndStartSync(client: AmsgClientProtocol) async {
+    private func attachAndStartSync(client: AmsgClientProtocol, expectedSessionEpoch: UInt64) async {
+        guard sessionEpoch == expectedSessionEpoch else { return }
         activeSubscriptionEpoch &+= 1
         let subscriptionEpoch = activeSubscriptionEpoch
         eventSubscription?.cancel()
-        eventSubscription = await client.subscribeEvents(
+        eventSubscription = nil
+        let subscription = await client.subscribeEvents(
             listener: EventListenerBridge(store: self, subscriptionEpoch: subscriptionEpoch)
         )
+        guard sessionEpoch == expectedSessionEpoch,
+              activeSubscriptionEpoch == subscriptionEpoch
+        else {
+            subscription.cancel()
+            return
+        }
+        eventSubscription = subscription
         refreshCachedRooms()
         do {
             try await client.startSync()
         } catch {
-            errorBanner = describeError(error)
+            if sessionEpoch == expectedSessionEpoch, activeSubscriptionEpoch == subscriptionEpoch {
+                errorBanner = describeError(error)
+            }
         }
     }
 

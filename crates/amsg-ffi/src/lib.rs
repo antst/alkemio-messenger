@@ -803,6 +803,19 @@ impl AmsgClient {
         Ok(items.into_iter().map(Into::into).collect())
     }
 
+    pub fn cached_message(
+        &self,
+        room_uuid: String,
+        event_uuid: String,
+    ) -> Result<Option<FfiTimelineItem>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let event_id = MessageId(parse_uuid(&event_uuid, "event_uuid")?);
+        Ok(self
+            .engine
+            .cached_message(room_id, event_id)?
+            .map(Into::into))
+    }
+
     pub fn cached_thread(
         &self,
         room_uuid: String,
