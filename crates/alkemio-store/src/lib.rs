@@ -163,6 +163,15 @@ pub enum ReconcileCommitOutcome {
     Committed { summary_updated: bool },
 }
 
+/// Atomic reservation returned by [`LocalStore::reserve_event_mutation`] right after a
+/// foreground mutation (e.g. `toggle_reaction`) succeeds on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventMutationReservation {
+    pub write_rev: i64,
+    pub target_dirty_rev: i64,
+    pub room_dirty_rev: i64,
+}
+
 /// Atomic commit payload for [`LocalStore::complete_room_reconcile`].
 pub struct RoomReconcileCommit<'a> {
     pub room_id: RoomId,
@@ -821,34 +830,89 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Allocates and records a fresh monotonic write revision for `(room_id, event_id)` right
-    /// after a foreground mutation succeeds on the server, fencing out older in-flight
-    /// reconciliations while allowing newer reconciliations to supersede a stalled foreground
-    /// `/event` refresh.
-    pub fn bump_event_write_rev(&self, room_id: RoomId, event_id: MessageId) -> DomainResult<i64> {
+    /// Atomically bumps `room_event_write_revs` AND marks `(room_id, event_id)` dirty in
+    /// `room_dirty_targets` / `room_sync_state` right after a foreground mutation succeeds on
+    /// the server.
+    ///
+    /// Guarantees all three invariants simultaneously:
+    /// 1. Any older in-flight reconciliation (`max_seq < write_rev`) skips overwriting the event
+    ///    AND cannot clear its dirty target (`dirty_rev < target_dirty_rev`).
+    /// 2. If the foreground `/event` fetch is cancelled or fails, the target stays durably dirty
+    ///    so the next reconciliation refreshes and commits the authoritative server state.
+    /// 3. If a newer reconciliation (`max_seq >= write_rev`) commits first, it bumps
+    ///    `room_event_write_revs` past `write_rev` so a stalled foreground `/event` refresh
+    ///    cannot overwrite the newer reconciliation.
+    pub fn reserve_event_mutation(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+    ) -> DomainResult<EventMutationReservation> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
-        let rev = bump_event_write_rev_on(&tx, &room_id.0.to_string(), &event_id.0.to_string())?;
+        let room_key = room_id.0.to_string();
+        let event_key = event_id.0.to_string();
+        let write_rev = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
+        tx.execute(
+            r#"
+            INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev)
+            VALUES (?1, ?2, 1)
+            ON CONFLICT(room_id, event_id) DO UPDATE SET
+                dirty_rev = room_dirty_targets.dirty_rev + 1
+            "#,
+            params![room_key, event_key],
+        )
+        .map_err(sql_err)?;
+        let target_dirty_rev: i64 = tx
+            .query_row(
+                "SELECT dirty_rev FROM room_dirty_targets WHERE room_id = ?1 AND event_id = ?2",
+                params![room_key, event_key],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        tx.execute(
+            r#"
+            INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev)
+            VALUES (?1, 1, 1)
+            ON CONFLICT(room_id) DO UPDATE SET
+                needs_reconcile = 1,
+                dirty_rev = room_sync_state.dirty_rev + 1
+            "#,
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        let room_dirty_rev: i64 = tx
+            .query_row(
+                "SELECT dirty_rev FROM room_sync_state WHERE room_id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
-        Ok(rev)
+        Ok(EventMutationReservation {
+            write_rev,
+            target_dirty_rev,
+            room_dirty_rev,
+        })
     }
 
     /// Applies an immediate local reaction delta to the cached message row (used as a
     /// fallback when `/event/{id}` refresh fails transiently after a successful toggle)
-    /// only if no newer writer has bumped `room_event_write_revs` past `max_write_rev`.
+    /// only if no newer writer has bumped `room_event_write_revs` past `reservation.write_rev`.
+    /// Leaves the reserved dirty target in place so background reconciliation still converges
+    /// to authoritative server state.
     pub fn apply_my_reaction_delta(
         &self,
         room_id: RoomId,
         target_id: MessageId,
         emoji_key: &str,
         added: Option<MessageId>,
-        max_write_rev: i64,
+        reservation: EventMutationReservation,
     ) -> DomainResult<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let target_key = target_id.0.to_string();
-        if event_write_rev_exceeds(&tx, &room_key, &target_key, max_write_rev)? {
+        if event_write_rev_exceeds(&tx, &room_key, &target_key, reservation.write_rev)? {
             return Ok(());
         }
         let existing: Option<String> = tx
@@ -900,24 +964,40 @@ impl LocalStore {
 
     /// Upserts a message refreshed directly by a foreground mutation (e.g. `toggle_reaction`)
     /// only if no newer writer (such as a post-mutation background reconciliation) has bumped
-    /// `room_event_write_revs` past `max_write_rev`, then bumps `room_event_write_revs`
-    /// atomically on commit.
+    /// `room_event_write_revs` past `reservation.write_rev`, then bumps `room_event_write_revs`
+    /// and clears the reserved dirty target atomically on commit.
     pub fn upsert_message_from_direct_mutation(
         &self,
         item: &TimelineItem,
-        max_write_rev: i64,
+        reservation: EventMutationReservation,
     ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = item.room_id.0.to_string();
         let event_key = item.id.0.to_string();
         if item.content != MessageContent::Redacted
-            && event_write_rev_exceeds(&tx, &room_key, &event_key, max_write_rev)?
+            && event_write_rev_exceeds(&tx, &room_key, &event_key, reservation.write_rev)?
         {
             return Ok(false);
         }
         let _ = upsert_message_on(&tx, item)?;
         let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
+        tx.execute(
+            "DELETE FROM room_dirty_targets WHERE room_id = ?1 AND event_id = ?2 AND dirty_rev <= ?3",
+            params![room_key, event_key, reservation.target_dirty_rev],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            r#"
+            UPDATE room_sync_state
+            SET needs_reconcile = 0
+            WHERE room_id = ?1
+              AND dirty_rev = ?2
+              AND NOT EXISTS (SELECT 1 FROM room_dirty_targets WHERE room_id = ?1)
+            "#,
+            params![room_key, reservation.room_dirty_rev],
+        )
+        .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(true)
     }

@@ -597,10 +597,6 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
     let bytes = text.as_bytes();
     let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     let mut all_double_pipes: Vec<usize> = Vec::new();
-    let mut backtick_prefix: Vec<usize> = vec![0; bytes.len() + 1];
-    for (idx_b, &b) in bytes.iter().enumerate() {
-        backtick_prefix[idx_b + 1] = backtick_prefix[idx_b] + usize::from(b == b'`');
-    }
     let mut k = 0;
     while k < bytes.len() {
         if bytes[k] == b'`' {
@@ -618,11 +614,16 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
     }
 
     // Collect `||` spoiler delimiter positions outside valid matched backtick code spans
-    // in O(N) so a `||` inside inline code (e.g. `` ||prefix `a || b` suffix|| ``) does not
-    // prematurely close an outer spoiler. If no unquoted closing `||` exists ahead, fall back
-    // to `all_double_pipes` so a literal backtick inside a spoiler followed by later code
-    // (e.g. `` ||secret `literal|| then `public` ``) still closes and masks the spoiler!
+    // AND record any unmatched backtick runs in the same O(N) pass:
+    // - A valid multi-backtick code span containing literal single backticks AND `||`
+    //   (e.g. `` ||prefix ``a ` || b`` suffix|| ``) jumps cleanly past both, leaving ZERO
+    //   unmatched backtick runs inside the spoiler.
+    // - A literal backtick inside a spoiler that steals the opener of a later code span
+    //   (e.g. `` ||first `literal|| then `public` and ||second|| ``) shifts that run-length's
+    //   parity and leaves an unmatched backtick run before the stolen `||second`, so we detect
+    //   it in O(1) via `unmatched_backticks` and fall back to the real inner `literal||`!
     let mut unquoted_double_pipes: Vec<usize> = Vec::new();
+    let mut unmatched_backticks: Vec<usize> = Vec::new();
     let mut pipe_scan_cursors: HashMap<usize, usize> = HashMap::new();
     let mut s = 0;
     while s < bytes.len() {
@@ -646,6 +647,7 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
                     continue;
                 }
             }
+            unmatched_backticks.push(start);
         } else if s + 1 < bytes.len() && bytes[s] == b'|' && bytes[s + 1] == b'|' {
             unquoted_double_pipes.push(s);
             s += 2;
@@ -657,6 +659,7 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
     let mut run_cursors: HashMap<usize, usize> = HashMap::new();
     let mut unquoted_pipe_cursor: usize = 0;
     let mut all_pipe_cursor: usize = 0;
+    let mut unmatched_tick_cursor: usize = 0;
 
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut text_buf = String::new();
@@ -716,12 +719,17 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
                 .get(unquoted_pipe_cursor)
                 .copied()
                 .filter(|&unquoted_close| {
-                    // Only accept an unquoted closer if backticks inside `[content_start..unquoted_close]`
-                    // are balanced (even count); an odd count means a literal backtick inside this spoiler
-                    // paired across the boundary with a later code span, so we must close at the real
-                    // inner `||` instead of stealing a subsequent spoiler's opener!
-                    (backtick_prefix[unquoted_close] - backtick_prefix[content_start])
-                        .is_multiple_of(2)
+                    while unmatched_tick_cursor < unmatched_backticks.len()
+                        && unmatched_backticks[unmatched_tick_cursor] < content_start
+                    {
+                        unmatched_tick_cursor += 1;
+                    }
+                    // Reject the unquoted closer if an unmatched backtick run falls in
+                    // `[content_start..unquoted_close]`, which indicates a literal backtick
+                    // inside this spoiler paired across the boundary with a later code span.
+                    unmatched_backticks
+                        .get(unmatched_tick_cursor)
+                        .is_none_or(|&pos| pos >= unquoted_close)
                 })
                 .or_else(|| all_double_pipes.get(all_pipe_cursor).copied());
             if let Some(close) = close_pos {
@@ -2308,6 +2316,28 @@ mod tests {
         assert_eq!(
             format_preview_text(&md_two_spoilers_with_tick.plain, None).as_deref(),
             Some("████ then public and ████")
+        );
+
+        // Double-backtick inline code span containing BOTH a literal single backtick AND `||`
+        // inside a `||...||` spoiler MUST stay hidden as one spoiler (matched-run boundaries)!
+        let md_double_tick_code_in_spoiler = MessageBody {
+            plain: "Check ||prefix ``a ` || b`` suffix|| done".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&md_double_tick_code_in_spoiler),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("Check ".into()),
+                    InlineSpan::Spoiler("prefix ``a ` || b`` suffix".into()),
+                    InlineSpan::Text(" done".into()),
+                ],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(&md_double_tick_code_in_spoiler.plain, None).as_deref(),
+            Some("Check ████ done")
         );
 
         // HTML `<span data-mx-spoiler>` inside `<pre>` AND `<pre>` inside `<span data-mx-spoiler>`

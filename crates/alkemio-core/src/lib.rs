@@ -2557,26 +2557,29 @@ impl MessengerEngine {
             Some(rxn_id)
         };
 
-        // Record our mutation's monotonic write revision BEFORE fetching `/event/{target}`:
-        // - Any older in-flight reconciliation (`max_seq < mutation_write_rev`) is fenced out.
-        // - Any newer reconciliation started after this point (`max_seq >= mutation_write_rev`)
-        //   will bump `room_event_write_revs` past `mutation_write_rev`, so if our `/event`
-        //   fetch stalls and returns late, it will NOT overwrite the newer reconciliation.
-        let mutation_write_rev = rt.store.bump_event_write_rev(room_id, target)?;
+        // Atomically reserve a monotonic write revision AND mark `(room_id, target)` dirty
+        // right after the server mutation succeeds:
+        // - Older in-flight reconciles (`max_seq < write_rev`) skip overwriting `target` AND
+        //   cannot clear the newer `target_dirty_rev`.
+        // - If this task is cancelled mid-`/event`, `target` remains durably dirty so the next
+        //   reconciliation converges to authoritative server state.
+        // - Newer reconciles (`max_seq >= write_rev`) bump `room_event_write_revs` on commit so
+        //   a stalled `/event` response from this call cannot overwrite them.
+        let reservation = rt.store.reserve_event_mutation(room_id, target)?;
 
         match rt.matrix.fetch_event_info(room_id, target).await {
             Ok(info) => {
                 if let Some(item) = info.item {
                     let _ = rt
                         .store
-                        .upsert_message_from_direct_mutation(&item, mutation_write_rev);
+                        .upsert_message_from_direct_mutation(&item, reservation);
                 } else {
                     let _ = rt.store.apply_my_reaction_delta(
                         room_id,
                         target,
                         trimmed,
                         added_id,
-                        mutation_write_rev,
+                        reservation,
                     );
                 }
             }
@@ -2586,9 +2589,8 @@ impl MessengerEngine {
                     target,
                     trimmed,
                     added_id,
-                    mutation_write_rev,
+                    reservation,
                 );
-                let _ = rt.store.mark_dirty_targets(&[(room_id, target)]);
             }
         }
         if self.ensure_same_runtime(&rt).await.is_ok() {
