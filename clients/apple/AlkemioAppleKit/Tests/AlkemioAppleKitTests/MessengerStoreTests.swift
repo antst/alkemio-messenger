@@ -111,6 +111,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var fetchMediaCount = 0
     var fetchMediaDelayNs: UInt64 = 0
     var mediaFetchGate: AsyncGate?
+    var releaseMediaGateOnShutdown: Bool = true
     var mediaFilePathToReturn: String = "/tmp/cached-media.png"
 
     var sentMessages: [(roomId: String, plain: String, replyTo: String?, threadRoot: String?)] = []
@@ -373,7 +374,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         if let avatarMxcGate {
             await avatarMxcGate.release()
         }
-        if let mediaFetchGate {
+        if releaseMediaGateOnShutdown, let mediaFetchGate {
             await mediaFetchGate.release()
         }
         startedSync = false
@@ -1253,6 +1254,61 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNotEqual(store.myProfile?.avatarMxcUri, "mxc://alkem.io/other-actor-avatar")
         mockClient.profileUpdateGate = nil
 
+        // Exercise the exact cross-actor avatar-borrowing race: start with self's avatar URL
+        // unresolved (`nil`) and the same `avatarFileId` (`nil`) as `actor-vc`, leave the peer
+        // (`actor-vc`, whose avatar IS hydrated) inspected when the self-profile save commits,
+        // and verify self NEVER borrows the peer's MXC URL and the peer remains inspected.
+        if var unresolvedSelf = mockClient.myProfileResult {
+            unresolvedSelf.avatarFileId = nil
+            unresolvedSelf.avatarMxcUri = nil
+            mockClient.myProfileResult = unresolvedSelf
+            mockClient.profilesById[unresolvedSelf.id] = unresolvedSelf
+        }
+        mockClient.avatarMxcByActorId["actor-me"] = nil
+        await store.openMyProfile()
+        XCTAssertNil(store.myProfile?.avatarMxcUri)
+        let peerRaceSaveGate = AsyncGate()
+        mockClient.profileUpdateGate = peerRaceSaveGate
+        let peerRaceSaveTask = Task { @MainActor in
+            await store.updateMyProfile(
+                FfiUpdateActorProfileInput(
+                    displayName: "Ada Peer Inspected",
+                    tagline: nil,
+                    description: nil,
+                    handle: nil,
+                    firstName: nil,
+                    lastName: nil,
+                    phone: nil
+                ),
+                expectedActorId: "actor-me"
+            )
+        }
+        let enteredPeerRaceSave = expectation(description: "peer-race save entered gate")
+        Task { @MainActor in
+            await peerRaceSaveGate.waitUntilEntered()
+            enteredPeerRaceSave.fulfill()
+        }
+        await fulfillment(of: [enteredPeerRaceSave], timeout: 1.0)
+        // Open peer and LEAVE peer inspected (do NOT reopen self) while self save commits!
+        await store.openActorProfile(actorId: "actor-vc")
+        let peerAvatarHydratedForRace = expectation(description: "peer avatar hydrated before self commit")
+        Task { @MainActor in
+            while store.inspectedProfile?.avatarMxcUri != "mxc://alkem.io/other-actor-avatar" {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+            peerAvatarHydratedForRace.fulfill()
+        }
+        await fulfillment(of: [peerAvatarHydratedForRace], timeout: 1.0)
+        await peerRaceSaveGate.release()
+        let peerRaceResult = await peerRaceSaveTask.value
+        XCTAssertFalse(peerRaceResult)
+        XCTAssertEqual(try XCTUnwrap(store.myProfile).displayName, "Ada Peer Inspected")
+        XCTAssertNil(store.myProfile?.avatarMxcUri)
+        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-vc")
+        XCTAssertEqual(store.inspectedProfile?.avatarMxcUri, "mxc://alkem.io/other-actor-avatar")
+        mockClient.profileUpdateGate = nil
+        await store.openMyProfile()
+
         // Also verify that if a read started during an in-flight save finishes AFTER the save
         // commits, the crossed read is rejected and NEVER overwrites `myProfile` or the sheet!
         let crossReadGate = AsyncGate()
@@ -1456,6 +1512,82 @@ final class MessengerStoreTests: XCTestCase {
         )
         await store.signIn(with: altConfig)
         _ = await thumbTask.value
+        XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertEqual(factoryCalls, 2)
+    }
+
+    func testServerSwitchRetryStillDrainsOperationsAfterTimeout() async throws {
+        var factoryCalls = 0
+        weak var firstClientRef: MockAlkemioClient?
+        let mediaGate = AsyncGate()
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-retire-retry-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            retireTimeoutMs: 50,
+            clientFactory: { _, _ in
+                factoryCalls += 1
+                if factoryCalls == 1 {
+                    let c = MockAlkemioClient()
+                    c.mediaFetchGate = mediaGate
+                    c.releaseMediaGateOnShutdown = false
+                    firstClientRef = c
+                    return c
+                }
+                XCTAssertNil(firstClientRef)
+                return MockAlkemioClient()
+            }
+        )
+
+        let initialConfig = AppConnectionConfig()
+        await store.signIn(with: initialConfig)
+        XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertEqual(factoryCalls, 1)
+
+        // Start a media fetch that does not unwind when `shutdown()` runs.
+        let thumbTask = Task { @MainActor in
+            await store.resolveMediaURL(mxcUri: "mxc://alkem.io/stuck", thumbWidth: 64, thumbHeight: 64)
+        }
+        let mediaEntered = expectation(description: "stuck media fetch entered gate")
+        Task { @MainActor in
+            await mediaGate.waitUntilEntered()
+            mediaEntered.fulfill()
+        }
+        await fulfillment(of: [mediaEntered], timeout: 1.0)
+
+        await store.signOut()
+        let altConfig = AppConnectionConfig(
+            homeserverURL: "https://alt-retry.alkem.io",
+            graphqlURL: "https://alt-retry.alkem.io/graphql",
+            serverName: "alt-retry.alkem.io",
+            oauthClientID: "alkemio-messenger",
+            oauthRedirectURI: "io.alkem.messenger:/callback"
+        )
+
+        // First server-switch attempt shuts down and clears `client`, then times out waiting for
+        // `activeProfileOperations` to drain — replacement factory MUST NOT run!
+        await store.signIn(with: altConfig)
+        XCTAssertEqual(store.sessionState, .signedOut)
+        XCTAssertEqual(factoryCalls, 1)
+        XCTAssertNotNil(firstClientRef)
+
+        // Second server-switch attempt (now with `client == nil`) MUST STILL block on the drain
+        // and refuse to invoke `clientFactory` while the stuck operation still holds `firstClientRef`!
+        await store.signIn(with: altConfig)
+        XCTAssertEqual(store.sessionState, .signedOut)
+        XCTAssertEqual(factoryCalls, 1)
+        XCTAssertNotNil(firstClientRef)
+
+        // Same-server retry (where `switchedServer == false`, `client == nil`) MUST ALSO drain!
+        await store.signIn(with: initialConfig)
+        XCTAssertEqual(store.sessionState, .signedOut)
+        XCTAssertEqual(factoryCalls, 1)
+        XCTAssertNotNil(firstClientRef)
+
+        // Once the stuck task unwinds and releases `firstClientRef`, the retry succeeds cleanly.
+        await mediaGate.release()
+        _ = await thumbTask.value
+        await store.signIn(with: altConfig)
         XCTAssertEqual(store.sessionState, .signedIn)
         XCTAssertEqual(factoryCalls, 2)
     }

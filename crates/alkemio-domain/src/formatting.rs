@@ -512,7 +512,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                             }
                         } else if let Some((href, label)) = active_link.take() {
                             let trimmed_label = label.trim();
-                            if !trimmed_label.contains(&href) {
+                            if trimmed_label != href {
                                 let suffix = if trimmed_label.is_empty() {
                                     href
                                 } else {
@@ -984,6 +984,26 @@ mod tests {
                     spans: vec![InlineSpan::Text("Docs (https://alkem.io/docs)".into())],
                 },
             ]
+        );
+
+        // Prefix-matching visible URLs (`docs-old` vs `docs`) must NOT suppress the real href!
+        let prefix_spoof_link = MessageBody {
+            plain: "Run make ci https://alkem.io/docs-old".into(),
+            html: Some(
+                "<code>make ci</code> <a href=\"https://alkem.io/docs\">https://alkem.io/docs-old</a>"
+                    .into(),
+            ),
+            mentions: Mentions::default(),
+        };
+        let prefix_spoof_blocks = parse_message_blocks(&prefix_spoof_link);
+        assert_eq!(
+            prefix_spoof_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Code("make ci".into()),
+                    InlineSpan::Text(" https://alkem.io/docs-old (https://alkem.io/docs)".into()),
+                ],
+            }]
         );
     }
 

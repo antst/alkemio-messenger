@@ -246,17 +246,19 @@ public final class MessengerStore {
             guard let expectedRedirectURI = URL(string: activeConfig.oauthRedirectURI) else {
                 throw OAuthAuthorizerError.malformedCallback("invalid configured redirect URI")
             }
-            if switchedServer {
+            if switchedServer || (client == nil && !activeProfileOperations.isEmpty) {
                 // Wait for any in-flight remote `signOut()` and cleanly retire the previous
                 // engine through `shutdown()` BEFORE releasing its single-writer leases or
-                // switching `connectionConfig`. If retirement fails (pending revocation or
-                // sticky quit warning), the old engine stays intact and switch is rejected.
+                // switching `connectionConfig`. Also drains any still-unwinding profile/media
+                // tasks left behind after a prior timed-out retirement attempt.
                 try await retireCurrentClient()
                 guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
                     return
                 }
-                connectionConfig = activeConfig
-                switchedToCandidateConfig = true
+                if switchedServer {
+                    connectionConfig = activeConfig
+                    switchedToCandidateConfig = true
+                }
             }
             let client = try ensureClient()
             let request = try await client.beginLogin()
@@ -340,6 +342,12 @@ public final class MessengerStore {
                 expectedRedirectURI: expectedRedirectURI,
                 expectedState: expectedState
             )
+            if client == nil && !activeProfileOperations.isEmpty {
+                try await retireCurrentClient()
+                guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
+                    return
+                }
+            }
             let client = try ensureClient()
             try await client.completeLogin(code: payload.code, state: payload.state)
             guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
@@ -459,20 +467,24 @@ public final class MessengerStore {
                 )
             }
         }
-        do {
-            guard let target = client else { return }
-            let elapsedMs = (DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000
-            let remainingMs = budgetMs > elapsedMs ? (budgetMs - elapsedMs) : 1
-            try await target.shutdown(timeoutMs: remainingMs)
+        if client != nil {
+            do {
+                if let target = client {
+                    let elapsedMs = (DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000
+                    let remainingMs = budgetMs > elapsedMs ? (budgetMs - elapsedMs) : 1
+                    try await target.shutdown(timeoutMs: remainingMs)
+                }
+            }
+            activeSubscriptionEpoch &+= 1
+            eventSubscription?.cancel()
+            eventSubscription = nil
+            inflightMediaTasks.removeAll()
+            client = nil
         }
-        activeSubscriptionEpoch &+= 1
-        eventSubscription?.cancel()
-        eventSubscription = nil
-        inflightMediaTasks.removeAll()
-        client = nil
         // `existing.shutdown(...)` has already signalled Rust cancellation on all in-flight
         // profile reads/saves and avatar hydrations. Wait within the remaining retirement budget
-        // for those Swift tasks to unwind and drop their strong `AlkemioClient` references so
+        // (even on a retry where `client` was already cleared by a prior timed-out attempt) for
+        // those Swift tasks to unwind and drop their strong `AlkemioClient` references so
         // `EngineDirLock` and `StoreWriterLease` are guaranteed released before opening a new client.
         if !activeProfileOperations.isEmpty {
             let postShutdownElapsedMs = (DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000
@@ -1305,7 +1317,7 @@ public final class MessengerStore {
     /// `let client` directly would retain it in the closure context until the `Task` deallocates).
     private final class ClientBox: @unchecked Sendable {
         var client: AlkemioClientProtocol?
-        init(_ client: AlkemioClientProtocol) {
+        init(_ client: AlkemioClientProtocol?) {
             self.client = client
         }
     }
@@ -1358,19 +1370,22 @@ public final class MessengerStore {
     }
 
     public func loadMyProfile() async {
-        guard sessionState == .signedIn, var ownedClient: AlkemioClientProtocol? = client else {
+        guard sessionState == .signedIn, client != nil else {
             return
         }
+        let clientBox = ClientBox(client)
         let opId = beginProfileOperation()
         defer {
-            ownedClient = nil
+            clientBox.client = nil
             endProfileOperation(opId)
         }
         let capturedSession = sessionEpoch
         let capturedSave = profileSaveEpoch
         let capturedSaveCompleted = profileSaveCompletedEpoch
         do {
-            var profile = try await ownedClient!.getMyProfile()
+            guard var profile = try await clientBox.client?.getMyProfile() else {
+                return
+            }
             guard sessionEpoch == capturedSession,
                   profileSaveEpoch == capturedSave,
                   profileSaveCompletedEpoch == capturedSaveCompleted
@@ -1383,7 +1398,7 @@ public final class MessengerStore {
             myProfileEpoch &+= 1
             let capturedSelfEpoch = myProfileEpoch
             myProfile = profile
-            if let hydrationClient = ownedClient {
+            if let hydrationClient = clientBox.client {
                 hydrateProfileAvatar(
                     actorId: profile.id,
                     expectedAvatarFileId: profile.avatarFileId,
@@ -1401,12 +1416,13 @@ public final class MessengerStore {
     }
 
     public func openActorProfile(actorId: String) async {
-        guard sessionState == .signedIn, var ownedClient: AlkemioClientProtocol? = client else {
+        guard sessionState == .signedIn, client != nil else {
             return
         }
+        let clientBox = ClientBox(client)
         let opId = beginProfileOperation()
         defer {
-            ownedClient = nil
+            clientBox.client = nil
             endProfileOperation(opId)
         }
         let capturedSession = sessionEpoch
@@ -1420,7 +1436,9 @@ public final class MessengerStore {
         // so an in-flight own-profile save stays serialized until it actually finishes.
         showActorProfileSheet = true
         do {
-            var profile = try await ownedClient!.getActorProfile(actorUuid: actorId)
+            guard var profile = try await clientBox.client?.getActorProfile(actorUuid: actorId) else {
+                return
+            }
             guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
                 return
             }
@@ -1447,7 +1465,7 @@ public final class MessengerStore {
                 myProfile = profile
             }
             isLoadingProfile = false
-            if let hydrationClient = ownedClient {
+            if let hydrationClient = clientBox.client {
                 hydrateProfileAvatar(
                     actorId: profile.id,
                     expectedAvatarFileId: profile.avatarFileId,
@@ -1467,12 +1485,13 @@ public final class MessengerStore {
     }
 
     public func openMyProfile() async {
-        guard sessionState == .signedIn, var ownedClient: AlkemioClientProtocol? = client else {
+        guard sessionState == .signedIn, client != nil else {
             return
         }
+        let clientBox = ClientBox(client)
         let opId = beginProfileOperation()
         defer {
-            ownedClient = nil
+            clientBox.client = nil
             endProfileOperation(opId)
         }
         let capturedSession = sessionEpoch
@@ -1485,7 +1504,9 @@ public final class MessengerStore {
         // Keep `isSavingProfile` untouched across sheet reopen so concurrent saves cannot race.
         showActorProfileSheet = true
         do {
-            var profile = try await ownedClient!.getMyProfile()
+            guard var profile = try await clientBox.client?.getMyProfile() else {
+                return
+            }
             guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
                 return
             }
@@ -1506,7 +1527,7 @@ public final class MessengerStore {
             myProfile = profile
             inspectedProfile = profile
             isLoadingProfile = false
-            if let hydrationClient = ownedClient {
+            if let hydrationClient = clientBox.client {
                 hydrateProfileAvatar(
                     actorId: profile.id,
                     expectedAvatarFileId: profile.avatarFileId,
@@ -1530,7 +1551,7 @@ public final class MessengerStore {
         _ input: FfiUpdateActorProfileInput,
         expectedActorId: String? = nil
     ) async -> Bool {
-        guard sessionState == .signedIn, var ownedClient: AlkemioClientProtocol? = client else {
+        guard sessionState == .signedIn, client != nil else {
             return false
         }
         // Serialize own-profile saves even across sheet close/reopen so two mutations can never
@@ -1551,9 +1572,10 @@ public final class MessengerStore {
             return false
         }
 
+        let clientBox = ClientBox(client)
         let opId = beginProfileOperation()
         defer {
-            ownedClient = nil
+            clientBox.client = nil
             endProfileOperation(opId)
         }
 
@@ -1572,7 +1594,9 @@ public final class MessengerStore {
         isSavingProfile = true
         profileError = nil
         do {
-            var updated = try await ownedClient!.updateMyProfile(input: input)
+            guard var updated = try await clientBox.client?.updateMyProfile(input: input) else {
+                return false
+            }
             guard sessionEpoch == capturedSession else { return false }
             // Reuse a hydrated avatar URL ONLY from a single profile snapshot whose BOTH
             // `id` AND `avatarFileId` match `updated` (never borrowing another actor's URL!).
@@ -1598,7 +1622,7 @@ public final class MessengerStore {
             if updated.avatarMxcUri == nil,
                updated.avatarFileId != nil,
                let committedSelfEpoch,
-               let hydrationClient = ownedClient
+               let hydrationClient = clientBox.client
             {
                 let sheetEpoch = inspectedProfile?.id == updated.id ? profileRequestEpoch : nil
                 hydrateProfileAvatar(
