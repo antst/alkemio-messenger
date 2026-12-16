@@ -577,8 +577,10 @@ impl MatrixAdapter {
         let raw_id = room.room_id().as_str();
         let id = self.codec.parse_room(raw_id).ok()?;
 
-        // Content rooms carry `io.alkemio.room_context`; classify them out of Direct/Group
-        // so content rooms never leak into MVP Chats.
+        // Content rooms whose owning Space is readable carry `io.alkemio.room_context`;
+        // classify them out of Direct/Group so they stay out of MVP Chats. (A strict
+        // conversations-only guarantee even when the owning Space is hidden requires
+        // server-side conversations-only list scoping tracked in `alkem-io/server-go#283`.)
         let has_room_context = room
             .get_state_event(StateEventType::from(ROOM_CONTEXT_STATE_TYPE), "")
             .await

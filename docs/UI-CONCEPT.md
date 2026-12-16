@@ -58,13 +58,13 @@ Why Teams/Element often feel overwhelming while Telegram feels fast:
 
 *Note on MVP cleanliness:* During MVP, the rail only renders **Chats** (plus Telegram folder shortcuts & Settings/Search) — zero placeholder/disabled clutter — while the underlying `NavigationRail` + `SidebarScope` + `Inspector` SwiftUI architecture is already in place for Spaces, Activity, and Calendar.
 
-### Local Sync & Content Visibility Settings (ADR-0009)
+### Local Sync & Content Visibility Settings *(Planned — Post-MVP, ADR-0009 / `server-go#283`)*
 
-Unlike stock Matrix clients governed by a server-side `matrix_excluded_content_room_categories` filter, Alkemio Messenger gives each user **local, granular control** over what syncs beyond Conversations:
-- **Default:** **Conversations only (DMs & Groups)** — zero space content noise out of the box.
-- **Tier 1 — Global Content Categories** (*Settings → Sync & Content*): independent toggles (all off by default) for **Space Updates**, **Forums**, **Callouts**, **Posts**, and **Calendar Events**.
-- **Tier 2 — Per-Space Overrides**: collapsible list of joined Spaces where each Space defaults to **Follow Global** (or **Off**) and can be overridden to **Off**, **Follow Global**, or **Custom** (pick exact categories for that Space, with optional include-subspaces) so members of many Spaces only sync discussions from the Spaces they care about.
-- **Calm routing:** Enabling any Space content category activates the **Spaces** rail mode (and **Calendar Events** hooks into **Calendar**), while **Chats** stays strictly DMs & Groups unless the user explicitly pins a specific room to Favorites. The Rust core resolves matching Matrix `Room.id`s via GraphQL and explicitly subscribes only to those rooms on Matrix (`server-go#283`).
+Unlike stock Matrix clients governed by a server-side `matrix_excluded_content_room_categories` filter, Alkemio Messenger will give each user **local, granular control** over what syncs beyond Conversations once Spaces support and `server-go#283` land:
+- **Default:** **Conversations only (DMs & Groups)** — zero space content noise out of the box. *(During MVP, `alkemio-matrix` excludes `m.space` on the wire and filters out rooms carrying `io.alkemio.room_context` client-side; strict wire-level conversations-only sync and user opt-in require `server-go#283`.)*
+- **Tier 1 — Global Content Categories** (*Settings → Sync & Content*, planned): independent toggles (all off by default) for **Space Updates**, **Forums**, **Callouts**, **Posts**, and **Calendar Events**.
+- **Tier 2 — Per-Space Overrides** *(planned)*: collapsible list of joined Spaces where each Space defaults to **Follow Global** (or **Off**) and can be overridden to **Off**, **Follow Global**, or **Custom** (pick exact categories for that Space, with optional include-subspaces) so members of many Spaces only sync discussions from the Spaces they care about.
+- **Calm routing:** Enabling any Space content category activates the **Spaces** rail mode (and **Calendar Events** hooks into **Calendar**), while **Chats** stays strictly DMs & Groups unless the user explicitly pins a specific room to Favorites. The Rust core will resolve matching Matrix `Room.id`s via GraphQL and explicitly subscribe only to those rooms on Matrix (`server-go#283`).
 
 ---
 
