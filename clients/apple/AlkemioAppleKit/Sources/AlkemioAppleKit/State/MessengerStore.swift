@@ -113,6 +113,9 @@ public final class MessengerStore {
     /// Per-(room, threadRoot) in-memory reply drafts so switching threads or rooms can never
     /// leak or accidentally submit a draft into a different thread.
     private var threadDrafts: [String: String] = [:]
+    /// Per-(room, threadRoot) revision counter incremented on every draft write/clear so a
+    /// failed in-flight thread send never overwrites a newer draft typed afterward.
+    private var threadDraftRevisions: [String: UInt64] = [:]
 
     /// Monotonically increasing session generation counter used to discard stale async
     /// completions from an earlier session or a previously selected room.
@@ -624,6 +627,7 @@ public final class MessengerStore {
         threadItems = []
         threadComposerText = ""
         threadDrafts.removeAll()
+        threadDraftRevisions.removeAll()
         roomMembers = []
         inspectorMode = .none
         composerText = ""
@@ -1066,11 +1070,14 @@ public final class MessengerStore {
 
     private func saveThreadDraft(roomId: String, rootId: String, text: String) {
         let key = threadDraftKey(roomId: roomId, rootId: rootId)
+        let current = threadDrafts[key] ?? ""
+        guard current != text else { return }
         if text.isEmpty {
             threadDrafts.removeValue(forKey: key)
         } else {
             threadDrafts[key] = text
         }
+        threadDraftRevisions[key, default: 0] &+= 1
     }
 
     public func onThreadComposerTextChanged(_ text: String) {
@@ -1156,8 +1163,10 @@ public final class MessengerStore {
 
         let text = threadComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        let draftKey = threadDraftKey(roomId: roomId, rootId: rootId)
         threadComposerText = ""
-        threadDrafts.removeValue(forKey: threadDraftKey(roomId: roomId, rootId: rootId))
+        saveThreadDraft(roomId: roomId, rootId: rootId, text: "")
+        let postClearRevision = threadDraftRevisions[draftKey] ?? 0
 
         do {
             _ = try await client.sendTextMessage(
@@ -1174,7 +1183,9 @@ public final class MessengerStore {
             else { return }
             refreshCachedThread(roomId: roomId, rootId: rootId)
         } catch {
-            if self.sessionEpoch == capturedEpoch {
+            if self.sessionEpoch == capturedEpoch,
+               (threadDraftRevisions[draftKey] ?? 0) == postClearRevision
+            {
                 saveThreadDraft(roomId: roomId, rootId: rootId, text: text)
                 if self.selectedRoomId == roomId,
                    case .thread(let activeRoot) = inspectorMode,

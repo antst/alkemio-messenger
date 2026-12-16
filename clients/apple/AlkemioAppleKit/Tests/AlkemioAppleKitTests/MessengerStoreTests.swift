@@ -107,6 +107,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var emitSessionClearedMidLogout = false
     var logoutGate: AsyncGate?
     var sendDelayNs: UInt64 = 0
+    var sendGate: AsyncGate?
     var sendError: Error?
     var fetchMediaCount = 0
     var fetchMediaDelayNs: UInt64 = 0
@@ -348,6 +349,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         return "react-evt-1"
     }
     func sendTextMessage(roomUuid: String, plain: String, html: String?, replyToUuid: String?, threadRootUuid: String?) async throws -> FfiOutboxReceipt {
+        if let sendGate {
+            await sendGate.enterAndWait()
+        }
         if sendDelayNs > 0 {
             try? await Task.sleep(nanoseconds: sendDelayNs)
         }
@@ -1740,8 +1744,38 @@ final class MessengerStoreTests: XCTestCase {
     func testThreadDraftsAreScopedToRoomAndThreadRoot() async {
         let mockClient = MockAlkemioClient()
         mockClient.rooms = [
-            makeRoom(id: "room-a", title: "Room A"),
-            makeRoom(id: "room-b", title: "Room B"),
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!room-a:alkem.io",
+                kind: .group,
+                title: "Room A",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+            FfiRoomSummary(
+                id: "room-b",
+                matrixRoomId: "!room-b:alkem.io",
+                kind: .group,
+                title: "Room B",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
         ]
         let store = MessengerStore(
             dataDir: NSTemporaryDirectory() + "alkemio-thread-drafts-\(UUID().uuidString)",
@@ -1786,6 +1820,29 @@ final class MessengerStoreTests: XCTestCase {
         store.selectRoom("room-a")
         store.openThread(rootMessageId: "root-a")
         XCTAssertEqual(store.threadComposerText, "Draft for thread A")
+
+        // Failed send MUST NOT overwrite a newer draft typed while the send was in flight,
+        // even if the user switched away from the thread before the send failed!
+        let sendGate = AsyncGate()
+        mockClient.sendGate = sendGate
+        mockClient.sendError = FfiError.Network(message: "offline")
+        let failedSend = Task { @MainActor in
+            await store.sendThreadReply()
+        }
+        let enteredSend = expectation(description: "thread send entered gate")
+        Task { @MainActor in
+            await sendGate.waitUntilEntered()
+            enteredSend.fulfill()
+        }
+        await fulfillment(of: [enteredSend], timeout: 1.0)
+        store.onThreadComposerTextChanged("Newer draft B")
+        store.openThread(rootMessageId: "root-b")
+        await sendGate.release()
+        await failedSend.value
+        mockClient.sendGate = nil
+        mockClient.sendError = nil
+        store.openThread(rootMessageId: "root-a")
+        XCTAssertEqual(store.threadComposerText, "Newer draft B")
 
         await store.signOut()
         XCTAssertEqual(store.threadComposerText, "")

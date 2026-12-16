@@ -301,7 +301,7 @@ private struct MacComposerTextView: NSViewRepresentable {
                 textView.unmarkText()
             }
             if contextChanged {
-                textView.undoManager?.removeAllActions()
+                context.coordinator.undoManager.removeAllActions()
             }
             if textView.string != text {
                 textView.string = text
@@ -354,11 +354,18 @@ private struct MacComposerTextView: NSViewRepresentable {
         var parent: MacComposerTextView
         var lastSyncedText: String
         var lastContextID: String
+        /// Per-composer undo manager so resetting undo history when switching threads never
+        /// wipes the main chat composer's window undo stack (and vice versa).
+        let undoManager = UndoManager()
 
         init(parent: MacComposerTextView) {
             self.parent = parent
             self.lastSyncedText = parent.text
             self.lastContextID = parent.contextID
+        }
+
+        func undoManager(for view: NSTextView) -> UndoManager? {
+            undoManager
         }
 
         func textDidChange(_ notification: Notification) {
