@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 public struct TimelineView: View {
     @Bindable var store: MessengerStore
     @State private var showFileImporter: Bool = false
+    @State private var pendingPickerTarget: (roomId: String, sessionEpoch: UInt64)?
     @State private var isDropTargeted: Bool = false
 
     public init(store: MessengerStore) {
@@ -45,8 +46,16 @@ public struct TimelineView: View {
                 allowedContentTypes: [.item],
                 allowsMultipleSelection: false
             ) { result in
+                let target = pendingPickerTarget
+                pendingPickerTarget = nil
                 if case .success(let urls) = result, let url = urls.first {
-                    Task { await store.sendAttachment(fileURL: url) }
+                    Task {
+                        await store.sendAttachment(
+                            fileURL: url,
+                            targetRoomId: target?.roomId,
+                            expectedSessionEpoch: target?.sessionEpoch
+                        )
+                    }
                 }
             }
         } else {
@@ -209,7 +218,10 @@ public struct TimelineView: View {
 
             HStack(alignment: .bottom, spacing: 10) {
                 Button {
-                    showFileImporter = true
+                    if let roomId = store.selectedRoomId {
+                        pendingPickerTarget = (roomId: roomId, sessionEpoch: store.sessionEpoch)
+                        showFileImporter = true
+                    }
                 } label: {
                     Image(systemName: "paperclip")
                         .font(.system(size: 16, weight: .medium))

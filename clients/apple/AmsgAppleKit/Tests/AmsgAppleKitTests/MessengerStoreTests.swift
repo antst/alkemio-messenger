@@ -56,6 +56,8 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     var startedSync = false
     var loggedOut = false
     var logoutError: Error?
+    var logoutDelayNs: UInt64 = 0
+    var emitSessionClearedMidLogout = false
     var sendDelayNs: UInt64 = 0
     var sendError: Error?
     var fetchMediaCount = 0
@@ -132,6 +134,12 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     func logout() async throws {
         if let logoutError {
             throw logoutError
+        }
+        if emitSessionClearedMidLogout {
+            listener?.onEvent(event: .sessionChanged(authenticated: false))
+        }
+        if logoutDelayNs > 0 {
+            try? await Task.sleep(nanoseconds: logoutDelayNs)
         }
         loggedOut = true
     }
@@ -483,5 +491,39 @@ final class MessengerStoreTests: XCTestCase {
         try FileManager.default.removeItem(at: mediaFile)
         _ = await store.resolveMediaURL(mxcUri: "mxc://alkem.io/1", thumbWidth: 64, thumbHeight: 64)
         XCTAssertEqual(mockClient.fetchMediaCount, 2)
+
+        // 5. Pinned search hit prefers fresher redacted/edited event on refreshCachedTimeline
+        let staleHitMsg = makeMessage(id: "m-1", roomId: "room-a", ts: 1000, body: "original secret")
+        store.selectSearchHit(
+            FfiSearchHit(
+                roomId: "room-a",
+                message: staleHitMsg,
+                rank: 1.0,
+                eventsBefore: [],
+                eventsAfter: []
+            )
+        )
+        var redacted = staleHitMsg
+        redacted.isRedacted = true
+        redacted.bodyPlain = ""
+        mockClient.timelines["room-a"] = [redacted]
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(store.timeline.first(where: { $0.id == "m-1" })?.isRedacted, true)
+
+        // 6. Slow remote revocation after SessionChanged(false) hides UI immediately and
+        //    NEVER clobbers a new signIn() completed before slow logout() returns.
+        mockClient.emitSessionClearedMidLogout = true
+        mockClient.logoutDelayNs = 80_000_000
+        let slowSignOut = Task { await store.signOut() }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertEqual(store.sessionState, .signedOut)
+        XCTAssertTrue(store.rooms.isEmpty)
+
+        // Sign in again while the old remote revocation is still in flight
+        await store.signIn()
+        XCTAssertEqual(store.sessionState, .signedIn)
+        await slowSignOut.value
+        XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertEqual(store.rooms.count, 2)
     }
 }

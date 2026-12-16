@@ -95,9 +95,6 @@ public final class MessengerStore {
     /// Monotonically increasing search request counter so room-scoped or rapid searches never
     /// publish stale results across rooms or queries.
     private var searchRequestEpoch: UInt64 = 0
-    /// Guards against `SessionChanged(false)` emitted during `logout()` exposing sign-in while
-    /// remote revocation is still running, and scopes teardown strictly to the initiating session.
-    private var isSigningOut: Bool = false
     /// Search hit pinned into `timeline` so background refreshes do not erase an older jumped-to hit.
     private var pinnedSearchMessage: FfiTimelineItem?
     /// Current cached timeline window size for `selectedRoomId`; grows as the user paginates
@@ -231,11 +228,15 @@ public final class MessengerStore {
     /// Distinguishes local Keychain delete failures (`FfiError.Storage`) from remote revocation
     /// errors: if local credentials could NOT be removed from Keychain, stays `.signedIn` and
     /// surfaces the error so the user cannot switch servers while old credentials remain stored.
+    /// Performs clean sign-out (Matrix device revocation, push unsubscribe, local Keychain wipe).
+    ///
+    /// Local UI teardown runs immediately when Rust emits `SessionChanged(false)` (as soon as
+    /// local credentials and cache are wiped, before slow remote revocation completes). Once
+    /// `client.logout()` finishes, any remaining teardown or remote-revocation warning is strictly
+    /// scoped to `logoutEpoch` so a newer `signIn()` started in the meantime is never clobbered.
+    /// If local Keychain deletion itself fails (`FfiError.Storage`), stays `.signedIn` and surfaces
+    /// the storage error.
     public func signOut() async {
-        guard !isSigningOut else { return }
-        isSigningOut = true
-        defer { isSigningOut = false }
-
         let logoutEpoch = sessionEpoch
         draftSaveTask?.cancel()
         typingResetTask?.cancel()
@@ -249,7 +250,9 @@ public final class MessengerStore {
                 if case .Storage = ffiErr {
                     // Rust `logout()` deletes Keychain credentials FIRST; a storage failure means
                     // local credentials and runtime are still intact. Do NOT pretend sign-out worked.
-                    errorBanner = "Could not clear local credentials: \(describeError(ffiErr))"
+                    if sessionEpoch == logoutEpoch {
+                        errorBanner = "Could not clear local credentials: \(describeError(ffiErr))"
+                    }
                     return
                 }
                 remoteRevocationWarning =
@@ -260,10 +263,18 @@ public final class MessengerStore {
             }
         }
 
-        // Only tear down UI state if a newer sign-in did not supersede this session while
-        // remote revocation was in flight.
-        guard sessionEpoch == logoutEpoch else { return }
+        // If `SessionChanged(false)` already performed local teardown, `sessionEpoch` advanced to
+        // `logoutEpoch &+ 1` and `sessionState == .signedOut`; if a newer `signIn()` ran,
+        // `sessionEpoch` advanced further (`>= logoutEpoch &+ 2`) and MUST NOT be touched!
+        if sessionEpoch == logoutEpoch {
+            performLocalSessionTeardown()
+        }
+        if let remoteRevocationWarning, sessionState == .signedOut {
+            errorBanner = remoteRevocationWarning
+        }
+    }
 
+    private func performLocalSessionTeardown() {
         sessionEpoch &+= 1
         roomSelectionEpoch &+= 1
         searchRequestEpoch &+= 1
@@ -288,9 +299,9 @@ public final class MessengerStore {
         composerText = ""
         composerMode = .normal
         searchResults = nil
+        isSearching = false
         activeCallRoomIds = []
         cachedMediaPaths = [:]
-        errorBanner = remoteRevocationWarning
     }
 
     // MARK: - Core Event Handling
@@ -298,10 +309,10 @@ public final class MessengerStore {
     public func handleCoreEvent(_ event: FfiCoreEvent) {
         switch event {
         case .sessionChanged(let authenticated):
-            // Ignore the mid-logout `SessionChanged(false)` event while `signOut()` is still
-            // running so sign-in cannot start before teardown finishes.
-            if !authenticated && sessionState == .signedIn && !isSigningOut {
-                sessionState = .signedOut
+            // Hide cached conversations and tear down local UI immediately as soon as Rust
+            // clears local session state (even if remote revocation is still running).
+            if !authenticated && sessionState == .signedIn {
+                performLocalSessionTeardown()
             }
         case .syncStatusChanged(let status):
             syncStatus = status
@@ -357,6 +368,7 @@ public final class MessengerStore {
         flushPendingDraftNow()
         roomSelectionEpoch &+= 1
         searchRequestEpoch &+= 1
+        isSearching = false
         selectedRoomId = roomId
         composerMode = .normal
         timelineWindowLimit = Self.initialTimelineWindow
@@ -417,15 +429,22 @@ public final class MessengerStore {
     public func refreshCachedTimeline(for roomId: String) {
         guard let client, selectedRoomId == roomId else { return }
         do {
-            var loaded = try client.cachedTimeline(
+            let loaded = try client.cachedTimeline(
                 roomUuid: roomId,
                 beforeTsMs: nil,
                 limit: timelineWindowLimit
             )
+            // Prefer fresher SQLite rows (edits/redactions) over the pinned search snapshot!
             if let pinned = pinnedSearchMessage, pinned.roomId == roomId {
-                loaded = mergeTimelineItems(existing: loaded, incoming: [pinned])
+                if let fresher = loaded.first(where: { $0.id == pinned.id }) {
+                    pinnedSearchMessage = fresher
+                    timeline = loaded
+                } else {
+                    timeline = mergeTimelineItems(existing: [pinned], incoming: loaded)
+                }
+            } else {
+                timeline = loaded
             }
-            timeline = loaded
         } catch {
             errorBanner = describeError(error)
         }
@@ -464,15 +483,22 @@ public final class MessengerStore {
                 let growth = max(Self.historyPageSize, UInt32(page.items.count))
                 timelineWindowLimit = timelineWindowLimit &+ growth
             }
-            var cached = try client.cachedTimeline(
+            let cached = try client.cachedTimeline(
                 roomUuid: roomId,
                 beforeTsMs: nil,
                 limit: timelineWindowLimit
             )
+            let merged = mergeTimelineItems(existing: page.items, incoming: cached)
             if let pinned = pinnedSearchMessage, pinned.roomId == roomId {
-                cached = mergeTimelineItems(existing: cached, incoming: [pinned])
+                if let fresher = merged.first(where: { $0.id == pinned.id }) {
+                    pinnedSearchMessage = fresher
+                    timeline = merged
+                } else {
+                    timeline = mergeTimelineItems(existing: [pinned], incoming: merged)
+                }
+            } else {
+                timeline = merged
             }
-            timeline = mergeTimelineItems(existing: cached, incoming: page.items)
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
@@ -886,9 +912,13 @@ public final class MessengerStore {
         searchRequestEpoch &+= 1
         let capturedSearch = searchRequestEpoch
         let capturedEpoch = sessionEpoch
-        guard let client else { return }
+        guard let client else {
+            isSearching = false
+            return
+        }
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            isSearching = false
             searchResults = nil
             return
         }
@@ -907,12 +937,14 @@ public final class MessengerStore {
                 nextBatch: nil
             )
             guard self.sessionEpoch == capturedEpoch,
-                  self.searchRequestEpoch == capturedSearch
+                  self.searchRequestEpoch == capturedSearch,
+                  self.searchQuery == term
             else { return }
             searchResults = results
         } catch {
             guard self.sessionEpoch == capturedEpoch,
-                  self.searchRequestEpoch == capturedSearch
+                  self.searchRequestEpoch == capturedSearch,
+                  self.searchQuery == term
             else { return }
             errorBanner = describeError(error)
         }

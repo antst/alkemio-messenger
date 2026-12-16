@@ -399,6 +399,10 @@ pub struct MessengerEngine {
     /// Subscriptions already deleted by an in-flight `register_push_token`'s orphan cleanup
     /// while `logout()` was waiting on `push_lock`, keyed by `(ActorId, Uuid)`.
     completed_orphan_unsubscribes: Arc<Mutex<HashSet<PushSubKey>>>,
+    /// Leaf lock serializing `stage_outbox_media` + SQLite outbox insert against startup
+    /// `reclaim_orphaned_outbox_media` so reactivation can never sweep a newly staged attachment
+    /// before its outbox row is committed.
+    outbox_media_lock: Arc<Mutex<()>>,
     events: broadcast::Sender<CoreEvent>,
 }
 
@@ -437,6 +441,7 @@ impl MessengerEngine {
             pending_unconfirmed_push_cleanups: Arc::new(Mutex::new(HashMap::new())),
             pending_matrix_logouts: Arc::new(Mutex::new(Vec::new())),
             completed_orphan_unsubscribes: Arc::new(Mutex::new(HashSet::new())),
+            outbox_media_lock: Arc::new(Mutex::new(())),
             events,
         })
     }
@@ -587,14 +592,28 @@ impl MessengerEngine {
             &account_dir,
             self.config.media_cache_max_bytes,
         )?);
-        store.set_owner_metadata(session.actor_id)?;
-        let migrated =
-            store.migrate_legacy_root_if_owned(&self.config.data_dir, session.actor_id)?;
+        store.set_owner_metadata(session.actor_id, &session.server_name)?;
+        let legacy_actor_dir = self
+            .config
+            .data_dir
+            .join("accounts")
+            .join(session.actor_id.0.to_string());
+        let mut migrated = store.migrate_legacy_root_if_owned(
+            &self.config.data_dir,
+            session.actor_id,
+            &session.server_name,
+        )?;
+        migrated += store.migrate_legacy_root_if_owned(
+            &legacy_actor_dir,
+            session.actor_id,
+            &session.server_name,
+        )?;
         if migrated > 0 {
             debug!(
                 actor = %session.actor_id.0,
+                server = %session.server_name,
                 migrated,
-                "migrated owned legacy root drafts/outbox into account store"
+                "migrated server-verified legacy drafts/outbox into account store"
             );
         }
         let matrix_dir = account_dir.join("matrix-store");
@@ -619,6 +638,7 @@ impl MessengerEngine {
         let pending_push_unsubscribes = self.pending_push_unsubscribes.clone();
         let pending_unconfirmed_push_cleanups = self.pending_unconfirmed_push_cleanups.clone();
         let completed_orphan_unsubscribes = self.completed_orphan_unsubscribes.clone();
+        let outbox_media_lock = self.outbox_media_lock.clone();
         let events = self.events.clone();
         let http = self.http.clone();
         let graphql_url = self.config.graphql_url.clone();
@@ -656,7 +676,10 @@ impl MessengerEngine {
                 }
             }
 
-            reclaim_orphaned_outbox_media(&account_dir, &store);
+            {
+                let _media_guard = outbox_media_lock.lock().await;
+                reclaim_orphaned_outbox_media(&account_dir, &store);
+            }
 
             let matrix = Arc::new(MatrixAdapter::from_validated(
                 &committed_session,
@@ -1054,9 +1077,9 @@ impl MessengerEngine {
         let txn_id = Uuid::new_v4();
         let echo_id = MessageId(Uuid::now_v7());
 
-        // Stage the attachment inside this account's own `outbox-media/<txn_id>` directory
-        // synchronously before returning so security-scoped OS file access (macOS/iOS) can be
-        // released immediately and delayed retries still read the exact bytes.
+        // Hold `outbox_media_lock` across staging + SQLite outbox insert so concurrent
+        // reactivation cannot sweep the newly staged file before its outbox row commits.
+        let _media_guard = self.outbox_media_lock.lock().await;
         let staged_path = stage_outbox_media(&rt.account_dir, txn_id, &req.local_path)?;
 
         let placeholder_media = MediaAttachment {
@@ -1123,6 +1146,7 @@ impl MessengerEngine {
             remove_staged_outbox_media(&rt.account_dir, &staged_path);
             return Err(err);
         }
+        drop(_media_guard);
         let _ = self.events.send(CoreEvent::TimelineUpdated {
             room_id: req.room_id,
         });
