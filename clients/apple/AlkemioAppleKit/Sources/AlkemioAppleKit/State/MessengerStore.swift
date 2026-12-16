@@ -1282,7 +1282,9 @@ public final class MessengerStore {
         }
         guard let client else { return nil }
         let capturedEpoch = sessionEpoch
-        let task = Task<URL?, Never> {
+        let opId = beginProfileOperation()
+        let task = Task<URL?, Never> { @MainActor [weak self] in
+            defer { self?.endProfileOperation(opId) }
             do {
                 let path = try await client.fetchMediaPath(
                     mxcUri: mxcUri,
@@ -1507,12 +1509,22 @@ public final class MessengerStore {
         do {
             var updated = try await client.updateMyProfile(input: input)
             guard sessionEpoch == capturedSession else { return false }
-            if updated.avatarMxcUri == nil, updated.avatarFileId == previousAvatarFileId {
-                updated.avatarMxcUri = previousAvatarMxc
+            // Re-read the latest hydrated avatar URL at commit time (in case hydration
+            // completed while this save was in flight) and preserve it when `avatarFileId`
+            // is unchanged; if still missing for an actor with an avatar file, kick off
+            // async hydration so the sheet does not stay blank.
+            let latestAvatarMxc =
+                myProfile?.avatarMxcUri ?? inspectedProfile?.avatarMxcUri ?? previousAvatarMxc
+            let latestAvatarFileId =
+                myProfile?.avatarFileId ?? inspectedProfile?.avatarFileId ?? previousAvatarFileId
+            if updated.avatarMxcUri == nil, updated.avatarFileId == latestAvatarFileId {
+                updated.avatarMxcUri = latestAvatarMxc
             }
+            var committedSelfEpoch: UInt64? = nil
             if profileSaveEpoch == capturedSave {
                 profileSaveCompletedEpoch &+= 1
                 myProfileEpoch &+= 1
+                committedSelfEpoch = myProfileEpoch
                 myProfile = updated
                 isSavingProfile = false
                 // Reconcile even a reopened self-profile sheet (whose `profileRequestEpoch`
@@ -1520,6 +1532,17 @@ public final class MessengerStore {
                 if inspectedProfile?.id == updated.id {
                     inspectedProfile = updated
                 }
+            }
+            if updated.avatarMxcUri == nil, updated.avatarFileId != nil, let committedSelfEpoch {
+                let sheetEpoch = inspectedProfile?.id == updated.id ? profileRequestEpoch : nil
+                hydrateProfileAvatar(
+                    actorId: updated.id,
+                    expectedAvatarFileId: updated.avatarFileId,
+                    sessionEpoch: capturedSession,
+                    profileEpoch: sheetEpoch,
+                    selfProfileEpoch: committedSelfEpoch,
+                    client: client
+                )
             }
             return profileRequestEpoch == capturedProfile && inspectedProfile?.id == updated.id
         } catch {

@@ -404,6 +404,16 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
             }
 
             let after_lt = &rest[lt_pos + 1..];
+            // Handle HTML comments (`<!-- ... -->`) BEFORE tag attribute scanning so quotes
+            // or apostrophes inside comments (e.g. `<!-- don't show -->`) never break parsing.
+            if let Some(comment_rest) = after_lt.strip_prefix("!--") {
+                if let Some(end_pos) = comment_rest.find("-->") {
+                    rest = &comment_rest[end_pos + 3..];
+                } else {
+                    break;
+                }
+                continue;
+            }
             let Some(gt_pos) = find_html_tag_end(after_lt) else {
                 // Malformed unclosed `<`: treat literally if not skipping.
                 if skip_tag_depth == 0 {
@@ -514,7 +524,11 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 }
                 "p" | "div" | "blockquote" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     if !in_pre {
-                        active_link = None;
+                        if active_link.is_some() {
+                            // Block-level markup nested inside an anchor cannot be reliably
+                            // preserved across paragraph flushes; fall back to `body.plain`.
+                            return None;
+                        }
                         flush_html_paragraph(&mut blocks, &mut cur_spans);
                     }
                 }
@@ -924,6 +938,45 @@ mod tests {
                     InlineSpan::Text("Run ".into()),
                     InlineSpan::Code("make ci".into()),
                     InlineSpan::Text(" and see custom://target".into()),
+                ],
+            }]
+        );
+
+        // HTML comments containing apostrophes/quotes must be stripped cleanly without
+        // breaking subsequent code spans.
+        let comment_body = MessageBody {
+            plain: "fallback".into(),
+            html: Some("<code>one</code><!-- don't show --><code>two</code>".into()),
+            mentions: Mentions::default(),
+        };
+        let comment_blocks = parse_message_blocks(&comment_body);
+        assert_eq!(
+            comment_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Code("one".into()),
+                    InlineSpan::Code("two".into())
+                ],
+            }]
+        );
+
+        // Block elements nested inside an anchor fall back cleanly to `body.plain` so the
+        // link destination is never erased.
+        let block_in_link = MessageBody {
+            plain: "Run `make ci` Docs (https://alkem.io/docs)".into(),
+            html: Some(
+                "<code>make ci</code><a href=\"https://alkem.io/docs\"><div>Docs</div></a>".into(),
+            ),
+            mentions: Mentions::default(),
+        };
+        let block_link_blocks = parse_message_blocks(&block_in_link);
+        assert_eq!(
+            block_link_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("Run ".into()),
+                    InlineSpan::Code("make ci".into()),
+                    InlineSpan::Text(" Docs (https://alkem.io/docs)".into()),
                 ],
             }]
         );

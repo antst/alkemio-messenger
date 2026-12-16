@@ -2465,7 +2465,21 @@ impl MessengerEngine {
         if let Some(cached) = rt.store.get_cached_media(mxc_uri, variant)? {
             return Ok(cached);
         }
-        let (bytes, _ct) = rt.matrix.download_media(mxc_uri, variant).await?;
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        let (bytes, _ct) = tokio::select! {
+            res = rt.matrix.download_media(mxc_uri, variant) => res?,
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                return Err(DomainError::Unavailable(
+                    "media download cancelled by session change".into(),
+                ));
+            }
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                return Err(DomainError::Unavailable(
+                    "media download cancelled by shutdown".into(),
+                ));
+            }
+        };
         rt.store.put_cached_media(mxc_uri, variant, &bytes)
     }
 

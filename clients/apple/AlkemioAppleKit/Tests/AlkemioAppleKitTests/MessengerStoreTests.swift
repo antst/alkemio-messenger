@@ -110,6 +110,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var sendError: Error?
     var fetchMediaCount = 0
     var fetchMediaDelayNs: UInt64 = 0
+    var mediaFetchGate: AsyncGate?
     var mediaFilePathToReturn: String = "/tmp/cached-media.png"
 
     var sentMessages: [(roomId: String, plain: String, replyTo: String?, threadRoot: String?)] = []
@@ -186,6 +187,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func fetchMediaPath(mxcUri: String, thumbWidth: UInt32?, thumbHeight: UInt32?) async throws -> String {
         fetchMediaCount += 1
+        if let mediaFetchGate {
+            await mediaFetchGate.enterAndWait()
+        }
         if fetchMediaDelayNs > 0 {
             try? await Task.sleep(nanoseconds: fetchMediaDelayNs)
         }
@@ -368,6 +372,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         }
         if let avatarMxcGate {
             await avatarMxcGate.release()
+        }
+        if let mediaFetchGate {
+            await mediaFetchGate.release()
         }
         startedSync = false
         didShutdown = true
@@ -1353,7 +1360,7 @@ final class MessengerStoreTests: XCTestCase {
     func testServerSwitchWaitsForAvatarHydrationToReleaseOldClientBeforeFactory() async throws {
         var factoryCalls = 0
         weak var firstClientRef: MockAlkemioClient?
-        let avatarGate = AsyncGate()
+        let mediaGate = AsyncGate()
         let myProfile = FfiActorProfile(
             id: "actor-me",
             isSelf: true,
@@ -1393,13 +1400,13 @@ final class MessengerStoreTests: XCTestCase {
                     let c = MockAlkemioClient()
                     c.myProfileResult = myProfile
                     c.profilesById[myProfile.id] = myProfile
-                    c.avatarMxcGate = avatarGate
                     c.avatarMxcByActorId[myProfile.id] = "mxc://alkem.io/loc-1"
+                    c.mediaFetchGate = mediaGate
                     firstClientRef = c
                     return c
                 }
-                // Old client MUST have been released by BOTH `store.client` AND the avatar
-                // hydration Task BEFORE the replacement client factory is invoked!
+                // Old client MUST have been released by `store.client`, avatar hydration, AND
+                // the stalled thumbnail download BEFORE the replacement client factory runs!
                 XCTAssertNil(firstClientRef)
                 return MockAlkemioClient()
             }
@@ -1407,15 +1414,28 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signIn(with: AppConnectionConfig())
         await store.openMyProfile()
-        let avatarEntered = expectation(description: "avatar hydration entered gate")
+        let avatarHydrated = expectation(description: "avatar URL resolved before thumbnail fetch")
         Task { @MainActor in
-            await avatarGate.waitUntilEntered()
-            avatarEntered.fulfill()
+            while store.inspectedProfile?.avatarMxcUri != "mxc://alkem.io/loc-1" {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+            avatarHydrated.fulfill()
         }
-        await fulfillment(of: [avatarEntered], timeout: 1.0)
+        await fulfillment(of: [avatarHydrated], timeout: 1.0)
 
-        // Sign out and switch server while avatar hydration was gated: `shutdown()` interrupts
-        // the lookup and `retireCurrentClient()` waits for the Swift task to drop `firstClientRef`!
+        // Start thumbnail download after avatar URL resolves, stalling it on `mediaGate`.
+        let thumbTask = Task { @MainActor in
+            await store.resolveMediaURL(mxcUri: "mxc://alkem.io/loc-1", thumbWidth: 64, thumbHeight: 64)
+        }
+        let mediaEntered = expectation(description: "thumbnail download entered gate")
+        Task { @MainActor in
+            await mediaGate.waitUntilEntered()
+            mediaEntered.fulfill()
+        }
+        await fulfillment(of: [mediaEntered], timeout: 1.0)
+
+        // Sign out and switch server while thumbnail download was gated: `shutdown()` cancels
+        // the download and `retireCurrentClient()` waits for `thumbTask` to drop `firstClientRef`!
         await store.signOut()
         let altConfig = AppConnectionConfig(
             homeserverURL: "https://alt-profile.alkem.io",
@@ -1425,6 +1445,7 @@ final class MessengerStoreTests: XCTestCase {
             oauthRedirectURI: "io.alkem.messenger:/callback"
         )
         await store.signIn(with: altConfig)
+        _ = await thumbTask.value
         XCTAssertEqual(store.sessionState, .signedIn)
         XCTAssertEqual(factoryCalls, 2)
     }

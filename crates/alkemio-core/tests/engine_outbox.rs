@@ -8422,6 +8422,8 @@ async fn stalled_avatar_and_graphql_profile_calls_are_interrupted_on_shutdown_an
     let gql_read_hit_srv = gql_read_hit.clone();
     let gql_save_hit = Arc::new(tokio::sync::Notify::new());
     let gql_save_hit_srv = gql_save_hit.clone();
+    let media_hit = Arc::new(tokio::sync::Notify::new());
+    let media_hit_srv = media_hit.clone();
     let hold_socket = Arc::new(tokio::sync::Notify::new());
     let hold_socket_srv = hold_socket.clone();
 
@@ -8437,6 +8439,7 @@ async fn stalled_avatar_and_graphql_profile_calls_are_interrupted_on_shutdown_an
             let hit = profile_hit_srv.clone();
             let gql_r = gql_read_hit_srv.clone();
             let gql_s = gql_save_hit_srv.clone();
+            let med_h = media_hit_srv.clone();
             let hold = hold_socket_srv.clone();
             tokio::spawn(async move {
                 let mut raw_bytes = Vec::new();
@@ -8480,6 +8483,9 @@ async fn stalled_avatar_and_graphql_profile_calls_are_interrupted_on_shutdown_an
                     hold.notified().await;
                 } else if first.starts_with("POST /graphql") && raw.contains("AlkemioUpdateActor") {
                     gql_s.notify_one();
+                    hold.notified().await;
+                } else if first.starts_with("GET /_matrix/client/v1/media/thumbnail/") {
+                    med_h.notify_one();
                     hold.notified().await;
                 } else {
                     let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
@@ -8535,6 +8541,19 @@ async fn stalled_avatar_and_graphql_profile_calls_are_interrupted_on_shutdown_an
             })
             .await
     });
+    let eng_thumb = engine.clone();
+    let thumb_mxc = format!("mxc://alkem.io/{}", Uuid::new_v4());
+    let thumb_task = tokio::spawn(async move {
+        eng_thumb
+            .fetch_media_path(
+                &thumb_mxc,
+                alkemio_domain::MediaVariant::Thumbnail {
+                    width: 64,
+                    height: 64,
+                },
+            )
+            .await
+    });
 
     tokio::time::timeout(std::time::Duration::from_secs(3), profile_hit.notified())
         .await
@@ -8545,8 +8564,11 @@ async fn stalled_avatar_and_graphql_profile_calls_are_interrupted_on_shutdown_an
     tokio::time::timeout(std::time::Duration::from_secs(3), gql_save_hit.notified())
         .await
         .expect("timed out waiting for stalled GraphQL profile save");
+    tokio::time::timeout(std::time::Duration::from_secs(3), media_hit.notified())
+        .await
+        .expect("timed out waiting for stalled avatar thumbnail download");
 
-    // Graceful shutdown interrupts ALL three stalled tasks immediately so they drop their
+    // Graceful shutdown interrupts ALL four stalled tasks immediately so they drop their
     // `Arc<MessengerEngine>` handles and release `EngineDirLock` for a replacement engine!
     tokio::time::timeout(std::time::Duration::from_secs(3), engine.shutdown())
         .await
@@ -8570,6 +8592,11 @@ async fn stalled_avatar_and_graphql_profile_calls_are_interrupted_on_shutdown_an
         save_res,
         Err(DomainError::Unavailable(msg)) if msg.contains("may already reflect your changes")
     ));
+    let thumb_res = tokio::time::timeout(std::time::Duration::from_secs(2), thumb_task)
+        .await
+        .expect("stalled avatar thumbnail download was not interrupted by shutdown")
+        .unwrap();
+    assert!(matches!(thumb_res, Err(DomainError::Unavailable(_))));
 
     drop(engine);
 
