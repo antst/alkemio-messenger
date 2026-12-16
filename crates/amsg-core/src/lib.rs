@@ -130,6 +130,67 @@ struct ActiveRuntime {
     actor_id: ActorId,
 }
 
+struct LoginCommitContext {
+    attempt_seq: u64,
+    metadata: AuthMetadata,
+    revoke_guard: RevokeTokenGuard,
+}
+
+/// Cancel-safe guard revoking a freshly exchanged Matrix access token via
+/// `POST /_matrix/client/v3/logout` if `complete_login` errors OR its future is dropped before
+/// credential commit.
+struct RevokeTokenGuard {
+    armed: Option<(reqwest::Client, Url, String)>,
+}
+
+impl RevokeTokenGuard {
+    fn new(http: reqwest::Client, homeserver_url: Url, access_token: String) -> Self {
+        Self {
+            armed: Some((http, homeserver_url, access_token)),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = None;
+    }
+
+    async fn revoke_now(&mut self) {
+        if let Some((http, homeserver_url, access_token)) = self.armed.take() {
+            revoke_matrix_bearer_best_effort(http, homeserver_url, access_token).await;
+        }
+    }
+}
+
+impl Drop for RevokeTokenGuard {
+    fn drop(&mut self) {
+        if let Some((http, homeserver_url, access_token)) = self.armed.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(revoke_matrix_bearer_best_effort(
+                http,
+                homeserver_url,
+                access_token,
+            ));
+        }
+    }
+}
+
+async fn revoke_matrix_bearer_best_effort(
+    http: reqwest::Client,
+    homeserver_url: Url,
+    access_token: String,
+) {
+    if let Ok(url) = homeserver_url.join("/_matrix/client/v3/logout") {
+        let _ = http
+            .post(url)
+            .bearer_auth(&access_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}")
+            .send()
+            .await;
+    }
+}
+
 struct WorkerHandle {
     stop_tx: watch::Sender<bool>,
     join: JoinHandle<()>,
@@ -460,7 +521,10 @@ impl MessengerEngine {
     // ---- Authentication & Session Lifecycle ----
 
     pub async fn begin_login(&self) -> DomainResult<AuthorizationRequest> {
-        let attempt_seq = self.auth_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let attempt_seq = {
+            let _guard = self.pending_auth.write().await;
+            self.auth_seq.fetch_add(1, Ordering::AcqRel) + 1
+        };
         let metadata = self.oidc.discover(&self.config.homeserver_url).await?;
         let device_id = DeviceId::generate();
         let req = self
@@ -468,19 +532,15 @@ impl MessengerEngine {
             .build_authorization_request(&metadata, &self.config.oidc, device_id)?;
 
         // Check-and-publish under `pending_auth`'s write lock so a stalled discovery can never
-        // overwrite a newer `begin_login()` or a concurrent `logout()`.
+        // overwrite a newer `begin_login()` or a concurrent `logout()`. Discovery metadata stays
+        // bound to `pending_auth` and is only published into `TokenManager` atomically at commit.
         let mut guard = self.pending_auth.write().await;
         if self.auth_seq.load(Ordering::Acquire) != attempt_seq {
             return Err(DomainError::Unauthenticated(
                 "login flow superseded by logout or newer login".into(),
             ));
         }
-        *guard = Some((metadata.clone(), req.clone(), attempt_seq));
-        drop(guard);
-
-        self.tokens
-            .set_metadata(self.config.homeserver_url.clone(), metadata)
-            .await;
+        *guard = Some((metadata, req.clone(), attempt_seq));
         Ok(req)
     }
 
@@ -512,67 +572,72 @@ impl MessengerEngine {
             .exchange_code(&metadata, &self.config.oidc, code, &pending.pkce_verifier)
             .await?;
 
-        let finish: DomainResult<AuthSession> = async {
-            let codec = MatrixIdCodec::new(&self.config.server_name)?;
-            let whoami = fetch_whoami(
-                &self.http,
-                &self.config.homeserver_url,
-                &codec,
-                &token_resp.access_token,
+        // Arm a cancel-safe revocation guard immediately after `exchange_code`: any error or
+        // future drop before credential commit revokes this Matrix grant on `/v3/logout`.
+        let mut revoke_guard = RevokeTokenGuard::new(
+            self.http.clone(),
+            self.config.homeserver_url.clone(),
+            token_resp.access_token.clone(),
+        );
+
+        let codec = match MatrixIdCodec::new(&self.config.server_name) {
+            Ok(c) => c,
+            Err(err) => {
+                revoke_guard.revoke_now().await;
+                return Err(err);
+            }
+        };
+        let whoami = match fetch_whoami(
+            &self.http,
+            &self.config.homeserver_url,
+            &codec,
+            &token_resp.access_token,
+        )
+        .await
+        {
+            Ok(w) => w,
+            Err(err) => {
+                revoke_guard.revoke_now().await;
+                return Err(err);
+            }
+        };
+
+        if whoami.device_id != pending.device_id {
+            revoke_guard.revoke_now().await;
+            return Err(DomainError::Unauthenticated(format!(
+                "whoami device mismatch: expected {}, got {}",
+                pending.device_id.as_str(),
+                whoami.device_id.as_str()
+            )));
+        }
+
+        let now = now_secs();
+        let session = AuthSession {
+            homeserver_url: self.config.homeserver_url.clone(),
+            graphql_url: self.config.graphql_url.clone(),
+            server_name: self.config.server_name.clone(),
+            actor_id: whoami.actor_id,
+            matrix_user_id: whoami.matrix_user_id,
+            device_id: whoami.device_id,
+            access_token: token_resp.access_token,
+            refresh_token: token_resp.refresh_token,
+            expires_at_unix_secs: token_resp.expires_in.map(|s| now + s as i64),
+        };
+
+        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+        let _ = self
+            .activate_session_locked(
+                lifecycle_guard,
+                session.clone(),
+                true,
+                Some(LoginCommitContext {
+                    attempt_seq,
+                    metadata,
+                    revoke_guard,
+                }),
             )
             .await?;
-
-            if whoami.device_id != pending.device_id {
-                return Err(DomainError::Unauthenticated(format!(
-                    "whoami device mismatch: expected {}, got {}",
-                    pending.device_id.as_str(),
-                    whoami.device_id.as_str()
-                )));
-            }
-
-            let now = now_secs();
-            let session = AuthSession {
-                homeserver_url: self.config.homeserver_url.clone(),
-                graphql_url: self.config.graphql_url.clone(),
-                server_name: self.config.server_name.clone(),
-                actor_id: whoami.actor_id,
-                matrix_user_id: whoami.matrix_user_id,
-                device_id: whoami.device_id,
-                access_token: token_resp.access_token.clone(),
-                refresh_token: token_resp.refresh_token.clone(),
-                expires_at_unix_secs: token_resp.expires_in.map(|s| now + s as i64),
-            };
-
-            let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
-            if self.auth_seq.load(Ordering::Acquire) != attempt_seq {
-                return Err(DomainError::Unauthenticated(
-                    "login cancelled by concurrent logout or newer login".into(),
-                ));
-            }
-            let _ = self
-                .activate_session_locked(lifecycle_guard, session.clone(), true)
-                .await?;
-            Ok(session)
-        }
-        .await;
-
-        if finish.is_err() {
-            // Best-effort revoke the freshly issued Matrix device grant on ANY post-exchange
-            // failure (`whoami` error, device mismatch, cancellation by logout, or pre-commit
-            // activation error) so no issued device grant escapes cleanup.
-            if let Ok(url) = self.config.homeserver_url.join("/_matrix/client/v3/logout") {
-                let _ = self
-                    .http
-                    .post(url)
-                    .bearer_auth(&token_resp.access_token)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body("{}")
-                    .send()
-                    .await;
-            }
-        }
-
-        finish
+        Ok(session)
     }
 
     /// Directly activates a pre-obtained `AuthSession` (useful for dev prototyping and tests).
@@ -594,7 +659,7 @@ impl MessengerEngine {
             return Ok(None);
         };
         let activated = self
-            .activate_session_locked(lifecycle_guard, session, false)
+            .activate_session_locked(lifecycle_guard, session, false, None)
             .await?;
         Ok(Some(activated))
     }
@@ -602,7 +667,7 @@ impl MessengerEngine {
     async fn activate_session(&self, session: AuthSession) -> DomainResult<()> {
         let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
         let _ = self
-            .activate_session_locked(lifecycle_guard, session, true)
+            .activate_session_locked(lifecycle_guard, session, true, None)
             .await?;
         Ok(())
     }
@@ -612,37 +677,51 @@ impl MessengerEngine {
         lifecycle_guard: OwnedMutexGuard<()>,
         session: AuthSession,
         persist_to_store: bool,
+        mut login_ctx: Option<LoginCommitContext>,
     ) -> DomainResult<AuthSession> {
         // 1. Perform ALL fallible setup BEFORE mutating credentials or stopping the active
         //    session's workers: enforce exact deployment match against `EngineConfig`, open
         //    the deployment+actor-scoped account store, and validate the Matrix store.
-        if session.homeserver_url != self.config.homeserver_url
-            || session.graphql_url != self.config.graphql_url
-            || session.server_name != self.config.server_name
-        {
-            return Err(DomainError::InvalidConfig(format!(
-                "session belongs to homeserver={} graphql={} server_name={}, which does not match configured homeserver={} graphql={} server_name={}",
-                session.homeserver_url,
-                session.graphql_url,
-                session.server_name,
-                self.config.homeserver_url,
-                self.config.graphql_url,
-                self.config.server_name
-            )));
+        let prep: DomainResult<(Arc<LocalStore>, PathBuf, MatrixIdCodec)> = async {
+            if session.homeserver_url != self.config.homeserver_url
+                || session.graphql_url != self.config.graphql_url
+                || session.server_name != self.config.server_name
+            {
+                return Err(DomainError::InvalidConfig(format!(
+                    "session belongs to homeserver={} graphql={} server_name={}, which does not match configured homeserver={} graphql={} server_name={}",
+                    session.homeserver_url,
+                    session.graphql_url,
+                    session.server_name,
+                    self.config.homeserver_url,
+                    self.config.graphql_url,
+                    self.config.server_name
+                )));
+            }
+            let account_dir = account_storage_dir(
+                &self.config.data_dir,
+                &session.homeserver_url,
+                &session.graphql_url,
+                &session.server_name,
+                session.actor_id,
+            );
+            let store = Arc::new(LocalStore::open(
+                &account_dir,
+                self.config.media_cache_max_bytes,
+            )?);
+            let matrix_dir = account_dir.join("matrix-store");
+            let codec = MatrixAdapter::validate_store(&session, &matrix_dir).await?;
+            Ok((store, matrix_dir, codec))
         }
-        let account_dir = account_storage_dir(
-            &self.config.data_dir,
-            &session.homeserver_url,
-            &session.graphql_url,
-            &session.server_name,
-            session.actor_id,
-        );
-        let store = Arc::new(LocalStore::open(
-            &account_dir,
-            self.config.media_cache_max_bytes,
-        )?);
-        let matrix_dir = account_dir.join("matrix-store");
-        let codec = MatrixAdapter::validate_store(&session, &matrix_dir).await?;
+        .await;
+        let (store, matrix_dir, codec) = match prep {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(ref mut ctx) = login_ctx {
+                    ctx.revoke_guard.revoke_now().await;
+                }
+                return Err(err);
+            }
+        };
 
         // 2+3. Execute the commit (`set_session` or `restore_session`) AND the entire
         //      post-commit switchover inside a detached task that owns `lifecycle_guard`.
@@ -650,6 +729,8 @@ impl MessengerEngine {
         //      workers are draining, the switchover runs to completion under `lifecycle_lock`
         //      so the engine can NEVER strand an old runtime paired with invalidated credentials.
         let tokens = self.tokens.clone();
+        let pending_auth = self.pending_auth.clone();
+        let auth_seq = self.auth_seq.clone();
         let sync_worker = self.sync_worker.clone();
         let outbox_worker = self.outbox_worker.clone();
         let outbox_notify = self.outbox_notify.clone();
@@ -670,7 +751,37 @@ impl MessengerEngine {
         let commit_task = tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
 
-            let (committed_session, generation, displaced_auth) = if persist_to_store {
+            // Fence `auth_seq` check, `TokenManager::replace_session`, and OIDC discovery metadata
+            // publication under `pending_auth.write()` so a concurrent `begin_login()` or `logout()`
+            // cannot interleave between sequence check and credential commit.
+            let (committed_session, generation, displaced_auth) = if let Some(mut ctx) = login_ctx {
+                let commit_res = {
+                    let _auth_guard = pending_auth.write().await;
+                    if auth_seq.load(Ordering::Acquire) != ctx.attempt_seq {
+                        Err(DomainError::Unauthenticated(
+                            "login cancelled by concurrent logout or newer login".into(),
+                        ))
+                    } else {
+                        let res = tokens.replace_session(session.clone()).await;
+                        if res.is_ok() {
+                            tokens
+                                .set_metadata(session.homeserver_url.clone(), ctx.metadata)
+                                .await;
+                        }
+                        res
+                    }
+                };
+                match commit_res {
+                    Ok((g, displaced)) => {
+                        ctx.revoke_guard.disarm();
+                        (session, g, displaced)
+                    }
+                    Err(err) => {
+                        ctx.revoke_guard.revoke_now().await;
+                        return Err(err);
+                    }
+                }
+            } else if persist_to_store {
                 let (g, displaced) = tokens.replace_session(session.clone()).await?;
                 (session, g, displaced)
             } else {

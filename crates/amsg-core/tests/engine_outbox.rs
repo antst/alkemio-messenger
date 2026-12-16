@@ -5735,6 +5735,12 @@ async fn logout_during_inflight_complete_login_prevents_session_commit() {
     let pause_discover_srv = pause_discover.clone();
     let fail_whoami = Arc::new(AtomicBool::new(false));
     let fail_whoami_srv = fail_whoami.clone();
+    let pause_whoami = Arc::new(AtomicBool::new(false));
+    let pause_whoami_srv = pause_whoami.clone();
+    let whoami_started = Arc::new(tokio::sync::Notify::new());
+    let whoami_started_srv = whoami_started.clone();
+    let release_whoami = Arc::new(tokio::sync::Notify::new());
+    let release_whoami_srv = release_whoami.clone();
     let token_seq = Arc::new(AtomicUsize::new(0));
     let token_seq_srv = token_seq.clone();
     let logout_bearers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5760,6 +5766,9 @@ async fn logout_during_inflight_complete_login_prevents_session_commit() {
             let disc_release = release_discover_srv.clone();
             let pause_disc = pause_discover_srv.clone();
             let fail_who = fail_whoami_srv.clone();
+            let pause_who = pause_whoami_srv.clone();
+            let who_started = whoami_started_srv.clone();
+            let who_release = release_whoami_srv.clone();
             let tok_seq = token_seq_srv.clone();
             let revoked = logout_bearers_srv.clone();
             tokio::spawn(async move {
@@ -5805,6 +5814,10 @@ async fn logout_during_inflight_complete_login_prevents_session_commit() {
                         ),
                     )
                 } else if method == "GET" && path == "/_matrix/client/v3/account/whoami" {
+                    if pause_who.load(Ordering::SeqCst) {
+                        who_started.notify_waiters();
+                        who_release.notified().await;
+                    }
                     if fail_who.load(Ordering::SeqCst) {
                         (500, r#"{"errcode":"M_UNKNOWN","error":"boom"}"#.to_string())
                     } else {
@@ -5901,4 +5914,35 @@ async fn logout_during_inflight_complete_login_prevents_session_commit() {
         stalled_begin.await.unwrap(),
         Err(DomainError::Unauthenticated(_))
     ));
+
+    // 5. Dropping `complete_login()` while `whoami` is pending MUST still revoke the exchanged bearer.
+    pause_discover.store(false, Ordering::SeqCst);
+    fail_whoami.store(false, Ordering::SeqCst);
+    pause_whoami.store(true, Ordering::SeqCst);
+    let req3 = engine.begin_login().await.unwrap();
+    let eng_drop = engine.clone();
+    let state3 = req3.state.clone();
+    let drop_task =
+        tokio::spawn(async move { eng_drop.complete_login("auth-code-3", &state3).await });
+    whoami_started.notified().await;
+    drop_task.abort();
+    let _ = drop_task.await;
+    release_whoami.notify_waiters();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if logout_bearers
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b == "Bearer late-login-at-3")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(
+        "expected dropped complete_login bearer to be revoked via POST /_matrix/client/v3/logout",
+    );
 }
