@@ -1005,20 +1005,35 @@ public final class MessengerStore {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
             onRoomMarkedRead?(roomId)
-        } else if unreadDividerBeforeEventId == nil,
-                  let pending = pendingUnreadOpenState,
-                  pending.unreadCount > 0
-        {
-            let effectiveFullyReadId = room.fullyReadEventId ?? pending.fullyReadEventId
-            unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
-                unreadCount: room.unreadCount,
-                fullyReadEventId: effectiveFullyReadId,
-                timeline: timeline
-            )
-            pendingUnreadOpenState = (
-                unreadCount: room.unreadCount,
-                fullyReadEventId: effectiveFullyReadId
-            )
+        } else {
+            let prevMarker = pendingUnreadOpenState?.fullyReadEventId
+            if let roomMarker = room.fullyReadEventId,
+               !timeline.contains(where: { $0.id == roomMarker }),
+               let prevMarker,
+               prevMarker != roomMarker,
+               timeline.contains(where: { $0.id == prevMarker })
+            {
+                // Monotonic `room.fullyReadEventId` has advanced past the currently cached timeline
+                // tail (e.g. read on another device before newer messages hydrated). Do not fall
+                // back and place the divider before an already-read cached message; keep `prevMarker`
+                // until the newer timeline hydrates.
+                unreadDividerBeforeEventId = nil
+                pendingUnreadOpenState = (
+                    unreadCount: room.unreadCount,
+                    fullyReadEventId: prevMarker
+                )
+            } else {
+                let effectiveFullyReadId = room.fullyReadEventId ?? prevMarker
+                unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
+                    unreadCount: room.unreadCount,
+                    fullyReadEventId: effectiveFullyReadId,
+                    timeline: timeline
+                )
+                pendingUnreadOpenState = (
+                    unreadCount: room.unreadCount,
+                    fullyReadEventId: effectiveFullyReadId
+                )
+            }
         }
     }
 

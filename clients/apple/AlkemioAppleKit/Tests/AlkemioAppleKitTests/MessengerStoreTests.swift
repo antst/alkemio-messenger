@@ -3641,10 +3641,12 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNil(store.unreadDividerBeforeEventId)
         XCTAssertTrue(clearedNotificationsForRooms.isEmpty)
 
-        // Round 7 Finding #2: when uncached message `evt-future-c` arrives via `.timelineUpdated`
-        // while `unreadCount` is still 1, the unread divider is placed before `evt-future-c`;
-        // THEN a subsequent zero-count `.roomsUpdated` clears both the divider and delivered
-        // notifications without a second `markRead`!
+        // Round 8 Final Finding: while timeline ends at [msg1..msg4] (`fullyReadEventId == evt-4`),
+        // another device reads through uncached `evt-future-c` leaving `evt-future-d` unread ->
+        // `.roomsUpdated` arrives BEFORE C/D hydrate into `timeline`: divider MUST stay `nil`
+        // (never placed before already-read `evt-4`!). Then `.timelineUpdated` loads C and D ->
+        // divider MUST land directly before `evt-future-d`! Finally `.roomsUpdated(unreadCount: 0)`
+        // clears divider and delivered notifications without a second `markRead`!
         let msgFutureC = FfiTimelineItem(
             id: "evt-future-c", matrixEventId: "$c", roomId: "room-race",
             senderId: "actor-carol", senderName: "Carol", timestampMs: 5_000,
@@ -3655,16 +3657,37 @@ final class MessengerStoreTests: XCTestCase {
             replyToId: nil, threadRootId: nil, threadReplyCount: 0,
             reactions: [], sendState: .sent
         )
-        mockClient.timelines["room-race"] = [msg1, msg2, msg3, msg4, msgFutureC]
-        store.handleCoreEvent(.timelineUpdated(roomId: "room-race"))
-        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-future-c")
+        let msgFutureD = FfiTimelineItem(
+            id: "evt-future-d", matrixEventId: "$d", roomId: "room-race",
+            senderId: "actor-carol", senderName: "Carol", timestampMs: 6_000,
+            bodyPlain: "Future D", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Future D")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        mockClient.rooms[0].fullyReadEventId = "evt-future-c"
+        mockClient.rooms[0].unreadCount = 1
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        XCTAssertNil(store.unreadDividerBeforeEventId)
         XCTAssertTrue(clearedNotificationsForRooms.isEmpty)
 
-        // Round 6 Finding #3: WITHOUT reopening the room, a subsequent `.roomsUpdated` bringing
-        // `unreadCount` to 0 MUST clear the divider and delivered notifications (`onRoomMarkedRead`)!
+        // Repeated `.roomsUpdated` before timeline hydrates still keeps divider `nil`.
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+
+        // Now `.timelineUpdated` loads `evt-future-c` and `evt-future-d`: divider lands before `evt-future-d`!
+        mockClient.timelines["room-race"] = [msg1, msg2, msg3, msg4, msgFutureC, msgFutureD]
+        store.handleCoreEvent(.timelineUpdated(roomId: "room-race"))
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-future-d")
+        XCTAssertTrue(clearedNotificationsForRooms.isEmpty)
+
+        // Subsequent zero-count `.roomsUpdated` clears both the divider and delivered notifications
+        // without a second `markRead`!
         let markReadCountBeforeRemoteClear = mockClient.markedReadCalls.count
         mockClient.rooms[0].unreadCount = 0
-        mockClient.rooms[0].fullyReadEventId = "evt-future-c"
+        mockClient.rooms[0].fullyReadEventId = "evt-future-d"
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         XCTAssertNil(store.unreadDividerBeforeEventId)
         XCTAssertEqual(clearedNotificationsForRooms, ["room-race"])
