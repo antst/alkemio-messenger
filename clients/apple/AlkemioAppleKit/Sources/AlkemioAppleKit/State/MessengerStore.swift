@@ -1250,10 +1250,24 @@ public final class MessengerStore {
     public func loadMyProfile() async {
         guard let client, sessionState == .signedIn else { return }
         let capturedSession = sessionEpoch
+        let capturedSave = profileSaveEpoch
         do {
-            let profile = try await client.getMyProfile()
-            guard sessionEpoch == capturedSession else { return }
+            var profile = try await client.getMyProfile()
+            guard sessionEpoch == capturedSession, profileSaveEpoch == capturedSave else { return }
+            if profile.avatarMxcUri == nil,
+               let prev = myProfile,
+               prev.id == profile.id,
+               prev.avatarFileId == profile.avatarFileId
+            {
+                profile.avatarMxcUri = prev.avatarMxcUri
+            }
             myProfile = profile
+            hydrateProfileAvatar(
+                actorId: profile.id,
+                sessionEpoch: capturedSession,
+                profileEpoch: nil,
+                client: client
+            )
         } catch {
             if sessionEpoch == capturedSession {
                 errorBanner = describeError(error)
@@ -1272,15 +1286,28 @@ public final class MessengerStore {
         isSavingProfile = false
         showActorProfileSheet = true
         do {
-            let profile = try await client.getActorProfile(actorUuid: actorId)
+            var profile = try await client.getActorProfile(actorUuid: actorId)
             guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
                 return
+            }
+            if profile.avatarMxcUri == nil,
+               let prev = inspectedProfile,
+               prev.id == profile.id,
+               prev.avatarFileId == profile.avatarFileId
+            {
+                profile.avatarMxcUri = prev.avatarMxcUri
             }
             inspectedProfile = profile
             if myProfile?.id == profile.id {
                 myProfile = profile
             }
             isLoadingProfile = false
+            hydrateProfileAvatar(
+                actorId: profile.id,
+                sessionEpoch: capturedSession,
+                profileEpoch: capturedProfile,
+                client: client
+            )
         } catch {
             guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
                 return
@@ -1301,13 +1328,26 @@ public final class MessengerStore {
         isSavingProfile = false
         showActorProfileSheet = true
         do {
-            let profile = try await client.getMyProfile()
+            var profile = try await client.getMyProfile()
             guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
                 return
+            }
+            if profile.avatarMxcUri == nil,
+               let prev = myProfile,
+               prev.id == profile.id,
+               prev.avatarFileId == profile.avatarFileId
+            {
+                profile.avatarMxcUri = prev.avatarMxcUri
             }
             myProfile = profile
             inspectedProfile = profile
             isLoadingProfile = false
+            hydrateProfileAvatar(
+                actorId: profile.id,
+                sessionEpoch: capturedSession,
+                profileEpoch: capturedProfile,
+                client: client
+            )
         } catch {
             guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
                 return
@@ -1338,16 +1378,29 @@ public final class MessengerStore {
             return false
         }
 
+        let previousAvatarMxc = myProfile?.avatarMxcUri ?? inspectedProfile?.avatarMxcUri
+        let previousAvatarFileId = myProfile?.avatarFileId ?? inspectedProfile?.avatarFileId
+
         let capturedSession = sessionEpoch
+        // Advance `profileRequestEpoch` BEFORE saving so any older `openMyProfile()` /
+        // `openActorProfile()` read that started before this save can never overwrite the
+        // saved profile when it completes later.
+        profileRequestEpoch &+= 1
         let capturedProfile = profileRequestEpoch
         profileSaveEpoch &+= 1
         let capturedSave = profileSaveEpoch
+        isLoadingProfile = false
         isSavingProfile = true
         profileError = nil
         do {
-            let updated = try await client.updateMyProfile(input: input)
+            var updated = try await client.updateMyProfile(input: input)
             guard sessionEpoch == capturedSession else { return false }
-            myProfile = updated
+            if updated.avatarMxcUri == nil, updated.avatarFileId == previousAvatarFileId {
+                updated.avatarMxcUri = previousAvatarMxc
+            }
+            if profileSaveEpoch == capturedSave {
+                myProfile = updated
+            }
             let stillSameSheet =
                 profileRequestEpoch == capturedProfile
                 && inspectedProfile?.id == updated.id
@@ -1367,6 +1420,34 @@ public final class MessengerStore {
                 }
             }
             return false
+        }
+    }
+
+    /// Hydrates the server-issued Matrix `avatar_url` locator ID asynchronously without
+    /// blocking initial GraphQL profile display or profile saves.
+    private func hydrateProfileAvatar(
+        actorId: String,
+        sessionEpoch capturedSession: UInt64,
+        profileEpoch capturedProfile: UInt64?,
+        client: AlkemioClientProtocol
+    ) {
+        Task { @MainActor [weak self] in
+            guard let avatarMxc = try? await client.getActorAvatarMxc(actorUuid: actorId),
+                  let self,
+                  self.sessionEpoch == capturedSession
+            else {
+                return
+            }
+            if self.myProfile?.id == actorId {
+                self.myProfile?.avatarMxcUri = avatarMxc
+            }
+            if let capturedProfile {
+                if self.profileRequestEpoch == capturedProfile, self.inspectedProfile?.id == actorId {
+                    self.inspectedProfile?.avatarMxcUri = avatarMxc
+                }
+            } else if self.inspectedProfile?.id == actorId {
+                self.inspectedProfile?.avatarMxcUri = avatarMxc
+            }
         }
     }
 

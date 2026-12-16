@@ -202,24 +202,42 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     var profilesById: [String: FfiActorProfile] = [:]
     var myProfileResult: FfiActorProfile?
+    var avatarMxcByActorId: [String: String] = [:]
     var updatedProfileInputs: [FfiUpdateActorProfileInput] = []
     var profileFetchDelayNs: UInt64 = 0
+    var profileFetchGate: AsyncGate?
     var profileUpdateGate: AsyncGate?
+    var avatarMxcGate: AsyncGate?
+
+    func getActorAvatarMxc(actorUuid: String) async throws -> String? {
+        if let avatarMxcGate {
+            await avatarMxcGate.enterAndWait()
+        }
+        return avatarMxcByActorId[actorUuid]
+    }
 
     func getActorProfile(actorUuid: String) async throws -> FfiActorProfile {
+        let snapshot = profilesById[actorUuid]
+        if let profileFetchGate {
+            await profileFetchGate.enterAndWait()
+        }
         if profileFetchDelayNs > 0 {
             try? await Task.sleep(nanoseconds: profileFetchDelayNs)
         }
-        if let found = profilesById[actorUuid] {
+        if let found = snapshot ?? profilesById[actorUuid] {
             return found
         }
         throw FfiError.NotFound(message: "actor \(actorUuid)")
     }
     func getMyProfile() async throws -> FfiActorProfile {
+        let snapshot = myProfileResult
+        if let profileFetchGate {
+            await profileFetchGate.enterAndWait()
+        }
         if profileFetchDelayNs > 0 {
             try? await Task.sleep(nanoseconds: profileFetchDelayNs)
         }
-        if let found = myProfileResult {
+        if let found = snapshot ?? myProfileResult {
             return found
         }
         throw FfiError.NotFound(message: "viewer profile")
@@ -1181,6 +1199,64 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(store.myProfile).displayName, "Ada Late")
         XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-vc")
         mockClient.profileUpdateGate = nil
+
+        // Stalled avatar lookup MUST NOT block opening profile or saving, and hydrates asynchronously!
+        let avatarGate = AsyncGate()
+        mockClient.avatarMxcGate = avatarGate
+        mockClient.avatarMxcByActorId["actor-me"] = "mxc://alkem.io/00000000-0000-0000-0000-000000000077"
+        await store.openMyProfile()
+        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-me")
+        let enteredAvatar = expectation(description: "avatar hydration started asynchronously")
+        Task { @MainActor in
+            await avatarGate.waitUntilEntered()
+            enteredAvatar.fulfill()
+        }
+        await fulfillment(of: [enteredAvatar], timeout: 1.0)
+        await avatarGate.release()
+        let avatarHydrated = expectation(description: "avatar hydrated onto inspectedProfile")
+        Task { @MainActor in
+            while store.inspectedProfile?.avatarMxcUri != "mxc://alkem.io/00000000-0000-0000-0000-000000000077" {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+            avatarHydrated.fulfill()
+        }
+        await fulfillment(of: [avatarHydrated], timeout: 1.0)
+        mockClient.avatarMxcGate = nil
+
+        // An older `openMyProfile()` refresh that finishes AFTER `updateMyProfile()` MUST NOT
+        // overwrite the saved profile in `myProfile` or `inspectedProfile`!
+        let staleReadGate = AsyncGate()
+        mockClient.profileFetchGate = staleReadGate
+        let staleReadTask = Task { @MainActor in
+            await store.openMyProfile()
+        }
+        let enteredStaleRead = expectation(description: "stale read entered gate")
+        Task { @MainActor in
+            await staleReadGate.waitUntilEntered()
+            enteredStaleRead.fulfill()
+        }
+        await fulfillment(of: [enteredStaleRead], timeout: 1.0)
+        // Save completes while the older read is still paused
+        let savedOverStale = await store.updateMyProfile(
+            FfiUpdateActorProfileInput(
+                displayName: "Ada Newer Save",
+                tagline: nil,
+                description: nil,
+                handle: nil,
+                firstName: nil,
+                lastName: nil,
+                phone: nil
+            ),
+            expectedActorId: "actor-me"
+        )
+        XCTAssertTrue(savedOverStale)
+        // Now release the older read (still carrying pre-save data or racing back):
+        // its stale `profileRequestEpoch` MUST be ignored!
+        await staleReadGate.release()
+        await staleReadTask.value
+        mockClient.profileFetchGate = nil
+        XCTAssertEqual(try XCTUnwrap(store.myProfile).displayName, "Ada Newer Save")
+        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).displayName, "Ada Newer Save")
 
         // Verify richBlocks survive timeline selection
         store.selectRoom("room-1")

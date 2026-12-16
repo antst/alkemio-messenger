@@ -2766,27 +2766,21 @@ impl MessengerEngine {
 
     // ---- Rich Actor Profiles & Own-Profile Editing (ADR-0007) ----
 
-    async fn enrich_actor_profile(rt: &ActiveRuntime, mut profile: ActorProfile) -> ActorProfile {
-        profile.is_self = profile.id == rt.actor_id;
-        // Resolve the server-issued Matrix `avatar_url` (which uses `server-go`'s Matrix media
-        // locator ID rather than GraphQL's `avatar_file_id`). Ignore profile lookup errors so
-        // actors without Matrix visibility still return their GraphQL profile cleanly.
-        if let Ok((_, Some(avatar_url))) = rt.matrix.get_profile(profile.id).await {
-            profile.avatar_mxc_uri = Some(avatar_url);
-        }
-        profile
-    }
-
+    /// Loads a rich Alkemio actor profile from GraphQL immediately without blocking on
+    /// Matrix profile avatar hydration (call [`Self::actor_avatar_mxc`] separately to
+    /// resolve the server-issued Matrix `avatar_url` locator ID).
     pub async fn actor_profile(&self, actor_id: ActorId) -> DomainResult<ActorProfile> {
         let rt = self.require_runtime().await?;
-        let profile = rt.graphql.actor_profile(actor_id).await?;
-        Ok(Self::enrich_actor_profile(&rt, profile).await)
+        let mut profile = rt.graphql.actor_profile(actor_id).await?;
+        profile.is_self = profile.id == rt.actor_id;
+        Ok(profile)
     }
 
     pub async fn my_profile(&self) -> DomainResult<ActorProfile> {
         let rt = self.require_runtime().await?;
-        let profile = rt.graphql.actor_profile(rt.actor_id).await?;
-        Ok(Self::enrich_actor_profile(&rt, profile).await)
+        let mut profile = rt.graphql.actor_profile(rt.actor_id).await?;
+        profile.is_self = true;
+        Ok(profile)
     }
 
     pub async fn update_my_profile(
@@ -2794,8 +2788,17 @@ impl MessengerEngine {
         input: UpdateActorProfileInput,
     ) -> DomainResult<ActorProfile> {
         let rt = self.require_runtime().await?;
-        let profile = rt.graphql.update_actor_profile(rt.actor_id, &input).await?;
-        Ok(Self::enrich_actor_profile(&rt, profile).await)
+        let mut profile = rt.graphql.update_actor_profile(rt.actor_id, &input).await?;
+        profile.is_self = true;
+        Ok(profile)
+    }
+
+    /// Resolves the server-issued Matrix `avatar_url` (`mxc://<server_name>/<locator_id>`)
+    /// via `GET /_matrix/client/v3/profile/{userId}` independently of GraphQL profile reads/saves.
+    pub async fn actor_avatar_mxc(&self, actor_id: ActorId) -> DomainResult<Option<String>> {
+        let rt = self.require_runtime().await?;
+        let (_, avatar_url) = rt.matrix.get_profile(actor_id).await?;
+        Ok(avatar_url)
     }
 
     pub async fn register_push_token(

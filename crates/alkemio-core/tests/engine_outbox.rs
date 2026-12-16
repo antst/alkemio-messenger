@@ -8377,14 +8377,18 @@ async fn markdown_code_blocks_format_on_send_and_edit_and_actor_profile_derives_
             .contains("<code>cargo test</code>")
     );
 
-    // 3. Rich Actor Profile & update_my_profile use server-issued Matrix `avatar_url`
-    //    (locator ID != GraphQL `avatar_file_id`) and accurately flag `is_self`.
+    // 3. Rich Actor Profile & update_my_profile return GraphQL results immediately (without
+    //    fabricating `mxc://` from `avatar_file_id` or blocking on Matrix `/v3/profile`),
+    //    while `actor_avatar_mxc` resolves the server-issued Matrix locator `avatar_url`.
     let mine = engine.my_profile().await.unwrap();
     assert!(mine.is_self);
     assert_eq!(mine.display_name.as_deref(), Some("Grace Hopper"));
     assert_eq!(mine.avatar_file_id, Some(avatar_file_id));
+    assert!(mine.avatar_mxc_uri.is_none());
+
+    let avatar_mxc = engine.actor_avatar_mxc(ActorId(actor_id)).await.unwrap();
     assert_eq!(
-        mine.avatar_mxc_uri.as_deref(),
+        avatar_mxc.as_deref(),
         Some(format!("mxc://alkem.io/{avatar_locator_id}").as_str())
     );
 
@@ -8402,10 +8406,7 @@ async fn markdown_code_blocks_format_on_send_and_edit_and_actor_profile_derives_
         .unwrap();
     assert!(updated.is_self);
     assert_eq!(updated.display_name.as_deref(), Some("Grace H."));
-    assert_eq!(
-        updated.avatar_mxc_uri.as_deref(),
-        Some(format!("mxc://alkem.io/{avatar_locator_id}").as_str())
-    );
+    assert!(updated.avatar_mxc_uri.is_none());
 
     engine.shutdown().await.unwrap();
 }

@@ -134,32 +134,56 @@ fn push_escaped_text_with_br(out: &mut String, text: &str) {
 fn parse_markdown_blocks(input: &str) -> Vec<RichBlock> {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
+
+    // Precompute suffix maximum closing-fence lengths in O(N) so unmatched opening fences
+    // fail in O(1), while matched fences jump `i = end + 1`, guaranteeing strict O(N) time.
+    let mut max_close_backtick = vec![0usize; lines.len()];
+    let mut max_close_tilde = vec![0usize; lines.len()];
+    let mut suffix_bt = 0usize;
+    let mut suffix_tl = 0usize;
+    for idx in (0..lines.len()).rev() {
+        max_close_backtick[idx] = suffix_bt;
+        max_close_tilde[idx] = suffix_tl;
+        if let Some((ch, len)) = parse_fence_close_len(lines[idx]) {
+            if ch == '`' {
+                suffix_bt = suffix_bt.max(len);
+            } else {
+                suffix_tl = suffix_tl.max(len);
+            }
+        }
+    }
+
     let mut blocks = Vec::new();
     let mut prose_lines: Vec<&str> = Vec::new();
     let mut i = 0;
 
     while i < lines.len() {
         if let Some((fence_char, fence_len, lang)) = parse_fence_open(lines[i]) {
-            // Find matching closing fence before committing to a code block so an unclosed
-            // stray ``` stays readable prose instead of swallowing the rest of a message.
-            let mut close_idx = None;
-            let mut j = i + 1;
-            while j < lines.len() {
-                if is_fence_close(lines[j], fence_char, fence_len) {
-                    close_idx = Some(j);
-                    break;
+            let max_after = if fence_char == '`' {
+                max_close_backtick[i]
+            } else {
+                max_close_tilde[i]
+            };
+            if fence_len <= max_after {
+                let mut close_idx = None;
+                let mut j = i + 1;
+                while j < lines.len() {
+                    if is_fence_close(lines[j], fence_char, fence_len) {
+                        close_idx = Some(j);
+                        break;
+                    }
+                    j += 1;
                 }
-                j += 1;
-            }
-            if let Some(end) = close_idx {
-                flush_prose_lines(&mut blocks, &mut prose_lines);
-                let code = lines[i + 1..end].join("\n");
-                blocks.push(RichBlock::CodeBlock {
-                    language: lang,
-                    code,
-                });
-                i = end + 1;
-                continue;
+                if let Some(end) = close_idx {
+                    flush_prose_lines(&mut blocks, &mut prose_lines);
+                    let code = lines[i + 1..end].join("\n");
+                    blocks.push(RichBlock::CodeBlock {
+                        language: lang,
+                        code,
+                    });
+                    i = end + 1;
+                    continue;
+                }
             }
         }
         prose_lines.push(lines[i]);
@@ -168,6 +192,24 @@ fn parse_markdown_blocks(input: &str) -> Vec<RichBlock> {
 
     flush_prose_lines(&mut blocks, &mut prose_lines);
     blocks
+}
+
+fn parse_fence_close_len(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    let leading_spaces = line.len() - trimmed.len();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count >= 3 && trimmed[count..].trim().is_empty() {
+        Some((first, count))
+    } else {
+        None
+    }
 }
 
 fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
@@ -230,7 +272,33 @@ fn flush_prose_lines(blocks: &mut Vec<RichBlock>, prose_lines: &mut Vec<&str>) {
 }
 
 fn parse_inline_code(text: &str) -> Vec<InlineSpan> {
+    if !text.contains('`') {
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![InlineSpan::Text(text.to_string())]
+        };
+    }
+
+    // Index all backtick runs by length in one O(N) pass so matching runs never rescan the
+    // suffix on unmatched backticks.
     let bytes = text.as_bytes();
+    let mut runs_by_len: std::collections::HashMap<usize, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut k = 0;
+    while k < bytes.len() {
+        if bytes[k] == b'`' {
+            let start = k;
+            while k < bytes.len() && bytes[k] == b'`' {
+                k += 1;
+            }
+            runs_by_len.entry(k - start).or_default().push((start, k));
+        } else {
+            k += 1;
+        }
+    }
+    let mut run_cursors: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut text_buf = String::new();
     let mut i = 0;
@@ -243,23 +311,13 @@ fn parse_inline_code(text: &str) -> Vec<InlineSpan> {
             }
             let tick_count = i - start;
 
-            // Search for an exact matching run of `tick_count` backticks.
-            let mut found = None;
-            let mut j = i;
-            while j < bytes.len() {
-                if bytes[j] == b'`' {
-                    let close_start = j;
-                    while j < bytes.len() && bytes[j] == b'`' {
-                        j += 1;
-                    }
-                    if j - close_start == tick_count {
-                        found = Some((close_start, j));
-                        break;
-                    }
-                } else {
-                    j += 1;
+            let found = runs_by_len.get(&tick_count).and_then(|runs| {
+                let cursor = run_cursors.entry(tick_count).or_insert(0);
+                while *cursor < runs.len() && runs[*cursor].0 < i {
+                    *cursor += 1;
                 }
-            }
+                runs.get(*cursor).copied()
+            });
 
             if let Some((close_start, close_end)) = found {
                 let raw_code = &text[i..close_start];
@@ -320,6 +378,9 @@ fn parse_matrix_html_blocks(html: &str) -> Vec<RichBlock> {
     let mut pre_buf = String::new();
     let mut inline_code_buf = String::new();
     let mut skip_tag_depth: usize = 0;
+    // Active `<a href="...">` stack: `(safe_href, collected_visible_label)` so mixed
+    // code + link HTML messages never lose link URLs when rendered.
+    let mut active_link: Option<(String, String)> = None;
 
     let mut rest = html;
     while !rest.is_empty() {
@@ -329,8 +390,14 @@ fn parse_matrix_html_blocks(html: &str) -> Vec<RichBlock> {
                 if in_pre {
                     pre_buf.push_str(&decoded);
                 } else if in_inline_code {
+                    if let Some((_, ref mut label)) = active_link {
+                        label.push_str(&decoded);
+                    }
                     inline_code_buf.push_str(&decoded);
                 } else {
+                    if let Some((_, ref mut label)) = active_link {
+                        label.push_str(&decoded);
+                    }
                     push_text_span(&mut cur_spans, decoded);
                 }
             }
@@ -416,8 +483,27 @@ fn parse_matrix_html_blocks(html: &str) -> Vec<RichBlock> {
                         push_text_span(&mut cur_spans, "\n".to_string());
                     }
                 }
+                "a" => {
+                    if !in_pre {
+                        if !is_closing {
+                            if let Some(href) = extract_safe_href(tag_body) {
+                                active_link = Some((href, String::new()));
+                            }
+                        } else if let Some((href, label)) = active_link.take() {
+                            let trimmed_label = label.trim();
+                            if !trimmed_label.contains(&href) {
+                                if trimmed_label.is_empty() {
+                                    push_text_span(&mut cur_spans, href);
+                                } else {
+                                    push_text_span(&mut cur_spans, format!(" ({href})"));
+                                }
+                            }
+                        }
+                    }
+                }
                 "p" | "div" | "blockquote" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     if !in_pre {
+                        active_link = None;
                         flush_html_paragraph(&mut blocks, &mut cur_spans);
                     }
                 }
@@ -480,6 +566,28 @@ fn extract_language_class(tag_body: &str) -> Option<String> {
         .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '#'))
         .collect();
     sanitize_language_tag(&raw)
+}
+
+fn extract_safe_href(tag_body: &str) -> Option<String> {
+    let lower = tag_body.to_ascii_lowercase();
+    let idx = lower.find("href=")?;
+    let after = tag_body[idx + "href=".len()..].trim_start();
+    let raw = if let Some(rest) = after.strip_prefix('"') {
+        rest.split('"').next()?
+    } else if let Some(rest) = after.strip_prefix('\'') {
+        rest.split('\'').next()?
+    } else {
+        after
+            .split(|c: char| c.is_ascii_whitespace() || c == '>')
+            .next()?
+    };
+    let decoded = decode_html_entities(raw.trim());
+    let lower_href = decoded.to_ascii_lowercase();
+    if lower_href.starts_with("https://") || lower_href.starts_with("http://") {
+        Some(decoded)
+    } else {
+        None
+    }
 }
 
 fn decode_html_entities(input: &str) -> String {
@@ -664,5 +772,62 @@ mod tests {
                 spans: vec![InlineSpan::Code(pathological)],
             }]
         );
+    }
+
+    #[test]
+    fn mixed_code_and_link_html_preserves_link_destination() {
+        let body = MessageBody {
+            plain: "Run `make ci` and read the docs (https://alkem.io/docs)".into(),
+            html: Some(
+                "<p>Run <code>make ci</code> and read <a href=\"https://alkem.io/docs?a=1&amp;b=2\">the docs</a> or <a href=\"https://alkem.io\">https://alkem.io</a></p>"
+                    .into(),
+            ),
+            mentions: Mentions::default(),
+        };
+        let blocks = parse_message_blocks(&body);
+        assert_eq!(
+            blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("Run ".into()),
+                    InlineSpan::Code("make ci".into()),
+                    InlineSpan::Text(
+                        " and read the docs (https://alkem.io/docs?a=1&b=2) or https://alkem.io"
+                            .into()
+                    ),
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn unmatched_fences_and_backticks_stay_linear_on_large_inputs() {
+        let many_fences = "```rust\n".repeat(5_000);
+        let started = std::time::Instant::now();
+        let fence_blocks = parse_message_blocks(&MessageBody {
+            plain: many_fences,
+            html: None,
+            mentions: Mentions::default(),
+        });
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "unmatched fence parsing took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(fence_blocks.len(), 1);
+
+        let many_ticks = "`x ".repeat(5_000);
+        let started2 = std::time::Instant::now();
+        let tick_blocks = parse_message_blocks(&MessageBody {
+            plain: many_ticks,
+            html: None,
+            mentions: Mentions::default(),
+        });
+        assert!(
+            started2.elapsed() < std::time::Duration::from_secs(1),
+            "inline backtick parsing took too long: {:?}",
+            started2.elapsed()
+        );
+        assert_eq!(tick_blocks.len(), 1);
     }
 }

@@ -11,6 +11,7 @@ public struct ActorProfileSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var isEditing: Bool = false
+    @State private var editBaseline: FfiActorProfile?
     @State private var displayName: String = ""
     @State private var tagline: String = ""
     @State private var bioDescription: String = ""
@@ -30,14 +31,17 @@ public struct ActorProfileSheet: View {
                 Spacer()
                 if let profile = store.inspectedProfile, profile.isSelf, profile.can.update, !isEditing {
                     Button("Edit") {
+                        editBaseline = profile
                         seedEditor(from: profile)
                         isEditing = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(store.isLoadingProfile)
                 }
                 Button(isEditing ? "Cancel" : "Done") {
                     if isEditing {
+                        editBaseline = nil
                         isEditing = false
                     } else {
                         dismiss()
@@ -194,7 +198,8 @@ public struct ActorProfileSheet: View {
     }
 
     private func editForm(for profile: FfiActorProfile) -> some View {
-        VStack(spacing: 12) {
+        let baseline = editBaseline ?? profile
+        return VStack(spacing: 12) {
             Form {
                 Section("About") {
                     TextField("Display Name", text: $displayName)
@@ -203,7 +208,7 @@ public struct ActorProfileSheet: View {
                         .lineLimit(2...5)
                 }
 
-                if profile.kind == .user {
+                if baseline.kind == .user {
                     Section("Personal Details") {
                         TextField("First Name", text: $firstName)
                         TextField("Last Name", text: $lastName)
@@ -217,9 +222,10 @@ public struct ActorProfileSheet: View {
                 Spacer()
                 Button {
                     Task {
-                        let input = buildPatch(from: profile)
-                        let saved = await store.updateMyProfile(input, expectedActorId: profile.id)
+                        let input = buildPatch(from: baseline)
+                        let saved = await store.updateMyProfile(input, expectedActorId: baseline.id)
                         if saved {
+                            editBaseline = nil
                             isEditing = false
                         }
                     }
@@ -233,9 +239,9 @@ public struct ActorProfileSheet: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(
                     store.isSavingProfile
-                        || !profile.isSelf
-                        || !profile.can.update
-                        || !hasChanges(comparedTo: profile)
+                        || !baseline.isSelf
+                        || !baseline.can.update
+                        || !hasChanges(comparedTo: baseline)
                 )
             }
         }

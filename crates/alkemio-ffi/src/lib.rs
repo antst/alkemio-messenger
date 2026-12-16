@@ -1563,6 +1563,15 @@ impl AlkemioClient {
         Ok(profile.into())
     }
 
+    pub async fn get_actor_avatar_mxc(
+        &self,
+        actor_uuid: String,
+    ) -> Result<Option<String>, FfiError> {
+        let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
+        let mxc = self.engine.actor_avatar_mxc(actor_id).await?;
+        Ok(mxc)
+    }
+
     // ---- Calls & Push ----
 
     pub async fn join_call(
