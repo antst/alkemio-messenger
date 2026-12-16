@@ -38,3 +38,9 @@
   - Replaying `subscribePush` during cleanup is unsafe against `server-go`'s `push.sql:16` / `notification_device.go:85` because `ON CONFLICT(endpoint)` can overwrite another account's binding and `TrimPush` can evict unrelated devices.
   - Keeping an empty `viewer.pushSubscriptions` lookup unresolved would permanently break `logout()` after any genuine pre-commit transport/5xx failure of `register_push_token`.
   - Two residual distributed races — (a) a proxy dropping the response while `server-go` commits after `viewer.pushSubscriptions` ran, and (b) another client instance of the same user re-registering the same endpoint between lookup and `unsubscribePush(id)` — cannot be closed purely client-side without server-side Matrix-device binding or CAS deletion on `unsubscribePush`, which is tracked explicitly in `alkem-io/server-go#270`.
+
+## ADR-0007: Native Alkemio GraphQL for Rich Actor Profiles & Own-Profile Editing
+- **Date:** 2026-12-16
+- **Status:** Accepted
+- **Decision:** Keep Matrix Sliding Sync (`m.room.member` / `/_matrix/client/v3/profile`) strictly as the lightweight `{displayName, avatarMxc}` projection for fast chat list rows and timeline bubbles. Route rich actor profile viewing (Users, Virtual Contributors / AI Agents, Organizations via `node(id)` / `viewer`) and own-profile editing (`updateActor`, `upsertLink`, `deleteLink`, `setLabels`) through native Alkemio GraphQL (`amsg-graphql` -> `amsg-core` -> `amsg-ffi`).
+- **Rationale:** Verified against `alkem-io/server-go` (`internal/adapter/graphql/schema/actors.graphql` vs `internal/adapter/matrixclient/profile_test.go`): `server-go`'s Matrix profile route is read-only (`displayname` + `avatar_url`), whereas Alkemio GraphQL already exposes full profile metadata, `can.update` / PII authz gating, Agent `modelCard`/`kind`, and `updateActor` mutations over the same combined `#263` bearer token.
