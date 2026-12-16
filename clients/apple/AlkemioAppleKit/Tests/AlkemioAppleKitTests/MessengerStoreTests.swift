@@ -3641,6 +3641,17 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNil(store.unreadDividerBeforeEventId)
         XCTAssertTrue(clearedNotificationsForRooms.isEmpty)
 
+        // Round 6 Finding #3: WITHOUT reopening the room, a subsequent `.roomsUpdated` bringing
+        // `unreadCount` to 0 MUST clear delivered notifications (`onRoomMarkedRead`) because
+        // `pendingUnreadOpenState` was retained even though `unreadDividerBeforeEventId == nil`!
+        let markReadCountBeforeRemoteClear = mockClient.markedReadCalls.count
+        mockClient.rooms[0].unreadCount = 0
+        mockClient.rooms[0].fullyReadEventId = "evt-future-c"
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+        XCTAssertEqual(clearedNotificationsForRooms, ["room-race"])
+        XCTAssertEqual(mockClient.markedReadCalls.count, markReadCountBeforeRemoteClear)
+
         // 7. Round 5 Finding 4: deferred background reconciliation brings unreadCount to 0 with
         //    fullyReadEventId ahead of the visible timeline ([msg1, msg2]) -> .timelineUpdated /
         //    .roomsUpdated clears active divider & notifications WITHOUT a second markRead!
