@@ -130,9 +130,6 @@ struct ActiveRuntime {
     graphql: AlkemioGraphqlClient,
     store: Arc<LocalStore>,
     actor_id: ActorId,
-    /// Serializes reconciliation passes across the background sync worker and manual
-    /// `reconcile_pending_rooms()` calls so overlapping passes never overwrite newer state.
-    reconcile_lock: Arc<Mutex<()>>,
     /// Signalled (`true`) whenever this runtime is displaced by account switch, `logout()`,
     /// or terminal shutdown so detached non-critical requests (e.g. `actor_avatar_mxc`) abort
     /// immediately and release their engine reference + data-dir lock.
@@ -894,6 +891,10 @@ pub struct MessengerEngine {
     /// Subscriptions already deleted by an in-flight `register_push_token`'s orphan cleanup
     /// while `logout()` was waiting on `push_lock`, keyed by `(ActorId, Uuid)`.
     completed_orphan_unsubscribes: Arc<Mutex<HashSet<PushSubKey>>>,
+    /// Engine-lifetime lock serializing all timeline reconciliation passes (background sync
+    /// worker + manual `reconcile_pending_rooms()`) even across sign-out / re-sign-in as the
+    /// same actor on the same account SQLite database.
+    reconcile_lock: Arc<Mutex<()>>,
     events: broadcast::Sender<CoreEvent>,
     /// Exclusive in-process + cross-process lock on `<data_dir>/.amsg-engine.lock` enforcing
     /// single-writer ownership across both processes and builds sharing the same data directory.
@@ -1023,6 +1024,7 @@ impl MessengerEngine {
             pending_unconfirmed_push_cleanups: Arc::new(Mutex::new(HashMap::new())),
             pending_matrix_logouts: Arc::new(Mutex::new(Vec::new())),
             completed_orphan_unsubscribes: Arc::new(Mutex::new(HashSet::new())),
+            reconcile_lock: Arc::new(Mutex::new(())),
             events,
             _dir_lock: dir_lock,
             #[cfg(test)]
@@ -1531,7 +1533,6 @@ impl MessengerEngine {
                 graphql,
                 store: store.clone(),
                 actor_id: committed_session.actor_id,
-                reconcile_lock: Arc::new(Mutex::new(())),
                 cancel_tx: watch::channel(false).0,
             });
 
@@ -1725,7 +1726,7 @@ impl MessengerEngine {
         let (start_tx, start_rx) = oneshot::channel::<()>();
         let matrix = rt.matrix.clone();
         let store = rt.store.clone();
-        let reconcile_lock = rt.reconcile_lock.clone();
+        let reconcile_lock = self.reconcile_lock.clone();
         let events = self.events.clone();
         let shut_down_sync = self.shut_down.clone();
 
@@ -1823,10 +1824,9 @@ impl MessengerEngine {
                             if let Err(err) = store_inner.sync_rooms(&batch.rooms) {
                                 warn!(error = %err, "failed to reconcile synced rooms");
                             }
-                            if let Err(err) =
-                                store_inner.clear_redacted_previews(&batch.redacted_events)
+                            if let Err(err) = store_inner.record_redactions(&batch.redacted_events)
                             {
-                                warn!(error = %err, "failed to clear redacted room previews");
+                                warn!(error = %err, "failed to record Sliding Sync redactions");
                             }
                             if let Ok(cached) =
                                 store_inner.list_conversations(&ChatFilter::All, false)
@@ -2143,12 +2143,33 @@ impl MessengerEngine {
     }
 
     /// Manually reconciles any rooms marked dirty (exposed for integration tests and
-    /// foreground resume triggers). Serialized with the background sync reconciler.
+    /// foreground resume triggers). Serialized across the engine's lifetime with the
+    /// background sync reconciler and immediately cancelled if the active runtime is displaced
+    /// by sign-out, re-sign-in, or shutdown.
     pub async fn reconcile_pending_rooms(&self) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        let _guard = rt.reconcile_lock.lock().await;
-        reconcile_dirty_rooms(&rt.matrix, &rt.store, &self.events).await;
-        Ok(())
+        let mut cancel_rx = rt.cancel_tx.subscribe();
+        if *cancel_rx.borrow() {
+            return Err(DomainError::Unavailable("session displaced".into()));
+        }
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut cancel_rx) => {
+                Err(DomainError::Unavailable("session displaced".into()))
+            }
+            _ = async {
+                let _guard = self.reconcile_lock.lock().await;
+                if !*rt.cancel_tx.borrow() {
+                    reconcile_dirty_rooms(&rt.matrix, &rt.store, &self.events).await;
+                }
+            } => {
+                if *rt.cancel_tx.borrow() {
+                    Err(DomainError::Unavailable("session displaced".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     // ---- Instant Account-Scoped Local-First Reads (TDLib pattern) ----
@@ -3917,26 +3938,40 @@ async fn reconcile_single_room(
     }
 
     if departed {
-        let _ = store.clear_room_sync_state_if_gen(room_id, snapshot.membership_gen);
+        let _ = store.clear_room_sync_state_if_gen(
+            room_id,
+            snapshot.membership_gen,
+            snapshot.dirty_rev,
+            &snapshot.dirty_targets,
+        );
         return RoomReconcileStatus::Skipped;
     }
     if failed {
         return RoomReconcileStatus::Failed;
     }
 
-    // Persist relation links observed during catch-up backfill BEFORE resolving
-    // redacted reaction targets (since `server-go` returns `content: {}` for
-    // redacted reactions).
-    if let Err(err) = store.record_relation_targets(&backfill_links) {
-        warn!(room = %room_id.0, error = %err, "failed to record backfill relation links");
-    }
+    // Keep relation links observed during catch-up backfill in memory for target resolution
+    // and persist them atomically inside `complete_room_reconcile` AFTER the membership
+    // generation fence passes so a rejected stale pass leaves no stale links behind.
+    let backfill_link_map: HashMap<MessageId, MessageId> = backfill_links
+        .iter()
+        .map(|&(_, rel_id, target_id)| (rel_id, target_id))
+        .collect();
+    let resolve_parent = |rel_id: MessageId| -> Option<MessageId> {
+        backfill_link_map.get(&rel_id).copied().or_else(|| {
+            store
+                .resolve_relation_target(room_id, rel_id)
+                .ok()
+                .flatten()
+        })
+    };
 
     // Refresh every older cached message mutated by edits, reactions, or redactions
     // discovered either via Sliding Sync (`snapshot.dirty_targets`) OR during catch-up
     // `/messages` backfill (`backfill_targets` & `backfill_redacted_reactions`).
     // For redacted reactions (where `server-go` returns `content: {}`), recover the
-    // parent message from `room_relation_targets`, or fall back to refreshing cached
-    // reacted messages in the room when the reaction was never individually observed.
+    // parent message from `backfill_link_map` / `room_relation_targets`, or fall back to
+    // refreshing cached reacted messages in the room when never individually observed.
     let mut queue: VecDeque<MessageId> = VecDeque::new();
     let mut queued_or_seen: HashSet<MessageId> = HashSet::new();
     for tid in snapshot
@@ -3950,11 +3985,7 @@ async fn reconcile_single_room(
         }
     }
     for rxn_id in backfill_redacted_reactions {
-        if let Some(parent_id) = store
-            .resolve_relation_target(room_id, rxn_id)
-            .ok()
-            .flatten()
-        {
+        if let Some(parent_id) = resolve_parent(rxn_id) {
             if queued_or_seen.insert(parent_id) {
                 queue.push_back(parent_id);
             }
@@ -3968,10 +3999,7 @@ async fn reconcile_single_room(
     }
 
     while let Some(target_id) = queue.pop_front() {
-        let known_parent = store
-            .resolve_relation_target(room_id, target_id)
-            .ok()
-            .flatten();
+        let known_parent = resolve_parent(target_id);
         if let Some(parent_id) = known_parent
             && queued_or_seen.insert(parent_id)
         {
@@ -4017,9 +4045,9 @@ async fn reconcile_single_room(
     let summary_updated = match store.complete_room_reconcile(
         room_id,
         &collected,
+        &backfill_links,
         newest_event_id,
-        Some(snapshot.membership_gen),
-        Some(snapshot.dirty_rev),
+        Some((snapshot.membership_gen, snapshot.dirty_rev)),
         &snapshot.dirty_targets,
     ) {
         Ok(ReconcileCommitOutcome::Committed { summary_updated }) => summary_updated,

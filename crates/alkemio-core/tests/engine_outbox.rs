@@ -618,7 +618,7 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
     // Seed a prior synced anchor (`ev1`) so this exercises incremental multi-page catch-up
     // across `page1` (ev3, ev2) -> `page2` (ev1).
     acct_store
-        .complete_room_reconcile(room_id, &[], Some(ev1), None, None, &[])
+        .complete_room_reconcile(room_id, &[], &[], Some(ev1), None, &[])
         .unwrap();
     acct_store.mark_rooms_dirty(&[room_id]).unwrap();
 
@@ -9820,5 +9820,446 @@ async fn sliding_sync_redaction_clears_preview_immediately_while_reconcile_is_st
     }
 
     engine.stop_sync().await;
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pre_redaction_messages_response_cannot_restore_redacted_preview_or_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let sender = ActorId(Uuid::new_v4());
+    let sender_str = codec.format_user(sender);
+    let ev1 = MessageId(Uuid::now_v7());
+    let ev1_str = codec.format_event(ev1);
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    let entered_srv = entered.clone();
+    let release_srv = release.clone();
+    let sender_srv = sender_str.clone();
+    let ev1_srv = ev1_str.clone();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            entered_srv.notify_one();
+            release_srv.notified().await;
+            // Pre-redaction response still containing deleted text!
+            let body = serde_json::to_vec(&json!({
+                "chunk": [{
+                    "type": "m.room.message",
+                    "event_id": ev1_srv,
+                    "sender": sender_srv,
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "top secret" }
+                }]
+            }))
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-tomb".into()),
+            access_token: "tok-tomb".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Group,
+            title: "Tombstone Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: Some(ev1),
+            last_message_preview: Some("top secret".into()),
+            last_message_ts_ms: Some(1000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    let eng_bg = engine.clone();
+    let rec_task = tokio::spawn(async move { eng_bg.reconcile_pending_rooms().await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+        .await
+        .expect("reconcile did not reach /messages");
+
+    // Sliding Sync delivers redaction while pre-redaction /messages is still in flight.
+    acct_store.record_redactions(&[(room_id, ev1)]).unwrap();
+    assert_eq!(
+        acct_store
+            .get_room(room_id)
+            .unwrap()
+            .unwrap()
+            .last_message_preview,
+        None
+    );
+
+    // Release pre-redaction /messages response -> MUST NOT restore "top secret" in timeline or preview!
+    release.notify_one();
+    rec_task.await.unwrap();
+
+    let room = acct_store.get_room(room_id).unwrap().unwrap();
+    assert_eq!(room.last_message_preview, None);
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl.len(), 1);
+    assert!(matches!(
+        tl[0].content,
+        alkemio_domain::MessageContent::Redacted
+    ));
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_forbidden_cannot_erase_newer_dirty_target_in_same_membership_generation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let newer_target = MessageId(Uuid::now_v7());
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    let entered_srv = entered.clone();
+    let release_srv = release.clone();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            entered_srv.notify_one();
+            release_srv.notified().await;
+            let body = b"{\"errcode\":\"M_FORBIDDEN\"}";
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.write_all(body).await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-403rev".into()),
+            access_token: "tok-403rev".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Group,
+            title: "Same Gen 403".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    let eng_bg = engine.clone();
+    let rec_task = tokio::spawn(async move { eng_bg.reconcile_pending_rooms().await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+        .await
+        .expect("reconcile did not reach /messages");
+
+    // Queue newer dirty target in the SAME membership generation while rev 1 is in flight.
+    acct_store
+        .mark_dirty_targets(&[(room_id, newer_target)])
+        .unwrap();
+    release.notify_one();
+    rec_task.await.unwrap();
+
+    assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
+    assert_eq!(
+        acct_store.list_dirty_targets(room_id).unwrap(),
+        vec![newer_target]
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_reconcile_cancels_on_same_actor_relogin_and_cannot_commit_stale_data() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let actor = ActorId(Uuid::new_v4());
+    let sender_str = codec.format_user(actor);
+    let ev1 = MessageId(Uuid::now_v7());
+    let ev1_str = codec.format_event(ev1);
+
+    let entered_old = Arc::new(Notify::new());
+    let release_old = Arc::new(Notify::new());
+    let call_num = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    let e_old = entered_old.clone();
+    let r_old = release_old.clone();
+    let cn = call_num.clone();
+    let s_str = sender_str.clone();
+    let ev_s = ev1_str.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let e_old = e_old.clone();
+            let r_old = r_old.clone();
+            let cn = cn.clone();
+            let s_str = s_str.clone();
+            let ev_s = ev_s.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let idx = cn.fetch_add(1, Ordering::SeqCst);
+                let body = if idx == 0 {
+                    e_old.notify_one();
+                    r_old.notified().await;
+                    serde_json::to_vec(&json!({
+                        "chunk": [{
+                            "type": "m.room.message",
+                            "event_id": ev_s,
+                            "sender": s_str,
+                            "origin_server_ts": 1000,
+                            "content": { "msgtype": "m.text", "body": "stale-runtime-1" }
+                        }]
+                    }))
+                    .unwrap()
+                } else {
+                    serde_json::to_vec(&json!({
+                        "chunk": [{
+                            "type": "m.room.message",
+                            "event_id": ev_s,
+                            "sender": s_str,
+                            "origin_server_ts": 1000,
+                            "content": { "msgtype": "m.text", "body": "fresh-runtime-2" }
+                        }]
+                    }))
+                    .unwrap()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let make_session = |dev: &str| AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: actor,
+        matrix_user_id: codec.format_user(actor),
+        device_id: DeviceId(dev.into()),
+        access_token: format!("tok-{dev}"),
+        refresh_token: None,
+        expires_at_unix_secs: None,
+    };
+    engine
+        .login_with_session(make_session("dev-1"))
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Group,
+            title: "Relogin Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    // Start manual reconcile on runtime 1 and pause it inside /messages.
+    let eng1 = engine.clone();
+    let old_rec = tokio::spawn(async move { eng1.reconcile_pending_rooms().await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered_old.notified())
+        .await
+        .expect("runtime 1 reconcile did not reach /messages");
+
+    // Re-sign-in as the SAME actor -> displaces runtime 1, cancelling `old_rec` immediately!
+    engine
+        .login_with_session(make_session("dev-2"))
+        .await
+        .unwrap();
+    let old_res = tokio::time::timeout(std::time::Duration::from_secs(3), old_rec)
+        .await
+        .expect("displaced manual reconcile did not cancel promptly")
+        .unwrap();
+    assert!(matches!(old_res, Err(DomainError::Unavailable(_))));
+
+    // Runtime 2 reconciles cleanly and persists "fresh-runtime-2".
+    engine.reconcile_pending_rooms().await.unwrap();
+    release_old.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl.len(), 1);
+    match &tl[0].content {
+        alkemio_domain::MessageContent::Text(b) => assert_eq!(b.plain, "fresh-runtime-2"),
+        other => panic!("expected fresh-runtime-2, got {other:?}"),
+    }
     engine.shutdown().await.unwrap();
 }

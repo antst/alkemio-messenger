@@ -117,6 +117,12 @@ CREATE TABLE IF NOT EXISTS room_relation_targets (
     target_event_id TEXT NOT NULL,
     PRIMARY KEY (room_id, relation_event_id)
 );
+
+CREATE TABLE IF NOT EXISTS room_redacted_events (
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (room_id, event_id)
+);
 "#;
 
 /// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests
@@ -358,6 +364,11 @@ impl LocalStore {
                         (None, None) => None,
                     };
             }
+            if let Some(last_id) = merged.last_message_id
+                && is_event_redacted_on(&tx, &room_key, &last_id.0.to_string())?
+            {
+                merged.last_message_preview = None;
+            }
             let new_membership_gen = if existing.is_some() {
                 0
             } else {
@@ -398,10 +409,11 @@ impl LocalStore {
         Ok(removed)
     }
 
-    /// Immediately clears persisted `last_message_preview` for any room whose `last_message_id`
-    /// matches a known redaction delivered by Sliding Sync so deleted text never stays visible
-    /// while timeline reconciliation is delayed or failing.
-    pub fn clear_redacted_previews(&self, redacted: &[(RoomId, MessageId)]) -> DomainResult<bool> {
+    /// Persists durable event-level redaction tombstones from Sliding Sync, coerces any
+    /// already-cached timeline copy to `MessageContent::Redacted`, and immediately clears
+    /// `last_message_preview` on any matching room so neither stalled reconciliation nor an
+    /// in-flight pre-redaction `/messages` response can restore deleted text.
+    pub fn record_redactions(&self, redacted: &[(RoomId, MessageId)]) -> DomainResult<bool> {
         if redacted.is_empty() {
             return Ok(false);
         }
@@ -411,6 +423,34 @@ impl LocalStore {
         let mut changed = false;
         for (room_id, event_id) in redacted {
             let room_key = room_id.0.to_string();
+            let event_key = event_id.0.to_string();
+            tx.execute(
+                "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
+                params![room_key, event_key],
+            )
+            .map_err(sql_err)?;
+
+            let cached_msg: Option<String> = tx
+                .query_row(
+                    "SELECT item_json FROM messages WHERE id = ?1 AND room_id = ?2",
+                    params![event_key, room_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if let Some(raw_msg) = cached_msg
+                && let Ok(mut item) = serde_json::from_str::<TimelineItem>(&raw_msg)
+                && item.content != MessageContent::Redacted
+            {
+                item.content = MessageContent::Redacted;
+                let updated_msg = serde_json::to_string(&item).map_err(ser_err)?;
+                tx.execute(
+                    "UPDATE messages SET item_json = ?1 WHERE id = ?2",
+                    params![updated_msg, event_key],
+                )
+                .map_err(sql_err)?;
+            }
+
             let raw_room: Option<String> = tx
                 .query_row(
                     "SELECT summary_json FROM rooms WHERE id = ?1",
@@ -545,12 +585,15 @@ impl LocalStore {
     }
 
     /// Clears sync reconciliation state ONLY if `room_id` is either absent from `rooms` or
-    /// still at `expected_membership_gen`, preventing a stale `Forbidden`/`NotFound` from
-    /// an earlier membership from wiping state after the room rejoined.
+    /// still at `(expected_membership_gen, expected_room_rev)` with no newer dirty targets,
+    /// preventing a late `403`/`404` from erasing newer work queued within the same or a
+    /// rejoined membership generation.
     pub fn clear_room_sync_state_if_gen(
         &self,
         room_id: RoomId,
         expected_membership_gen: i64,
+        expected_room_rev: i64,
+        captured_targets: &[(MessageId, i64)],
     ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
@@ -565,6 +608,44 @@ impl LocalStore {
             .map_err(sql_err)?;
         if current_gen.is_some_and(|g| g != expected_membership_gen) {
             return Ok(false);
+        }
+        if current_gen.is_some() {
+            let current_rev: Option<i64> = tx
+                .query_row(
+                    "SELECT dirty_rev FROM room_sync_state WHERE room_id = ?1",
+                    params![room_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if current_rev.is_some_and(|rev| rev != expected_room_rev) {
+                return Ok(false);
+            }
+            let captured_map: HashMap<String, i64> = captured_targets
+                .iter()
+                .map(|(id, rev)| (id.0.to_string(), *rev))
+                .collect();
+            let has_newer_target = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT event_id, dirty_rev FROM room_dirty_targets WHERE room_id = ?1",
+                    )
+                    .map_err(sql_err)?;
+                let mut rows = stmt.query(params![room_key]).map_err(sql_err)?;
+                let mut newer = false;
+                while let Some(row) = rows.next().map_err(sql_err)? {
+                    let ev_id: String = row.get(0).map_err(sql_err)?;
+                    let rev: i64 = row.get(1).map_err(sql_err)?;
+                    if captured_map.get(&ev_id).is_none_or(|&cap| rev > cap) {
+                        newer = true;
+                        break;
+                    }
+                }
+                newer
+            };
+            if has_newer_target {
+                return Ok(false);
+            }
         }
         delete_room_sync_state_on(&tx, &room_key)?;
         tx.commit().map_err(sql_err)?;
@@ -785,15 +866,15 @@ impl LocalStore {
         &self,
         room_id: RoomId,
         items: &[TimelineItem],
+        relation_links: &[(RoomId, MessageId, MessageId)],
         newest_event_id: Option<MessageId>,
-        expected_membership_gen: Option<i64>,
-        expected_room_rev: Option<i64>,
+        expected_fence: Option<(i64, i64)>,
         cleared_targets: &[(MessageId, i64)],
     ) -> DomainResult<ReconcileCommitOutcome> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
-        if let Some(expected_gen) = expected_membership_gen {
+        if let Some((expected_gen, _)) = expected_fence {
             let current_gen: Option<i64> = tx
                 .query_row(
                     "SELECT membership_gen FROM rooms WHERE id = ?1",
@@ -806,6 +887,22 @@ impl LocalStore {
                 return Ok(ReconcileCommitOutcome::RejectedStaleGeneration);
             }
         }
+        for (link_room_id, rel_id, target_id) in relation_links {
+            tx.execute(
+                r#"
+                INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
+                    target_event_id = excluded.target_event_id
+                "#,
+                params![
+                    link_room_id.0.to_string(),
+                    rel_id.0.to_string(),
+                    target_id.0.to_string(),
+                ],
+            )
+            .map_err(sql_err)?;
+        }
         for item in items {
             upsert_message_on(&tx, item)?;
         }
@@ -816,7 +913,7 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         }
-        match expected_room_rev {
+        match expected_fence.map(|(_, rev)| rev) {
             Some(captured_room_rev) => {
                 tx.execute(
                     r#"
@@ -1791,8 +1888,34 @@ impl LocalStore {
     }
 }
 
+fn is_event_redacted_on(conn: &Connection, room_key: &str, event_key: &str) -> DomainResult<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM room_redacted_events WHERE room_id = ?1 AND event_id = ?2",
+            params![room_key, event_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(found.is_some())
+}
+
 fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<()> {
-    let json = serde_json::to_string(item).map_err(ser_err)?;
+    let room_key = item.room_id.0.to_string();
+    let event_key = item.id.0.to_string();
+    let mut effective_item = item.clone();
+    if effective_item.content == MessageContent::Redacted {
+        conn.execute(
+            "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
+            params![room_key, event_key],
+        )
+        .map_err(sql_err)?;
+    } else if is_event_redacted_on(conn, &room_key, &event_key)? {
+        // Honor persisted redaction tombstones so an in-flight pre-redaction `/messages` or
+        // `/event` response can never resurrect deleted message text or previews.
+        effective_item.content = MessageContent::Redacted;
+    }
+    let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
     conn.execute(
         r#"
         INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json)
@@ -1804,16 +1927,16 @@ fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<()>
             item_json = excluded.item_json
         "#,
         params![
-            item.id.0.to_string(),
-            item.room_id.0.to_string(),
-            item.thread_root_id.map(|id| id.0.to_string()),
-            item.timestamp_ms,
-            send_state_key(item.send_state),
+            event_key,
+            room_key,
+            effective_item.thread_root_id.map(|id| id.0.to_string()),
+            effective_item.timestamp_ms,
+            send_state_key(effective_item.send_state),
             json,
         ],
     )
     .map_err(sql_err)?;
-    for rxn in &item.reactions {
+    for rxn in &effective_item.reactions {
         if let Some(rxn_event_id) = rxn.my_reaction_event_id {
             conn.execute(
                 r#"
@@ -1822,11 +1945,7 @@ fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<()>
                 ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
                     target_event_id = excluded.target_event_id
                 "#,
-                params![
-                    item.room_id.0.to_string(),
-                    rxn_event_id.0.to_string(),
-                    item.id.0.to_string(),
-                ],
+                params![room_key, rxn_event_id.0.to_string(), event_key,],
             )
             .map_err(sql_err)?;
         }
