@@ -576,8 +576,7 @@ impl LocalStore {
                         (None, None, c) => c,
                     };
                     if resolved.is_none()
-                        && let Some((prev, _)) = existing
-                        && prev.fully_read_event_id != Some(fr_id)
+                        && existing.is_none_or(|(prev, _)| prev.fully_read_event_id != Some(fr_id))
                     {
                         let rev = allocate_dirty_target_rev_on(&tx)?;
                         tx.execute(
@@ -4530,6 +4529,51 @@ mod tests {
         assert_eq!(after_rmark.fully_read_event_id, Some(ev_c));
         assert_eq!(after_rmark.fully_read_up_to_ts_ms, Some(3000));
         assert_eq!(after_rmark.unread_count, 1);
+
+        // First-sight (cold room with no prior SQLite row) whose `m.fully_read` marker sits
+        // outside the initial history page MUST immediately enqueue that marker in
+        // `room_dirty_targets` so background reconciliation resolves `fully_read_up_to_ts_ms`!
+        let cold_room_uuid = Uuid::new_v4();
+        let cold_room_id = RoomId(cold_room_uuid);
+        let cold_old_marker = MessageId(Uuid::new_v4());
+        let cold_recent_msg = MessageId(Uuid::new_v4());
+        let mut cold_room = sample_room(cold_room_uuid, RoomKind::Direct, false, 9000, 5);
+        cold_room.fully_read_event_id = Some(cold_old_marker);
+        cold_room.last_message_id = Some(cold_recent_msg);
+        store.sync_rooms(&[cold_room]).unwrap();
+        assert!(
+            store
+                .list_dirty_targets(cold_room_id)
+                .unwrap()
+                .contains(&cold_old_marker),
+            "first-sight uncached fully_read marker must be queued in room_dirty_targets"
+        );
+        // Initial history page contains only recent message (`ts=9000`), not `cold_old_marker`.
+        let (_, _) = store
+            .upsert_messages_batch(&[TimelineItem {
+                timestamp_ms: 9000,
+                ..sample_echo(cold_room_id, cold_recent_msg, "recent page item")
+            }])
+            .unwrap();
+        assert_eq!(
+            store
+                .get_room(cold_room_id)
+                .unwrap()
+                .unwrap()
+                .fully_read_up_to_ts_ms,
+            None
+        );
+        // Dirty-target fetch resolves `cold_old_marker` (`ts=1500`) and populates timestamp!
+        let (_, cold_resolved) = store
+            .upsert_messages_batch(&[TimelineItem {
+                timestamp_ms: 1500,
+                ..sample_echo(cold_room_id, cold_old_marker, "out-of-window marker")
+            }])
+            .unwrap();
+        assert!(cold_resolved);
+        let after_cold = store.get_room(cold_room_id).unwrap().unwrap();
+        assert_eq!(after_cold.fully_read_event_id, Some(cold_old_marker));
+        assert_eq!(after_cold.fully_read_up_to_ts_ms, Some(1500));
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.
         let url = "https://alkem.io/messenger";
