@@ -169,7 +169,6 @@ pub enum ReconcileCommitOutcome {
 pub struct EventMutationReservation {
     pub write_rev: i64,
     pub target_dirty_rev: i64,
-    pub room_dirty_rev: i64,
 }
 
 /// Atomic commit payload for [`LocalStore::complete_room_reconcile`].
@@ -831,14 +830,17 @@ impl LocalStore {
     }
 
     /// Atomically bumps `room_event_write_revs` AND marks `(room_id, event_id)` dirty in
-    /// `room_dirty_targets` / `room_sync_state` right after a foreground mutation succeeds on
-    /// the server.
+    /// `room_dirty_targets` right after a foreground mutation succeeds on the server.
+    ///
+    /// Deliberately does NOT touch `room_sync_state` (`needs_reconcile` / room `dirty_rev`)
+    /// because `list_dirty_rooms` already unions `room_dirty_targets`, keeping room-wide
+    /// history reconciliation work completely isolated from per-event foreground refreshes.
     ///
     /// Guarantees all three invariants simultaneously:
     /// 1. Any older in-flight reconciliation (`max_seq < write_rev`) skips overwriting the event
     ///    AND cannot clear its dirty target (`dirty_rev < target_dirty_rev`).
     /// 2. If the foreground `/event` fetch is cancelled or fails, the target stays durably dirty
-    ///    so the next reconciliation refreshes and commits the authoritative server state.
+    ///    in `room_dirty_targets` so the next reconciliation refreshes and commits the server state.
     /// 3. If a newer reconciliation (`max_seq >= write_rev`) commits first, it bumps
     ///    `room_event_write_revs` past `write_rev` so a stalled foreground `/event` refresh
     ///    cannot overwrite the newer reconciliation.
@@ -869,29 +871,10 @@ impl LocalStore {
                 |r| r.get(0),
             )
             .map_err(sql_err)?;
-        tx.execute(
-            r#"
-            INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev)
-            VALUES (?1, 1, 1)
-            ON CONFLICT(room_id) DO UPDATE SET
-                needs_reconcile = 1,
-                dirty_rev = room_sync_state.dirty_rev + 1
-            "#,
-            params![room_key],
-        )
-        .map_err(sql_err)?;
-        let room_dirty_rev: i64 = tx
-            .query_row(
-                "SELECT dirty_rev FROM room_sync_state WHERE room_id = ?1",
-                params![room_key],
-                |r| r.get(0),
-            )
-            .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(EventMutationReservation {
             write_rev,
             target_dirty_rev,
-            room_dirty_rev,
         })
     }
 
@@ -985,17 +968,6 @@ impl LocalStore {
         tx.execute(
             "DELETE FROM room_dirty_targets WHERE room_id = ?1 AND event_id = ?2 AND dirty_rev <= ?3",
             params![room_key, event_key, reservation.target_dirty_rev],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            r#"
-            UPDATE room_sync_state
-            SET needs_reconcile = 0
-            WHERE room_id = ?1
-              AND dirty_rev = ?2
-              AND NOT EXISTS (SELECT 1 FROM room_dirty_targets WHERE room_id = ?1)
-            "#,
-            params![room_key, reservation.room_dirty_rev],
         )
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
@@ -3137,5 +3109,79 @@ mod tests {
         assert!(!p1.exists());
         assert!(p_big.exists());
         assert_eq!(fs::read(&p_big).unwrap().len(), 150);
+    }
+
+    #[test]
+    fn direct_reaction_mutation_never_clears_pending_room_reconcile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(tmp.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let event_id = MessageId(Uuid::new_v4());
+        let actor_id = alkemio_domain::ActorId(Uuid::new_v4());
+
+        store
+            .upsert_room(&RoomSummary {
+                id: room_id,
+                matrix_room_id: format!("!{}:alkem.io", room_id.0),
+                kind: RoomKind::Direct,
+                title: "Peer".into(),
+                topic: None,
+                avatar_mxc: None,
+                unread_count: 1,
+                highlight_count: 0,
+                last_message_id: None,
+                last_message_preview: None,
+                last_message_ts_ms: None,
+                typing_actors: vec![],
+                is_pinned: false,
+                is_muted: false,
+                is_archived: false,
+                draft_text: None,
+                peer_presence: None,
+                context: None,
+                capabilities: alkemio_domain::RoomCapabilities::default(),
+            })
+            .unwrap();
+
+        // Sliding Sync marked room dirty for pending room-wide history (`needs_reconcile = 1`).
+        store.mark_rooms_dirty(&[room_id]).unwrap();
+
+        // Foreground reaction toggle reserves & commits a direct refresh for `event_id`.
+        let reservation = store.reserve_event_mutation(room_id, event_id).unwrap();
+        let committed = store
+            .upsert_message_from_direct_mutation(
+                &TimelineItem {
+                    id: event_id,
+                    matrix_event_id: format!("${}", event_id.0),
+                    room_id,
+                    sender_id: actor_id,
+                    sender_name: Some("Alice".into()),
+                    sender_avatar_mxc: None,
+                    timestamp_ms: 1000,
+                    content: MessageContent::Text(alkemio_domain::MessageBody {
+                        plain: "reacted".into(),
+                        html: None,
+                        mentions: alkemio_domain::Mentions::default(),
+                    }),
+                    is_edited: false,
+                    reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: vec![],
+                    send_state: SendState::Sent,
+                },
+                reservation,
+            )
+            .unwrap();
+        assert!(committed);
+
+        // Pending room-wide history reconciliation (`needs_reconcile = 1`) MUST remain intact,
+        // while the target-specific `room_dirty_targets` entry was cleanly cleared!
+        let snap = store
+            .snapshot_dirty_room(room_id)
+            .unwrap()
+            .expect("room must remain dirty for pending room-wide history");
+        assert!(snap.dirty_targets.is_empty());
+        assert_eq!(store.list_dirty_rooms().unwrap(), vec![room_id]);
     }
 }
