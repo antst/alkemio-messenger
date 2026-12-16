@@ -301,6 +301,17 @@ impl SecureStore for FileSecureStore {
         }
         Ok(())
     }
+
+    fn writer_scope_id(&self) -> Option<String> {
+        let normalized = fs::canonicalize(&self.path).unwrap_or_else(|_| {
+            self.path
+                .parent()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .and_then(|p| self.path.file_name().map(|f| p.join(f)))
+                .unwrap_or_else(|| self.path.clone())
+        });
+        Some(format!("file:{}", normalized.display()))
+    }
 }
 
 #[cfg(test)]
@@ -366,7 +377,8 @@ mod tests {
             OidcClient::hardened().unwrap(),
             OidcConfig::default(),
             store.clone(),
-        );
+        )
+        .unwrap();
         let sess = AuthSession {
             homeserver_url: Url::parse("http://localhost:3620/").unwrap(),
             graphql_url: Url::parse("http://localhost:3620/graphql").unwrap(),

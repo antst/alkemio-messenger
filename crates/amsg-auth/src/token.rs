@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use amsg_domain::{AuthSession, DomainError, DomainResult};
@@ -12,6 +13,8 @@ use uuid::Uuid;
 use crate::{AuthMetadata, InMemorySecureStore, OidcClient, OidcConfig, SecureStore};
 
 const LEGACY_SESSION_KEY: &str = "amsg.auth.session.v1";
+const LEGACY_SLOT_A_KEY: &str = "amsg.auth.session.a";
+const LEGACY_SLOT_B_KEY: &str = "amsg.auth.session.b";
 const SESSION_SLOT_KEY_PREFIX: &str = "amsg.auth.session.slot.";
 const SESSION_HEAD_KEY: &str = "amsg.auth.session.head";
 const REFRESH_LEEWAY_SECS: i64 = 60;
@@ -20,10 +23,78 @@ fn slot_key(id: Uuid) -> String {
     format!("{SESSION_SLOT_KEY_PREFIX}{id}")
 }
 
+/// Legacy Round 20 fixed-slot selector compatibility (`amsg.auth.session.a` / `.b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum LegacySlot {
+    A,
+    B,
+}
+
+impl LegacySlot {
+    fn key(self) -> &'static str {
+        match self {
+            Self::A => LEGACY_SLOT_A_KEY,
+            Self::B => LEGACY_SLOT_B_KEY,
+        }
+    }
+}
+
+fn head_slot_key(slot: Option<LegacySlot>, id: Uuid) -> String {
+    match slot {
+        Some(legacy) => legacy.key().to_string(),
+        None => slot_key(id),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Head {
     Empty,
-    Active { id: Uuid },
+    Active {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<LegacySlot>,
+        id: Uuid,
+    },
+}
+
+/// Process-wide single-writer lease preventing two live `TokenManager` instances from
+/// concurrently sharing the same `SecureStore` (or native Keychain namespace), which would
+/// risk double-spending single-use Hydra refresh tokens or clobbering selectors.
+struct StoreWriterLease {
+    key: String,
+}
+
+impl StoreWriterLease {
+    fn acquire(store: &Arc<dyn SecureStore>) -> DomainResult<Self> {
+        let key = store
+            .writer_scope_id()
+            .unwrap_or_else(|| format!("store-ptr:{:x}", Arc::as_ptr(store) as *const () as usize));
+        let mut guard = active_writer_registry()
+            .lock()
+            .map_err(|_| DomainError::Storage("writer lease registry poisoned".into()))?;
+        if !guard.insert(key.clone()) {
+            return Err(DomainError::Unavailable(format!(
+                "credential store ({key}) is already owned by another active session manager"
+            )));
+        }
+        Ok(Self { key })
+    }
+}
+
+impl Drop for StoreWriterLease {
+    fn drop(&mut self) {
+        release_writer_lease(&self.key);
+    }
+}
+
+fn active_writer_registry() -> &'static StdMutex<HashSet<String>> {
+    static ACTIVE_WRITERS: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE_WRITERS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+fn release_writer_lease(key: &str) {
+    if let Ok(mut guard) = active_writer_registry().lock() {
+        guard.remove(key);
+    }
 }
 
 /// Exact rollback target for `SESSION_HEAD_KEY`, preserving the distinction between
@@ -211,8 +282,8 @@ fn read_head_and_record(
     if has_head_key {
         match head {
             Head::Empty => Ok((Head::Empty, None, false)),
-            Head::Active { id } => {
-                let key = slot_key(id);
+            Head::Active { slot, id } => {
+                let key = head_slot_key(slot, id);
                 let raw = store.get(&key)?.ok_or_else(|| {
                     DomainError::Storage(format!("selected credential slot {key} is missing"))
                 })?;
@@ -223,7 +294,7 @@ fn read_head_and_record(
                         "selected credential slot id mismatch".into(),
                     ));
                 }
-                Ok((Head::Active { id }, Some(slot_rec.record), false))
+                Ok((Head::Active { slot, id }, Some(slot_rec.record), false))
             }
         }
     } else {
@@ -452,6 +523,7 @@ enum Persistence {
     /// allowing another displacement or clean shutdown.
     RestoreHead {
         target: HeadTarget,
+        attempted_head: Head,
         rejected_slot_id: Option<Uuid>,
         error: DomainError,
     },
@@ -513,14 +585,19 @@ struct TokenManagerInner {
     oidc: OidcClient,
     config: OidcConfig,
     store: Arc<dyn SecureStore>,
+    /// Exclusive in-process writer lease for `store`, released automatically on `Drop`.
+    _writer_lease: Option<StoreWriterLease>,
     #[cfg(test)]
     hooks: Arc<std::sync::Mutex<TestHooks>>,
 }
 
-/// Single-flight token manager enforcing at-most-once Hydra refresh-token submission and
-/// staged 2-slot credential publication:
-/// - **2-slot staged publication (`a` / `b` / `head`)**: logins and account switches write
-///   self-contained [`StoredSessionRecord`]s into the inactive slot, claim publication via
+/// Single-flight token manager enforcing at-most-once Hydra refresh-token submission,
+/// single-writer store ownership, and UUID-keyed staged credential publication:
+/// - **Single-writer store ownership**: [`TokenManager::new`] acquires an exclusive in-process
+///   [`StoreWriterLease`] keyed by `SecureStore::writer_scope_id()` (or store pointer), paired
+///   with OS `flock` locks in `MessengerEngine`, `amsg-cli::ProfileLock`, and `KeychainSecureStore`.
+/// - **UUID-keyed staged publication (`slot.<uuid>` / `head`)**: logins and account switches write
+///   self-contained [`StoredSessionRecord`]s into a fresh UUID key, claim publication via
 ///   [`PublishGate`] CAS, and flip `head` atomically. Forced termination before publication
 ///   leaves staged credentials invisible on disk.
 /// - **In-place write-ahead invalidation**: before any `POST /oauth2/token` refresh is sent,
@@ -534,8 +611,13 @@ pub struct TokenManager {
 }
 
 impl TokenManager {
-    pub fn new(oidc: OidcClient, config: OidcConfig, store: Arc<dyn SecureStore>) -> Self {
-        Self {
+    pub fn new(
+        oidc: OidcClient,
+        config: OidcConfig,
+        store: Arc<dyn SecureStore>,
+    ) -> DomainResult<Self> {
+        let writer_lease = StoreWriterLease::acquire(&store)?;
+        Ok(Self {
             inner: Arc::new(TokenManagerInner {
                 admission: Mutex::new(()),
                 publish_gate: PublishGate::new(),
@@ -543,10 +625,11 @@ impl TokenManager {
                 oidc,
                 config,
                 store,
+                _writer_lease: Some(writer_lease),
                 #[cfg(test)]
                 hooks: Arc::new(std::sync::Mutex::new(TestHooks::default())),
             }),
-        }
+        })
     }
 
     fn new_ephemeral(
@@ -567,7 +650,10 @@ impl TokenManager {
         }) {
             let _ = store.set(&slot_key(slot_id), &slot_raw);
         }
-        if let Ok(head_raw) = serde_json::to_string(&Head::Active { id: slot_id }) {
+        if let Ok(head_raw) = serde_json::to_string(&Head::Active {
+            slot: None,
+            id: slot_id,
+        }) {
             let _ = store.set(SESSION_HEAD_KEY, &head_raw);
         }
         let initial = TokenState {
@@ -586,6 +672,7 @@ impl TokenManager {
                     oidc,
                     config,
                     store,
+                    _writer_lease: None,
                     #[cfg(test)]
                     hooks: Arc::new(std::sync::Mutex::new(TestHooks::default())),
                 }),
@@ -744,7 +831,10 @@ impl TokenManager {
                             }
 
                             // Step 4: Publish new selector atomically.
-                            let new_head = Head::Active { id: next_id };
+                            let new_head = Head::Active {
+                                slot: None,
+                                id: next_id,
+                            };
                             let new_head_raw = serde_json::to_string(&new_head).map_err(|e| {
                                 DomainError::Storage(format!("serialize session head: {e}"))
                             })?;
@@ -783,11 +873,14 @@ impl TokenManager {
                             });
 
                             // Step 6: Best-effort cleanup of ONLY the previously superseded slot
-                            // and any legacy v1 key (never touching any concurrent writer's slot).
-                            if let Head::Active { id: old_id } = current_head
-                                && old_id != next_id
+                            // and any legacy v1/Round-20 key.
+                            if let Head::Active {
+                                slot: old_slot,
+                                id: old_id,
+                            } = current_head
+                                && (old_slot.is_some() || old_id != next_id)
                             {
-                                let _ = store.delete(&slot_key(old_id));
+                                let _ = store.delete(&head_slot_key(old_slot, old_id));
                             }
                             if let Some(old_id) = prev_slot
                                 && old_id != next_id
@@ -798,6 +891,17 @@ impl TokenManager {
                             Ok((g, prev, prev_meta, raw_rx))
                         }
                         None => {
+                            // Store-boundary ownership guard: never clear or delete a newer
+                            // selector that does not match this manager's active session.
+                            if let (Some(my_id), Head::Active { id: disk_id, .. }) =
+                                (st.active_slot_id, &current_head)
+                                && *disk_id != my_id
+                            {
+                                return Err(DomainError::Storage(
+                                    "stored session selector was modified externally".into(),
+                                )
+                                .into());
+                            }
                             let empty_raw = serde_json::to_string(&Head::Empty).map_err(|e| {
                                 DomainError::Storage(format!("serialize empty head: {e}"))
                             })?;
@@ -824,8 +928,12 @@ impl TokenManager {
                                     .send(Some(Err(DomainError::Unauthenticated(reason))));
                                 old.raw_rx
                             });
-                            if let Head::Active { id: old_id } = current_head {
-                                let _ = store.delete(&slot_key(old_id));
+                            if let Head::Active {
+                                slot: old_slot,
+                                id: old_id,
+                            } = current_head
+                            {
+                                let _ = store.delete(&head_slot_key(old_slot, old_id));
                             }
                             if let Some(old_id) = prev_slot {
                                 let _ = store.delete(&slot_key(old_id));
@@ -913,10 +1021,32 @@ impl TokenManager {
                     )));
                 }
                 let slot_id = match (head, is_legacy) {
-                    (Head::Active { id }, false) => id,
-                    (_, true) => {
-                        migrate_legacy_to_slot(store, &record.session, &expected_client_id)?
+                    (Head::Active { slot: None, id }, false) => id,
+                    (
+                        Head::Active {
+                            slot: Some(legacy_slot),
+                            ..
+                        },
+                        false,
+                    ) => {
+                        let client_id = if record.oauth_client_id.is_empty() {
+                            expected_client_id.as_str()
+                        } else {
+                            record.oauth_client_id.as_str()
+                        };
+                        migrate_to_uuid_slot(
+                            store,
+                            &record.session,
+                            client_id,
+                            Some(legacy_slot.key()),
+                        )?
                     }
+                    (_, true) => migrate_to_uuid_slot(
+                        store,
+                        &record.session,
+                        &expected_client_id,
+                        Some(LEGACY_SESSION_KEY),
+                    )?,
                     _ => {
                         return Err(DomainError::Storage(
                             "inconsistent credential head state".into(),
@@ -989,10 +1119,32 @@ impl TokenManager {
                     ));
                 }
                 let slot_id = match (head, is_legacy) {
-                    (Head::Active { id }, false) => id,
-                    (_, true) => {
-                        migrate_legacy_to_slot(store, &record.session, &expected_client_id)?
+                    (Head::Active { slot: None, id }, false) => id,
+                    (
+                        Head::Active {
+                            slot: Some(legacy_slot),
+                            ..
+                        },
+                        false,
+                    ) => {
+                        let client_id = if record.oauth_client_id.is_empty() {
+                            expected_client_id.as_str()
+                        } else {
+                            record.oauth_client_id.as_str()
+                        };
+                        migrate_to_uuid_slot(
+                            store,
+                            &record.session,
+                            client_id,
+                            Some(legacy_slot.key()),
+                        )?
                     }
+                    (_, true) => migrate_to_uuid_slot(
+                        store,
+                        &record.session,
+                        &expected_client_id,
+                        Some(LEGACY_SESSION_KEY),
+                    )?,
                     _ => {
                         return Err(DomainError::Storage(
                             "inconsistent credential head state".into(),
@@ -1465,12 +1617,35 @@ fn reconcile_persistence_in_state(
         Persistence::SaveCurrent(_) => write_active_slot_in_state(store, st, client_id),
         Persistence::RestoreHead {
             target,
+            attempted_head,
             rejected_slot_id,
             ..
         } => {
+            // Store-boundary ownership guard: verify `head` has not been superseded by
+            // another external writer before restoring `target`.
+            let (observed_head, observed_has_key) = read_head_only(store)?;
+            let observed_target = if observed_has_key {
+                HeadTarget::Present(observed_head)
+            } else {
+                HeadTarget::Absent
+            };
+            let attempted_target = HeadTarget::Present(attempted_head.clone());
+            if observed_target != attempted_target && observed_target != target {
+                let err = DomainError::Storage(
+                    "stored session selector was modified externally before rollback".into(),
+                );
+                st.persistence = Persistence::RestoreHead {
+                    target,
+                    attempted_head,
+                    rejected_slot_id,
+                    error: err.clone(),
+                };
+                return Err(err);
+            }
             if let Err(err) = restore_head_target(store, &target) {
                 st.persistence = Persistence::RestoreHead {
                     target,
+                    attempted_head,
                     rejected_slot_id,
                     error: err.clone(),
                 };
@@ -1535,6 +1710,7 @@ fn resolve_uncertain_head_write(
                 // Rollback also failed: `attempted_head` may still be selected on disk!
                 st.persistence = Persistence::RestoreHead {
                     target: previous_target.clone(),
+                    attempted_head: attempted_head.clone(),
                     rejected_slot_id,
                     error: err.clone(),
                 };
@@ -1548,6 +1724,7 @@ fn resolve_uncertain_head_write(
             // Cannot read selector to resolve whether `attempted_head` became visible.
             st.persistence = Persistence::RestoreHead {
                 target: previous_target.clone(),
+                attempted_head: attempted_head.clone(),
                 rejected_slot_id,
                 error: err.clone(),
             };
@@ -1559,10 +1736,11 @@ fn resolve_uncertain_head_write(
     }
 }
 
-fn migrate_legacy_to_slot(
+fn migrate_to_uuid_slot(
     store: &dyn SecureStore,
     session: &AuthSession,
     client_id: &str,
+    cleanup_legacy_key: Option<&str>,
 ) -> DomainResult<Uuid> {
     let slot_id = Uuid::new_v4();
     let slot_raw = serde_json::to_string(&CredentialSlot {
@@ -1574,10 +1752,15 @@ fn migrate_legacy_to_slot(
     })
     .map_err(|e| DomainError::Storage(format!("serialize migrated slot: {e}")))?;
     store.set(&slot_key(slot_id), &slot_raw)?;
-    let head_raw = serde_json::to_string(&Head::Active { id: slot_id })
-        .map_err(|e| DomainError::Storage(format!("serialize migrated head: {e}")))?;
+    let head_raw = serde_json::to_string(&Head::Active {
+        slot: None,
+        id: slot_id,
+    })
+    .map_err(|e| DomainError::Storage(format!("serialize migrated head: {e}")))?;
     store.set(SESSION_HEAD_KEY, &head_raw)?;
-    let _ = store.delete(LEGACY_SESSION_KEY);
+    if let Some(old_key) = cleanup_legacy_key {
+        let _ = store.delete(old_key);
+    }
     Ok(slot_id)
 }
 
@@ -1930,11 +2113,14 @@ mod tests {
         };
 
         let store = Arc::new(InMemorySecureStore::default());
-        let mgr = Arc::new(TokenManager::new(
-            OidcClient::hardened().unwrap(),
-            OidcConfig::default(),
-            store,
-        ));
+        let mgr = Arc::new(
+            TokenManager::new(
+                OidcClient::hardened().unwrap(),
+                OidcConfig::default(),
+                store,
+            )
+            .unwrap(),
+        );
 
         // --- Part 1: Deterministic barrier BEFORE WAL ---
         let (pre_arrived_tx, pre_arrived_rx) = oneshot::channel();
@@ -2066,11 +2252,14 @@ mod tests {
             expires_at_unix_secs: Some(1),
         };
 
-        let mgr = Arc::new(TokenManager::new(
-            OidcClient::hardened().unwrap(),
-            OidcConfig::default(),
-            Arc::new(InMemorySecureStore::default()),
-        ));
+        let mgr = Arc::new(
+            TokenManager::new(
+                OidcClient::hardened().unwrap(),
+                OidcConfig::default(),
+                Arc::new(InMemorySecureStore::default()),
+            )
+            .unwrap(),
+        );
         let g1 = mgr
             .set_session_with_metadata(make_sess("dev-fence", "old-at", "rt-1"), Some(meta.clone()))
             .await
@@ -2099,11 +2288,14 @@ mod tests {
         ));
         assert_eq!(token_hits.load(Ordering::SeqCst), 1);
 
-        let mgr2 = Arc::new(TokenManager::new(
-            OidcClient::hardened().unwrap(),
-            OidcConfig::default(),
-            Arc::new(InMemorySecureStore::default()),
-        ));
+        let mgr2 = Arc::new(
+            TokenManager::new(
+                OidcClient::hardened().unwrap(),
+                OidcConfig::default(),
+                Arc::new(InMemorySecureStore::default()),
+            )
+            .unwrap(),
+        );
         let g2 = mgr2
             .set_session_with_metadata(make_sess("dev-stall", "old-at-2", "rt-2"), Some(meta))
             .await
@@ -2145,11 +2337,14 @@ mod tests {
         // Case 1: `force_shutdown()` fires AFTER inactive slot is staged, BEFORE publication claim.
         // Crash snapshot BEFORE returning control MUST still select session A (NEVER B)!
         let store1 = Arc::new(InMemorySecureStore::default());
-        let mgr1 = Arc::new(TokenManager::new(
-            OidcClient::hardened().unwrap(),
-            OidcConfig::default(),
-            store1.clone(),
-        ));
+        let mgr1 = Arc::new(
+            TokenManager::new(
+                OidcClient::hardened().unwrap(),
+                OidcConfig::default(),
+                store1.clone(),
+            )
+            .unwrap(),
+        );
         mgr1.set_session(make_sess("dev-a", "at-a")).await.unwrap();
 
         let (arr_tx, arr_rx) = mpsc::channel();
@@ -2188,11 +2383,14 @@ mod tests {
         // already succeeded -> `PUBLISHING -> CLOSING_AFTER_PUBLISH`). Documented irrevocable
         // commit boundary: publication completes cleanly, selector points to B, and manager closes.
         let store2 = Arc::new(InMemorySecureStore::default());
-        let mgr2 = Arc::new(TokenManager::new(
-            OidcClient::hardened().unwrap(),
-            OidcConfig::default(),
-            store2.clone(),
-        ));
+        let mgr2 = Arc::new(
+            TokenManager::new(
+                OidcClient::hardened().unwrap(),
+                OidcConfig::default(),
+                store2.clone(),
+            )
+            .unwrap(),
+        );
         mgr2.set_session(make_sess("dev-a2", "at-a2"))
             .await
             .unwrap();

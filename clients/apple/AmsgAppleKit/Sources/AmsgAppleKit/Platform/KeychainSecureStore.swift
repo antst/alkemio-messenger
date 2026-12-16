@@ -1,5 +1,8 @@
 import AmsgFFI
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 #if canImport(Security)
 import Security
 #endif
@@ -8,17 +11,72 @@ import Security
 ///
 /// Stores OAuth access/refresh token bundles using `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
 /// so background sync and push notification extensions can access tokens without iCloud Keychain leakage.
+/// Enforces single-writer ownership both in-process (`writerScopeId()`) and across OS processes
+/// via an exclusive non-blocking `flock` on the per-service lock file.
 public final class KeychainSecureStore: FfiSecureStore, @unchecked Sendable {
     public let service: String
     private let accessGroup: String?
+    private let lock = NSLock()
+    private var lockFd: Int32 = -1
 
     public init(service: String = "io.alkem.messenger", accessGroup: String? = nil) {
         self.service = service
         self.accessGroup = accessGroup
     }
 
+    deinit {
+        #if canImport(Darwin)
+        if lockFd >= 0 {
+            close(lockFd)
+            lockFd = -1
+        }
+        #endif
+    }
+
+    public func writerScopeId() -> String? {
+        "keychain:\(service):\(accessGroup ?? "")"
+    }
+
+    private func ensureCrossProcessLock() throws {
+        #if canImport(Darwin)
+        lock.lock()
+        defer { lock.unlock() }
+        if lockFd >= 0 {
+            return
+        }
+        let baseDir =
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let lockDir = baseDir.appendingPathComponent(service, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+        } catch {
+            throw FfiError.Storage(
+                message: "Failed to create Keychain lock directory: \(error.localizedDescription)"
+            )
+        }
+        let suffix = accessGroup.map { "-\($0)" } ?? ""
+        let lockURL = lockDir.appendingPathComponent(".amsg-keychain\(suffix).lock")
+        let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw FfiError.Storage(
+                message: "Failed to open Keychain writer lock (errno \(errno))"
+            )
+        }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let err = errno
+            close(fd)
+            throw FfiError.Storage(
+                message: "Keychain service \(service) is already locked by another process (errno \(err))"
+            )
+        }
+        lockFd = fd
+        #endif
+    }
+
     public func get(key: String) throws -> String? {
         #if canImport(Security)
+        try ensureCrossProcessLock()
         var query = baseQuery(for: key)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -42,6 +100,7 @@ public final class KeychainSecureStore: FfiSecureStore, @unchecked Sendable {
 
     public func set(key: String, value: String) throws {
         #if canImport(Security)
+        try ensureCrossProcessLock()
         guard let data = value.data(using: .utf8) else {
             throw FfiError.Storage(message: "Failed to encode secret as UTF-8")
         }
@@ -84,6 +143,7 @@ public final class KeychainSecureStore: FfiSecureStore, @unchecked Sendable {
 
     public func delete(key: String) throws {
         #if canImport(Security)
+        try ensureCrossProcessLock()
         let status = SecItemDelete(baseQuery(for: key) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw FfiError.Storage(message: "Keychain delete failed (OSStatus \(status))")
@@ -137,5 +197,9 @@ public final class InMemorySecureStore: FfiSecureStore, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         values.removeValue(forKey: key)
+    }
+
+    public func writerScopeId() -> String? {
+        "memory:\(ObjectIdentifier(self).hashValue)"
     }
 }

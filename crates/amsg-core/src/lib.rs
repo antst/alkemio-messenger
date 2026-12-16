@@ -273,8 +273,13 @@ impl RevokeTokenGuard {
         self.armed = None;
     }
 
-    fn take_grant_state_and_disarm(&mut self) -> Option<Arc<Mutex<LoginGrantState>>> {
-        self.armed.take().map(|a| a.state)
+    /// Transfers both the grant state and the active `LoginExchangeGuard` out of this guard
+    /// so callers can keep `active_login_exchanges > 0` until the deferred entry is inserted
+    /// into `deferred_uncertain_login_revocations` (preventing shutdown from racing past it).
+    fn take_for_deferred_registration(
+        &mut self,
+    ) -> Option<(Arc<Mutex<LoginGrantState>>, LoginExchangeGuard)> {
+        self.armed.take().map(|a| (a.state, a.login_guard))
     }
 
     async fn revoke_now(&mut self) {
@@ -409,43 +414,39 @@ type DeferredUncertainRevocations = Vec<(Uuid, Arc<Mutex<LoginGrantState>>)>;
 /// Moves any deferred uncertain login grants whose `RestoreHead` rollback has now been
 /// confirmed on disk by `TokenManager` into `pending_login_revocations` so they can be
 /// revoked through the unified detached `InFlightSlot` path.
+///
+/// Strictly cancellation-safe: acquires `deferred` and `pending` locks BEFORE calling
+/// `tokens.take_reconciled_rejected_slots().await` as the final `.await`, then transfers
+/// matching grants synchronously with zero `.await` points so a shutdown timeout can never
+/// drop a consumed notification or deferred grant.
 async fn promote_reconciled_login_revocations_into(
     tokens: &TokenManager,
     deferred: &Mutex<DeferredUncertainRevocations>,
     pending: &Mutex<Vec<PendingLoginRevocation>>,
 ) -> Vec<PendingLoginRevocation> {
+    let mut def = deferred.lock().await;
+    let mut pend = pending.lock().await;
     let reconciled = tokens.take_reconciled_rejected_slots().await;
     if reconciled.is_empty() {
         return Vec::new();
     }
     let reconciled_set: HashSet<Uuid> = reconciled.into_iter().collect();
-    let mut ready_states = Vec::new();
-    {
-        let mut def = deferred.lock().await;
-        let mut remaining = Vec::with_capacity(def.len());
-        for (slot_id, state) in def.drain(..) {
-            if reconciled_set.contains(&slot_id) {
-                ready_states.push(state);
-            } else {
-                remaining.push((slot_id, state));
-            }
+    let mut promoted = Vec::new();
+    let mut remaining = Vec::with_capacity(def.len());
+    for (slot_id, state) in def.drain(..) {
+        if reconciled_set.contains(&slot_id) {
+            let entry = PendingLoginRevocation {
+                id: Uuid::new_v4(),
+                state,
+                in_flight: InFlightSlot::new(),
+            };
+            pend.push(entry.clone());
+            promoted.push(entry);
+        } else {
+            remaining.push((slot_id, state));
         }
-        *def = remaining;
     }
-    if ready_states.is_empty() {
-        return Vec::new();
-    }
-    let mut promoted = Vec::with_capacity(ready_states.len());
-    let mut pend = pending.lock().await;
-    for state in ready_states {
-        let entry = PendingLoginRevocation {
-            id: Uuid::new_v4(),
-            state,
-            in_flight: InFlightSlot::new(),
-        };
-        pend.push(entry.clone());
-        promoted.push(entry);
-    }
+    *def = remaining;
     promoted
 }
 
@@ -848,17 +849,90 @@ pub struct MessengerEngine {
     /// while `logout()` was waiting on `push_lock`, keyed by `(ActorId, Uuid)`.
     completed_orphan_unsubscribes: Arc<Mutex<HashSet<PushSubKey>>>,
     events: broadcast::Sender<CoreEvent>,
+    /// Exclusive in-process + cross-process lock on `<data_dir>/.amsg-engine.lock` enforcing
+    /// single active `MessengerEngine` ownership per data directory.
+    _dir_lock: EngineDirLock,
+}
+
+struct EngineDirLock {
+    key: PathBuf,
+    _file: std::fs::File,
+}
+
+fn active_engine_dirs() -> &'static StdMutex<HashSet<PathBuf>> {
+    static ACTIVE_DIRS: std::sync::OnceLock<StdMutex<HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ACTIVE_DIRS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+impl EngineDirLock {
+    fn acquire(data_dir: &std::path::Path) -> DomainResult<Self> {
+        std::fs::create_dir_all(data_dir).map_err(|e| {
+            DomainError::Storage(format!(
+                "create engine data dir {}: {e}",
+                data_dir.display()
+            ))
+        })?;
+        let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let lock_path = canonical.join(".amsg-engine.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                DomainError::Storage(format!("open engine lock {}: {e}", lock_path.display()))
+            })?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(DomainError::Unavailable(format!(
+                    "data directory {} is already in use by another Alkemio Messenger instance",
+                    canonical.display()
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(DomainError::Storage(format!(
+                    "lock engine dir {}: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
+        let mut guard = active_engine_dirs()
+            .lock()
+            .map_err(|_| DomainError::Storage("engine dir lock registry poisoned".into()))?;
+        if !guard.insert(canonical.clone()) {
+            return Err(DomainError::Unavailable(format!(
+                "data directory {} is already in use by another Alkemio Messenger instance",
+                canonical.display()
+            )));
+        }
+        Ok(Self {
+            key: canonical,
+            _file: file,
+        })
+    }
+}
+
+impl Drop for EngineDirLock {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = active_engine_dirs().lock() {
+            guard.remove(&self.key);
+        }
+    }
 }
 
 impl MessengerEngine {
     pub fn new(config: EngineConfig, secure_store: Arc<dyn SecureStore>) -> DomainResult<Self> {
+        let dir_lock = EngineDirLock::acquire(&config.data_dir)?;
         let http = reqwest::Client::new();
         let oidc = OidcClient::hardened()?;
         let tokens = Arc::new(TokenManager::new(
             oidc.clone(),
             config.oidc.clone(),
             secure_store,
-        ));
+        )?);
         let (events, _) = broadcast::channel(512);
 
         Ok(Self {
@@ -893,6 +967,7 @@ impl MessengerEngine {
             pending_matrix_logouts: Arc::new(Mutex::new(Vec::new())),
             completed_orphan_unsubscribes: Arc::new(Mutex::new(HashSet::new())),
             events,
+            _dir_lock: dir_lock,
         })
     }
 
@@ -1264,16 +1339,18 @@ impl MessengerEngine {
                         drop(_lifecycle);
                         if let Some(slot_id) = err.uncertain_slot_id {
                             // Never revoke a credential that may have already become the
-                            // selected restorable session on disk; retain its grant handle
-                            // until `TokenManager` confirms `RestoreHead` rolled back the
-                            // selector, at which point it promotes into `pending_login_revocations`.
-                            if let Some(grant_state) =
-                                ctx.revoke_guard.take_grant_state_and_disarm()
+                            // selected restorable session on disk; keep `LoginExchangeGuard`
+                            // active until `(slot_id, grant_state)` is registered in
+                            // `deferred_uncertain_login_revocations` so `shutdown()` cannot
+                            // race past registration and miss the handle.
+                            if let Some((grant_state, login_guard)) =
+                                ctx.revoke_guard.take_for_deferred_registration()
                             {
                                 deferred_uncertain_login_revocations
                                     .lock()
                                     .await
                                     .push((slot_id, grant_state));
+                                drop(login_guard);
                             } else {
                                 ambiguous_login_activation.store(true, Ordering::Release);
                             }

@@ -69,6 +69,10 @@ pub trait FfiSecureStore: Send + Sync {
     fn get(&self, key: String) -> Result<Option<String>, FfiError>;
     fn set(&self, key: String, value: String) -> Result<(), FfiError>;
     fn delete(&self, key: String) -> Result<(), FfiError>;
+    /// Stable identifier of the backing credential namespace (e.g.
+    /// `"keychain:<service>:<accessGroup>"`), used by `TokenManager` to enforce
+    /// single active writer ownership across instances.
+    fn writer_scope_id(&self) -> Option<String>;
 }
 
 /// Reactive callback interface implemented by SwiftUI (`@Observable`) / Jetpack Compose (`StateFlow`)
@@ -97,6 +101,10 @@ impl SecureStore for SecureStoreBridge {
         self.0
             .delete(key.to_string())
             .map_err(|e| DomainError::Storage(e.to_string()))
+    }
+
+    fn writer_scope_id(&self) -> Option<String> {
+        self.0.writer_scope_id()
     }
 }
 

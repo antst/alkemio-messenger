@@ -144,7 +144,8 @@ async fn restore_then_refresh_discovers_metadata_without_deadlocking() {
         OidcClient::new(reqwest::Client::new()),
         OidcConfig::default(),
         store.clone(),
-    );
+    )
+    .unwrap();
     mgr1.set_session(AuthSession {
         homeserver_url: base.clone(),
         graphql_url: base.join("/graphql").unwrap(),
@@ -160,11 +161,15 @@ async fn restore_then_refresh_discovers_metadata_without_deadlocking() {
     .unwrap();
 
     // Fresh instance simulates app relaunch with NO preloaded metadata.
-    let mgr2 = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        store,
-    ));
+    drop(mgr1);
+    let mgr2 = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            store,
+        )
+        .unwrap(),
+    );
     let (_, session_gen) = mgr2.restore_session().await.unwrap().unwrap();
     let provider = mgr2.scoped_provider(session_gen);
 
@@ -206,11 +211,14 @@ async fn restore_then_refresh_discovers_metadata_without_deadlocking() {
 async fn scoped_provider_coalesces_401s_and_never_crosses_account_sessions() {
     let (base, _, refresh_calls, _) = spawn_oidc_mock().await;
     let store = Arc::new(InMemorySecureStore::default());
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        store,
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            store,
+        )
+        .unwrap(),
+    );
 
     let future_exp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -376,11 +384,14 @@ async fn stalled_refresh_does_not_block_switch_and_cancelled_caller_persists_rot
     });
 
     let store = Arc::new(InMemorySecureStore::default());
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        store,
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            store,
+        )
+        .unwrap(),
+    );
 
     let actor_a = ActorId(Uuid::new_v4());
     let gen_a = mgr
@@ -533,11 +544,14 @@ async fn superseded_discovery_never_routes_new_session_refresh_to_old_provider()
     let (base_b, _, _, recorded_b) = spawn_oidc_mock().await;
 
     let store = Arc::new(InMemorySecureStore::default());
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        store,
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            store,
+        )
+        .unwrap(),
+    );
 
     let actor_a = ActorId(Uuid::new_v4());
     let gen_a = mgr
@@ -686,11 +700,14 @@ async fn failed_inflight_refresh_handoff_never_replays_spent_token_on_logout() {
         }
     });
 
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        Arc::new(InMemorySecureStore::default()),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
     let actor = ActorId(Uuid::new_v4());
     let g = mgr
         .set_session(AuthSession {
@@ -802,11 +819,14 @@ async fn logout_provider_cancel_during_adopt_inflight_preserves_rotated_token() 
         }
     });
 
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        Arc::new(InMemorySecureStore::default()),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
     let actor = ActorId(Uuid::new_v4());
     let g = mgr
         .set_session(AuthSession {
@@ -909,11 +929,14 @@ async fn drain_inflight_refresh_waits_for_detached_rotation_to_persist() {
     });
 
     let store = Arc::new(InMemorySecureStore::default());
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        store.clone(),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            store.clone(),
+        )
+        .unwrap(),
+    );
     let actor = ActorId(Uuid::new_v4());
     let g = mgr
         .set_session(AuthSession {
@@ -947,11 +970,13 @@ async fn drain_inflight_refresh_waits_for_detached_rotation_to_persist() {
     mgr.drain_inflight_refresh().await.unwrap();
 
     // Fresh TokenManager reading the same SecureStore MUST see the persisted rotated refresh token.
+    drop(mgr);
     let mgr2 = TokenManager::new(
         OidcClient::new(reqwest::Client::new()),
         OidcConfig::default(),
         store,
-    );
+    )
+    .unwrap();
     let (restored, _) = mgr2.restore_session().await.unwrap().unwrap();
     assert_eq!(restored.access_token, "drained-at");
     assert_eq!(restored.refresh_token.as_deref(), Some("drained-rt"));
@@ -1034,11 +1059,14 @@ async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task
         inner: InMemorySecureStore::default(),
         fail_mode: AtomicU8::new(0),
     });
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        store.clone(),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            store.clone(),
+        )
+        .unwrap(),
+    );
     let actor = ActorId(Uuid::new_v4());
     let g = mgr
         .set_session(AuthSession {
@@ -1150,11 +1178,14 @@ async fn failed_after_dispatch_refresh_never_replays_spent_token_after_settling(
         account_management_uri: None,
     };
     let secure_store = Arc::new(InMemorySecureStore::default());
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        secure_store.clone(),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            secure_store.clone(),
+        )
+        .unwrap(),
+    );
     let actor = ActorId(Uuid::new_v4());
     let g = mgr
         .set_session_with_metadata(
@@ -1179,28 +1210,32 @@ async fn failed_after_dispatch_refresh_never_replays_spent_token_after_settling(
     assert!(provider.access_token().await.is_err());
     assert_eq!(token_hits.load(Ordering::SeqCst), 1);
 
-    // After the task settles, neither a subsequent foreground refresh, a cold restart through
-    // a fresh `TokenManager` reading the same `SecureStore`, NOR logout may replay the spent token!
+    // After the task settles, neither a subsequent foreground refresh, logout, NOR a cold
+    // restart through a fresh `TokenManager` reading the same `SecureStore` may replay the spent token!
     assert!(matches!(
         provider.access_token().await,
         Err(DomainError::Unauthenticated(_))
     ));
-    let fresh_mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        secure_store,
-    ));
-    let (restored, fresh_gen) = fresh_mgr.restore_session().await.unwrap().unwrap();
-    assert!(restored.refresh_token.is_none());
-    assert!(matches!(
-        fresh_mgr.scoped_provider(fresh_gen).access_token().await,
-        Err(DomainError::Unauthenticated(_))
-    ));
+    let crash_rec = amsg_auth::read_stored_session_record(&*secure_store)
+        .unwrap()
+        .unwrap();
+    assert!(crash_rec.session.refresh_token.is_none());
     let (_, logout_provider) = mgr.take_session_for_logout().await.unwrap().unwrap();
     assert!(matches!(
         logout_provider.access_token().await,
         Err(DomainError::Unauthenticated(_))
     ));
+    drop(provider);
+    drop(mgr);
+    let fresh_mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            secure_store,
+        )
+        .unwrap(),
+    );
+    assert!(fresh_mgr.restore_session().await.unwrap().is_none());
     assert_eq!(token_hits.load(Ordering::SeqCst), 1);
 }
 
@@ -1211,7 +1246,8 @@ async fn restore_matching_session_rejects_changed_graphql_url() {
         OidcClient::new(reqwest::Client::new()),
         OidcConfig::default(),
         store.clone(),
-    );
+    )
+    .unwrap();
     let actor = ActorId(Uuid::new_v4());
     let expected = AuthSession {
         homeserver_url: Url::parse("https://alkem.io").unwrap(),
@@ -1227,14 +1263,26 @@ async fn restore_matching_session_rejects_changed_graphql_url() {
     let mut swapped = expected.clone();
     swapped.graphql_url = Url::parse("https://other.alkem.io/graphql").unwrap();
     swapped.access_token = "at-other".into();
+    drop(mgr);
     let mgr_other = TokenManager::new(
         OidcClient::new(reqwest::Client::new()),
         OidcConfig::default(),
-        store,
-    );
+        store.clone(),
+    )
+    .unwrap();
     mgr_other.set_session(swapped).await.unwrap();
+    drop(mgr_other);
 
-    let err = mgr.restore_matching_session(&expected).await.unwrap_err();
+    let mgr_restore = TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        store,
+    )
+    .unwrap();
+    let err = mgr_restore
+        .restore_matching_session(&expected)
+        .await
+        .unwrap_err();
     assert!(matches!(err, DomainError::Unauthenticated(_)));
 }
 
@@ -1311,11 +1359,14 @@ async fn queued_refresh_uses_generation_bound_metadata_not_replacement_endpoint(
         account_management_uri: None,
     };
 
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        Arc::new(InMemorySecureStore::default()),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
     let actor = ActorId(Uuid::new_v4());
     let sess1 = AuthSession {
         homeserver_url: base.clone(),
@@ -1436,11 +1487,14 @@ async fn logout_during_cold_discovery_restores_unspent_refresh_token_and_preserv
         }
     });
 
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
-        OidcConfig::default(),
-        Arc::new(InMemorySecureStore::default()),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
     let actor = ActorId(Uuid::new_v4());
     let g = mgr
         .set_session(AuthSession {
@@ -1528,11 +1582,14 @@ async fn missing_or_identical_rotated_refresh_token_never_resurrects_spent_rt() 
 
     for (idx, expected_at) in [(0usize, "at-no-rt"), (1usize, "at-same-rt")] {
         case.store(idx, Ordering::SeqCst);
-        let mgr = Arc::new(TokenManager::new(
-            OidcClient::hardened().unwrap(),
-            OidcConfig::default(),
-            Arc::new(InMemorySecureStore::default()),
-        ));
+        let mgr = Arc::new(
+            TokenManager::new(
+                OidcClient::hardened().unwrap(),
+                OidcConfig::default(),
+                Arc::new(InMemorySecureStore::default()),
+            )
+            .unwrap(),
+        );
         let actor = ActorId(Uuid::new_v4());
         let g = mgr
             .set_session_with_metadata(
@@ -1650,11 +1707,14 @@ async fn dirty_retry_cold_restore_and_reversible_shutdown_invariants() {
         inner: InMemorySecureStore::default(),
         fail_mode: AtomicU8::new(0),
     });
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        store.clone(),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            store.clone(),
+        )
+        .unwrap(),
+    );
     let actor = ActorId(Uuid::new_v4());
     let g1 = mgr
         .set_session_with_metadata(
@@ -1728,11 +1788,14 @@ async fn dirty_retry_cold_restore_and_reversible_shutdown_invariants() {
         inner: InMemorySecureStore::default(),
         fail_mode: AtomicU8::new(0),
     });
-    let mgr2 = Arc::new(TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        store2.clone(),
-    ));
+    let mgr2 = Arc::new(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            store2.clone(),
+        )
+        .unwrap(),
+    );
     let g_force = mgr2
         .set_session_with_metadata(
             AuthSession {
@@ -1801,11 +1864,14 @@ async fn force_refresh_current_rejects_interleaved_account_switch() {
         registration_endpoint: None,
         account_management_uri: None,
     };
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        Arc::new(InMemorySecureStore::default()),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
     let actor_a = ActorId(Uuid::new_v4());
     let actor_b = ActorId(Uuid::new_v4());
     mgr.set_session_with_metadata(
@@ -1894,11 +1960,14 @@ async fn blocked_keychain_write_honors_shutdown_timeout_and_nonblocking_force_sh
         blocked_tx: Mutex::new(Some(blocked_tx)),
         release_rx: Mutex::new(Some(release_rx)),
     });
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        store.clone(),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            store.clone(),
+        )
+        .unwrap(),
+    );
     let actor = ActorId(Uuid::new_v4());
     let base = Url::parse("http://127.0.0.1:9").unwrap();
     let sess = AuthSession {
@@ -1994,11 +2063,14 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         inner: InMemorySecureStore::default(),
         mode: AtomicU8::new(0),
     });
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        store.clone(),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            store.clone(),
+        )
+        .unwrap(),
+    );
     let base = Url::parse("https://alkem.io").unwrap();
     let make_sess = |dev: &str, at: &str| {
         let actor = ActorId(Uuid::new_v4());
@@ -2082,6 +2154,7 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
     );
     assert!(mgr.take_session_for_logout().await.unwrap().is_some());
     assert!(mgr.read_stored_session().unwrap().is_none());
+    drop(mgr);
 
     // 5. Fresh CLI manager (`st.session == None`) with a different `client_id` failing on `head`
     //    MUST preserve BOTH session A AND A's self-contained `oauth_client_id`!
@@ -2093,12 +2166,14 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         client_id: "client-b".into(),
         ..OidcConfig::default()
     };
-    let mgr_a = TokenManager::new(OidcClient::hardened().unwrap(), cfg_a, store.clone());
+    let mgr_a = TokenManager::new(OidcClient::hardened().unwrap(), cfg_a, store.clone()).unwrap();
     mgr_a
         .set_session(make_sess("cli-prev", "at-cli-prev"))
         .await
         .unwrap();
-    let fresh_cli_b = TokenManager::new(OidcClient::hardened().unwrap(), cfg_b, store.clone());
+    drop(mgr_a);
+    let fresh_cli_b =
+        TokenManager::new(OidcClient::hardened().unwrap(), cfg_b, store.clone()).unwrap();
     store.mode.store(1, Ordering::SeqCst);
     assert!(matches!(
         fresh_cli_b
@@ -2146,18 +2221,21 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         OidcClient::hardened().unwrap(),
         OidcConfig::default(),
         fgo.clone(),
-    );
+    )
+    .unwrap();
     mgr_seed
         .set_session(make_sess("keep", "at-keep"))
         .await
         .unwrap();
+    drop(mgr_seed);
     let sets_before = fgo.set_calls.load(Ordering::SeqCst);
     let dels_before = fgo.delete_calls.load(Ordering::SeqCst);
     let cold_mgr = TokenManager::new(
         OidcClient::hardened().unwrap(),
         OidcConfig::default(),
         fgo.clone(),
-    );
+    )
+    .unwrap();
     fgo.fail_get.store(true, Ordering::SeqCst);
     assert!(matches!(
         cold_mgr.set_session(make_sess("new", "at-new")).await,
@@ -2230,11 +2308,14 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         inner: InMemorySecureStore::default(),
         fail_substr: Mutex::new(Some("dirty-rot-at".into())),
     });
-    let dirty_mgr = Arc::new(TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        dirty_store.clone(),
-    ));
+    let dirty_mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            dirty_store.clone(),
+        )
+        .unwrap(),
+    );
     let mut dirty_sess = make_sess("dirty-a", "old-a");
     dirty_sess.homeserver_url = rot_base.clone();
     dirty_sess.expires_at_unix_secs = Some(1);
@@ -2262,12 +2343,10 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         Err(DomainError::Storage(_))
     ));
     // Restart snapshot right after WAL + failed rotated persist MUST have `refresh_token: None` (NEVER R0)!
-    let crash_mgr = TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        dirty_store.clone(),
-    );
-    let (crash_restored, _) = crash_mgr.restore_session().await.unwrap().unwrap();
+    let crash_restored = amsg_auth::read_stored_session_record(&*dirty_store)
+        .unwrap()
+        .unwrap()
+        .session;
     assert!(
         crash_restored.refresh_token.is_none(),
         "restart after refresh WAL must never resurrect R0 from inactive slot or legacy key"
@@ -2358,11 +2437,14 @@ async fn timed_out_shutdown_does_not_close_token_manager_when_keychain_save_fini
         blocked_tx: Mutex::new(Some(blocked_tx)),
         release_rx: Mutex::new(Some(release_rx)),
     });
-    let mgr = Arc::new(TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        store.clone(),
-    ));
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            store.clone(),
+        )
+        .unwrap(),
+    );
     let meta = amsg_auth::AuthMetadata {
         issuer: base.to_string(),
         authorization_endpoint: base.join("/auth").unwrap().to_string(),
@@ -2519,11 +2601,14 @@ async fn restore_head_preserved_across_refresh_legacy_absent_target_and_concurre
         mode: AtomicUsize::new(0),
         first_head_written: std::sync::atomic::AtomicBool::new(false),
     });
-    let mgr1 = Arc::new(TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        store1.clone(),
-    ));
+    let mgr1 = Arc::new(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            store1.clone(),
+        )
+        .unwrap(),
+    );
     let g_a = mgr1
         .set_session(make_sess(actor_a, "dev-a", "at-a1", "rt-a1", Some(1)))
         .await
@@ -2604,7 +2689,8 @@ async fn restore_head_preserved_across_refresh_legacy_absent_target_and_concurre
         OidcClient::hardened().unwrap(),
         OidcConfig::default(),
         store2.clone(),
-    );
+    )
+    .unwrap();
     store2.mode.store(1, Ordering::SeqCst);
     let leg_err = mgr2
         .replace_session_with_metadata_checked(
@@ -2631,44 +2717,171 @@ async fn restore_head_preserved_across_refresh_legacy_absent_target_and_concurre
         .expect("valid legacy v1 session must remain restorable after rollback");
     assert_eq!(legacy_restored.session.access_token, "at-legacy");
 
-    // Part 3 (Finding 5): Two separate `TokenManager` instances sharing the exact same store
-    // racing concurrent publications MUST NEVER collide on a staging slot or corrupt `head`.
-    let shared_store = Arc::new(InMemorySecureStore::default());
-    let shared_m1 = Arc::new(TokenManager::new(
+    // Part 3 (Round 21 Findings 1, 2, 3):
+    // 3a. Round 20 fixed-slot profile (`amsg.auth.session.b` + `{"Active":{"slot":"B","id":"..."}}`)
+    //     MUST restore with preserved `oauth_client_id`, reject mismatched client_id, migrate
+    //     transparently to UUID-keyed slot, and clean up `amsg.auth.session.b`!
+    let r20_store = Arc::new(InMemorySecureStore::default());
+    let r20_id = Uuid::new_v4();
+    let r20_sess = make_sess(actor_a, "dev-r20", "at-r20", "rt-r20", Some(9_999_999_999));
+    r20_store
+        .set(
+            "amsg.auth.session.b",
+            &serde_json::json!({
+                "id": r20_id,
+                "record": {
+                    "session": r20_sess,
+                    "oauth_client_id": "client-r20"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    r20_store
+        .set(
+            "amsg.auth.session.head",
+            &serde_json::json!({"Active": {"slot": "B", "id": r20_id}}).to_string(),
+        )
+        .unwrap();
+    let r20_read = amsg_auth::read_stored_session_record(&*r20_store)
+        .unwrap()
+        .expect("Round 20 profile must be readable");
+    assert_eq!(r20_read.session.access_token, "at-r20");
+    assert_eq!(r20_read.oauth_client_id, "client-r20");
+
+    // Wrong client_id MUST be rejected before migrating!
+    let wrong_mgr = TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig {
+            client_id: "other-client".into(),
+            ..OidcConfig::default()
+        },
+        r20_store.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        wrong_mgr.restore_session().await,
+        Err(DomainError::InvalidConfig(_))
+    ));
+    drop(wrong_mgr);
+
+    // Matching client_id restores AND migrates cleanly to UUID slot, deleting `.b`.
+    let right_mgr = TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig {
+            client_id: "client-r20".into(),
+            ..OidcConfig::default()
+        },
+        r20_store.clone(),
+    )
+    .unwrap();
+    let (migrated_sess, _) = right_mgr.restore_session().await.unwrap().unwrap();
+    assert_eq!(migrated_sess.access_token, "at-r20");
+    assert!(r20_store.get("amsg.auth.session.b").unwrap().is_none());
+    let migrated_rec = amsg_auth::read_stored_session_record(&*r20_store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(migrated_rec.oauth_client_id, "client-r20");
+    drop(right_mgr);
+
+    // 3b. Single-writer enforcement: two live `TokenManager` instances sharing either the same
+    //     store pointer OR two distinct store objects with the same `writer_scope_id()` MUST
+    //     be rejected immediately with `Unavailable`, and succeed once the owner drops!
+    struct ScopedKeychainMock {
+        inner: InMemorySecureStore,
+        scope: String,
+    }
+    impl SecureStore for ScopedKeychainMock {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)
+        }
+        fn writer_scope_id(&self) -> Option<String> {
+            Some(self.scope.clone())
+        }
+    }
+    let scope_id = format!("keychain:test-{}", Uuid::new_v4());
+    let kc1 = Arc::new(ScopedKeychainMock {
+        inner: InMemorySecureStore::default(),
+        scope: scope_id.clone(),
+    });
+    let kc2 = Arc::new(ScopedKeychainMock {
+        inner: InMemorySecureStore::default(),
+        scope: scope_id,
+    });
+    let owner_mgr = TokenManager::new(
         OidcClient::hardened().unwrap(),
         OidcConfig::default(),
-        shared_store.clone(),
+        kc1.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        TokenManager::new(OidcClient::hardened().unwrap(), OidcConfig::default(), kc1),
+        Err(DomainError::Unavailable(_))
     ));
-    let shared_m2 = Arc::new(TokenManager::new(
+    assert!(matches!(
+        TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            kc2.clone()
+        ),
+        Err(DomainError::Unavailable(_))
+    ));
+    drop(owner_mgr);
+    let next_owner = TokenManager::new(OidcClient::hardened().unwrap(), OidcConfig::default(), kc2)
+        .expect("writer lease must release on Drop");
+    drop(next_owner);
+
+    // 3c. Belt-and-suspenders store-boundary ownership check: if `head` is modified externally,
+    //     `take_session_for_logout` refuses to clear/delete the foreign session's slot!
+    let guard_store = Arc::new(InMemorySecureStore::default());
+    let guard_mgr = TokenManager::new(
         OidcClient::hardened().unwrap(),
         OidcConfig::default(),
-        shared_store.clone(),
-    ));
-    shared_m1
-        .set_session(make_sess(actor_a, "seed", "at-seed", "rt-seed", None))
+        guard_store.clone(),
+    )
+    .unwrap();
+    guard_mgr
+        .set_session(make_sess(actor_a, "dev-own", "at-own", "rt-own", None))
         .await
         .unwrap();
-    let mut tasks = Vec::new();
-    for i in 0..16 {
-        let mgr = if i % 2 == 0 {
-            shared_m1.clone()
-        } else {
-            shared_m2.clone()
-        };
-        let sess = make_sess(
-            if i % 2 == 0 { actor_a } else { actor_b },
-            &format!("dev-race-{i}"),
-            &format!("at-race-{i}"),
-            &format!("rt-race-{i}"),
-            None,
-        );
-        tasks.push(tokio::spawn(async move { mgr.set_session(sess).await }));
-    }
-    for t in tasks {
-        t.await.unwrap().unwrap();
-    }
-    let final_rec = amsg_auth::read_stored_session_record(&*shared_store)
-        .expect("shared store must never produce slot id mismatch or missing slot")
-        .expect("final session must exist");
-    assert!(final_rec.session.access_token.starts_with("at-race-"));
+    let foreign_id = Uuid::new_v4();
+    let foreign_key = format!("amsg.auth.session.slot.{foreign_id}");
+    guard_store
+        .set(
+            &foreign_key,
+            &serde_json::json!({
+                "id": foreign_id,
+                "record": {
+                    "session": make_sess(actor_b, "dev-foreign", "at-foreign", "rt-foreign", None),
+                    "oauth_client_id": "alkemio-messenger"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    guard_store
+        .set(
+            "amsg.auth.session.head",
+            &serde_json::json!({"Active": {"id": foreign_id}}).to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        guard_mgr.take_session_for_logout().await,
+        Err(DomainError::Storage(_))
+    ));
+    assert_eq!(
+        amsg_auth::read_stored_session_record(&*guard_store)
+            .unwrap()
+            .unwrap()
+            .session
+            .access_token,
+        "at-foreign",
+        "stale manager logout must never delete a foreign selector's slot"
+    );
 }

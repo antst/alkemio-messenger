@@ -9,6 +9,13 @@ pub trait SecureStore: Send + Sync {
     fn get(&self, key: &str) -> DomainResult<Option<String>>;
     fn set(&self, key: &str, value: &str) -> DomainResult<()>;
     fn delete(&self, key: &str) -> DomainResult<()>;
+
+    /// Stable identifier of the backing credential namespace (e.g.
+    /// `"file:<canonical_path>"` or `"keychain:<service>:<access_group>"`) used by
+    /// `TokenManager` to enforce single active writer ownership across instances.
+    fn writer_scope_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// In-memory store for tests and ephemeral CLI runs.
