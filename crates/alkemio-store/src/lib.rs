@@ -1644,10 +1644,10 @@ impl LocalStore {
         };
         let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
         let new_ts = message_timestamp_on(&tx, &room_key, fully_read_event_id)?;
-        let defer_clear_unread = read_receipt_event_id == Some(fully_read_event_id);
 
-        let adopted = match room.fully_read_event_id {
-            Some(prev_id) if prev_id == fully_read_event_id => true,
+        // 1. Advance `m.fully_read` monotonically (completely independent of `m.read` receipts).
+        match room.fully_read_event_id {
+            Some(prev_id) if prev_id == fully_read_event_id => {}
             Some(prev_id) => {
                 let prev_ts = message_timestamp_on(&tx, &room_key, prev_id)?;
                 match (new_ts, prev_ts) {
@@ -1658,20 +1658,13 @@ impl LocalStore {
                             params![room_key, fully_read_event_id.0.to_string()],
                         )
                         .map_err(sql_err)?;
-                        true
                     }
-                    (Some(_), Some(_)) => false,
+                    (Some(_), Some(_)) => {}
                     _ => {
                         tx.execute(
-                            "INSERT INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
-                             VALUES (?1, 'fully_read', ?2, ?3)
-                             ON CONFLICT(room_id, kind, event_id) DO UPDATE
-                             SET clear_unread = MAX(room_pending_receipts.clear_unread, excluded.clear_unread)",
-                            params![
-                                room_key,
-                                fully_read_event_id.0.to_string(),
-                                defer_clear_unread as i64
-                            ],
+                            "INSERT OR IGNORE INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
+                             VALUES (?1, 'fully_read', ?2, 0)",
+                            params![room_key, fully_read_event_id.0.to_string()],
                         )
                         .map_err(sql_err)?;
                         if new_ts.is_none() {
@@ -1692,89 +1685,58 @@ impl LocalStore {
                             )
                             .map_err(sql_err)?;
                         }
-                        false
                     }
                 }
             }
             None => {
                 room.fully_read_event_id = Some(fully_read_event_id);
-                true
             }
-        };
+        }
 
-        // Only advance `local_read_receipt_ts_ms` and clear unread/highlight counts from the
-        // actual confirmed `m.read` / `m.read.private` receipt (`read_receipt_event_id`) when it
-        // covers the room's latest known message timestamp.
+        // 2. Record confirmed `m.read` / `m.read.private` receipt independently of `m.fully_read`
+        //    adoption so an unrelated uncached `m.fully_read` anchor can never delay or drop a
+        //    verified local receipt.
         if let Some(receipt_id) = read_receipt_event_id {
-            if receipt_id == fully_read_event_id {
-                if adopted {
-                    if let Some(rt) = new_ts {
-                        local_read_receipt_ts_ms =
-                            Some(local_read_receipt_ts_ms.map_or(rt, |prev| prev.max(rt)));
-                        if receipt_covers_latest(
-                            receipt_id,
-                            Some(rt),
-                            room.last_message_id,
-                            room.last_message_ts_ms,
-                        ) {
-                            room.unread_count = 0;
-                            room.highlight_count = 0;
-                        }
-                    } else if receipt_covers_latest(
-                        receipt_id,
-                        None,
-                        room.last_message_id,
-                        room.last_message_ts_ms,
-                    ) {
-                        room.unread_count = 0;
-                        room.highlight_count = 0;
-                    } else {
-                        tx.execute(
-                            "INSERT INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
-                             VALUES (?1, 'local_read', ?2, 1)
-                             ON CONFLICT(room_id, kind, event_id) DO UPDATE SET clear_unread = 1",
-                            params![room_key, receipt_id.0.to_string()],
-                        )
-                        .map_err(sql_err)?;
-                        let rev = allocate_dirty_target_rev_on(&tx)?;
-                        tx.execute(
-                            "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
-                             ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
-                            params![room_key, receipt_id.0.to_string(), rev],
-                        )
-                        .map_err(sql_err)?;
-                    }
-                }
+            let receipt_ts = if receipt_id == fully_read_event_id {
+                new_ts
             } else {
-                let receipt_ts = message_timestamp_on(&tx, &room_key, receipt_id)?;
-                if let Some(rt) = receipt_ts {
-                    local_read_receipt_ts_ms =
-                        Some(local_read_receipt_ts_ms.map_or(rt, |prev| prev.max(rt)));
-                    if receipt_covers_latest(
-                        receipt_id,
-                        Some(rt),
-                        room.last_message_id,
-                        room.last_message_ts_ms,
-                    ) {
-                        room.unread_count = 0;
-                        room.highlight_count = 0;
-                    }
-                } else {
-                    tx.execute(
-                        "INSERT INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
-                         VALUES (?1, 'local_read', ?2, 1)
-                         ON CONFLICT(room_id, kind, event_id) DO UPDATE SET clear_unread = 1",
-                        params![room_key, receipt_id.0.to_string()],
-                    )
-                    .map_err(sql_err)?;
-                    let rev = allocate_dirty_target_rev_on(&tx)?;
-                    tx.execute(
-                        "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
-                        params![room_key, receipt_id.0.to_string(), rev],
-                    )
-                    .map_err(sql_err)?;
+                message_timestamp_on(&tx, &room_key, receipt_id)?
+            };
+            if let Some(rt) = receipt_ts {
+                local_read_receipt_ts_ms =
+                    Some(local_read_receipt_ts_ms.map_or(rt, |prev| prev.max(rt)));
+                if receipt_covers_latest(
+                    receipt_id,
+                    Some(rt),
+                    room.last_message_id,
+                    room.last_message_ts_ms,
+                ) {
+                    room.unread_count = 0;
+                    room.highlight_count = 0;
                 }
+            } else if receipt_covers_latest(
+                receipt_id,
+                None,
+                room.last_message_id,
+                room.last_message_ts_ms,
+            ) {
+                room.unread_count = 0;
+                room.highlight_count = 0;
+            } else {
+                tx.execute(
+                    "INSERT INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
+                     VALUES (?1, 'local_read', ?2, 1)
+                     ON CONFLICT(room_id, kind, event_id) DO UPDATE SET clear_unread = 1",
+                    params![room_key, receipt_id.0.to_string()],
+                )
+                .map_err(sql_err)?;
+                let rev = allocate_dirty_target_rev_on(&tx)?;
+                tx.execute(
+                    "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
+                    params![room_key, receipt_id.0.to_string(), rev],
+                )
+                .map_err(sql_err)?;
             }
         }
         let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
@@ -2924,40 +2886,28 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
             )
             .map_err(sql_err)?;
         } else if kind == "fully_read" {
-            let (can_resolve, adopted) = match room.fully_read_event_id {
+            // `fully_read` rows are strictly marker-only (even if a pre-upgrade DB carried
+            // `clear_unread = 1`); never promote them into `local_read_receipt_ts_ms` or clear
+            // server unread counts without a verified `kind = 'local_read'` receipt row.
+            let can_resolve = match room.fully_read_event_id {
                 None => {
                     room.fully_read_event_id = Some(eid);
-                    (true, true)
+                    true
                 }
-                Some(cur_id) if cur_id == eid => (true, true),
+                Some(cur_id) if cur_id == eid => true,
                 Some(cur_id) => match message_timestamp_on(conn, &room_key, cur_id)? {
                     Some(cur_ts) => {
                         if ts >= cur_ts {
                             room.fully_read_event_id = Some(eid);
-                            (true, true)
-                        } else {
-                            (true, false)
                         }
+                        true
                     }
                     // Wait until `cur_id` (enqueued in `room_dirty_targets`) is also hydrated
                     // so ordering is strictly by timestamp and never guesses backward.
-                    None => (false, false),
+                    None => false,
                 },
             };
             if can_resolve {
-                if adopted && clear_unread {
-                    local_read_receipt_ts_ms =
-                        Some(local_read_receipt_ts_ms.map_or(ts, |prev| prev.max(ts)));
-                    if receipt_covers_latest(
-                        eid,
-                        Some(ts),
-                        room.last_message_id,
-                        room.last_message_ts_ms,
-                    ) {
-                        room.unread_count = 0;
-                        room.highlight_count = 0;
-                    }
-                }
                 conn.execute(
                     "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = 'fully_read' AND event_id = ?2",
                     params![room_key, event_str],
@@ -4163,8 +4113,10 @@ mod tests {
             .set_room_fully_read(room_ancient, latest_cached, Some(latest_cached))
             .unwrap()
             .unwrap();
+        // `m.fully_read` defers until `uncached_anchor` hydrates, while the confirmed `m.read`
+        // receipt (`latest_cached`, ts=5000) clears unread counts immediately and independently!
         assert_eq!(deferred.fully_read_event_id, Some(uncached_anchor));
-        assert_eq!(deferred.unread_count, 3);
+        assert_eq!(deferred.unread_count, 0);
         assert!(
             store
                 .list_dirty_targets(room_ancient)
@@ -4209,9 +4161,57 @@ mod tests {
         );
         assert_eq!(after_sync_only.highlight_count, 2);
 
+        // Legacy upgrade safety: a pre-upgrade `room_pending_receipts` row with
+        // `kind = 'fully_read', clear_unread = 1` MUST stay marker-only when hydrated — never
+        // promoted into `local_read_receipt_ts_ms` and never erasing server unread counts!
+        let legacy_room_uuid = Uuid::new_v4();
+        let legacy_room_id = RoomId(legacy_room_uuid);
+        let legacy_old = MessageId(Uuid::new_v4());
+        let legacy_new = MessageId(Uuid::new_v4());
+        let mut legacy_room = sample_room(legacy_room_uuid, RoomKind::Direct, false, 5000, 4);
+        legacy_room.highlight_count = 2;
+        legacy_room.fully_read_event_id = Some(legacy_old);
+        legacy_room.last_message_id = Some(legacy_new);
+        store.sync_rooms(&[legacy_room.clone()]).unwrap();
+        let _ = store
+            .upsert_messages_batch(&[TimelineItem {
+                timestamp_ms: 1000,
+                ..sample_echo(legacy_room_id, legacy_old, "legacy old")
+            }])
+            .unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
+                 VALUES (?1, 'fully_read', ?2, 1)",
+                params![legacy_room_uuid.to_string(), legacy_new.0.to_string()],
+            )
+            .unwrap();
+        }
+        let (_, legacy_resolved) = store
+            .upsert_messages_batch(&[TimelineItem {
+                timestamp_ms: 5000,
+                ..sample_echo(legacy_room_id, legacy_new, "legacy new")
+            }])
+            .unwrap();
+        assert!(legacy_resolved);
+        let after_legacy = store.get_room(legacy_room_id).unwrap().unwrap();
+        assert_eq!(after_legacy.fully_read_event_id, Some(legacy_new));
+        assert_eq!(
+            after_legacy.unread_count, 4,
+            "legacy fully_read row must not clear unread counts"
+        );
+        assert_eq!(after_legacy.highlight_count, 2);
+        // Subsequent sync must also keep server unread counts (no unverified receipt watermark).
+        store.sync_rooms(&[legacy_room]).unwrap();
+        let after_legacy_sync = store.get_room(legacy_room_id).unwrap().unwrap();
+        assert_eq!(after_legacy_sync.unread_count, 4);
+        assert_eq!(after_legacy_sync.highlight_count, 2);
+
         // An uncached REDACTED old anchor (`redacted_anchor`, ts=1000) skipped by `messages` MUST
         // persist its timestamp in `room_event_timestamps` so pending newer `fully_read` (`ts=5000`)
-        // resolves immediately on reconcile instead of stranding!
+        // resolves immediately on reconcile; meanwhile the confirmed `m.read` receipt on cached
+        // `newer_marker` clears unread counts immediately and independently!
         let room_redacted_uuid = Uuid::new_v4();
         let room_redacted = RoomId(room_redacted_uuid);
         let redacted_anchor = MessageId(Uuid::new_v4());
@@ -4226,17 +4226,16 @@ mod tests {
             ..sample_echo(room_redacted, newer_marker, "newer visible")
         };
         let (_, _) = store.upsert_messages_batch(&[newer_item]).unwrap();
-        // Deferred because `redacted_anchor` is not cached yet (`clear_unread = true` is persisted).
+        // `m.fully_read` defers because `redacted_anchor` is uncached, while verified `m.read`
+        // (`newer_marker`, ts=5000) records `local_read_receipt_ts_ms` and clears unread counts!
         let _ = store
             .set_room_fully_read(room_redacted, newer_marker, Some(newer_marker))
             .unwrap();
         let before_resolve = store.get_room(room_redacted).unwrap().unwrap();
         assert_eq!(before_resolve.fully_read_event_id, Some(redacted_anchor));
-        assert_eq!(before_resolve.unread_count, 2);
-        assert_eq!(before_resolve.highlight_count, 1);
+        assert_eq!(before_resolve.unread_count, 0);
+        assert_eq!(before_resolve.highlight_count, 0);
         // Reconcile fetches the redacted anchor with `timestamp_ms = 1000` (skipped from `messages`!).
-        // Without a second `set_room_fully_read`, pending resolution MUST advance `fully_read_event_id`
-        // AND clear both `unread_count` and `highlight_count` (including `rooms.unread_count`).
         let redacted_item = TimelineItem {
             id: redacted_anchor,
             matrix_event_id: format!("${}", redacted_anchor.0),
@@ -4271,7 +4270,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|r| r.id == room_redacted),
-            "rooms.unread_count column must be cleared on pending read-marker resolution"
+            "rooms.unread_count column must be cleared on verified local read receipt"
         );
 
         // Delayed Sliding Sync snapshot with stale positive unread/highlight counts at `ts=5000`
@@ -4321,6 +4320,52 @@ mod tests {
         assert_eq!(after_fresh.fully_read_event_id, Some(newer_marker));
         assert_eq!(after_fresh.unread_count, 1);
         assert_eq!(after_fresh.highlight_count, 1);
+
+        // An uncached REDACTED receipt target (`redacted_receipt`, ts=5000) defers via
+        // `kind = 'local_read'` and clears `unread_count` / `highlight_count` as soon as
+        // reconciliation hydrates its timestamp into `room_event_timestamps` (without a second
+        // `set_room_fully_read`)!
+        let room_deferred_rcpt_uuid = Uuid::new_v4();
+        let room_deferred_rcpt = RoomId(room_deferred_rcpt_uuid);
+        let redacted_receipt = MessageId(Uuid::new_v4());
+        let mut d_room = sample_room(room_deferred_rcpt_uuid, RoomKind::Direct, false, 5000, 3);
+        d_room.highlight_count = 2;
+        d_room.last_message_id = Some(redacted_receipt);
+        store.sync_rooms(&[d_room]).unwrap();
+        let _ = store
+            .set_room_fully_read(room_deferred_rcpt, redacted_receipt, Some(redacted_receipt))
+            .unwrap();
+        let before_rcpt_hydrate = store.get_room(room_deferred_rcpt).unwrap().unwrap();
+        assert_eq!(before_rcpt_hydrate.unread_count, 3);
+        assert_eq!(before_rcpt_hydrate.highlight_count, 2);
+        let redacted_rcpt_item = TimelineItem {
+            id: redacted_receipt,
+            matrix_event_id: format!("${}", redacted_receipt.0),
+            room_id: room_deferred_rcpt,
+            sender_id: ActorId(Uuid::new_v4()),
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 5000,
+            content: MessageContent::Redacted,
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: SendState::Sent,
+        };
+        let (_, rcpt_resolved) = store.upsert_messages_batch(&[redacted_rcpt_item]).unwrap();
+        assert!(rcpt_resolved);
+        let after_rcpt_hydrate = store.get_room(room_deferred_rcpt).unwrap().unwrap();
+        assert_eq!(after_rcpt_hydrate.unread_count, 0);
+        assert_eq!(after_rcpt_hydrate.highlight_count, 0);
+        assert!(
+            !store
+                .list_conversations(&ChatFilter::Unread, false)
+                .unwrap()
+                .iter()
+                .any(|r| r.id == room_deferred_rcpt)
+        );
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.
         let url = "https://alkem.io/messenger";
