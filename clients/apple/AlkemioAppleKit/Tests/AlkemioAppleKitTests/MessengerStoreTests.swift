@@ -2781,4 +2781,121 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testRestoredCaptionFailureStaysIsolatedFromSubsequentNewDraftAndStagedFile() async throws {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!room-a:alkem.io",
+                kind: .group,
+                title: "Room A",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+
+        let firstFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("restored-first-\(UUID().uuidString).png")
+        let secondFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("restored-second-\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x31]).write(to: firstFile)
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x32]).write(to: secondFile)
+        defer {
+            try? FileManager.default.removeItem(at: firstFile)
+            try? FileManager.default.removeItem(at: secondFile)
+        }
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-restored-iso-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-a")
+
+        // 1. Main composer: captioned send fails while composer is untouched -> caption restored,
+        //    AND failed attachment STILL carries `isFailedRetry: true` + `preservedCaption`.
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.stagePastedAttachments([PastedAttachment(url: firstFile, isTemporary: false)])
+        store.onComposerTextChanged("First caption")
+        await store.submitComposerMessage()
+
+        XCTAssertEqual(store.composerText, "First caption")
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+        XCTAssertTrue(store.currentStagedAttachments[0].isFailedRetry)
+        XCTAssertEqual(store.currentStagedAttachments[0].preservedCaption, "First caption")
+
+        // User now starts a new draft AND stages a second file AFTER the failure
+        store.onComposerTextChanged("Second draft")
+        store.stagePastedAttachments([PastedAttachment(url: secondFile, isTemporary: false)])
+        XCTAssertEqual(store.currentStagedAttachments.count, 2)
+        XCTAssertTrue(store.currentStagedAttachments[0].isFailedRetry)
+        XCTAssertFalse(store.currentStagedAttachments[1].isFailedRetry)
+
+        // Retry sends ONLY firstFile with "First caption", leaving "Second draft" & secondFile intact!
+        mockClient.sendMediaError = nil
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].localPath, firstFile.path)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].captionPlain, "First caption")
+        XCTAssertEqual(store.composerText, "Second draft")
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+        XCTAssertEqual(store.currentStagedAttachments[0].fileURL, secondFile)
+
+        // Next submit sends secondFile with "Second draft"
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 2)
+        XCTAssertEqual(mockClient.sentMediaRequests[1].localPath, secondFile.path)
+        XCTAssertEqual(mockClient.sentMediaRequests[1].captionPlain, "Second draft")
+        XCTAssertTrue(store.currentStagedAttachments.isEmpty)
+
+        // 2. Thread composer: same sequence (captioned send fails untouched -> new draft + second file -> isolated retry)
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.openThread(rootMessageId: "root-1")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: firstFile, isTemporary: false)],
+            targetRoomId: "room-a",
+            threadRootId: "root-1"
+        )
+        store.onThreadComposerTextChanged("Thread first caption")
+        await store.sendThreadReply()
+
+        XCTAssertEqual(store.threadComposerText, "Thread first caption")
+        XCTAssertEqual(store.currentThreadStagedAttachments(rootId: "root-1").count, 1)
+        XCTAssertTrue(store.currentThreadStagedAttachments(rootId: "root-1")[0].isFailedRetry)
+
+        store.onThreadComposerTextChanged("Thread second draft")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: secondFile, isTemporary: false)],
+            targetRoomId: "room-a",
+            threadRootId: "root-1"
+        )
+
+        mockClient.sendMediaError = nil
+        await store.sendThreadReply()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 3)
+        XCTAssertEqual(mockClient.sentMediaRequests[2].localPath, firstFile.path)
+        XCTAssertEqual(mockClient.sentMediaRequests[2].captionPlain, "Thread first caption")
+        XCTAssertEqual(store.threadComposerText, "Thread second draft")
+        XCTAssertEqual(store.currentThreadStagedAttachments(rootId: "root-1").count, 1)
+        XCTAssertEqual(store.currentThreadStagedAttachments(rootId: "root-1")[0].fileURL, secondFile)
+
+        await store.sendThreadReply()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 4)
+        XCTAssertEqual(mockClient.sentMediaRequests[3].localPath, secondFile.path)
+        XCTAssertEqual(mockClient.sentMediaRequests[3].captionPlain, "Thread second draft")
+        XCTAssertTrue(store.currentThreadStagedAttachments(rootId: "root-1").isEmpty)
+
+        await store.signOut()
+    }
 }
