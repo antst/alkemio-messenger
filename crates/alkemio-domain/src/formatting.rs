@@ -208,9 +208,11 @@ fn append_preview_spans(out: &mut String, spans: &[InlineSpan]) {
 /// Parses a [`MessageBody`] into safe [`RichBlock`]s for native UI rendering.
 ///
 /// - When `body.html` is present and parses cleanly into rich Matrix HTML blocks, extracts
-///   formatted blocks & inline spans while safely stripping unsupported/unsafe HTML tags.
-/// - When `body.html` is absent, empty, unpreservable (e.g. non-http anchor href), or plain
-///   unformatted text, falls back to parsing Markdown & auto-linked URLs in `body.plain`.
+///   formatted blocks & inline spans while safely stripping unsupported/unsafe HTML tags and
+///   disallowed link schemes (rendering their inner text without discarding surrounding rich
+///   elements such as `<span data-mx-spoiler>`).
+/// - When `body.html` is absent, empty, or plain unformatted text, falls back to parsing Markdown
+///   & auto-linked URLs in `body.plain`.
 pub fn parse_message_blocks(body: &MessageBody) -> Vec<RichBlock> {
     if let Some(html) = body.html.as_deref().filter(|s| !s.trim().is_empty())
         && let Some(blocks) = parse_matrix_html_blocks(html)
@@ -624,7 +626,11 @@ fn split_inline_code(text: &str) -> Vec<InlineToken<'_>> {
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'`' {
+        // CommonMark §2.4: backslash escapes outside a code span prevent `\`-escaped
+        // backticks from opening a code span (while `\\` keeps a following backtick active).
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'`') {
+            i += 2;
+        } else if bytes[i] == b'`' {
             let start = i;
             while i < bytes.len() && bytes[i] == b'`' {
                 i += 1;
@@ -641,14 +647,21 @@ fn split_inline_code(text: &str) -> Vec<InlineToken<'_>> {
 
             if let Some((close_start, close_end)) = found {
                 let raw_code = &text[i..close_start];
-                let code = if raw_code.len() >= 2
-                    && raw_code.starts_with(' ')
-                    && raw_code.ends_with(' ')
-                    && raw_code.bytes().any(|b| b != b' ')
-                {
-                    &raw_code[1..raw_code.len() - 1]
+                // CommonMark §6.1: convert line endings inside inline code spans to spaces
+                // before stripping a single pair of surrounding spaces.
+                let normalized = if raw_code.contains('\n') {
+                    std::borrow::Cow::Owned(raw_code.replace('\n', " "))
                 } else {
-                    raw_code
+                    std::borrow::Cow::Borrowed(raw_code)
+                };
+                let code = if normalized.len() >= 2
+                    && normalized.starts_with(' ')
+                    && normalized.ends_with(' ')
+                    && normalized.bytes().any(|b| b != b' ')
+                {
+                    &normalized[1..normalized.len() - 1]
+                } else {
+                    normalized.as_ref()
                 };
                 if !code.is_empty() {
                     if start > text_start {
@@ -681,8 +694,11 @@ fn pair_spoilers_across_tokens(tokens: &[InlineToken<'_>]) -> Vec<InlineSpan> {
         if let InlineToken::Text(s) = tok {
             let bytes = s.as_bytes();
             let mut i = 0;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'|' && bytes[i + 1] == b'|' {
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'|')
+                {
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'|' && bytes[i + 1] == b'|' {
                     text_pipes.push((tok_idx, i));
                     i += 2;
                 } else {
@@ -1578,14 +1594,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     if !in_pre && spoiler_depth == 0 {
                         if !is_closing {
                             flush_style(&mut cur_spans, &mut active_style);
-                            match parse_anchor_href(tag_body) {
-                                AnchorHref::Safe(href) => {
-                                    active_link = Some((href, String::new(), false, false));
-                                }
-                                AnchorHref::None => {}
-                                AnchorHref::Unpreservable => {
-                                    return None;
-                                }
+                            if let Some(href) = parse_anchor_href(tag_body) {
+                                active_link = Some((href, String::new(), false, false));
                             }
                         } else if let Some((href, label, emitted_url, had_spoiler)) =
                             active_link.take()
@@ -1799,13 +1809,7 @@ fn extract_ol_start(tag_body: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-enum AnchorHref {
-    Safe(String),
-    None,
-    Unpreservable,
-}
-
-fn parse_anchor_href(tag_body: &str) -> AnchorHref {
+fn parse_anchor_href(tag_body: &str) -> Option<String> {
     let mut rest = tag_body.trim_start();
     let name_end = rest
         .find(|c: char| c.is_ascii_whitespace() || c == '/')
@@ -1813,7 +1817,6 @@ fn parse_anchor_href(tag_body: &str) -> AnchorHref {
     rest = &rest[name_end..];
 
     let mut found_href: Option<String> = None;
-    let mut saw_malformed_href = false;
 
     while !rest.is_empty() {
         rest = rest.trim_start();
@@ -1844,9 +1847,6 @@ fn parse_anchor_href(tag_body: &str) -> AnchorHref {
                     Some(val)
                 } else {
                     rest = "";
-                    if attr_name.eq_ignore_ascii_case("href") {
-                        saw_malformed_href = true;
-                    }
                     None
                 }
             } else {
@@ -1861,27 +1861,17 @@ fn parse_anchor_href(tag_body: &str) -> AnchorHref {
             None
         };
 
-        if attr_name.eq_ignore_ascii_case("href") {
-            if let Some(raw_val) = attr_value {
-                let decoded = decode_html_entities(raw_val.trim());
-                if is_safe_link_url(&decoded) {
-                    found_href = Some(decoded);
-                } else if !decoded.is_empty() {
-                    saw_malformed_href = true;
-                }
-            } else {
-                saw_malformed_href = true;
+        if attr_name.eq_ignore_ascii_case("href")
+            && let Some(raw_val) = attr_value
+        {
+            let decoded = decode_html_entities(raw_val.trim());
+            if is_safe_link_url(&decoded) {
+                found_href = Some(decoded);
             }
         }
     }
 
-    if let Some(href) = found_href {
-        AnchorHref::Safe(href)
-    } else if saw_malformed_href {
-        AnchorHref::Unpreservable
-    } else {
-        AnchorHref::None
-    }
+    found_href
 }
 
 fn decode_html_entities(input: &str) -> String {
@@ -2128,7 +2118,9 @@ mod tests {
             }]
         );
 
-        let fallback_body = MessageBody {
+        // Unsupported/disallowed anchor href renders its inner text as ordinary text while
+        // preserving surrounding rich Matrix HTML (including `<span data-mx-spoiler>`).
+        let unsafe_scheme_body = MessageBody {
             plain: "Run `make ci` and see custom://target".into(),
             html: Some(
                 "<p>Run <code>make ci</code> and see <a href=\"custom://target\">target</a></p>"
@@ -2136,16 +2128,42 @@ mod tests {
             ),
             mentions: Mentions::default(),
         };
-        let fallback_blocks = parse_message_blocks(&fallback_body);
+        let unsafe_scheme_blocks = parse_message_blocks(&unsafe_scheme_body);
         assert_eq!(
-            fallback_blocks,
+            unsafe_scheme_blocks,
             vec![RichBlock::Paragraph {
                 spans: vec![
                     InlineSpan::Text("Run ".into()),
                     InlineSpan::Code("make ci".into()),
-                    InlineSpan::Text(" and see custom://target".into()),
+                    InlineSpan::Text(" and see target".into()),
                 ],
             }]
+        );
+
+        let spoiler_plus_ftp_link = MessageBody {
+            plain: "secret download".into(),
+            html: Some(
+                "<p><span data-mx-spoiler>secret</span> <a href=\"ftp://files.example/a\">download</a></p>"
+                    .into(),
+            ),
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&spoiler_plus_ftp_link),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Spoiler("secret".into()),
+                    InlineSpan::Text(" download".into()),
+                ],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(
+                &spoiler_plus_ftp_link.plain,
+                spoiler_plus_ftp_link.html.as_deref()
+            )
+            .as_deref(),
+            Some("████ download")
         );
 
         let prefix_spoof_link = MessageBody {
@@ -2329,6 +2347,68 @@ mod tests {
                     InlineSpan::Text("||secret ".into()),
                     InlineSpan::Code("literal|| then ".into()),
                     InlineSpan::Text("public`".into()),
+                ],
+            }]
+        );
+
+        // CommonMark §2.4: backslash-escaped backticks outside code spans cannot open a code
+        // span, so `||secret \`literal|| then `public`` keeps `secret` hidden; while `\\` before
+        // a backtick keeps the code span active and `\` inside code stays literal (`foo\`).
+        let md_escaped_tick_in_spoiler = MessageBody {
+            plain: "||secret \\`literal|| then `public` and `foo\\`".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&md_escaped_tick_in_spoiler),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Spoiler("secret \\`literal".into()),
+                    InlineSpan::Text(" then ".into()),
+                    InlineSpan::Code("public".into()),
+                    InlineSpan::Text(" and ".into()),
+                    InlineSpan::Code("foo\\".into()),
+                ],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(&md_escaped_tick_in_spoiler.plain, None).as_deref(),
+            Some("████ then public and foo\\")
+        );
+
+        let md_escaped_backslash_and_pipes = MessageBody {
+            plain: "||prefix \\\\`a || b` suffix|| ||keep \\|| inside|| ||path\\\\||".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&md_escaped_backslash_and_pipes),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Spoiler("prefix \\\\`a || b` suffix".into()),
+                    InlineSpan::Text(" ".into()),
+                    InlineSpan::Spoiler("keep \\|| inside".into()),
+                    InlineSpan::Text(" ".into()),
+                    InlineSpan::Spoiler("path\\\\".into()),
+                ],
+            }]
+        );
+
+        // CommonMark §6.1: line endings inside inline code spans convert to spaces before
+        // trimming a single pair of leading/trailing spaces.
+        let md_multiline_inline_code = MessageBody {
+            plain: "Run `foo\nbar` and `\nbaz\n`".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&md_multiline_inline_code),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("Run ".into()),
+                    InlineSpan::Code("foo bar".into()),
+                    InlineSpan::Text(" and ".into()),
+                    InlineSpan::Code("baz".into()),
                 ],
             }]
         );
