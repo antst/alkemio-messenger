@@ -2681,4 +2681,104 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testPlainAttachmentFailureMarksRetryIndependentlyOfTextRevisions() async throws {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!room-a:alkem.io",
+                kind: .group,
+                title: "Room A",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+
+        let firstFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("plain-first-\(UUID().uuidString).png")
+        let secondFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("plain-second-\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x11]).write(to: firstFile)
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x22]).write(to: secondFile)
+        defer {
+            try? FileManager.default.removeItem(at: firstFile)
+            try? FileManager.default.removeItem(at: secondFile)
+        }
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-plain-retry-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-a")
+
+        // 1. Main composer: plain attachment (no text) fails while user stages a second file without typing
+        let mainGate = AsyncGate()
+        mockClient.sendMediaGate = mainGate
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.stagePastedAttachments([PastedAttachment(url: firstFile, isTemporary: false)])
+        let mainTask = Task { await store.submitComposerMessage() }
+        await mainGate.waitUntilEntered()
+        store.stagePastedAttachments([PastedAttachment(url: secondFile, isTemporary: false)])
+        await mainGate.release()
+        await mainTask.value
+
+        XCTAssertEqual(store.currentStagedAttachments.count, 2)
+        XCTAssertTrue(store.currentStagedAttachments[0].isFailedRetry)
+        XCTAssertFalse(store.currentStagedAttachments[1].isFailedRetry)
+
+        mockClient.sendMediaGate = nil
+        mockClient.sendMediaError = nil
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].localPath, firstFile.path)
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+        XCTAssertEqual(store.currentStagedAttachments[0].fileURL, secondFile)
+
+        // 2. Thread composer: same plain-attachment failure without text edits
+        let threadGate = AsyncGate()
+        mockClient.sendMediaGate = threadGate
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.openThread(rootMessageId: "root-1")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: firstFile, isTemporary: false)],
+            targetRoomId: "room-a",
+            threadRootId: "root-1"
+        )
+        let threadTask = Task { await store.sendThreadReply() }
+        await threadGate.waitUntilEntered()
+        store.stagePastedAttachments(
+            [PastedAttachment(url: secondFile, isTemporary: false)],
+            targetRoomId: "room-a",
+            threadRootId: "root-1"
+        )
+        await threadGate.release()
+        await threadTask.value
+
+        XCTAssertEqual(store.currentThreadStagedAttachments(rootId: "root-1").count, 2)
+        XCTAssertTrue(store.currentThreadStagedAttachments(rootId: "root-1")[0].isFailedRetry)
+        XCTAssertFalse(store.currentThreadStagedAttachments(rootId: "root-1")[1].isFailedRetry)
+
+        mockClient.sendMediaGate = nil
+        mockClient.sendMediaError = nil
+        await store.sendThreadReply()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 2)
+        XCTAssertEqual(mockClient.sentMediaRequests[1].localPath, firstFile.path)
+        XCTAssertEqual(mockClient.sentMediaRequests[1].threadRootUuid, "root-1")
+        XCTAssertEqual(store.currentThreadStagedAttachments(rootId: "root-1").count, 1)
+        XCTAssertEqual(store.currentThreadStagedAttachments(rootId: "root-1")[0].fileURL, secondFile)
+
+        await store.signOut()
+    }
 }

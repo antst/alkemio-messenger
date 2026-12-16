@@ -1201,35 +1201,19 @@ public final class MessengerStore {
                 } else {
                     if self.sessionEpoch == capturedEpoch {
                         let draftUnchanged = (roomDraftRevisions[roomId] ?? 0) == postClearRevision
-                        if !draftUnchanged && !remaining.isEmpty {
-                            // User already typed a newer draft while this send was in flight:
-                            // preserve original caption + reply/thread context on the requeued
-                            // failed batch so retry sends ONLY this batch with its exact context
-                            // without overwriting or sweeping up the newer draft or its files.
+                        let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
+                        let restoreCaptionToComposer =
+                            index == 0 && !text.isEmpty && draftUnchanged && !hasNewerStaged
+                        if !restoreCaptionToComposer && !remaining.isEmpty {
+                            // Mark every item in this failed batch with `isFailedRetry: true`
+                            // independently of text revisions (e.g. plain attachment failure or
+                            // newer file staged while in flight) so retrying never sweeps up
+                            // newer files staged for the current draft.
                             let preservedCap = (index == 0 && !text.isEmpty) ? text : nil
                             let preservedReply = index == 0 ? replyTo : nil
                             remaining[0] = remaining[0].withPreservedContext(
                                 caption: preservedCap,
                                 replyToId: preservedReply,
-                                threadRootId: threadRoot,
-                                isFailedRetry: true
-                            )
-                            if remaining.count > 1 {
-                                for j in 1..<remaining.count {
-                                    remaining[j] = remaining[j].withPreservedContext(
-                                        caption: remaining[j].preservedCaption,
-                                        replyToId: remaining[j].preservedReplyToId,
-                                        threadRootId: threadRoot,
-                                        isFailedRetry: true
-                                    )
-                                }
-                            }
-                        } else if draftUnchanged && !remaining.isEmpty && (replyTo != nil || threadRoot != nil) && (index > 0 || text.isEmpty) {
-                            // Attachment-only reply (no caption) or failure after first item:
-                            // preserve reply/thread context on remaining item(s) for retry.
-                            remaining[0] = remaining[0].withPreservedContext(
-                                caption: nil,
-                                replyToId: index == 0 ? replyTo : nil,
                                 threadRootId: threadRoot,
                                 isFailedRetry: true
                             )
@@ -1249,7 +1233,7 @@ public final class MessengerStore {
                             merged.append(contentsOf: newer)
                         }
                         stagedAttachmentsByRoom[scopeKey] = merged
-                        if index == 0 && !text.isEmpty && draftUnchanged {
+                        if restoreCaptionToComposer {
                             persistDraft(roomId: roomId, text: text, mode: currentMode)
                             if self.selectedRoomId == roomId && composerText.isEmpty {
                                 composerText = text
@@ -1595,7 +1579,10 @@ public final class MessengerStore {
                 } else {
                     if self.sessionEpoch == capturedEpoch {
                         let draftUnchanged = (threadDraftRevisions[draftKey] ?? 0) == postClearRevision
-                        if !draftUnchanged && !remaining.isEmpty {
+                        let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
+                        let restoreCaptionToComposer =
+                            index == 0 && !text.isEmpty && draftUnchanged && !hasNewerStaged
+                        if !restoreCaptionToComposer && !remaining.isEmpty {
                             let preservedCap = (index == 0 && !text.isEmpty) ? text : nil
                             remaining[0] = remaining[0].withPreservedContext(
                                 caption: preservedCap,
@@ -1615,7 +1602,7 @@ public final class MessengerStore {
                             merged.append(contentsOf: newer)
                         }
                         stagedAttachmentsByRoom[scopeKey] = merged
-                        if index == 0 && !text.isEmpty && draftUnchanged {
+                        if restoreCaptionToComposer {
                             saveThreadDraft(roomId: roomId, rootId: rootId, text: text)
                             if self.selectedRoomId == roomId,
                                case .thread(let activeRoot) = inspectorMode,
