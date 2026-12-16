@@ -7464,4 +7464,98 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
         "logout reconciling RestoreHead must promote and revoke deferred login grant"
     );
     engine2.shutdown().await.unwrap();
+    drop(engine2);
+
+    // Part 3 (Round 24 Finding 2): Failed sign-out (`503` on Matrix `/v3/logout`) leaves a
+    // retry in `pending_matrix_logouts`; `shutdown()` MUST retry it (failing reversibly while
+    // 503 persists and revoking the device once the server recovers) instead of returning Ok(())!
+    let fail_logout_503 = Arc::new(AtomicBool::new(true));
+    let fail_logout_503_srv = fail_logout_503.clone();
+    let revoked_logout = Arc::new(Mutex::new(Vec::<String>::new()));
+    let revoked_logout_srv = revoked_logout.clone();
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr3 = listener3.local_addr().unwrap();
+    let base3 = Url::parse(&format!("http://{addr3}")).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener3.accept().await else {
+                break;
+            };
+            let fail = fail_logout_503_srv.clone();
+            let rev = revoked_logout_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let auth = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("authorization") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                let (status, body) = if first.starts_with("POST /_matrix/client/v3/logout") {
+                    if fail.load(Ordering::SeqCst) {
+                        (503, r#"{"errcode":"M_UNKNOWN"}"#)
+                    } else {
+                        rev.lock().unwrap().push(auth);
+                        (200, "{}")
+                    }
+                } else {
+                    (404, "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let engine3 = MessengerEngine::new(
+        EngineConfig::new(
+            base3.clone(),
+            base3.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine3
+        .login_with_session(AuthSession {
+            homeserver_url: base3.clone(),
+            graphql_url: base3.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-lo-503".into()),
+            access_token: "at-lo-503".into(),
+            refresh_token: Some("rt-lo-503".into()),
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        engine3.logout().await,
+        Err(DomainError::Unavailable(_))
+    ));
+    // Shutdown while 503 persists MUST fail reversibly instead of dropping the live grant!
+    assert!(matches!(
+        engine3.shutdown().await,
+        Err(DomainError::Unavailable(_))
+    ));
+    // Server recovers -> retry `shutdown()` revokes `Bearer at-lo-503` and succeeds!
+    fail_logout_503.store(false, Ordering::SeqCst);
+    engine3.shutdown().await.unwrap();
+    assert_eq!(
+        revoked_logout.lock().unwrap().as_slice(),
+        &["Bearer at-lo-503".to_string()]
+    );
 }

@@ -1810,7 +1810,8 @@ impl MessengerEngine {
 
             // 2. Promote any deferred uncertain login grants whose `RestoreHead` rollback has
             //    now been confirmed on disk, then drain all pending aborted-login revocations
-            //    through shared detached `InFlightSlot` execution.
+            //    AND any pending sign-out Matrix/push cleanups through shared `InFlightSlot`
+            //    execution so neither app quit nor server switch ever drops a live grant!
             let _ = promote_reconciled_login_revocations_into(
                 &self.tokens,
                 &self.deferred_uncertain_login_revocations,
@@ -1818,6 +1819,7 @@ impl MessengerEngine {
             )
             .await;
             self.drain_pending_login_revocations().await?;
+            self.drain_pending_logout_cleanups(None).await?;
 
             // 3. Sticky non-consuming read: Retry NEVER silently acknowledges an unconfirmable
             //    remote activation/revocation; only explicit `force_shutdown()` ("Quit Anyway")
@@ -3070,7 +3072,13 @@ impl MessengerEngine {
         }
         // `lifecycle_lock` is now released: local sign-out is complete and the next sign-in
         // can proceed immediately even if remote revocation below is slow or stalled.
+        self.drain_pending_logout_cleanups(current_actor).await
+    }
 
+    async fn drain_pending_logout_cleanups(
+        &self,
+        current_actor: Option<ActorId>,
+    ) -> DomainResult<()> {
         // Run Phase 1 (Matrix call-leave & device logout) and Phase 2 (GraphQL `unsubscribePush`)
         // CONCURRENTLY via `tokio::join!` so a stalled Matrix OAuth retry after a lost response
         // NEVER blocks GraphQL `unsubscribePush` from immediately using a still-usable bearer

@@ -817,4 +817,56 @@ final class MessengerStoreTests: XCTestCase {
             // Expected!
         }
     }
+
+    /// Round 24 Finding 1: switching servers while remote `signOut()` is stalled MUST time out
+    /// cleanly within `retireTimeoutMs`, return to `.signedOut` (re-enabling Sign In), and keep
+    /// the original client & cleanup task intact!
+    func testServerSwitchBoundsWaitOnStalledSignOut() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("amsg-stall-so-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let client1 = MockAmsgClient()
+        client1.emitSessionClearedMidLogout = true
+        client1.logoutDelayNs = 300_000_000 // 300ms > 60ms retire timeout
+        var factoryCalls = 0
+
+        let store = MessengerStore(
+            dataDir: tmpDir.path,
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            retireTimeoutMs: 60,
+            clientFactory: { _, _ in
+                factoryCalls += 1
+                return factoryCalls == 1 ? client1 : MockAmsgClient()
+            }
+        )
+
+        await store.signIn()
+        let signOutTask = Task { await store.signOut() }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertEqual(store.sessionState, .signedOut)
+
+        let altConfig = AppConnectionConfig(
+            homeserverURL: "https://alt3.alkem.io",
+            graphqlURL: "https://alt3.alkem.io/graphql",
+            serverName: "alt3.alkem.io",
+            oauthClientID: "alkemio-messenger",
+            oauthRedirectURI: "io.alkem.messenger:/callback"
+        )
+        await store.signIn(with: altConfig)
+
+        // Timed out cleanly instead of hanging in `.signingIn`; client1 was NOT replaced!
+        XCTAssertEqual(store.sessionState, .signedOut)
+        XCTAssertEqual(factoryCalls, 1)
+        XCTAssertNotNil(store.errorBanner)
+
+        // Once the original signOut finishes, retrying server switch succeeds cleanly!
+        await signOutTask.value
+        XCTAssertTrue(client1.loggedOut)
+        await store.signIn(with: altConfig)
+        XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertEqual(factoryCalls, 2)
+    }
 }

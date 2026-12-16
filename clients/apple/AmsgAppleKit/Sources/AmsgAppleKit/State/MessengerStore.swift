@@ -89,6 +89,7 @@ public final class MessengerStore {
     private var eventSubscription: FfiSubscriptionProtocol?
     private var activeSignOutTask: Task<Error?, Never>?
     private var signOutTaskEpoch: UInt64 = 0
+    private let retireTimeoutMs: UInt64
     private var draftSaveTask: Task<Void, Never>?
     private var typingResetTask: Task<Void, Never>?
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
@@ -136,6 +137,7 @@ public final class MessengerStore {
         secureStore: FfiSecureStore = KeychainSecureStore(),
         oauthAuthorizer: OAuthAuthorizer? = nil,
         featureFlags: FeatureFlags = .mvp,
+        retireTimeoutMs: UInt64 = 5_000,
         clientFactory: @escaping ClientFactory = { config, store in
             try AmsgClient(config: config, secureStore: store)
         }
@@ -145,6 +147,7 @@ public final class MessengerStore {
         self.secureStore = secureStore
         self.oauthAuthorizer = oauthAuthorizer ?? SystemBrowserOAuthAuthorizer()
         self.featureFlags = featureFlags
+        self.retireTimeoutMs = retireTimeoutMs
         self.clientFactory = clientFactory
     }
 
@@ -399,18 +402,40 @@ public final class MessengerStore {
         }
     }
 
-    /// Waits for any in-flight remote `signOut()` and gracefully shuts down the current
-    /// engine before releasing it so:
-    /// 1. `signOut()` has already dropped its strong reference to the old client before ARC
-    ///    releases its single-writer `EngineDirLock` and `StoreWriterLease`, and
-    /// 2. Any pending aborted-login revocations or sticky ambiguous quit warnings are drained
-    ///    (or keep the engine retained on failure) rather than silently discarded.
+    /// Waits (bounded by `retireTimeoutMs`, without cancelling any in-flight `signOut()`) for
+    /// remote sign-out cleanup to finish and then gracefully shuts down the current engine
+    /// within the remaining timeout budget before releasing it, so:
+    /// 1. A stalled `/logout` never leaves `.signingIn` hung indefinitely,
+    /// 2. `signOut()` has dropped its strong reference before ARC frees single-writer leases, and
+    /// 3. Any pending sign-out Matrix/push revocations, aborted-login revocations, or sticky
+    ///    ambiguous quit warnings are drained (or keep the engine retained on failure).
     private func retireCurrentClient() async throws {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let budgetMs = retireTimeoutMs
         if let signOutTask = activeSignOutTask {
-            _ = await signOutTask.value
+            let finished = await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    _ = await signOutTask.value
+                    return true
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: budgetMs &* 1_000_000)
+                    return false
+                }
+                let first = await group.next() ?? false
+                group.cancelAll()
+                return first
+            }
+            if !finished {
+                throw FfiError.Network(
+                    message: "Timed out waiting for previous sign-out cleanup to finish; try again in a moment"
+                )
+            }
         }
         guard let existing = client else { return }
-        try await existing.shutdown(timeoutMs: 5_000)
+        let elapsedMs = (DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000
+        let remainingMs = budgetMs > elapsedMs ? (budgetMs - elapsedMs) : 1
+        try await existing.shutdown(timeoutMs: remainingMs)
         activeSubscriptionEpoch &+= 1
         eventSubscription?.cancel()
         eventSubscription = nil
