@@ -7558,4 +7558,169 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
         revoked_logout.lock().unwrap().as_slice(),
         &["Bearer at-lo-503".to_string()]
     );
+    drop(engine3);
+
+    // Part 4 (Round 25 Findings 2 & 3):
+    // (a) Concurrent `logout()` enqueuing while `shutdown()` is running MUST be observed and
+    //     drained before `shutdown()` returns Ok(())!
+    // (b) When logout's refresh receives 503 after dispatch (spending the single-use refresh
+    //     token), the retry returns `Unauthenticated` and sets the sticky warning so graceful
+    //     `shutdown()` keeps surfacing it instead of returning Ok(()) until `force_shutdown()`!
+    let stall_logout4 = Arc::new(AtomicBool::new(true));
+    let stall_logout4_srv = stall_logout4.clone();
+    let logout4_hit = Arc::new(tokio::sync::Notify::new());
+    let logout4_hit_srv = logout4_hit.clone();
+    let logout4_release = Arc::new(tokio::sync::Notify::new());
+    let logout4_release_srv = logout4_release.clone();
+    let logout4_revoked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logout4_revoked_srv = logout4_revoked.clone();
+    let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr4 = listener4.local_addr().unwrap();
+    let base4 = Url::parse(&format!("http://{addr4}")).unwrap();
+    let base4_srv = base4.to_string();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener4.accept().await else {
+                break;
+            };
+            let b = base4_srv.clone();
+            let stall = stall_logout4_srv.clone();
+            let hit = logout4_hit_srv.clone();
+            let rel = logout4_release_srv.clone();
+            let rev = logout4_revoked_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let auth = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("authorization") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                let (status, body) = if first.starts_with("GET /_matrix/client/v1/auth_metadata") {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{b}","authorization_endpoint":"{b}auth","token_endpoint":"{b}token"}}"#
+                        ),
+                    )
+                } else if first.starts_with("POST /token") {
+                    (503, r#"{"error":"temporarily_unavailable"}"#.to_string())
+                } else if first.starts_with("POST /_matrix/client/v3/logout") {
+                    if auth == "Bearer at-lo-conc" {
+                        if stall.load(Ordering::SeqCst) {
+                            hit.notify_waiters();
+                            rel.notified().await;
+                        }
+                        rev.lock().unwrap().push(auth);
+                        (200, "{}".to_string())
+                    } else {
+                        (401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#.to_string())
+                    }
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // (a) Concurrent logout during shutdown: `logout()` enters stalled `/v3/logout`,
+    //     `shutdown_with_timeout(80ms)` MUST NOT return Ok(()) while logout is still running;
+    //     once released, `shutdown()` drains it cleanly!
+    let engine4 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base4.clone(),
+                base4.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    engine4
+        .login_with_session(AuthSession {
+            homeserver_url: base4.clone(),
+            graphql_url: base4.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-lo-conc".into()),
+            access_token: "at-lo-conc".into(),
+            refresh_token: Some("rt-lo-conc".into()),
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+    let e4_lo = engine4.clone();
+    let lo_task = tokio::spawn(async move { e4_lo.logout().await });
+    logout4_hit.notified().await;
+    assert!(matches!(
+        engine4
+            .shutdown_with_timeout(Some(std::time::Duration::from_millis(80)))
+            .await,
+        Err(DomainError::Unavailable(_))
+    ));
+    stall_logout4.store(false, Ordering::SeqCst);
+    logout4_release.notify_waiters();
+    lo_task.await.unwrap().unwrap();
+    engine4.shutdown().await.unwrap();
+    assert_eq!(
+        logout4_revoked.lock().unwrap().as_slice(),
+        &["Bearer at-lo-conc".to_string()]
+    );
+    drop(engine4);
+
+    // (b) Expired bearer + refresh 503 spends single-use refresh token -> retry hits
+    //     `Unauthenticated` (no refresh token) -> sticky warning MUST persist across
+    //     subsequent graceful `shutdown()` retries until explicit `force_shutdown()`!
+    let engine5 = MessengerEngine::new(
+        EngineConfig::new(
+            base4.clone(),
+            base4.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine5
+        .login_with_session(AuthSession {
+            homeserver_url: base4.clone(),
+            graphql_url: base4.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-lo-spent".into()),
+            access_token: "at-lo-expired".into(),
+            refresh_token: Some("rt-lo-spent".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    // First logout hits refresh 503 (entry stays queued, refresh token already WAL-erased).
+    assert!(engine5.logout().await.is_err());
+    // First graceful shutdown retries -> hits Unauthenticated (no refresh token), sets sticky warning!
+    assert!(engine5.shutdown().await.is_err());
+    // Second graceful shutdown retry MUST STILL fail with sticky warning (never Ok(()))!
+    assert!(matches!(
+        engine5.shutdown().await,
+        Err(DomainError::Network(_))
+    ));
+    engine5.force_shutdown().await;
 }

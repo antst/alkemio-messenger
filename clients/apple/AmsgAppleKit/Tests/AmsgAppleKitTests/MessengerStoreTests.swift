@@ -64,6 +64,8 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     var logoutError: Error?
     var logoutDelayNs: UInt64 = 0
     var emitSessionClearedMidLogout = false
+    var logoutGate: CheckedContinuation<Void, Never>?
+    var waitForLogoutGate = false
     var sendDelayNs: UInt64 = 0
     var sendError: Error?
     var fetchMediaCount = 0
@@ -181,6 +183,11 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
         }
         if logoutDelayNs > 0 {
             try? await Task.sleep(nanoseconds: logoutDelayNs)
+        }
+        if waitForLogoutGate {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                logoutGate = cont
+            }
         }
         loggedOut = true
     }
@@ -818,9 +825,10 @@ final class MessengerStoreTests: XCTestCase {
         }
     }
 
-    /// Round 24 Finding 1: switching servers while remote `signOut()` is stalled MUST time out
-    /// cleanly within `retireTimeoutMs`, return to `.signedOut` (re-enabling Sign In), and keep
-    /// the original client & cleanup task intact!
+    /// Round 24 Finding 1 & Round 25 Suggestion 4: switching servers while remote `signOut()`
+    /// is explicitly blocked on `logoutGate` MUST time out within `retireTimeoutMs` BEFORE
+    /// `logoutGate` is released, returning to `.signedOut` while keeping `client1` & `signOut()`
+    /// intact!
     func testServerSwitchBoundsWaitOnStalledSignOut() async throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("amsg-stall-so-\(UUID().uuidString)", isDirectory: true)
@@ -829,7 +837,7 @@ final class MessengerStoreTests: XCTestCase {
 
         let client1 = MockAmsgClient()
         client1.emitSessionClearedMidLogout = true
-        client1.logoutDelayNs = 300_000_000 // 300ms > 60ms retire timeout
+        client1.waitForLogoutGate = true
         var factoryCalls = 0
 
         let store = MessengerStore(
@@ -845,7 +853,10 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signIn()
         let signOutTask = Task { await store.signOut() }
-        try? await Task.sleep(nanoseconds: 15_000_000)
+        // Wait until `logout()` emitted `SessionChanged(false)` and suspended on `logoutGate`.
+        while client1.logoutGate == nil {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
         XCTAssertEqual(store.sessionState, .signedOut)
 
         let altConfig = AppConnectionConfig(
@@ -857,12 +868,17 @@ final class MessengerStoreTests: XCTestCase {
         )
         await store.signIn(with: altConfig)
 
-        // Timed out cleanly instead of hanging in `.signingIn`; client1 was NOT replaced!
+        // MUST have timed out WHILE `logoutGate` is STILL blocked (client1 still not loggedOut)!
+        XCTAssertFalse(client1.loggedOut)
+        XCTAssertNotNil(client1.logoutGate)
         XCTAssertEqual(store.sessionState, .signedOut)
         XCTAssertEqual(factoryCalls, 1)
         XCTAssertNotNil(store.errorBanner)
 
-        // Once the original signOut finishes, retrying server switch succeeds cleanly!
+        // Now release `logoutGate`: signOut completes cleanly, and retrying server switch succeeds!
+        let gate = client1.logoutGate
+        client1.logoutGate = nil
+        gate?.resume()
         await signOutTask.value
         XCTAssertTrue(client1.loggedOut)
         await store.signIn(with: altConfig)

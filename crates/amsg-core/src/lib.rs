@@ -1801,50 +1801,68 @@ impl MessengerEngine {
             let mut login_rx = self.active_login_exchanges.subscribe();
             let _ = login_rx.wait_for(|&count| count == 0).await;
 
-            // 1. Always perform a reversible, non-closing credential flush FIRST so:
-            //    (a) recoverable dirty Keychain credentials (including `RestoreHead`) save
-            //        before any remote revocation error or sticky warning is surfaced, and
-            //    (b) any resolved `RestoreHead` emits its `reconciled_rejected_slots` before
-            //        we promote and drain pending login revocations.
-            self.tokens.drain_inflight_refresh().await?;
+            loop {
+                // 1. Always perform a reversible, non-closing credential flush FIRST so:
+                //    (a) recoverable dirty Keychain credentials (including `RestoreHead`) save
+                //        before any remote revocation error or sticky warning is surfaced, and
+                //    (b) any resolved `RestoreHead` emits its `reconciled_rejected_slots` before
+                //        we promote and drain pending login revocations.
+                self.tokens.drain_inflight_refresh().await?;
 
-            // 2. Promote any deferred uncertain login grants whose `RestoreHead` rollback has
-            //    now been confirmed on disk, then drain all pending aborted-login revocations
-            //    AND any pending sign-out Matrix/push cleanups through shared `InFlightSlot`
-            //    execution so neither app quit nor server switch ever drops a live grant!
-            let _ = promote_reconciled_login_revocations_into(
-                &self.tokens,
-                &self.deferred_uncertain_login_revocations,
-                &self.pending_login_revocations,
-            )
-            .await;
-            self.drain_pending_login_revocations().await?;
-            self.drain_pending_logout_cleanups(None).await?;
+                // 2. Promote any deferred uncertain login grants whose `RestoreHead` rollback has
+                //    now been confirmed on disk, then drain all pending aborted-login revocations
+                //    AND any pending sign-out Matrix/push cleanups through shared `InFlightSlot`
+                //    execution so neither app quit nor server switch ever drops a live grant!
+                let _ = promote_reconciled_login_revocations_into(
+                    &self.tokens,
+                    &self.deferred_uncertain_login_revocations,
+                    &self.pending_login_revocations,
+                )
+                .await;
+                self.drain_pending_login_revocations().await?;
+                self.drain_pending_logout_cleanups(None).await?;
 
-            // 3. Sticky non-consuming read: Retry NEVER silently acknowledges an unconfirmable
-            //    remote activation/revocation; only explicit `force_shutdown()` ("Quit Anyway")
-            //    acknowledges that risk.
-            if self.ambiguous_login_activation.load(Ordering::Acquire)
-                || !self
-                    .deferred_uncertain_login_revocations
-                    .lock()
-                    .await
-                    .entries
-                    .is_empty()
-            {
-                return Err(DomainError::Network(
-                    "sign-in or login revocation could not be confirmed on the server; an active device may remain".into(),
-                ));
-            }
+                // 3. Sticky non-consuming read: Retry NEVER silently acknowledges an unconfirmable
+                //    remote activation/revocation; only explicit `force_shutdown()` ("Quit Anyway")
+                //    acknowledges that risk.
+                if self.ambiguous_login_activation.load(Ordering::Acquire)
+                    || !self
+                        .deferred_uncertain_login_revocations
+                        .lock()
+                        .await
+                        .entries
+                        .is_empty()
+                {
+                    return Err(DomainError::Network(
+                        "sign-in or login revocation could not be confirmed on the server; an active device may remain".into(),
+                    ));
+                }
 
-            let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
-            if self.shut_down.load(Ordering::Acquire) {
+                let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+                if self.shut_down.load(Ordering::Acquire) {
+                    closing_guard.disarm();
+                    return Ok(None);
+                }
+                // Re-check under `lifecycle_lock` that no concurrent `logout()` or push
+                // registration enqueued new remote cleanups while we were waiting for the lock;
+                // once `tokens.shutdown_and_drain()` commits `closed = true`, no new `logout()`
+                // can succeed in clearing credentials or enqueuing further cleanups.
+                let has_new_cleanups = !self.pending_matrix_logouts.lock().await.is_empty()
+                    || !self.pending_push_unsubscribes.lock().await.is_empty()
+                    || !self
+                        .pending_unconfirmed_push_cleanups
+                        .lock()
+                        .await
+                        .is_empty()
+                    || !self.pending_login_revocations.lock().await.is_empty();
+                if has_new_cleanups {
+                    drop(lifecycle_guard);
+                    continue;
+                }
+                self.tokens.shutdown_and_drain().await?;
                 closing_guard.disarm();
-                return Ok(None);
+                return Ok(Some(lifecycle_guard));
             }
-            self.tokens.shutdown_and_drain().await?;
-            closing_guard.disarm();
-            Ok(Some(lifecycle_guard))
         };
 
         let lifecycle_opt = match deadline {
@@ -3104,6 +3122,7 @@ impl MessengerEngine {
                 let pending_matrix = self.pending_matrix_logouts.clone();
                 let pending_push = self.pending_push_unsubscribes.clone();
                 let pending_unconf = self.pending_unconfirmed_push_cleanups.clone();
+                let ambiguous_rev = self.ambiguous_login_activation.clone();
                 tokio::spawn(async move {
                     let res = execute_pending_matrix_logout(
                         &item,
@@ -3112,6 +3131,7 @@ impl MessengerEngine {
                         &pending_matrix,
                         &pending_push,
                         &pending_unconf,
+                        &ambiguous_rev,
                     )
                     .await;
                     let terminal = matches!(res, Ok(()) | Err(DomainError::Unauthenticated(_)));
@@ -3125,6 +3145,7 @@ impl MessengerEngine {
                 let pending_matrix = self.pending_matrix_logouts.clone();
                 let pending_push = self.pending_push_unsubscribes.clone();
                 let pending_unconf = self.pending_unconfirmed_push_cleanups.clone();
+                let ambiguous_rev = self.ambiguous_login_activation.clone();
                 matrix_join.spawn(async move {
                     run_or_coalesce_matrix_logout(
                         item,
@@ -3133,6 +3154,7 @@ impl MessengerEngine {
                         pending_matrix,
                         pending_push,
                         pending_unconf,
+                        ambiguous_rev,
                     )
                     .await
                 });
@@ -3920,6 +3942,7 @@ fn extract_item_relations(payload: &OutboxPayload) -> (Option<MessageId>, Option
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_or_coalesce_matrix_logout(
     item: PendingMatrixLogout,
     http: reqwest::Client,
@@ -3927,6 +3950,7 @@ async fn run_or_coalesce_matrix_logout(
     pending_matrix_logouts: Arc<Mutex<Vec<PendingMatrixLogout>>>,
     pending_push_unsubscribes: Arc<Mutex<PendingPushUnsubscribes>>,
     pending_unconfirmed_push_cleanups: Arc<Mutex<PendingUnconfirmedPushCleanups>>,
+    ambiguous_revocation: Arc<AtomicBool>,
 ) -> DomainResult<()> {
     loop {
         match item.in_flight.try_claim() {
@@ -3947,6 +3971,7 @@ async fn run_or_coalesce_matrix_logout(
                     &pending_matrix_logouts,
                     &pending_push_unsubscribes,
                     &pending_unconfirmed_push_cleanups,
+                    &ambiguous_revocation,
                 )
                 .await;
                 let terminal = matches!(res, Ok(()) | Err(DomainError::Unauthenticated(_)));
@@ -3971,6 +3996,7 @@ async fn execute_pending_matrix_logout(
     pending_matrix_logouts: &Mutex<Vec<PendingMatrixLogout>>,
     pending_push_unsubscribes: &Mutex<PendingPushUnsubscribes>,
     pending_unconfirmed_push_cleanups: &Mutex<PendingUnconfirmedPushCleanups>,
+    ambiguous_revocation: &AtomicBool,
 ) -> DomainResult<()> {
     let Ok(codec) = MatrixIdCodec::new(&item.session.server_name) else {
         pending_matrix_logouts
@@ -4025,6 +4051,10 @@ async fn execute_pending_matrix_logout(
             Ok(())
         }
         Err(err @ DomainError::Unauthenticated(_)) => {
+            // Preserve the unconfirmed-revocation warning synchronously BEFORE removing the
+            // entry so graceful `shutdown()` retries never silently treat an unconfirmed
+            // Matrix revocation (e.g. spent single-use refresh token after 503) as clean!
+            ambiguous_revocation.store(true, Ordering::Release);
             pending_matrix_logouts
                 .lock()
                 .await

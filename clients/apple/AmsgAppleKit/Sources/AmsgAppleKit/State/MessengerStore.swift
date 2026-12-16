@@ -89,6 +89,7 @@ public final class MessengerStore {
     private var eventSubscription: FfiSubscriptionProtocol?
     private var activeSignOutTask: Task<Error?, Never>?
     private var signOutTaskEpoch: UInt64 = 0
+    private var signOutCompletionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private let retireTimeoutMs: UInt64
     private var draftSaveTask: Task<Void, Never>?
     private var typingResetTask: Task<Void, Never>?
@@ -356,6 +357,11 @@ public final class MessengerStore {
             let logoutErr = await logoutTask.value
             if signOutTaskEpoch == myTaskEpoch {
                 activeSignOutTask = nil
+                let waiters = Array(signOutCompletionWaiters.values)
+                signOutCompletionWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume(returning: true)
+                }
             }
             if let ffiErr = logoutErr as? FfiError {
                 if case .Storage = ffiErr {
@@ -412,19 +418,16 @@ public final class MessengerStore {
     private func retireCurrentClient() async throws {
         let startNs = DispatchTime.now().uptimeNanoseconds
         let budgetMs = retireTimeoutMs
-        if let signOutTask = activeSignOutTask {
-            let finished = await withTaskGroup(of: Bool.self) { group in
-                group.addTask {
-                    _ = await signOutTask.value
-                    return true
-                }
-                group.addTask {
+        if activeSignOutTask != nil {
+            let waiterId = UUID()
+            let finished = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                signOutCompletionWaiters[waiterId] = cont
+                Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: budgetMs &* 1_000_000)
-                    return false
+                    if let pending = self?.signOutCompletionWaiters.removeValue(forKey: waiterId) {
+                        pending.resume(returning: false)
+                    }
                 }
-                let first = await group.next() ?? false
-                group.cancelAll()
-                return first
             }
             if !finished {
                 throw FfiError.Network(
