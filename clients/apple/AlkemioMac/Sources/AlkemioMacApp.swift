@@ -28,13 +28,14 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Reopens (or un-minimizes) the main window when the user clicks the Dock icon.
-    /// Note: AppKit counts miniaturized windows as visible (`hasVisibleWindows == true`), so
-    /// check for a miniaturized main window BEFORE checking `!flag`.
+    /// Note: AppKit counts miniaturized windows as visible (`hasVisibleWindows == true`) while
+    /// reporting `canBecomeMain == false` because `isVisible == false`, so check
+    /// `isMiniaturized && !($0 is NSPanel)` directly before checking `!flag`.
     func applicationShouldHandleReopen(
         _ sender: NSApplication,
         hasVisibleWindows flag: Bool
     ) -> Bool {
-        if let minimized = sender.windows.first(where: { $0.isMiniaturized && $0.canBecomeMain }) {
+        if let minimized = sender.windows.first(where: { $0.isMiniaturized && !($0 is NSPanel) }) {
             minimized.deminiaturize(nil)
             minimized.makeKeyAndOrderFront(nil)
             sender.activate()
