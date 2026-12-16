@@ -625,6 +625,7 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
             redacted_reactions: &[],
             newest_event_id: Some(ev1),
             expected_fence: None,
+            max_event_write_seq: None,
             cleared_targets: &[],
         })
         .unwrap();
@@ -11645,6 +11646,209 @@ async fn queued_toggle_reaction_rejected_after_account_switch_and_different_emoj
         !saw_b_mutation.load(Ordering::SeqCst),
         "displaced Account A toggle must NEVER send a mutation with Account B's bearer token"
     );
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_background_reconcile_does_not_overwrite_newer_reaction_toggle_aggregate() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let target_id = MessageId(Uuid::new_v4());
+    let rxn_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+
+    let live_reactions: Arc<Mutex<Vec<(String, MessageId)>>> = Arc::new(Mutex::new(Vec::new()));
+    let live_reactions_srv = live_reactions.clone();
+    let reconcile_in_messages = Arc::new(tokio::sync::Notify::new());
+    let reconcile_in_messages_srv = reconcile_in_messages.clone();
+    let release_reconcile = Arc::new(AtomicBool::new(false));
+    let release_reconcile_srv = release_reconcile.clone();
+    let codec_srv = codec.clone();
+
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_target: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(target_id).as_bytes()).collect();
+    let messages_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/messages");
+    let relations_path = format!(
+        "/_matrix/client/v1/rooms/{encoded_room}/relations/{encoded_target}/m.annotation/m.reaction?dir=f&limit=100"
+    );
+    let event_path = format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_target}");
+    let send_rxn_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/send/m.reaction/");
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 0 } },
+                    "rooms": {}
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path.starts_with(&messages_prefix) {
+            // Reconcile captures stale pre-toggle snapshot (0 reactions), then pauses until
+            // `toggle_reaction` has already written the newer aggregate (`count: 1`)!
+            let stale_resp = serde_json::to_vec(&json!({
+                "chunk": [{
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(target_id),
+                    "sender": codec_srv.format_user(me),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "race reconcile vs toggle" }
+                }]
+            }))
+            .unwrap();
+            reconcile_in_messages_srv.notify_one();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !release_reconcile_srv.load(Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            return (200, stale_resp);
+        }
+        if req.method == "GET" && req.path == relations_path {
+            return (200, b"{\"chunk\":[]}".to_vec());
+        }
+        if req.method == "PUT" && req.path.starts_with(&send_rxn_prefix) {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            let key = body["m.relates_to"]["key"].as_str().unwrap().to_string();
+            live_reactions_srv.lock().unwrap().push((key, rxn_id));
+            return (
+                200,
+                serde_json::to_vec(&json!({ "event_id": codec_srv.format_event(rxn_id) })).unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == event_path {
+            let agg: Vec<serde_json::Value> = live_reactions_srv
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, _)| json!({ "type": "m.reaction", "key": k, "count": 1 }))
+                .collect();
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(target_id),
+                    "sender": codec_srv.format_user(me),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "race reconcile vs toggle" },
+                    "unsigned": { "m.relations": { "m.annotation": { "chunk": agg } } }
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-rxn-reconcile".into()),
+            access_token: "tok-rxn-reconcile".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Peer".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: Some(target_id),
+            last_message_preview: Some("race reconcile vs toggle".into()),
+            last_message_ts_ms: Some(1000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    // 1. Start background reconcile; wait until it has captured its stale pre-toggle `/messages` payload.
+    let eng_rec = engine.clone();
+    let rec_task = tokio::spawn(async move { eng_rec.reconcile_pending_rooms().await.unwrap() });
+    reconcile_in_messages.notified().await;
+
+    // 2. Run foreground `toggle_reaction` adding `🔥` while reconcile is still in flight.
+    assert!(
+        engine
+            .toggle_reaction(room_id, target_id, "🔥")
+            .await
+            .unwrap()
+    );
+
+    // 3. Now let the stale reconcile commit!
+    release_reconcile.store(true, Ordering::SeqCst);
+    rec_task.await.unwrap();
+
+    // 4. Cached message MUST retain `🔥` (`count: 1, reacted_by_me: true`), NOT the stale 0-reaction reconcile!
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl.len(), 1);
+    assert_eq!(tl[0].reactions.len(), 1);
+    assert_eq!(tl[0].reactions[0].key, "🔥");
+    assert_eq!(tl[0].reactions[0].count, 1);
+    assert!(tl[0].reactions[0].reacted_by_me);
 
     engine.shutdown().await.unwrap();
 }

@@ -596,6 +596,7 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
 
     let bytes = text.as_bytes();
     let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut all_double_pipes: Vec<usize> = Vec::new();
     let mut k = 0;
     while k < bytes.len() {
         if bytes[k] == b'`' {
@@ -604,15 +605,20 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
                 k += 1;
             }
             runs_by_len.entry(k - start).or_default().push((start, k));
+        } else if k + 1 < bytes.len() && bytes[k] == b'|' && bytes[k + 1] == b'|' {
+            all_double_pipes.push(k);
+            k += 2;
         } else {
             k += 1;
         }
     }
 
-    // Collect `||` spoiler delimiter positions while skipping over valid matched backtick
-    // code spans in O(N) so a `||` inside inline code (e.g. `` ||secret `a || b` end|| ``)
-    // can never prematurely close an outer spoiler.
-    let mut double_pipes: Vec<usize> = Vec::new();
+    // Collect `||` spoiler delimiter positions outside valid matched backtick code spans
+    // in O(N) so a `||` inside inline code (e.g. `` ||prefix `a || b` suffix|| ``) does not
+    // prematurely close an outer spoiler. If no unquoted closing `||` exists ahead, fall back
+    // to `all_double_pipes` so a literal backtick inside a spoiler followed by later code
+    // (e.g. `` ||secret `literal|| then `public` ``) still closes and masks the spoiler!
+    let mut unquoted_double_pipes: Vec<usize> = Vec::new();
     let mut pipe_scan_cursors: HashMap<usize, usize> = HashMap::new();
     let mut s = 0;
     while s < bytes.len() {
@@ -637,7 +643,7 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
                 }
             }
         } else if s + 1 < bytes.len() && bytes[s] == b'|' && bytes[s + 1] == b'|' {
-            double_pipes.push(s);
+            unquoted_double_pipes.push(s);
             s += 2;
         } else {
             s += 1;
@@ -645,7 +651,8 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
     }
 
     let mut run_cursors: HashMap<usize, usize> = HashMap::new();
-    let mut pipe_cursor: usize = 0;
+    let mut unquoted_pipe_cursor: usize = 0;
+    let mut all_pipe_cursor: usize = 0;
 
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut text_buf = String::new();
@@ -691,10 +698,21 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
             text_buf.push_str(&text[start..i]);
         } else if i + 1 < bytes.len() && bytes[i] == b'|' && bytes[i + 1] == b'|' {
             let content_start = i + 2;
-            while pipe_cursor < double_pipes.len() && double_pipes[pipe_cursor] < content_start {
-                pipe_cursor += 1;
+            while unquoted_pipe_cursor < unquoted_double_pipes.len()
+                && unquoted_double_pipes[unquoted_pipe_cursor] < content_start
+            {
+                unquoted_pipe_cursor += 1;
             }
-            if let Some(&close) = double_pipes.get(pipe_cursor) {
+            while all_pipe_cursor < all_double_pipes.len()
+                && all_double_pipes[all_pipe_cursor] < content_start
+            {
+                all_pipe_cursor += 1;
+            }
+            let close_pos = unquoted_double_pipes
+                .get(unquoted_pipe_cursor)
+                .copied()
+                .or_else(|| all_double_pipes.get(all_pipe_cursor).copied());
+            if let Some(close) = close_pos {
                 let inner = &text[content_start..close];
                 if !inner.is_empty() {
                     if !text_buf.is_empty() {
@@ -2232,6 +2250,28 @@ mod tests {
         assert_eq!(
             format_preview_text(&md_pipes_in_code.plain, None).as_deref(),
             Some("Look: ████ done")
+        );
+
+        // Literal backtick inside a spoiler followed by a later code span MUST still close
+        // and mask the spoiler instead of pairing the backtick across the spoiler boundary!
+        let md_literal_tick_in_spoiler = MessageBody {
+            plain: "||secret `literal|| then `public`".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&md_literal_tick_in_spoiler),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Spoiler("secret `literal".into()),
+                    InlineSpan::Text(" then ".into()),
+                    InlineSpan::Code("public".into()),
+                ],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(&md_literal_tick_in_spoiler.plain, None).as_deref(),
+            Some("████ then public")
         );
 
         // HTML `<span data-mx-spoiler>` inside `<pre>` AND `<pre>` inside `<span data-mx-spoiler>`

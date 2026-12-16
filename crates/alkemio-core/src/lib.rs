@@ -2560,7 +2560,7 @@ impl MessengerEngine {
         match rt.matrix.fetch_event_info(room_id, target).await {
             Ok(info) => {
                 if let Some(item) = info.item {
-                    let _ = rt.store.upsert_message(&item);
+                    let _ = rt.store.upsert_message_from_direct_mutation(&item);
                 } else {
                     let _ = rt
                         .store
@@ -4186,6 +4186,7 @@ async fn reconcile_single_room(
         redacted_reactions: &discovered_redacted_reactions,
         newest_event_id,
         expected_fence: Some((snapshot.membership_gen, snapshot.dirty_rev)),
+        max_event_write_seq: Some(snapshot.event_write_seq),
         cleared_targets: &snapshot.dirty_targets,
     }) {
         Ok(ReconcileCommitOutcome::Committed { summary_updated }) => summary_updated,

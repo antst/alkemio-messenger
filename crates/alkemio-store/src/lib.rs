@@ -134,16 +134,25 @@ CREATE TABLE IF NOT EXISTS room_my_reactions (
 
 CREATE INDEX IF NOT EXISTS idx_room_my_reactions_target
     ON room_my_reactions (room_id, target_event_id);
+
+CREATE TABLE IF NOT EXISTS room_event_write_revs (
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    write_rev INTEGER NOT NULL,
+    PRIMARY KEY (room_id, event_id)
+);
 "#;
 
 /// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests
-/// so concurrent sync ticks bumping `dirty_rev` or leave/rejoin bumping `membership_gen`
-/// are never lost or clobbered when an older reconcile commits.
+/// so concurrent sync ticks bumping `dirty_rev`, leave/rejoin bumping `membership_gen`,
+/// or foreground mutations bumping `event_write_seq` are never lost or clobbered when an
+/// older reconcile commits.
 #[derive(Debug, Clone)]
 pub struct DirtyRoomSnapshot {
     pub room_id: RoomId,
     pub membership_gen: i64,
     pub dirty_rev: i64,
+    pub event_write_seq: i64,
     pub last_synced_event_id: Option<MessageId>,
     pub dirty_targets: Vec<(MessageId, i64)>,
 }
@@ -162,6 +171,7 @@ pub struct RoomReconcileCommit<'a> {
     pub redacted_reactions: &'a [MessageId],
     pub newest_event_id: Option<MessageId>,
     pub expected_fence: Option<(i64, i64)>,
+    pub max_event_write_seq: Option<i64>,
     pub cleared_targets: &'a [(MessageId, i64)],
 }
 
@@ -357,6 +367,11 @@ impl LocalStore {
                 .map_err(sql_err)?;
                 tx.execute(
                     "DELETE FROM room_my_reactions WHERE room_id = ?1",
+                    params![id],
+                )
+                .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM room_event_write_revs WHERE room_id = ?1",
                     params![id],
                 )
                 .map_err(sql_err)?;
@@ -807,7 +822,8 @@ impl LocalStore {
     }
 
     /// Applies an immediate local reaction delta to the cached message row (used as a
-    /// fallback when `/event/{id}` refresh fails transiently after a successful toggle).
+    /// fallback when `/event/{id}` refresh fails transiently after a successful toggle) and
+    /// bumps `room_event_write_revs` so an older in-flight reconcile cannot overwrite it.
     pub fn apply_my_reaction_delta(
         &self,
         room_id: RoomId,
@@ -815,10 +831,12 @@ impl LocalStore {
         emoji_key: &str,
         added: Option<MessageId>,
     ) -> DomainResult<()> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let target_key = target_id.0.to_string();
-        let existing: Option<String> = conn
+        let _ = bump_event_write_rev(&tx, &room_key, &target_key)?;
+        let existing: Option<String> = tx
             .query_row(
                 "SELECT item_json FROM messages WHERE id = ?1 AND room_id = ?2",
                 params![target_key, room_key],
@@ -827,6 +845,7 @@ impl LocalStore {
             .optional()
             .map_err(sql_err)?;
         let Some(raw) = existing else {
+            tx.commit().map_err(sql_err)?;
             return Ok(());
         };
         let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
@@ -855,11 +874,26 @@ impl LocalStore {
             }
         }
         let updated = serde_json::to_string(&item).map_err(ser_err)?;
-        conn.execute(
+        tx.execute(
             "UPDATE messages SET item_json = ?1 WHERE id = ?2 AND room_id = ?3",
             params![updated, target_key, room_key],
         )
         .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Upserts a message refreshed directly by a foreground mutation (e.g. `toggle_reaction`)
+    /// and bumps `room_event_write_revs` atomically so any older in-flight background
+    /// reconciliation pass cannot overwrite this newer aggregate with a stale pre-mutation read.
+    pub fn upsert_message_from_direct_mutation(&self, item: &TimelineItem) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = item.room_id.0.to_string();
+        let event_key = item.id.0.to_string();
+        let _ = bump_event_write_rev(&tx, &room_key, &event_key)?;
+        let _ = upsert_message_on(&tx, item)?;
+        tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
@@ -1005,10 +1039,12 @@ impl LocalStore {
                     .map_err(|e| DomainError::Storage(format!("bad synced event_id: {e}")))
             })
             .transpose()?;
+        let event_write_seq = current_event_write_seq(&conn)?;
         Ok(Some(DirtyRoomSnapshot {
             room_id,
             membership_gen,
             dirty_rev,
+            event_write_seq,
             last_synced_event_id,
             dirty_targets,
         }))
@@ -1052,6 +1088,7 @@ impl LocalStore {
             redacted_reactions,
             newest_event_id,
             expected_fence,
+            max_event_write_seq,
             cleared_targets,
         } = commit;
         let mut conn = self.lock()?;
@@ -1104,6 +1141,24 @@ impl LocalStore {
         }
         let mut preview_cleared = false;
         for item in items {
+            // If a direct foreground mutation (e.g. `toggle_reaction`) updated this message
+            // AFTER this reconciliation pass snapshotted `max_event_write_seq`, skip overwriting
+            // it with an older non-redacted snapshot so newer reaction aggregates survive.
+            if let Some(max_seq) = max_event_write_seq
+                && item.content != MessageContent::Redacted
+            {
+                let latest_rev: Option<i64> = tx
+                    .query_row(
+                        "SELECT write_rev FROM room_event_write_revs WHERE room_id = ?1 AND event_id = ?2",
+                        params![room_key, item.id.0.to_string()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                if latest_rev.is_some_and(|rev| rev > max_seq) {
+                    continue;
+                }
+            }
             let (_, cleared) = upsert_message_on(&tx, item)?;
             preview_cleared |= cleared;
         }
@@ -2470,7 +2525,50 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
         params![room_key],
     )
     .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_event_write_revs WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
     Ok(())
+}
+
+fn current_event_write_seq(conn: &Connection) -> DomainResult<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'message_write_rev_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .unwrap_or(0))
+}
+
+fn bump_event_write_rev(
+    tx: &rusqlite::Transaction<'_>,
+    room_key: &str,
+    event_key: &str,
+) -> DomainResult<i64> {
+    let next = current_event_write_seq(tx)? + 1;
+    tx.execute(
+        r#"
+        INSERT INTO kv_meta (key, value) VALUES ('message_write_rev_seq', ?1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        "#,
+        params![next.to_string()],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        r#"
+        INSERT INTO room_event_write_revs (room_id, event_id, write_rev)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(room_id, event_id) DO UPDATE SET write_rev = excluded.write_rev
+        "#,
+        params![room_key, event_key, next],
+    )
+    .map_err(sql_err)?;
+    Ok(next)
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, spec: &str) -> DomainResult<()> {
