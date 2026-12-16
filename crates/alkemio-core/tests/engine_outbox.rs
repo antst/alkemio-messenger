@@ -506,9 +506,12 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
 
     let fail_first_fetch = Arc::new(AtomicBool::new(true));
     let fail_clone = fail_first_fetch.clone();
+    let messages_requests = Arc::new(AtomicUsize::new(0));
+    let messages_requests_clone = messages_requests.clone();
 
     let (base, _) = spawn_mock(move |req| {
         if req.method == "GET" && req.path.contains("/messages?") {
+            messages_requests_clone.fetch_add(1, Ordering::SeqCst);
             if fail_clone.swap(false, Ordering::SeqCst) {
                 return (503, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec());
             }
@@ -615,18 +618,20 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
     // Seed a prior synced anchor (`ev1`) so this exercises incremental multi-page catch-up
     // across `page1` (ev3, ev2) -> `page2` (ev1).
     acct_store
-        .complete_room_reconcile(room_id, &[], Some(ev1), &[])
+        .complete_room_reconcile(room_id, &[], Some(ev1), None, &[])
         .unwrap();
     acct_store.mark_rooms_dirty(&[room_id]).unwrap();
 
     // First reconcile hits 503 -> room MUST remain dirty.
     engine.reconcile_pending_rooms().await.unwrap();
     assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
+    assert_eq!(messages_requests.load(Ordering::SeqCst), 1);
 
     // Second reconcile catches up BOTH pages (ev3, ev2, ev1) until reaching anchor `ev1`
     // and clears dirty flag.
     engine.reconcile_pending_rooms().await.unwrap();
     assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
+    assert_eq!(messages_requests.load(Ordering::SeqCst), 3);
     let tl = engine.cached_timeline(room_id, None, 10).unwrap();
     assert_eq!(tl.len(), 3);
     assert_eq!(tl[0].id, ev1);
@@ -635,9 +640,15 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
 
     // Cold initial reconcile (`stop_at == None`) fetches ONLY 1 recent page instead of
     // crawling multi-year history (older pages load lazily on scroll via `fetch_room_history`).
+    let before_cold = messages_requests.load(Ordering::SeqCst);
     acct_store.clear_room_sync_state(room_id).unwrap();
     acct_store.mark_rooms_dirty(&[room_id]).unwrap();
     engine.reconcile_pending_rooms().await.unwrap();
+    assert_eq!(
+        messages_requests.load(Ordering::SeqCst) - before_cold,
+        1,
+        "cold initial reconcile must issue exactly one /messages page request"
+    );
     assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
     assert_eq!(
         acct_store.get_last_synced_event_id(room_id).unwrap(),
@@ -8631,4 +8642,616 @@ async fn stalled_avatar_and_graphql_profile_calls_are_interrupted_on_shutdown_an
     .expect("replacement engine should acquire data_dir lock immediately");
     replacement.shutdown().await.unwrap();
     hold_socket.notify_waiters();
+}
+
+#[tokio::test]
+async fn reconcile_preserves_concurrent_dirty_room_and_target_revisions() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let sender = ActorId(Uuid::new_v4());
+    let sender_str = codec.format_user(sender);
+    let target_ev = MessageId(Uuid::now_v7());
+    let msg_ev = MessageId(Uuid::now_v7());
+    let target_str = codec.format_event(target_ev);
+    let msg_str = codec.format_event(msg_ev);
+
+    let first_event_entered = Arc::new(Notify::new());
+    let release_first_event = Arc::new(Notify::new());
+    let event_call_num = Arc::new(AtomicUsize::new(0));
+    let messages_call_num = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    let entered_srv = first_event_entered.clone();
+    let release_srv = release_first_event.clone();
+    let ev_num_srv = event_call_num.clone();
+    let msg_num_srv = messages_call_num.clone();
+    let sender_srv = sender_str.clone();
+    let target_srv = target_str.clone();
+    let msg_srv = msg_str.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let entered = entered_srv.clone();
+            let release = release_srv.clone();
+            let ev_num = ev_num_srv.clone();
+            let msg_num = msg_num_srv.clone();
+            let sender = sender_srv.clone();
+            let target = target_srv.clone();
+            let msg = msg_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.contains("/messages?") {
+                    let c = msg_num.fetch_add(1, Ordering::SeqCst);
+                    let text = if c == 0 { "msg-v1" } else { "msg-v2" };
+                    serde_json::to_vec(&json!({
+                        "chunk": [{
+                            "type": "m.room.message",
+                            "event_id": msg,
+                            "sender": sender,
+                            "origin_server_ts": 2000,
+                            "content": { "msgtype": "m.text", "body": text }
+                        }]
+                    }))
+                    .unwrap()
+                } else if path.contains("/event/") {
+                    let c = ev_num.fetch_add(1, Ordering::SeqCst);
+                    if c == 0 {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    let text = if c == 0 { "target-v1" } else { "target-v2" };
+                    serde_json::to_vec(&json!({
+                        "type": "m.room.message",
+                        "event_id": target,
+                        "sender": sender,
+                        "origin_server_ts": 1000,
+                        "content": { "msgtype": "m.text", "body": text }
+                    }))
+                    .unwrap()
+                } else {
+                    b"{}".to_vec()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-rev".into()),
+            access_token: "tok-rev".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Group,
+            title: "CAS Race Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+    acct_store
+        .mark_dirty_targets(&[(room_id, target_ev)])
+        .unwrap();
+
+    let eng_bg = engine.clone();
+    let rec_task = tokio::spawn(async move { eng_bg.reconcile_pending_rooms().await.unwrap() });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        first_event_entered.notified(),
+    )
+    .await
+    .expect("reconcile did not reach /event fetch");
+
+    // Simulate a newer Sliding Sync tick marking BOTH the room AND the same target event
+    // dirty again while the older reconcile pass is still in flight.
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+    acct_store
+        .mark_dirty_targets(&[(room_id, target_ev)])
+        .unwrap();
+    release_first_event.notify_one();
+    rec_task.await.unwrap();
+
+    // Older reconcile MUST NOT clear the newer dirty room or target revision.
+    assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
+    assert_eq!(
+        acct_store.list_dirty_targets(room_id).unwrap(),
+        vec![target_ev]
+    );
+
+    // Follow-up reconcile drains the newer revision cleanly and updates the target to v2.
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
+    assert!(acct_store.list_dirty_targets(room_id).unwrap().is_empty());
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    let target_item = tl.iter().find(|m| m.id == target_ev).unwrap();
+    match &target_item.content {
+        alkemio_domain::MessageContent::Text(b) => assert_eq!(b.plain, "target-v2"),
+        other => panic!("expected target-v2 text, got {other:?}"),
+    }
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn start_sync_retries_transient_reconcile_failure_on_empty_tick() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let room_str = codec.format_room(room_id);
+    let actor = ActorId(Uuid::new_v4());
+    let user_str = codec.format_user(actor);
+    let ev1 = MessageId(Uuid::now_v7());
+    let ev1_str = codec.format_event(ev1);
+
+    let sync_step = Arc::new(AtomicUsize::new(0));
+    let sync_step_srv = sync_step.clone();
+    let fail_first_messages = Arc::new(AtomicBool::new(true));
+    let fail_srv = fail_first_messages.clone();
+
+    let (base, _) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            let body = serde_json::to_vec(&json!({
+                "versions": ["v1.11"],
+                "unstable_features": { "org.matrix.simplified_msc3575": true }
+            }))
+            .unwrap();
+            (200, body)
+        } else if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            let step = sync_step_srv.fetch_add(1, Ordering::SeqCst);
+            if step == 0 {
+                let body = serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {
+                        room_str.clone(): {
+                            "name": "Quiet Room",
+                            "initial": true,
+                            "required_state": [{
+                                "type": "m.room.create",
+                                "state_key": "",
+                                "sender": user_str,
+                                "origin_server_ts": 1000,
+                                "event_id": "$01960f0c-6c2d-7a2b-8f1e-000000000101",
+                                "content": {}
+                            }],
+                            "timeline": [{
+                                "type": "m.room.message",
+                                "event_id": ev1_str,
+                                "sender": user_str,
+                                "origin_server_ts": 1000,
+                                "content": { "msgtype": "m.text", "body": "quiet hello" }
+                            }]
+                        }
+                    }
+                }))
+                .unwrap();
+                (200, body)
+            } else {
+                // Empty Sliding Sync tick with NO changed rooms or dirty targets.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let body = serde_json::to_vec(&json!({
+                    "pos": format!("{}", step + 1),
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {}
+                }))
+                .unwrap();
+                (200, body)
+            }
+        } else if req.method == "GET" && req.path.contains("/messages?") {
+            if fail_srv.swap(false, Ordering::SeqCst) {
+                return (503, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec());
+            }
+            let body = serde_json::to_vec(&json!({
+                "chunk": [{
+                    "type": "m.room.message",
+                    "event_id": ev1_str,
+                    "sender": user_str,
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "quiet hello" }
+                }]
+            }))
+            .unwrap();
+            (200, body)
+        } else {
+            (200, b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-retry".into()),
+            access_token: "tok-retry".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    engine.start_sync().await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        if let Ok(tl) = engine.cached_timeline(room_id, None, 10)
+            && tl.iter().any(|m| m.id == ev1)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "transient /messages 503 was not retried on subsequent empty sync ticks"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    engine.stop_sync().await;
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reconcile_updates_and_clears_chat_preview_on_edit_and_redaction() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let room_str = codec.format_room(room_id);
+    let actor = ActorId(Uuid::new_v4());
+    let user_str = codec.format_user(actor);
+    let ev1 = MessageId(Uuid::now_v7());
+    let edit_ev = MessageId(Uuid::now_v7());
+    let redact_ev = MessageId(Uuid::now_v7());
+    let ev1_str = codec.format_event(ev1);
+    let edit_ev_str = codec.format_event(edit_ev);
+    let redact_ev_str = codec.format_event(redact_ev);
+
+    // Phase: 0 = original, 1 = edited, 2 = redacted
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_srv = phase.clone();
+    let sync_step = Arc::new(AtomicUsize::new(0));
+    let sync_step_srv = sync_step.clone();
+
+    let (base, _) = spawn_mock(move |req| {
+        let cur_phase = phase_srv.load(Ordering::SeqCst);
+        if req.path == "/_matrix/client/versions" {
+            let body = serde_json::to_vec(&json!({
+                "versions": ["v1.11"],
+                "unstable_features": { "org.matrix.simplified_msc3575": true }
+            }))
+            .unwrap();
+            (200, body)
+        } else if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            let step = sync_step_srv.fetch_add(1, Ordering::SeqCst);
+            if step == 0 {
+                let body = serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {
+                        room_str.clone(): {
+                            "name": "Preview Room",
+                            "initial": true,
+                            "required_state": [{
+                                "type": "m.room.create",
+                                "state_key": "",
+                                "sender": user_str,
+                                "origin_server_ts": 1000,
+                                "event_id": "$01960f0c-6c2d-7a2b-8f1e-000000000201",
+                                "content": {}
+                            }],
+                            "timeline": [{
+                                "type": "m.room.message",
+                                "event_id": ev1_str,
+                                "sender": user_str,
+                                "origin_server_ts": 1000,
+                                "content": { "msgtype": "m.text", "body": "secret original" }
+                            }]
+                        }
+                    }
+                }))
+                .unwrap();
+                (200, body)
+            } else if cur_phase == 1 && step == 1 {
+                let body = serde_json::to_vec(&json!({
+                    "pos": "2",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {
+                        room_str.clone(): {
+                            "timeline": [{
+                                "type": "m.room.message",
+                                "event_id": edit_ev_str,
+                                "sender": user_str,
+                                "origin_server_ts": 2000,
+                                "content": {
+                                    "msgtype": "m.text",
+                                    "body": "* edited public",
+                                    "m.new_content": { "msgtype": "m.text", "body": "edited public" },
+                                    "m.relates_to": {
+                                        "rel_type": "m.replace",
+                                        "event_id": ev1_str
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }))
+                .unwrap();
+                (200, body)
+            } else if cur_phase == 2 && step >= 2 {
+                let rooms_obj = if step == 2 {
+                    json!({
+                        room_str.clone(): {
+                            "timeline": [{
+                                "type": "m.room.redaction",
+                                "event_id": redact_ev_str,
+                                "sender": user_str,
+                                "origin_server_ts": 3000,
+                                "redacts": ev1_str,
+                                "content": {}
+                            }]
+                        }
+                    })
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    json!({})
+                };
+                let body = serde_json::to_vec(&json!({
+                    "pos": format!("{}", step + 1),
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": rooms_obj
+                }))
+                .unwrap();
+                (200, body)
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                // Hold step counter until the test advances `phase`.
+                sync_step_srv.fetch_sub(1, Ordering::SeqCst);
+                let body = serde_json::to_vec(&json!({
+                    "pos": format!("hold-{step}"),
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {}
+                }))
+                .unwrap();
+                (200, body)
+            }
+        } else if req.method == "GET" && (req.path.contains("/messages?") || req.path.contains("/event/")) {
+            let ev_json = match cur_phase {
+                0 => json!({
+                    "type": "m.room.message",
+                    "event_id": ev1_str,
+                    "sender": user_str,
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "secret original" }
+                }),
+                1 => json!({
+                    "type": "m.room.message",
+                    "event_id": ev1_str,
+                    "sender": user_str,
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "secret original" },
+                    "unsigned": {
+                        "m.relations": {
+                            "m.replace": {
+                                "type": "m.room.message",
+                                "event_id": edit_ev_str,
+                                "content": {
+                                    "msgtype": "m.text",
+                                    "body": "* edited public",
+                                    "m.new_content": { "msgtype": "m.text", "body": "edited public" }
+                                }
+                            }
+                        }
+                    }
+                }),
+                _ => json!({
+                    "type": "m.room.message",
+                    "event_id": ev1_str,
+                    "sender": user_str,
+                    "origin_server_ts": 1000,
+                    "content": {},
+                    "unsigned": {
+                        "redacted_because": {
+                            "type": "m.room.redaction",
+                            "event_id": redact_ev_str,
+                            "sender": user_str,
+                            "origin_server_ts": 3000,
+                            "redacts": ev1_str,
+                            "content": {}
+                        }
+                    }
+                }),
+            };
+            let body = if req.path.contains("/messages?") {
+                serde_json::to_vec(&json!({ "chunk": [ev_json] })).unwrap()
+            } else {
+                serde_json::to_vec(&ev_json).unwrap()
+            };
+            (200, body)
+        } else {
+            (200, b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-prev".into()),
+            access_token: "tok-prev".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    engine.start_sync().await.unwrap();
+
+    let wait_preview = |expected: Option<&str>| {
+        let engine = &engine;
+        let expected = expected.map(str::to_string);
+        async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+            loop {
+                if let Ok(rooms) =
+                    engine.cached_conversations(&alkemio_domain::ChatFilter::All, false)
+                    && let Some(r) = rooms.iter().find(|r| r.id == room_id)
+                    && r.last_message_preview == expected
+                {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for last_message_preview == {expected:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+    };
+
+    // Phase 0: initial preview shows "secret original".
+    wait_preview(Some("secret original")).await;
+
+    // Phase 1: edit arrives -> preview updates to "edited public".
+    phase.store(1, Ordering::SeqCst);
+    wait_preview(Some("edited public")).await;
+
+    // Phase 2: redaction arrives -> preview explicitly clears to None.
+    phase.store(2, Ordering::SeqCst);
+    wait_preview(None).await;
+
+    engine.stop_sync().await;
+
+    // Simulate a restart sync_rooms tick carrying either omitted preview OR the stale pre-redaction
+    // event id: redacted preview MUST stay cleared (None).
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    let current = acct_store.get_room(room_id).unwrap().unwrap();
+    let mut stale_restart_room = current.clone();
+    stale_restart_room.last_message_id = Some(ev1);
+    stale_restart_room.last_message_preview = Some("secret original".into());
+    acct_store.sync_rooms(&[stale_restart_room]).unwrap();
+    assert_eq!(
+        acct_store
+            .get_room(room_id)
+            .unwrap()
+            .unwrap()
+            .last_message_preview,
+        None,
+        "redacted last message preview must not reappear after restart sync_rooms"
+    );
+
+    engine.shutdown().await.unwrap();
 }

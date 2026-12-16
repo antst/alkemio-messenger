@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
     BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode,
-    HierarchyScope, MediaVariant, MessageId, OutboxItem, OutboxPayload, OutboxState, RoomId,
-    RoomKind, RoomSummary, SendState, TimelineItem,
+    HierarchyScope, MediaVariant, MessageContent, MessageId, OutboxItem, OutboxPayload,
+    OutboxState, RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -99,12 +99,14 @@ CREATE TABLE IF NOT EXISTS kv_meta (
 CREATE TABLE IF NOT EXISTS room_sync_state (
     room_id TEXT PRIMARY KEY,
     needs_reconcile INTEGER NOT NULL DEFAULT 0,
-    last_synced_event_id TEXT
+    last_synced_event_id TEXT,
+    dirty_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS room_dirty_targets (
     room_id TEXT NOT NULL,
     event_id TEXT NOT NULL,
+    dirty_rev INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (room_id, event_id)
 );
 
@@ -115,6 +117,16 @@ CREATE TABLE IF NOT EXISTS room_relation_targets (
     PRIMARY KEY (room_id, relation_event_id)
 );
 "#;
+
+/// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests
+/// so concurrent sync ticks bumping `dirty_rev` are never lost when an older reconcile commits.
+#[derive(Debug, Clone)]
+pub struct DirtyRoomSnapshot {
+    pub room_id: RoomId,
+    pub dirty_rev: i64,
+    pub last_synced_event_id: Option<MessageId>,
+    pub dirty_targets: Vec<(MessageId, i64)>,
+}
 
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `alkemio-core`.
 /// Enables instant (<16ms) paint of chat lists, timelines, threads, drafts,
@@ -141,6 +153,18 @@ impl LocalStore {
             .map_err(|e| DomainError::Storage(format!("open sqlite: {e}")))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| DomainError::Storage(format!("init sqlite schema: {e}")))?;
+        ensure_column(
+            &conn,
+            "room_sync_state",
+            "dirty_rev",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "room_dirty_targets",
+            "dirty_rev",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -296,10 +320,17 @@ impl LocalStore {
         for room in joined_rooms {
             let mut merged = room.clone();
             if let Some(prev) = existing_rows.get(&room.id.0.to_string()) {
-                if merged.last_message_id.is_none() {
+                let incoming_is_same = merged.last_message_id.is_some()
+                    && merged.last_message_id == prev.last_message_id;
+                let incoming_is_older = match (merged.last_message_ts_ms, prev.last_message_ts_ms) {
+                    (Some(inc), Some(old)) => inc < old,
+                    _ => false,
+                };
+                if merged.last_message_id.is_none() || incoming_is_same || incoming_is_older {
+                    // Preserve the reconciled preview/id when Sliding Sync omits it, repeats the
+                    // same event (which may have been edited or redacted after reconciliation),
+                    // or reports an older timestamp than our reconciled cache.
                     merged.last_message_id = prev.last_message_id;
-                }
-                if merged.last_message_preview.is_none() {
                     merged.last_message_preview = prev.last_message_preview.clone();
                 }
                 merged.last_message_ts_ms =
@@ -355,9 +386,11 @@ impl LocalStore {
         for rid in room_ids {
             tx.execute(
                 r#"
-                INSERT INTO room_sync_state (room_id, needs_reconcile)
-                VALUES (?1, 1)
-                ON CONFLICT(room_id) DO UPDATE SET needs_reconcile = 1
+                INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev)
+                VALUES (?1, 1, 1)
+                ON CONFLICT(room_id) DO UPDATE SET
+                    needs_reconcile = 1,
+                    dirty_rev = room_sync_state.dirty_rev + 1
                 "#,
                 params![rid.0.to_string()],
             )
@@ -377,15 +410,22 @@ impl LocalStore {
         let tx = conn.transaction().map_err(sql_err)?;
         for (rid, eid) in targets {
             tx.execute(
-                "INSERT OR IGNORE INTO room_dirty_targets (room_id, event_id) VALUES (?1, ?2)",
+                r#"
+                INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev)
+                VALUES (?1, ?2, 1)
+                ON CONFLICT(room_id, event_id) DO UPDATE SET
+                    dirty_rev = room_dirty_targets.dirty_rev + 1
+                "#,
                 params![rid.0.to_string(), eid.0.to_string()],
             )
             .map_err(sql_err)?;
             tx.execute(
                 r#"
-                INSERT INTO room_sync_state (room_id, needs_reconcile)
-                VALUES (?1, 1)
-                ON CONFLICT(room_id) DO UPDATE SET needs_reconcile = 1
+                INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev)
+                VALUES (?1, 1, 1)
+                ON CONFLICT(room_id) DO UPDATE SET
+                    needs_reconcile = 1,
+                    dirty_rev = room_sync_state.dirty_rev + 1
                 "#,
                 params![rid.0.to_string()],
             )
@@ -510,10 +550,34 @@ impl LocalStore {
         Ok(out)
     }
 
+    pub fn has_dirty_rooms(&self) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        let has: i64 = conn
+            .query_row(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM room_sync_state WHERE needs_reconcile = 1
+                    UNION ALL
+                    SELECT 1 FROM room_dirty_targets
+                )
+                "#,
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        Ok(has != 0)
+    }
+
     pub fn list_dirty_rooms(&self) -> DomainResult<Vec<RoomId>> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT room_id FROM room_sync_state WHERE needs_reconcile = 1")
+            .prepare(
+                r#"
+                SELECT room_id FROM room_sync_state WHERE needs_reconcile = 1
+                UNION
+                SELECT DISTINCT room_id FROM room_dirty_targets
+                "#,
+            )
             .map_err(sql_err)?;
         stmt.query_map([], |r| r.get::<_, String>(0))
             .map_err(sql_err)?
@@ -524,6 +588,59 @@ impl LocalStore {
                     .map_err(|e| DomainError::Storage(format!("bad dirty room_id: {e}")))
             })
             .collect()
+    }
+
+    /// Atomically captures the room's current `dirty_rev`, `last_synced_event_id`, and all
+    /// pending `(event_id, dirty_rev)` targets before starting HTTP reconciliation requests.
+    pub fn snapshot_dirty_room(&self, room_id: RoomId) -> DomainResult<Option<DirtyRoomSnapshot>> {
+        let conn = self.lock()?;
+        let room_key = room_id.0.to_string();
+        let state_row: Option<(i64, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT needs_reconcile, last_synced_event_id, dirty_rev FROM room_sync_state WHERE room_id = ?1",
+                params![room_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let mut stmt = conn
+            .prepare("SELECT event_id, dirty_rev FROM room_dirty_targets WHERE room_id = ?1")
+            .map_err(sql_err)?;
+        let dirty_targets: Vec<(MessageId, i64)> = stmt
+            .query_map(params![room_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(sql_err)?
+            .map(|res| {
+                let (raw, rev) = res.map_err(sql_err)?;
+                let id = Uuid::parse_str(&raw)
+                    .map(MessageId)
+                    .map_err(|e| DomainError::Storage(format!("bad dirty target event_id: {e}")))?;
+                Ok((id, rev))
+            })
+            .collect::<DomainResult<Vec<_>>>()?;
+
+        let (needs_reconcile, raw_last_synced, dirty_rev) = match state_row {
+            Some(row) => row,
+            None if dirty_targets.is_empty() => return Ok(None),
+            None => (1, None, 0),
+        };
+        if needs_reconcile == 0 && dirty_targets.is_empty() {
+            return Ok(None);
+        }
+        let last_synced_event_id = raw_last_synced
+            .map(|s| {
+                Uuid::parse_str(&s)
+                    .map(MessageId)
+                    .map_err(|e| DomainError::Storage(format!("bad synced event_id: {e}")))
+            })
+            .transpose()?;
+        Ok(Some(DirtyRoomSnapshot {
+            room_id,
+            dirty_rev,
+            last_synced_event_id,
+            dirty_targets,
+        }))
     }
 
     pub fn get_last_synced_event_id(&self, room_id: RoomId) -> DomainResult<Option<MessageId>> {
@@ -546,42 +663,147 @@ impl LocalStore {
     }
 
     /// Atomically persists backfilled messages + refreshed older target events for `room_id`,
-    /// updates `last_synced_event_id`, clears reconciled target markers, and clears `needs_reconcile`.
+    /// updates `last_synced_event_id`, clears only the captured target revisions (`dirty_rev <= rev`),
+    /// clears `needs_reconcile` only if `room_sync_state.dirty_rev` still matches `expected_room_rev`
+    /// (and no newer dirty targets remain), and refreshes the room's cached preview from the
+    /// authoritative timeline (reflecting edits and explicitly clearing redacted previews).
+    /// Returns `Ok(true)` if the room's persisted `RoomSummary` changed.
     pub fn complete_room_reconcile(
         &self,
         room_id: RoomId,
         items: &[TimelineItem],
         newest_event_id: Option<MessageId>,
-        cleared_targets: &[MessageId],
-    ) -> DomainResult<()> {
+        expected_room_rev: Option<i64>,
+        cleared_targets: &[(MessageId, i64)],
+    ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
         for item in items {
             upsert_message_on(&tx, item)?;
         }
-        for target_id in cleared_targets {
+        for (target_id, captured_rev) in cleared_targets {
             tx.execute(
-                "DELETE FROM room_dirty_targets WHERE room_id = ?1 AND event_id = ?2",
-                params![room_id.0.to_string(), target_id.0.to_string()],
+                "DELETE FROM room_dirty_targets WHERE room_id = ?1 AND event_id = ?2 AND dirty_rev <= ?3",
+                params![room_key, target_id.0.to_string(), captured_rev],
             )
             .map_err(sql_err)?;
         }
-        tx.execute(
-            r#"
-            INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id)
-            VALUES (?1, 0, ?2)
-            ON CONFLICT(room_id) DO UPDATE SET
-                needs_reconcile = 0,
-                last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
-            "#,
-            params![
-                room_id.0.to_string(),
-                newest_event_id.map(|id| id.0.to_string()),
-            ],
-        )
-        .map_err(sql_err)?;
+        match expected_room_rev {
+            Some(captured_room_rev) => {
+                tx.execute(
+                    r#"
+                    INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev)
+                    VALUES (?1, 0, ?2, ?3)
+                    ON CONFLICT(room_id) DO UPDATE SET
+                        needs_reconcile = CASE
+                            WHEN room_sync_state.dirty_rev = ?3
+                                 AND NOT EXISTS (SELECT 1 FROM room_dirty_targets WHERE room_id = ?1)
+                            THEN 0
+                            ELSE room_sync_state.needs_reconcile
+                        END,
+                        last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
+                    "#,
+                    params![
+                        room_key,
+                        newest_event_id.map(|id| id.0.to_string()),
+                        captured_room_rev,
+                    ],
+                )
+                .map_err(sql_err)?;
+            }
+            None => {
+                tx.execute(
+                    r#"
+                    INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev)
+                    VALUES (?1, 0, ?2, 0)
+                    ON CONFLICT(room_id) DO UPDATE SET
+                        needs_reconcile = CASE
+                            WHEN NOT EXISTS (SELECT 1 FROM room_dirty_targets WHERE room_id = ?1)
+                            THEN 0
+                            ELSE room_sync_state.needs_reconcile
+                        END,
+                        last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
+                    "#,
+                    params![room_key, newest_event_id.map(|id| id.0.to_string())],
+                )
+                .map_err(sql_err)?;
+            }
+        }
+
+        let mut summary_updated = false;
+        let room_json: Option<String> = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some(raw_room) = room_json
+            && let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_room)
+        {
+            let latest_sent: Option<TimelineItem> = tx
+                .query_row(
+                    "SELECT item_json FROM messages WHERE room_id = ?1 AND send_state = 'sent' ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
+                    params![room_key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql_err)?
+                .and_then(|s| serde_json::from_str::<TimelineItem>(&s).ok());
+
+            let prev_id = room.last_message_id;
+            let prev_preview = room.last_message_preview.clone();
+            let prev_ts = room.last_message_ts_ms;
+
+            if let Some(latest) = latest_sent {
+                let prev_id_purged = prev_id.is_some_and(|pid| {
+                    pid != latest.id
+                        && cleared_targets.iter().any(|(tid, _)| *tid == pid)
+                        && tx
+                            .query_row(
+                                "SELECT 1 FROM messages WHERE id = ?1 AND room_id = ?2",
+                                params![pid.0.to_string(), room_key],
+                                |_| Ok(()),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .is_none()
+                });
+                let should_adopt = prev_id == Some(latest.id)
+                    || prev_id.is_none()
+                    || prev_id_purged
+                    || latest.timestamp_ms >= prev_ts.unwrap_or(i64::MIN);
+                if should_adopt {
+                    room.last_message_id = Some(latest.id);
+                    room.last_message_preview = preview_for_timeline_item(&latest);
+                    room.last_message_ts_ms =
+                        Some(prev_ts.map_or(latest.timestamp_ms, |t| t.max(latest.timestamp_ms)));
+                }
+            } else if let Some(pid) = prev_id
+                && cleared_targets.iter().any(|(tid, _)| *tid == pid)
+            {
+                room.last_message_preview = None;
+            }
+
+            if room.last_message_id != prev_id
+                || room.last_message_preview != prev_preview
+                || room.last_message_ts_ms != prev_ts
+            {
+                let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+                tx.execute(
+                    "UPDATE rooms SET last_message_ts_ms = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![room.last_message_ts_ms, updated_json, now_ms(), room_key],
+                )
+                .map_err(sql_err)?;
+                summary_updated = true;
+            }
+        }
+
         tx.commit().map_err(sql_err)?;
-        Ok(())
+        Ok(summary_updated)
     }
 
     pub fn upsert_room(&self, room: &RoomSummary) -> DomainResult<()> {
@@ -1578,6 +1800,69 @@ fn outbox_state_key(state: OutboxState) -> &'static str {
         OutboxState::Pending => "pending",
         OutboxState::Sending => "sending",
         OutboxState::Failed => "failed",
+    }
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, spec: &str) -> DomainResult<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(sql_err)?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(sql_err)?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {spec}"),
+            [],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn preview_for_timeline_item(item: &TimelineItem) -> Option<String> {
+    match &item.content {
+        MessageContent::Text(body) => body
+            .plain
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string),
+        MessageContent::Image { caption, .. } => {
+            let cap = caption
+                .as_ref()
+                .and_then(|b| b.plain.lines().map(str::trim).find(|l| !l.is_empty()));
+            Some(match cap {
+                Some(text) => format!("Photo: {text}"),
+                None => "Photo".to_string(),
+            })
+        }
+        MessageContent::Video { .. } => Some("Video".to_string()),
+        MessageContent::Audio { is_voice_note, .. } => Some(if *is_voice_note {
+            "Voice message".to_string()
+        } else {
+            "Audio".to_string()
+        }),
+        MessageContent::File { caption, media } => {
+            let label = caption
+                .as_ref()
+                .and_then(|b| b.plain.lines().map(str::trim).find(|l| !l.is_empty()))
+                .or_else(|| {
+                    media
+                        .filename
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            Some(match label {
+                Some(name) => format!("File: {name}"),
+                None => "File".to_string(),
+            })
+        }
+        MessageContent::Call(_) => Some("Call".to_string()),
+        MessageContent::Redacted => None,
     }
 }
 

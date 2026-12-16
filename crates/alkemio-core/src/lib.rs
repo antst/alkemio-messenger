@@ -1745,25 +1745,50 @@ impl MessengerEngine {
             let events_rec = events.clone();
             let mut stop_rx_rec = stop_rx.clone();
             let reconciler_handle = tokio::spawn(async move {
+                const RECONCILE_RETRY_MIN_MS: u64 = 250;
+                const RECONCILE_RETRY_MAX_MS: u64 = 10_000;
+                let mut retry_delay_ms: Option<u64> = None;
+
                 loop {
                     if *stop_rx_rec.borrow() {
                         break;
                     }
-                    tokio::select! {
-                        biased;
-                        _ = wait_for_shutdown(&mut stop_rx_rec) => break,
-                        _ = reconcile_notify_bg.notified() => {
-                            if *stop_rx_rec.borrow() {
-                                break;
-                            }
-                            tokio::select! {
-                                _ = reconcile_dirty_rooms(&matrix_rec, &store_rec, &events_rec) => {}
-                                _ = wait_for_shutdown(&mut stop_rx_rec) => {
-                                    debug!("aborting in-flight room reconciliation on sync shutdown; dirty markers preserved");
-                                    break;
-                                }
-                            }
+                    let woken = match retry_delay_ms {
+                        Some(delay_ms) => tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut stop_rx_rec) => false,
+                            _ = reconcile_notify_bg.notified() => true,
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => true,
+                        },
+                        None => tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut stop_rx_rec) => false,
+                            _ = reconcile_notify_bg.notified() => true,
+                        },
+                    };
+                    if !woken || *stop_rx_rec.borrow() {
+                        break;
+                    }
+                    let outcome = tokio::select! {
+                        outcome = reconcile_dirty_rooms(&matrix_rec, &store_rec, &events_rec) => outcome,
+                        _ = wait_for_shutdown(&mut stop_rx_rec) => {
+                            debug!("aborting in-flight room reconciliation on sync shutdown; dirty markers preserved");
+                            break;
                         }
+                    };
+                    if !outcome.remaining_dirty {
+                        retry_delay_ms = None;
+                    } else if !outcome.had_failures && outcome.any_completed {
+                        // A newer sync tick bumped `dirty_rev` while an older reconcile was in
+                        // flight; drain the newer revision immediately without backoff.
+                        retry_delay_ms = None;
+                        reconcile_notify_bg.notify_one();
+                    } else {
+                        retry_delay_ms = Some(
+                            retry_delay_ms
+                                .map(|ms| (ms * 2).min(RECONCILE_RETRY_MAX_MS))
+                                .unwrap_or(RECONCILE_RETRY_MIN_MS),
+                        );
                     }
                 }
             });
@@ -1805,7 +1830,10 @@ impl MessengerEngine {
                             if let Err(err) = store_inner.mark_dirty_targets(&batch.dirty_targets) {
                                 warn!(error = %err, "failed to mark mutated target events dirty");
                             }
-                            if !batch.changed_rooms.is_empty() || !batch.dirty_targets.is_empty() {
+                            if !batch.changed_rooms.is_empty()
+                                || !batch.dirty_targets.is_empty()
+                                || store_inner.has_dirty_rooms().unwrap_or(false)
+                            {
                                 notify_inner.notify_one();
                             }
                         }
@@ -3723,21 +3751,40 @@ async fn wait_for_shutdown(stop_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ReconcileOutcome {
+    had_failures: bool,
+    any_completed: bool,
+    remaining_dirty: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomReconcileStatus {
+    Completed,
+    Failed,
+    Skipped,
+}
+
 /// Gap-free timeline reconciliation for every room marked dirty in SQLite.
 /// Pages backward until the room's previously persisted `last_synced_event_id` is reached
-/// (or room history is exhausted), atomically persists all messages and clears the dirty flag,
-/// and only then emits `CoreEvent::TimelineUpdated`. Any transient fetch failure leaves the
-/// room dirty so it is retried automatically on the next sync tick.
+/// (or room history is exhausted), atomically persists all messages and clears only the
+/// captured `dirty_rev` / target revisions, refreshes the room preview if changed, and emits
+/// `CoreEvent::TimelineUpdated` (plus `CoreEvent::RoomsUpdated` when the preview changed).
+/// Any transient fetch failure leaves the room dirty so it is retried automatically.
 async fn reconcile_dirty_rooms(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
     events: &broadcast::Sender<CoreEvent>,
-) {
+) -> ReconcileOutcome {
     let Ok(dirty_rooms) = store.list_dirty_rooms() else {
-        return;
+        return ReconcileOutcome {
+            had_failures: true,
+            any_completed: false,
+            remaining_dirty: true,
+        };
     };
     if dirty_rooms.is_empty() {
-        return;
+        return ReconcileOutcome::default();
     }
     let started = std::time::Instant::now();
     let total_rooms = dirty_rooms.len();
@@ -3751,17 +3798,33 @@ async fn reconcile_dirty_rooms(
         let sem = sem.clone();
         set.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
-                return;
+                return RoomReconcileStatus::Failed;
             };
-            reconcile_single_room(&matrix, &store, &events, room_id).await;
+            reconcile_single_room(&matrix, &store, &events, room_id).await
         });
     }
-    while set.join_next().await.is_some() {}
+    let mut had_failures = false;
+    let mut any_completed = false;
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(RoomReconcileStatus::Completed) => any_completed = true,
+            Ok(RoomReconcileStatus::Skipped) => {}
+            Ok(RoomReconcileStatus::Failed) | Err(_) => had_failures = true,
+        }
+    }
+    let remaining_dirty = store.has_dirty_rooms().unwrap_or(had_failures);
     info!(
         rooms = total_rooms,
+        had_failures,
+        remaining_dirty,
         elapsed_ms = started.elapsed().as_millis(),
         "reconcile_dirty_rooms finished"
     );
+    ReconcileOutcome {
+        had_failures,
+        any_completed,
+        remaining_dirty,
+    }
 }
 
 async fn reconcile_single_room(
@@ -3769,14 +3832,26 @@ async fn reconcile_single_room(
     store: &LocalStore,
     events: &broadcast::Sender<CoreEvent>,
     room_id: RoomId,
-) {
+) -> RoomReconcileStatus {
     // Skip and drop sync state for rooms we are no longer joined to.
     if store.get_room(room_id).ok().flatten().is_none() {
         let _ = store.clear_room_sync_state(room_id);
-        return;
+        return RoomReconcileStatus::Skipped;
     }
 
-    let stop_at = store.get_last_synced_event_id(room_id).ok().flatten();
+    // Capture the room's `dirty_rev`, `last_synced_event_id`, and pending `(target, dirty_rev)`
+    // set BEFORE issuing any HTTP calls so concurrent sync ticks bumping revisions while this
+    // reconcile is in flight are NEVER lost when we commit.
+    let snapshot = match store.snapshot_dirty_room(room_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return RoomReconcileStatus::Skipped,
+        Err(err) => {
+            warn!(room = %room_id.0, error = %err, "failed to snapshot dirty room state");
+            return RoomReconcileStatus::Failed;
+        }
+    };
+
+    let stop_at = snapshot.last_synced_event_id;
     let mut collected: Vec<TimelineItem> = Vec::new();
     let mut backfill_targets: Vec<MessageId> = Vec::new();
     let mut backfill_links: Vec<(RoomId, MessageId, MessageId)> = Vec::new();
@@ -3830,10 +3905,10 @@ async fn reconcile_single_room(
 
     if departed {
         let _ = store.clear_room_sync_state(room_id);
-        return;
+        return RoomReconcileStatus::Skipped;
     }
     if failed {
-        return;
+        return RoomReconcileStatus::Failed;
     }
 
     // Persist relation links observed during catch-up backfill BEFORE resolving
@@ -3844,17 +3919,17 @@ async fn reconcile_single_room(
     }
 
     // Refresh every older cached message mutated by edits, reactions, or redactions
-    // discovered either via Sliding Sync (`room_dirty_targets`) OR during catch-up
+    // discovered either via Sliding Sync (`snapshot.dirty_targets`) OR during catch-up
     // `/messages` backfill (`backfill_targets` & `backfill_redacted_reactions`).
     // For redacted reactions (where `server-go` returns `content: {}`), recover the
     // parent message from `room_relation_targets`, or fall back to refreshing cached
     // reacted messages in the room when the reaction was never individually observed.
-    let persisted_dirty_targets = store.list_dirty_targets(room_id).unwrap_or_default();
     let mut queue: VecDeque<MessageId> = VecDeque::new();
     let mut queued_or_seen: HashSet<MessageId> = HashSet::new();
-    for tid in persisted_dirty_targets
+    for tid in snapshot
+        .dirty_targets
         .iter()
-        .copied()
+        .map(|(id, _)| *id)
         .chain(backfill_targets.into_iter())
     {
         if queued_or_seen.insert(tid) {
@@ -3923,19 +3998,27 @@ async fn reconcile_single_room(
     }
 
     if failed {
-        return;
+        return RoomReconcileStatus::Failed;
     }
 
-    if let Err(err) = store.complete_room_reconcile(
+    let summary_updated = match store.complete_room_reconcile(
         room_id,
         &collected,
         newest_event_id,
-        &persisted_dirty_targets,
+        Some(snapshot.dirty_rev),
+        &snapshot.dirty_targets,
     ) {
-        warn!(room = %room_id.0, error = %err, "failed to persist reconciled room timeline");
-        return;
+        Ok(updated) => updated,
+        Err(err) => {
+            warn!(room = %room_id.0, error = %err, "failed to persist reconciled room timeline");
+            return RoomReconcileStatus::Failed;
+        }
+    };
+    if summary_updated && let Ok(cached) = store.list_conversations(&ChatFilter::All, false) {
+        let _ = events.send(CoreEvent::RoomsUpdated(cached));
     }
     let _ = events.send(CoreEvent::TimelineUpdated { room_id });
+    RoomReconcileStatus::Completed
 }
 
 async fn drain_outbox_once(rt: &ActiveRuntime, events: &broadcast::Sender<CoreEvent>) {

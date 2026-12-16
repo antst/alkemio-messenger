@@ -246,6 +246,37 @@ impl MatrixAdapter {
                 }
                 if let Some(target_id) = events::extract_mutated_target_event(&codec, &val) {
                     target_refreshes.lock().await.insert((room_id, target_id));
+                    // Keep in-memory latest preview consistent when the latest message is
+                    // edited or redacted so subsequent Sliding Sync ticks cannot re-inject stale
+                    // pre-edit or redacted text before/after reconciliation.
+                    let event_type = val.get("type").and_then(Value::as_str);
+                    if event_type == Some("m.room.redaction") {
+                        let mut guard = latest_previews.write().await;
+                        if guard.get(&room_id).is_some_and(|cur| cur.id == target_id) {
+                            guard.remove(&room_id);
+                        }
+                    } else if event_type == Some("m.room.message")
+                        && val
+                            .get("content")
+                            .and_then(|c| c.get("m.relates_to"))
+                            .and_then(|r| r.get("rel_type"))
+                            .and_then(Value::as_str)
+                            == Some("m.replace")
+                    {
+                        let mut guard = latest_previews.write().await;
+                        if let Some(cur) = guard.get_mut(&room_id)
+                            && cur.id == target_id
+                        {
+                            if let Some(new_content) =
+                                val.get("content").and_then(|c| c.get("m.new_content"))
+                                && let Some(updated) = extract_preview_from_content(new_content)
+                            {
+                                cur.preview = updated;
+                            } else {
+                                guard.remove(&room_id);
+                            }
+                        }
+                    }
                 }
                 if let Some(preview) = extract_latest_preview(&codec, &val) {
                     let mut guard = latest_previews.write().await;
@@ -1067,8 +1098,45 @@ impl MatrixAdapter {
     }
 }
 
+fn extract_preview_from_content(content: &Value) -> Option<String> {
+    let msgtype = content.get("msgtype").and_then(Value::as_str).unwrap_or("");
+    let body = content
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match msgtype {
+        "m.image" => Some(if body.is_empty() {
+            "Photo".to_string()
+        } else {
+            format!("Photo: {body}")
+        }),
+        "m.video" => Some("Video".to_string()),
+        "m.audio" => Some("Audio".to_string()),
+        "m.file" => Some(if body.is_empty() {
+            "File".to_string()
+        } else {
+            format!("File: {body}")
+        }),
+        _ => {
+            if body.is_empty() {
+                None
+            } else {
+                body.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(str::to_string)
+            }
+        }
+    }
+}
+
 fn extract_latest_preview(codec: &MatrixIdCodec, raw: &Value) -> Option<LatestPreview> {
     if raw.get("type").and_then(Value::as_str) != Some("m.room.message") {
+        return None;
+    }
+    let unsigned = raw.get("unsigned");
+    if unsigned.and_then(|u| u.get("redacted_because")).is_some() {
         return None;
     }
     let content = raw.get("content")?;
@@ -1081,39 +1149,16 @@ fn extract_latest_preview(codec: &MatrixIdCodec, raw: &Value) -> Option<LatestPr
     {
         return None;
     }
+    let effective_content = unsigned
+        .and_then(|u| u.get("m.relations"))
+        .and_then(|r| r.get("m.replace"))
+        .and_then(|rep| rep.get("content"))
+        .and_then(|c| c.get("m.new_content"))
+        .unwrap_or(content);
     let event_id_str = raw.get("event_id").and_then(Value::as_str)?;
     let id = codec.parse_event(event_id_str).ok()?;
     let ts_ms = raw.get("origin_server_ts").and_then(Value::as_i64)?;
-    let msgtype = content.get("msgtype").and_then(Value::as_str).unwrap_or("");
-    let body = content
-        .get("body")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    let preview = match msgtype {
-        "m.image" => {
-            if body.is_empty() {
-                "Photo".to_string()
-            } else {
-                format!("Photo: {body}")
-            }
-        }
-        "m.video" => "Video".to_string(),
-        "m.audio" => "Audio".to_string(),
-        "m.file" => {
-            if body.is_empty() {
-                "File".to_string()
-            } else {
-                format!("File: {body}")
-            }
-        }
-        _ => {
-            if body.is_empty() {
-                return None;
-            }
-            body.lines().next().unwrap_or(body).to_string()
-        }
-    };
+    let preview = extract_preview_from_content(effective_content)?;
     Some(LatestPreview { id, preview, ts_ms })
 }
 
