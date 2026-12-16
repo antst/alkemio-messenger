@@ -835,7 +835,9 @@ pub struct FfiUrlPreview {
     pub site_name: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
-    pub image_url: Option<String>,
+    /// Local cached thumbnail file path downloaded through Rust's pinned, redirect-checked
+    /// SSRF-safe fetcher (`media_cache`); never a raw unpinned remote URL.
+    pub image_local_path: Option<String>,
 }
 
 impl From<UrlPreview> for FfiUrlPreview {
@@ -846,7 +848,7 @@ impl From<UrlPreview> for FfiUrlPreview {
             site_name: p.site_name,
             title: p.title,
             description: p.description,
-            image_url: p.image_url,
+            image_local_path: p.image_local_path,
         }
     }
 }

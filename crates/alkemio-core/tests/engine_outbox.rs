@@ -11912,6 +11912,8 @@ async fn stalled_reaction_toggle_refresh_does_not_overwrite_newer_reconciliation
     let event_path = format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_target}");
     let send_rxn_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/send/m.reaction/");
 
+    let event_hits = Arc::new(AtomicUsize::new(0));
+    let event_hits_srv = event_hits.clone();
     let (base, _recorded) = spawn_mock(move |req| {
         if req.path == "/_matrix/client/versions" {
             return (
@@ -11947,30 +11949,51 @@ async fn stalled_reaction_toggle_refresh_does_not_overwrite_newer_reconciliation
             );
         }
         if req.method == "GET" && req.path == event_path {
-            // `toggle_reaction`'s `/event` fetch stalls while holding an older snapshot (count: 1, original body).
-            let older_toggle_resp = serde_json::to_vec(&json!({
-                "type": "m.room.message",
-                "event_id": codec_srv.format_event(target_id),
-                "sender": codec_srv.format_user(me),
-                "origin_server_ts": 1000,
-                "content": { "msgtype": "m.text", "body": "original body" },
-                "unsigned": {
-                    "m.relations": {
-                        "m.annotation": {
-                            "chunk": [{ "type": "m.reaction", "key": "🔥", "count": 1 }]
+            if event_hits_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                // `toggle_reaction`'s `/event` fetch stalls while holding an older snapshot (count: 1, original body).
+                let older_toggle_resp = serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(target_id),
+                    "sender": codec_srv.format_user(me),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "original body" },
+                    "unsigned": {
+                        "m.relations": {
+                            "m.annotation": {
+                                "chunk": [{ "type": "m.reaction", "key": "🔥", "count": 1 }]
+                            }
                         }
                     }
+                }))
+                .unwrap();
+                toggle_in_event_srv.notify_one();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !release_toggle_event_srv.load(Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-            }))
-            .unwrap();
-            toggle_in_event_srv.notify_one();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !release_toggle_event_srv.load(Ordering::SeqCst)
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                return (200, older_toggle_resp);
             }
-            return (200, older_toggle_resp);
+            // Newer post-mutation reconciliation target refresh returns the newer edited body + count: 2!
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(target_id),
+                    "sender": codec_srv.format_user(me),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "edited newer body" },
+                    "unsigned": {
+                        "m.relations": {
+                            "m.annotation": {
+                                "chunk": [{ "type": "m.reaction", "key": "🔥", "count": 2 }]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
         }
         if req.method == "GET" && req.path.starts_with(&messages_prefix) {
             // Newer post-mutation reconciliation fetches BOTH an edit AND count: 2!

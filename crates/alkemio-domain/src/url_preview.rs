@@ -10,10 +10,14 @@ const MAX_TITLE_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 400;
 const MAX_SITE_NAME_CHARS: usize = 80;
 
-/// Fail-closed check returning `true` ONLY for globally routable public unicast IP addresses.
+/// Fail-closed check returning `true` ONLY for globally reachable public unicast IP addresses
+/// per IANA IPv4 & IPv6 Special-Purpose Address Registries.
 /// Rejects loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), link-local / cloud metadata
 /// (`169.254.0.0/16`, `fe80::/10`), unique local (`fc00::/7`), multicast, broadcast,
-/// documentation, benchmarking, unspecified, NAT64/6to4/Teredo, and reserved ranges.
+/// documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`,
+/// `3fff::/20`), IETF protocol assignments (`192.0.0.0/24`, `2001::/23` including Teredo,
+/// benchmarking `2001:2::/48`, AMT, ORCHID), benchmarking (`198.18.0.0/15`), 6to4 (`192.88.99.0/24`,
+/// `2002::/16`), unspecified, NAT64, and reserved ranges.
 pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_unicast_ipv4(v4),
@@ -31,6 +35,7 @@ fn is_public_unicast_ipv4(v4: Ipv4Addr) -> bool {
         || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 (RFC 1918)
         || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF protocol assignments)
         || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 (TEST-NET-1)
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 (deprecated 6to4 relay anycast)
         || (a == 192 && b == 168) // 192.168.0.0/16 (RFC 1918)
         || (a == 198 && (18..=19).contains(&b)) // 198.18.0.0/15 (benchmarking)
         || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 (TEST-NET-2)
@@ -51,21 +56,30 @@ fn is_public_unicast_ipv6(v6: Ipv6Addr) -> bool {
         return is_public_unicast_ipv4(mapped);
     }
     let segs = v6.segments();
-    // Fail-closed: only allow IANA Global Unicast (`2000::/3`), minus documentation (`2001:db8::/32`),
-    // Teredo (`2001::/32`), and 6to4 (`2002::/16`).
+    // Fail-closed: only allow IANA Global Unicast (`2000::/3`), minus all non-globally-reachable
+    // IANA Special-Purpose IPv6 prefixes inside `2000::/3`:
+    // - `2001::/23` (IETF Protocol Assignments: Teredo `2001::/32`, PCP/TURN anycast,
+    //   Benchmarking `2001:2::/48`, AMT `2001:3::/32`, AS112 `2001:4:112::/48`,
+    //   ORCHID/ORCHIDv2 `2001:10::/28`..`2001:20::/28`, DRIP `2001:30::/28`, etc.)
+    // - `2001:db8::/32` (Documentation, RFC 3849)
+    // - `2002::/16` (6to4, RFC 3056 / deprecated)
+    // - `3fff::/20` (Documentation, RFC 9637)
     if (segs[0] & 0xe000) != 0x2000 {
         return false;
     }
-    if segs[0] == 0x2001 && (segs[1] == 0x0db8 || segs[1] == 0x0000) {
+    if segs[0] == 0x2001 && (segs[1] < 0x0200 || segs[1] == 0x0db8) {
         return false;
     }
     if segs[0] == 0x2002 {
         return false;
     }
+    if segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000 {
+        return false;
+    }
     true
 }
 
-/// Validates and normalizes an external HTTP(S) URL for safe preview fetching or image display.
+/// Validates and normalizes an external HTTP(S) URL for safe preview fetching.
 /// Strips fragments, rejects credentials, rejects local-only hostnames (`.localhost`, `.local`,
 /// `.internal`), and rejects literal non-public IP addresses.
 pub fn sanitize_external_preview_url(raw: &str) -> Option<Url> {
@@ -107,7 +121,10 @@ pub fn sanitize_external_preview_url(raw: &str) -> Option<Url> {
     Some(parsed)
 }
 
-/// Pure, strict-O(N) OpenGraph / Twitter Card / HTML `<head>` metadata extractor.
+/// Pure, strict-O(N) stateful HTML `<head>` OpenGraph / Twitter Card / `<title>` extractor.
+/// Properly skips comments and raw-text elements (`<script>`, `<style>`, `<textarea>`, `<xmp>`)
+/// so embedded strings like `"</head>"` or `"<body>"` never truncate metadata and malformed
+/// unclosed tags never rescan suffixes quadratically.
 /// Returns `None` when neither a non-empty `title` nor `description` can be extracted.
 pub fn extract_html_url_preview(
     requested_url: &str,
@@ -160,6 +177,7 @@ pub fn extract_html_url_preview(
             .find(|c: char| c.is_ascii_whitespace() || c == '/')
             .unwrap_or(name_src.len());
         let tag_name = &name_src[..name_end];
+        let is_self_closing = trimmed.trim_end().ends_with('/');
 
         if is_closing {
             if tag_name.eq_ignore_ascii_case("head") {
@@ -172,13 +190,45 @@ pub fn extract_html_url_preview(
             break;
         }
 
-        if tag_name.eq_ignore_ascii_case("title") {
-            if html_title.is_none()
-                && let Some(close_idx) = find_ascii_case_insensitive(rest, "</title")
-            {
-                let raw_title = &rest[..close_idx];
-                html_title = normalize_text(raw_title, MAX_TITLE_CHARS);
-                rest = &rest[close_idx..];
+        // Raw-text elements inside `<head>`: skip directly to their true closing tag so strings
+        // like `"</head>"` or `"<body>"` inside `<script>` / `<style>` never terminate `<head>`;
+        // per HTML5 raw-text rules, an unclosed raw-text element consumes to EOF (`break`),
+        // guaranteeing strict O(N) runtime even on thousands of repeated unclosed openers.
+        if !is_self_closing {
+            let raw_close = if tag_name.eq_ignore_ascii_case("script") {
+                Some("</script")
+            } else if tag_name.eq_ignore_ascii_case("style") {
+                Some("</style")
+            } else if tag_name.eq_ignore_ascii_case("textarea") {
+                Some("</textarea")
+            } else if tag_name.eq_ignore_ascii_case("xmp") {
+                Some("</xmp")
+            } else {
+                None
+            };
+            if let Some(close_tag) = raw_close {
+                if let Some(after_close) = skip_raw_text_element(rest, close_tag) {
+                    rest = after_close;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if !is_self_closing && tag_name.eq_ignore_ascii_case("title") {
+            if let Some(close_idx) = find_closing_tag_start(rest, "</title") {
+                if html_title.is_none() {
+                    html_title = normalize_text(&rest[..close_idx], MAX_TITLE_CHARS);
+                }
+                if let Some(after_close) = skip_raw_text_element(&rest[close_idx..], "</title") {
+                    rest = after_close;
+                } else {
+                    break;
+                }
+            } else {
+                // Per HTML5 RCDATA rules, an unclosed `<title>` consumes to EOF.
+                break;
             }
             continue;
         }
@@ -256,8 +306,37 @@ pub fn extract_html_url_preview(
         title,
         description,
         image_url,
+        image_local_path: None,
         fetched_at_ms,
     })
+}
+
+/// Finds the start index of a genuine HTML closing tag like `</script` (followed by whitespace,
+/// `/`, or `>`) in O(N) single pass.
+fn find_closing_tag_start(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i + nb.len() <= hb.len() {
+        if hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            let next = hb.get(i + nb.len()).copied();
+            if next.is_none_or(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace()) {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_raw_text_element<'a>(rest: &'a str, close_tag_lower: &str) -> Option<&'a str> {
+    let start = find_closing_tag_start(rest, close_tag_lower)?;
+    let after_name = &rest[start + close_tag_lower.len()..];
+    let gt = after_name.find('>')?;
+    Some(&after_name[gt + 1..])
 }
 
 #[derive(Default)]
@@ -383,16 +462,6 @@ fn find_tag_end(input: &str) -> Option<usize> {
     None
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
-    let hb = haystack.as_bytes();
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() || nb.len() > hb.len() {
-        return None;
-    }
-    hb.windows(nb.len())
-        .position(|w| w.eq_ignore_ascii_case(nb))
-}
-
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     if idx >= s.len() {
         return s.len();
@@ -408,7 +477,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_ip_allowlist_blocks_all_private_loopback_metadata_and_mapped_ranges() {
+    fn public_ip_allowlist_blocks_all_private_loopback_metadata_and_iana_special_ranges() {
         // Blocked IPv4
         for ip in [
             "0.0.0.0",
@@ -420,6 +489,7 @@ mod tests {
             "172.31.255.254",
             "192.0.0.1",
             "192.0.2.1",
+            "192.88.99.1",
             "192.168.1.1",
             "198.18.0.1",
             "198.51.100.1",
@@ -438,7 +508,8 @@ mod tests {
             assert!(is_public_unicast_ip(parsed), "must allow {ip}");
         }
 
-        // Blocked IPv6 (including mapped private IPv4, ULA, link-local, NAT64, 6to4, Teredo, doc)
+        // Blocked IPv6 (including IANA 2001::/23 benchmarking/ORCHID/Teredo, 2001:db8::/32,
+        // 2002::/16, RFC 9637 3fff::/20, ULA, link-local, NAT64, mapped private IPv4)
         for ip in [
             "::",
             "::1",
@@ -450,12 +521,23 @@ mod tests {
             "fe80::1",
             "ff02::1",
             "64:ff9b::127.0.0.1",
-            "2001:db8::1",
             "2001::1",
+            "2001:2::1",
+            "2001:3::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:1ff:ffff::1",
+            "2001:db8::1",
             "2002:7f00:0001::1",
+            "3fff::1",
+            "3fff:0fff:ffff::1",
         ] {
             let parsed: IpAddr = ip.parse().unwrap();
             assert!(!is_public_unicast_ip(parsed), "must block {ip}");
+            assert!(
+                sanitize_external_preview_url(&format!("https://[{ip}]/")).is_none(),
+                "sanitize_external_preview_url must reject [{ip}]"
+            );
         }
 
         // Allowed public IPv6 & mapped public IPv4
@@ -470,11 +552,14 @@ mod tests {
     }
 
     #[test]
-    fn extracts_opengraph_and_sanitizes_relative_and_unsafe_images() {
+    fn extracts_opengraph_across_scripts_comments_and_stays_linear_on_malformed_titles() {
         let html = r#"
         <!doctype html>
         <html>
         <head>
+          <!-- </head><body> fake comment -->
+          <script>const html = "</head><body><meta property='og:title' content='Fake'/>";</script>
+          <style>.x::after { content: "</head>"; }</style>
           <title>Fallback Title</title>
           <meta property="og:site_name" content="Alkemio &amp; Partners" />
           <meta property="og:title" content="  Alkemio   Messenger &mdash; Native  " />
@@ -524,6 +609,19 @@ mod tests {
         assert_eq!(preview2.title.as_deref(), Some("Safe Title"));
         assert_eq!(preview2.site_name.as_deref(), Some("example.org"));
         assert_eq!(preview2.image_url, None);
+
+        // Adversarial O(N) test: 10,000 unclosed `<title>` and `<script>` tags MUST finish fast!
+        let malformed = format!("{}{}", "<title>".repeat(10_000), "<script>".repeat(5_000));
+        let started = std::time::Instant::now();
+        assert!(
+            extract_html_url_preview("https://example.org", "https://example.org", &malformed, 1)
+                .is_none()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "malformed HTML head scan took too long: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

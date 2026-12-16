@@ -18,7 +18,7 @@ use alkemio_domain::{
     PresenceState, PushSubscriptionInfo, PushTransport, RoomId, RoomMember, RoomMemberRole,
     RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
     UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
-    format_message_markdown, sanitize_external_preview_url,
+    format_message_markdown,
 };
 
 mod url_preview;
@@ -2715,9 +2715,18 @@ impl MessengerEngine {
                 .store
                 .set_room_fully_read(room_id, event_id, true)?
                 .is_some()
-            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
         {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+            // Fence room-list broadcast against account replacement (`Arc::ptr_eq`) so a delayed
+            // `mark_read` response from a displaced account can never publish its room list onto
+            // the shared event stream.
+            let active_guard = self.runtime.read().await;
+            if active_guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            {
+                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+            }
         }
         Ok(())
     }
@@ -2726,126 +2735,142 @@ impl MessengerEngine {
     /// ticks; server-side push mute awaits server-go room notification preferences).
     pub async fn set_room_muted(&self, room_id: RoomId, muted: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        if rt.store.set_room_muted(room_id, muted)?.is_some()
-            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
-        {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+        if rt.store.set_room_muted(room_id, muted)?.is_some() {
+            let active_guard = self.runtime.read().await;
+            if active_guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            {
+                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+            }
         }
         Ok(())
     }
 
-    /// Fetches (or returns cached) SSRF-safe OpenGraph / HTML metadata preview for a public
-    /// `http://` or `https://` URL. Deduplicates concurrent in-flight requests for the same URL
-    /// and respects session/shutdown cancellation.
+    /// Fetches (or returns cached) SSRF-safe OpenGraph / HTML metadata preview (plus pinned local
+    /// thumbnail) for a public `http://` or `https://` URL. Deduplicates concurrent in-flight
+    /// requests inside a detached runtime-scoped task so cancelling one UI caller never cancels
+    /// the shared fetch for other waiting callers, while still aborting on session switch/shutdown.
     pub async fn fetch_url_preview(&self, raw_url: &str) -> DomainResult<Option<UrlPreview>> {
+        self.fetch_url_preview_with_policy(raw_url, url_preview::PreviewFetchPolicy::strict())
+            .await
+    }
+
+    async fn fetch_url_preview_with_policy(
+        &self,
+        raw_url: &str,
+        policy: url_preview::PreviewFetchPolicy,
+    ) -> DomainResult<Option<UrlPreview>> {
         let rt = self.require_runtime().await?;
-        let Some(normalized) = sanitize_external_preview_url(raw_url).map(|u| u.to_string()) else {
+        let Some(normalized) = policy.sanitize_url(raw_url).map(|u| u.to_string()) else {
             return Ok(None);
         };
         if let Some(cached) = rt.store.get_cached_url_preview(&normalized)? {
-            return Ok(cached);
+            if let Some(mut preview) = cached {
+                // If LRU `media_cache` evicted the thumbnail file since the preview was cached,
+                // drop the stale path instead of returning a dangling file reference.
+                if let Some(ref p) = preview.image_local_path
+                    && !Path::new(p).is_file()
+                {
+                    preview.image_local_path = None;
+                }
+                return Ok(Some(preview));
+            }
+            return Ok(None);
         }
 
-        // Single-flight lookup / registration using synchronous mutex so Drop cleanup is atomic.
-        enum Flight {
-            Leader(watch::Sender<Option<Option<UrlPreview>>>),
-            Waiter(watch::Receiver<Option<Option<UrlPreview>>>),
-        }
-        let flight = {
+        // Single-flight lookup or spawn of a detached runtime-scoped fetch task.
+        let mut rx = {
             let mut guard = rt
                 .inflight_url_previews
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(existing_rx) = guard.get(&normalized) {
-                Flight::Waiter(existing_rx.clone())
+                existing_rx.clone()
             } else {
                 let (tx, rx) = watch::channel(None);
-                guard.insert(normalized.clone(), rx);
-                Flight::Leader(tx)
+                guard.insert(normalized.clone(), rx.clone());
+
+                let rt_task = rt.clone();
+                let mut rt_cancel_task = rt.cancel_tx.subscribe();
+                let mut engine_cancel_task = self.shutdown_tx.subscribe();
+                let url_task = normalized.clone();
+
+                tokio::spawn(async move {
+                    struct InflightGuard {
+                        map: InflightUrlPreviews,
+                        key: String,
+                    }
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut guard) = self.map.lock() {
+                                guard.remove(&self.key);
+                            }
+                        }
+                    }
+                    let _cleanup = InflightGuard {
+                        map: rt_task.inflight_url_previews.clone(),
+                        key: url_task.clone(),
+                    };
+
+                    let outcome = tokio::select! {
+                        res = url_preview::fetch_url_preview_with_policy(&url_task, &rt_task.store, policy) => res,
+                        _ = rt_cancel_task.wait_for(|&c| c) => return,
+                        _ = engine_cancel_task.wait_for(|&c| c) => return,
+                    };
+
+                    let result = match outcome {
+                        url_preview::PreviewFetchOutcome::Preview(preview) => {
+                            let _ = rt_task.store.put_cached_url_preview(
+                                &url_task,
+                                Some(&preview),
+                                url_preview::POSITIVE_CACHE_TTL_MS,
+                            );
+                            Some(preview)
+                        }
+                        url_preview::PreviewFetchOutcome::EmptyCacheable => {
+                            let _ = rt_task.store.put_cached_url_preview(
+                                &url_task,
+                                None,
+                                url_preview::NEGATIVE_CACHE_TTL_MS,
+                            );
+                            None
+                        }
+                        url_preview::PreviewFetchOutcome::TransientFailure => None,
+                    };
+                    let _ = tx.send(Some(result));
+                });
+
+                rx
             }
         };
 
         let mut rt_cancel = rt.cancel_tx.subscribe();
         let mut engine_cancel = self.shutdown_tx.subscribe();
-
-        match flight {
-            Flight::Waiter(mut rx) => {
-                loop {
-                    if let Some(result) = rx.borrow().clone() {
-                        return Ok(result);
-                    }
-                    tokio::select! {
-                        changed = rx.changed() => {
-                            if changed.is_err() {
-                                // Leader dropped/cancelled without publishing; re-check cache once.
-                                return Ok(rt.store.get_cached_url_preview(&normalized)?.flatten());
-                            }
-                        }
-                        _ = rt_cancel.wait_for(|&c| c) => {
-                            return Err(DomainError::Unavailable(
-                                "url preview cancelled by session change".into(),
-                            ));
-                        }
-                        _ = engine_cancel.wait_for(|&c| c) => {
-                            return Err(DomainError::Unavailable(
-                                "url preview cancelled by shutdown".into(),
-                            ));
-                        }
-                    }
-                }
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return Ok(result);
             }
-            Flight::Leader(tx) => {
-                struct InflightGuard {
-                    map: InflightUrlPreviews,
-                    key: String,
-                }
-                impl Drop for InflightGuard {
-                    fn drop(&mut self) {
-                        if let Ok(mut guard) = self.map.lock() {
-                            guard.remove(&self.key);
-                        }
-                    }
-                }
-                let _cleanup = InflightGuard {
-                    map: rt.inflight_url_previews.clone(),
-                    key: normalized.clone(),
-                };
-
-                let outcome = tokio::select! {
-                    res = url_preview::fetch_url_preview_strict(&normalized) => res,
-                    _ = rt_cancel.wait_for(|&c| c) => {
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        // Task exited without publishing because session/shutdown cancelled it.
                         return Err(DomainError::Unavailable(
-                            "url preview cancelled by session change".into(),
+                            "url preview cancelled by session change or shutdown".into(),
                         ));
                     }
-                    _ = engine_cancel.wait_for(|&c| c) => {
-                        return Err(DomainError::Unavailable(
-                            "url preview cancelled by shutdown".into(),
-                        ));
-                    }
-                };
-
-                let result = match outcome {
-                    url_preview::PreviewFetchOutcome::Preview(preview) => {
-                        let _ = rt.store.put_cached_url_preview(
-                            &normalized,
-                            Some(&preview),
-                            url_preview::POSITIVE_CACHE_TTL_MS,
-                        );
-                        Some(preview)
-                    }
-                    url_preview::PreviewFetchOutcome::EmptyCacheable => {
-                        let _ = rt.store.put_cached_url_preview(
-                            &normalized,
-                            None,
-                            url_preview::NEGATIVE_CACHE_TTL_MS,
-                        );
-                        None
-                    }
-                    url_preview::PreviewFetchOutcome::TransientFailure => None,
-                };
-                let _ = tx.send(Some(result.clone()));
-                Ok(result)
+                }
+                _ = rt_cancel.wait_for(|&c| c) => {
+                    return Err(DomainError::Unavailable(
+                        "url preview cancelled by session change".into(),
+                    ));
+                }
+                _ = engine_cancel.wait_for(|&c| c) => {
+                    return Err(DomainError::Unavailable(
+                        "url preview cancelled by shutdown".into(),
+                    ));
+                }
             }
         }
     }
@@ -5373,6 +5398,249 @@ mod tests {
             ),
             "final sticky-warning recheck under lifecycle_lock must catch concurrent unconfirmed logout"
         );
+        engine.force_shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_first_preview_caller_does_not_cancel_shared_fetch_for_waiter() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = arrived_tx.send(());
+                let _ = release_rx.await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
+                    <html><head><meta property=\"og:title\" content=\"Shared Preview\"/></head></html>";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Url::parse("http://127.0.0.1:9").unwrap();
+        let engine = Arc::new(
+            MessengerEngine::new(
+                EngineConfig::new(
+                    base.clone(),
+                    base.join("/graphql").unwrap(),
+                    "alkem.io",
+                    dir.path().to_path_buf(),
+                    OidcConfig::default(),
+                ),
+                Arc::new(alkemio_auth::InMemorySecureStore::default()),
+            )
+            .unwrap(),
+        );
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let actor = ActorId(Uuid::new_v4());
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: codec.format_user(actor),
+                device_id: DeviceId("dev-shared-prev".into()),
+                access_token: "at-prev".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+
+        let target_url = format!("http://127.0.0.1:{}/shared", addr.port());
+        let eng1 = engine.clone();
+        let url1 = target_url.clone();
+        let caller1 = tokio::spawn(async move {
+            eng1.fetch_url_preview_with_policy(
+                &url1,
+                url_preview::PreviewFetchPolicy::test_loopback(),
+            )
+            .await
+        });
+
+        // Wait until the single-flight request is actively in flight on the server.
+        arrived_rx.await.unwrap();
+
+        // Second caller joins the same in-flight fetch.
+        let eng2 = engine.clone();
+        let url2 = target_url.clone();
+        let caller2 = tokio::spawn(async move {
+            eng2.fetch_url_preview_with_policy(
+                &url2,
+                url_preview::PreviewFetchPolicy::test_loopback(),
+            )
+            .await
+        });
+
+        // Give caller2 a moment to subscribe to the inflight watch receiver, then ABORT caller1!
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        caller1.abort();
+        let _ = caller1.await;
+
+        // Release server response: caller2 MUST still receive the shared preview (and only 1 HTTP hit!).
+        let _ = release_tx.send(());
+        let preview = caller2
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("waiter must receive shared preview after leader cancellation");
+        assert_eq!(preview.title.as_deref(), Some("Shared Preview"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        engine.force_shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_mark_read_after_account_switch_does_not_broadcast_old_account_rooms() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut arrived_tx = Some(arrived_tx);
+            let mut release_rx = Some(release_rx);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/read_markers") {
+                    if let Some(tx) = arrived_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.take() {
+                        let _ = rx.await;
+                    }
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Url::parse(&format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        let engine = Arc::new(
+            MessengerEngine::new(
+                EngineConfig::new(
+                    base.clone(),
+                    base.join("/graphql").unwrap(),
+                    "alkem.io",
+                    dir.path().to_path_buf(),
+                    OidcConfig::default(),
+                ),
+                Arc::new(alkemio_auth::InMemorySecureStore::default()),
+            )
+            .unwrap(),
+        );
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let actor_a = ActorId(Uuid::new_v4());
+        let actor_b = ActorId(Uuid::new_v4());
+        let room_a = RoomId(Uuid::new_v4());
+        let ev_a = MessageId(Uuid::new_v4());
+
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor_a,
+                matrix_user_id: codec.format_user(actor_a),
+                device_id: DeviceId("dev-a".into()),
+                access_token: "at-a".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+
+        let store_a = LocalStore::open(
+            &account_storage_dir(
+                dir.path(),
+                &base,
+                &base.join("/graphql").unwrap(),
+                "alkem.io",
+                actor_a,
+            ),
+            1024 * 1024,
+        )
+        .unwrap();
+        store_a
+            .upsert_room(&RoomSummary {
+                id: room_a,
+                matrix_room_id: codec.format_room(room_a),
+                kind: alkemio_domain::RoomKind::Direct,
+                title: "Account A Room".into(),
+                topic: None,
+                avatar_mxc: None,
+                unread_count: 1,
+                highlight_count: 0,
+                last_message_id: Some(ev_a),
+                last_message_preview: Some("hi".into()),
+                last_message_ts_ms: Some(1000),
+                typing_actors: vec![],
+                is_pinned: false,
+                is_muted: false,
+                is_archived: false,
+                draft_text: None,
+                peer_presence: None,
+                fully_read_event_id: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
+                context: None,
+                capabilities: alkemio_domain::RoomCapabilities::default(),
+            })
+            .unwrap();
+
+        // Start Account A's `mark_read`; pause it inside `/read_markers`.
+        let eng_mark = engine.clone();
+        let mark_task =
+            tokio::spawn(async move { eng_mark.mark_read(room_a, ev_a, false, None).await });
+        arrived_rx.await.unwrap();
+
+        // Switch engine to Account B BEFORE Account A's `mark_read` finishes.
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor_b,
+                matrix_user_id: codec.format_user(actor_b),
+                device_id: DeviceId("dev-b".into()),
+                access_token: "at-b".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+
+        // Subscribe AFTER switching to Account B, then release Account A's delayed `mark_read`.
+        let mut rx = engine.subscribe();
+        let _ = release_tx.send(());
+        mark_task.await.unwrap().unwrap();
+
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::RoomsUpdated(rooms) = ev {
+                assert!(
+                    !rooms.iter().any(|r| r.id == room_a),
+                    "delayed mark_read from displaced Account A must never broadcast Account A's rooms"
+                );
+            }
+        }
+
         engine.force_shutdown().await;
     }
 }

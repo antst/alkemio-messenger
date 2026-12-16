@@ -174,7 +174,13 @@ pub struct UrlPreview {
     pub site_name: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
+    /// Source `og:image` / `twitter:image` URL extracted from HTML for pinned Rust download;
+    /// NEVER exposed directly to native UI loaders across FFI.
     pub image_url: Option<String>,
+    /// Local cached thumbnail file path downloaded through Rust's pinned, redirect-checked
+    /// SSRF-safe fetcher into `media_cache` (exposed across FFI).
+    #[serde(default)]
+    pub image_local_path: Option<String>,
     pub fetched_at_ms: i64,
 }
 
