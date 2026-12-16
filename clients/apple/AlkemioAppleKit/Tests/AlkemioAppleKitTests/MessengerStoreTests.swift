@@ -2569,4 +2569,116 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testRetryingFailedAttachmentDoesNotSweepNewlyStagedDraftAttachment() async throws {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!room-a:alkem.io",
+                kind: .group,
+                title: "Room A",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+
+        let oldFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("old-retry-\(UUID().uuidString).png")
+        let newFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("new-draft-\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x01]).write(to: oldFile)
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x02]).write(to: newFile)
+        defer {
+            try? FileManager.default.removeItem(at: oldFile)
+            try? FileManager.default.removeItem(at: newFile)
+        }
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-batch-sep-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-a")
+
+        let replyTarget = FfiTimelineItem(
+            id: "msg-orig",
+            matrixEventId: "$evt-orig",
+            roomId: "room-a",
+            senderId: "actor-2",
+            senderName: "Bob",
+            timestampMs: 1_700_000_000_000,
+            bodyPlain: "Original message",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Original message")])],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+
+        // 1. Send reply + oldFile + caption while gated & failing
+        let gate = AsyncGate()
+        mockClient.sendMediaGate = gate
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.beginReply(to: replyTarget)
+        store.stagePastedAttachments([PastedAttachment(url: oldFile, isTemporary: false)])
+        store.onComposerTextChanged("Old caption")
+        let failedTask = Task { await store.submitComposerMessage() }
+        await gate.waitUntilEntered()
+
+        // 2. While send is in flight, user types a new draft AND stages a new file for the new draft!
+        store.onComposerTextChanged("New draft caption")
+        store.stagePastedAttachments([PastedAttachment(url: newFile, isTemporary: false)])
+        await gate.release()
+        await failedTask.value
+
+        XCTAssertEqual(store.currentStagedAttachments.count, 2)
+        XCTAssertEqual(store.currentStagedAttachments[0].fileURL, oldFile)
+        XCTAssertTrue(store.currentStagedAttachments[0].hasPreservedSendContext)
+        XCTAssertEqual(store.currentStagedAttachments[1].fileURL, newFile)
+        XCTAssertFalse(store.currentStagedAttachments[1].hasPreservedSendContext)
+
+        // 3. First submit retries ONLY oldFile (with Old caption + msg-orig), leaving newFile & New draft intact!
+        mockClient.sendMediaGate = nil
+        mockClient.sendMediaError = nil
+        await store.submitComposerMessage()
+
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].localPath, oldFile.path)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].captionPlain, "Old caption")
+        XCTAssertEqual(mockClient.sentMediaRequests[0].replyToUuid, "msg-orig")
+        XCTAssertEqual(store.composerText, "New draft caption")
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+        XCTAssertEqual(store.currentStagedAttachments[0].fileURL, newFile)
+
+        // 4. Second submit sends newFile with "New draft caption" (no reply target)!
+        await store.submitComposerMessage()
+
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 2)
+        XCTAssertEqual(mockClient.sentMediaRequests[1].localPath, newFile.path)
+        XCTAssertEqual(mockClient.sentMediaRequests[1].captionPlain, "New draft caption")
+        XCTAssertNil(mockClient.sentMediaRequests[1].replyToUuid)
+        XCTAssertTrue(store.currentStagedAttachments.isEmpty)
+        XCTAssertEqual(store.composerText, "")
+
+        await store.signOut()
+    }
 }

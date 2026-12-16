@@ -38,13 +38,16 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
     public let preservedReplyToId: String?
     /// Original thread root carried forward when a failed reply-with-attachment is requeued.
     public let preservedThreadRootId: String?
+    /// Marks items belonging to a previously failed send batch so retrying that batch never
+    /// sweeps up newer files staged for the current composer draft.
+    public let isFailedRetry: Bool
 
     public var isImage: Bool {
         mimeType.hasPrefix("image/")
     }
 
     public var hasPreservedSendContext: Bool {
-        preservedCaption != nil || preservedReplyToId != nil || preservedThreadRootId != nil
+        isFailedRetry || preservedCaption != nil || preservedReplyToId != nil || preservedThreadRootId != nil
     }
 
     public init(
@@ -55,7 +58,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         isTemporaryClipboardFile: Bool = false,
         preservedCaption: String? = nil,
         preservedReplyToId: String? = nil,
-        preservedThreadRootId: String? = nil
+        preservedThreadRootId: String? = nil,
+        isFailedRetry: Bool = false
     ) {
         self.id = id
         self.fileURL = fileURL
@@ -65,12 +69,14 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         self.preservedCaption = preservedCaption
         self.preservedReplyToId = preservedReplyToId
         self.preservedThreadRootId = preservedThreadRootId
+        self.isFailedRetry = isFailedRetry
     }
 
     public func withPreservedContext(
         caption: String?,
         replyToId: String? = nil,
-        threadRootId: String? = nil
+        threadRootId: String? = nil,
+        isFailedRetry: Bool = true
     ) -> StagedAttachment {
         StagedAttachment(
             id: id,
@@ -80,7 +86,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
             isTemporaryClipboardFile: isTemporaryClipboardFile,
             preservedCaption: caption,
             preservedReplyToId: replyToId,
-            preservedThreadRootId: threadRootId
+            preservedThreadRootId: threadRootId,
+            isFailedRetry: isFailedRetry
         )
     }
 }
@@ -1121,11 +1128,16 @@ public final class MessengerStore {
         let currentMode = composerMode
         let hasPreservedContext = staged.contains(where: { $0.hasPreservedSendContext })
         if !staged.isEmpty && hasPreservedContext {
-            // Retry of previously failed attachment(s) carrying their own preserved send context
-            // (caption / reply target / thread root): never cancel `draftSaveTask`, consume, or
-            // clobber the user's newer composer draft or mode!
-            var remaining = staged
-            for att in staged {
+            // Retry ONLY the previously failed batch carrying preserved send context; leave any
+            // newer files staged for the current composer draft untouched in `stagedAttachmentsByRoom`
+            // and never cancel `draftSaveTask` or consume the newer draft/mode!
+            let failedBatch = staged.filter(\.hasPreservedSendContext)
+            let draftAttachments = staged.filter { !$0.hasPreservedSendContext }
+            if !draftAttachments.isEmpty {
+                stagedAttachmentsByRoom[scopeKey] = draftAttachments
+            }
+            var remaining = failedBatch
+            for att in failedBatch {
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
                     targetRoomId: roomId,
@@ -1192,23 +1204,23 @@ public final class MessengerStore {
                         if !draftUnchanged && !remaining.isEmpty {
                             // User already typed a newer draft while this send was in flight:
                             // preserve original caption + reply/thread context on the requeued
-                            // attachment(s) so retry sends the exact original context without
-                            // overwriting or consuming the newer draft.
+                            // failed batch so retry sends ONLY this batch with its exact context
+                            // without overwriting or sweeping up the newer draft or its files.
                             let preservedCap = (index == 0 && !text.isEmpty) ? text : nil
                             let preservedReply = index == 0 ? replyTo : nil
-                            if preservedCap != nil || preservedReply != nil || threadRoot != nil {
-                                remaining[0] = remaining[0].withPreservedContext(
-                                    caption: preservedCap,
-                                    replyToId: preservedReply,
-                                    threadRootId: threadRoot
-                                )
-                            }
-                            if let threadRoot, remaining.count > 1 {
+                            remaining[0] = remaining[0].withPreservedContext(
+                                caption: preservedCap,
+                                replyToId: preservedReply,
+                                threadRootId: threadRoot,
+                                isFailedRetry: true
+                            )
+                            if remaining.count > 1 {
                                 for j in 1..<remaining.count {
                                     remaining[j] = remaining[j].withPreservedContext(
                                         caption: remaining[j].preservedCaption,
                                         replyToId: remaining[j].preservedReplyToId,
-                                        threadRootId: threadRoot
+                                        threadRootId: threadRoot,
+                                        isFailedRetry: true
                                     )
                                 }
                             }
@@ -1218,14 +1230,16 @@ public final class MessengerStore {
                             remaining[0] = remaining[0].withPreservedContext(
                                 caption: nil,
                                 replyToId: index == 0 ? replyTo : nil,
-                                threadRootId: threadRoot
+                                threadRootId: threadRoot,
+                                isFailedRetry: true
                             )
-                            if let threadRoot, remaining.count > 1 {
+                            if remaining.count > 1 {
                                 for j in 1..<remaining.count {
                                     remaining[j] = remaining[j].withPreservedContext(
                                         caption: remaining[j].preservedCaption,
                                         replyToId: remaining[j].preservedReplyToId,
-                                        threadRootId: threadRoot
+                                        threadRootId: threadRoot,
+                                        isFailedRetry: true
                                     )
                                 }
                             }
@@ -1522,10 +1536,15 @@ public final class MessengerStore {
         let staged = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
         guard !text.isEmpty || !staged.isEmpty else { return }
 
-        let hasPreservedCaption = staged.contains(where: { $0.preservedCaption != nil })
-        if !staged.isEmpty && hasPreservedCaption {
-            var remaining = staged
-            for att in staged {
+        let hasPreservedContext = staged.contains(where: { $0.hasPreservedSendContext })
+        if !staged.isEmpty && hasPreservedContext {
+            let failedBatch = staged.filter(\.hasPreservedSendContext)
+            let draftAttachments = staged.filter { !$0.hasPreservedSendContext }
+            if !draftAttachments.isEmpty {
+                stagedAttachmentsByRoom[scopeKey] = draftAttachments
+            }
+            var remaining = failedBatch
+            for att in failedBatch {
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
                     targetRoomId: roomId,
@@ -1576,8 +1595,20 @@ public final class MessengerStore {
                 } else {
                     if self.sessionEpoch == capturedEpoch {
                         let draftUnchanged = (threadDraftRevisions[draftKey] ?? 0) == postClearRevision
-                        if index == 0 && !text.isEmpty && !draftUnchanged && !remaining.isEmpty {
-                            remaining[0] = remaining[0].withPreservedContext(caption: text)
+                        if !draftUnchanged && !remaining.isEmpty {
+                            let preservedCap = (index == 0 && !text.isEmpty) ? text : nil
+                            remaining[0] = remaining[0].withPreservedContext(
+                                caption: preservedCap,
+                                isFailedRetry: true
+                            )
+                            if remaining.count > 1 {
+                                for j in 1..<remaining.count {
+                                    remaining[j] = remaining[j].withPreservedContext(
+                                        caption: remaining[j].preservedCaption,
+                                        isFailedRetry: true
+                                    )
+                                }
+                            }
                         }
                         var merged = remaining
                         if let newer = stagedAttachmentsByRoom[scopeKey] {
