@@ -60,6 +60,11 @@ pub struct RoomSummary {
     /// and instant upper-third chat-open positioning).
     #[serde(default)]
     pub fully_read_event_id: Option<MessageId>,
+    /// Resolved timestamp (ms) of `fully_read_event_id` (from cached `messages` or
+    /// `room_event_timestamps`, so even redacted or unwindowed read markers position the
+    /// "Unread Messages" divider deterministically).
+    #[serde(default)]
+    pub fully_read_up_to_ts_ms: Option<i64>,
     /// Latest main-timeline event ID with a public `m.read` receipt from any peer
     /// (`user_id != my_actor_id`), driving Telegram `✓✓` read checkmarks on outgoing messages.
     #[serde(default)]

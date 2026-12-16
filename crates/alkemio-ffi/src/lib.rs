@@ -795,6 +795,7 @@ pub struct FfiRoomSummary {
     pub is_archived: bool,
     pub draft_text: Option<String>,
     pub fully_read_event_id: Option<String>,
+    pub fully_read_up_to_ts_ms: Option<i64>,
     pub peer_read_event_id: Option<String>,
     pub peer_read_up_to_ts_ms: Option<i64>,
 }
@@ -822,6 +823,7 @@ impl From<RoomSummary> for FfiRoomSummary {
             is_archived: r.is_archived,
             draft_text: r.draft_text,
             fully_read_event_id: r.fully_read_event_id.map(|id| id.0.to_string()),
+            fully_read_up_to_ts_ms: r.fully_read_up_to_ts_ms,
             peer_read_event_id: r.peer_read_event_id.map(|id| id.0.to_string()),
             peer_read_up_to_ts_ms: r.peer_read_up_to_ts_ms,
         }

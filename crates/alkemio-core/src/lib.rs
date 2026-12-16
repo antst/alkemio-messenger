@@ -5651,6 +5651,7 @@ mod tests {
                 draft_text: None,
                 peer_presence: None,
                 fully_read_event_id: None,
+                fully_read_up_to_ts_ms: None,
                 peer_read_event_id: None,
                 peer_read_up_to_ts_ms: None,
                 context: None,

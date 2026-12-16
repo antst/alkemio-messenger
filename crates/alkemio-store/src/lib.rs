@@ -559,6 +559,38 @@ impl LocalStore {
                 }
                 merged.peer_read_up_to_ts_ms = resolved;
             }
+            // Populate `fully_read_up_to_ts_ms` monotonically from cached `messages` or
+            // `room_event_timestamps` (preserving redacted marker timestamps too).
+            merged.fully_read_up_to_ts_ms = match merged.fully_read_event_id {
+                Some(fr_id) => {
+                    let cached_ts = message_timestamp_on(&tx, &room_key, fr_id)?;
+                    let prev_ts = existing.and_then(|(prev, _)| {
+                        (prev.fully_read_event_id == Some(fr_id))
+                            .then_some(prev.fully_read_up_to_ts_ms)
+                            .flatten()
+                    });
+                    let resolved = match (cached_ts, prev_ts, merged.fully_read_up_to_ts_ms) {
+                        (Some(a), Some(b), _) => Some(a.max(b)),
+                        (Some(a), None, _) => Some(a),
+                        (None, Some(b), _) => Some(b),
+                        (None, None, c) => c,
+                    };
+                    if resolved.is_none()
+                        && let Some((prev, _)) = existing
+                        && prev.fully_read_event_id != Some(fr_id)
+                    {
+                        let rev = allocate_dirty_target_rev_on(&tx)?;
+                        tx.execute(
+                            "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
+                            params![room_key, fr_id.0.to_string(), rev],
+                        )
+                        .map_err(sql_err)?;
+                    }
+                    resolved
+                }
+                None => None,
+            };
             // Only suppress stale Sliding Sync unread/highlight counts when THIS client's own
             // confirmed `m.read` / `m.read.private` receipt (`local_read_receipt_ts_ms`) strictly
             // covers `merged.last_message_ts_ms`. Never suppress from `m.fully_read` alone because
@@ -1692,6 +1724,17 @@ impl LocalStore {
                 room.fully_read_event_id = Some(fully_read_event_id);
             }
         }
+        if let Some(fr_id) = room.fully_read_event_id {
+            let resolved_fr_ts = if fr_id == fully_read_event_id {
+                new_ts
+            } else {
+                message_timestamp_on(&tx, &room_key, fr_id)?
+            };
+            if let Some(ts) = resolved_fr_ts {
+                room.fully_read_up_to_ts_ms =
+                    Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
+            }
+        }
 
         // 2. Record confirmed `m.read` / `m.read.private` receipt independently of `m.fully_read`
         //    adoption so an unrelated uncached `m.fully_read` anchor can never delay or drop a
@@ -2818,13 +2861,20 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
         return Ok(false);
     };
     let prev_fully_read = room.fully_read_event_id;
+    let prev_fully_read_ts = room.fully_read_up_to_ts_ms;
     let prev_unread = room.unread_count;
     let prev_highlight = room.highlight_count;
     let prev_peer_event = room.peer_read_event_id;
     let prev_peer_ts = room.peer_read_up_to_ts_ms;
     let prev_local_read_ts = local_read_receipt_ts_ms;
 
-    // 1. Resolve `room.peer_read_event_id` if its timestamp was previously unknown.
+    // 1. Resolve `room.fully_read_event_id` and `room.peer_read_event_id` timestamps if previously unknown.
+    if let Some(fr_eid) = room.fully_read_event_id
+        && let Some(ts) = message_timestamp_on(conn, &room_key, fr_eid)?
+        && room.fully_read_up_to_ts_ms.is_none_or(|cur| ts > cur)
+    {
+        room.fully_read_up_to_ts_ms = Some(ts);
+    }
     if let Some(peer_eid) = room.peer_read_event_id
         && let Some(ts) = message_timestamp_on(conn, &room_key, peer_eid)?
         && room.peer_read_up_to_ts_ms.is_none_or(|cur| ts > cur)
@@ -2896,13 +2946,26 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
             let can_resolve = match room.fully_read_event_id {
                 None => {
                     room.fully_read_event_id = Some(eid);
+                    room.fully_read_up_to_ts_ms =
+                        Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
                     true
                 }
-                Some(cur_id) if cur_id == eid => true,
+                Some(cur_id) if cur_id == eid => {
+                    room.fully_read_up_to_ts_ms =
+                        Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
+                    true
+                }
                 Some(cur_id) => match message_timestamp_on(conn, &room_key, cur_id)? {
                     Some(cur_ts) => {
                         if ts >= cur_ts {
                             room.fully_read_event_id = Some(eid);
+                            room.fully_read_up_to_ts_ms =
+                                Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
+                        } else {
+                            room.fully_read_up_to_ts_ms = Some(
+                                room.fully_read_up_to_ts_ms
+                                    .map_or(cur_ts, |cur| cur.max(cur_ts)),
+                            );
                         }
                         true
                     }
@@ -2922,6 +2985,7 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
     }
 
     let summary_changed = room.fully_read_event_id != prev_fully_read
+        || room.fully_read_up_to_ts_ms != prev_fully_read_ts
         || room.unread_count != prev_unread
         || room.highlight_count != prev_highlight
         || room.peer_read_event_id != prev_peer_event
@@ -3475,6 +3539,7 @@ mod tests {
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
             context: None,
@@ -3855,6 +3920,7 @@ mod tests {
                 draft_text: None,
                 peer_presence: None,
                 fully_read_event_id: None,
+                fully_read_up_to_ts_ms: None,
                 peer_read_event_id: None,
                 peer_read_up_to_ts_ms: None,
                 context: None,
@@ -4266,6 +4332,7 @@ mod tests {
         );
         let after_resolve = store.get_room(room_redacted).unwrap().unwrap();
         assert_eq!(after_resolve.fully_read_event_id, Some(newer_marker));
+        assert_eq!(after_resolve.fully_read_up_to_ts_ms, Some(5000));
         assert_eq!(after_resolve.unread_count, 0);
         assert_eq!(after_resolve.highlight_count, 0);
         assert!(
@@ -4402,6 +4469,67 @@ mod tests {
             0,
             "resolved local_read_receipt_ts_ms must suppress delayed sync even after immediate no-ts clear"
         );
+
+        // Redacted read marker `C` (ts=3000, omitted from `messages`) between cached `B` (ts=2000)
+        // and unread `D` (ts=4000) MUST expose `fully_read_up_to_ts_ms = Some(3000)` so UI shells
+        // place the "Unread Messages" divider cleanly before `D` without guessing!
+        let room_rmark_uuid = Uuid::new_v4();
+        let room_rmark = RoomId(room_rmark_uuid);
+        let ev_b = MessageId(Uuid::new_v4());
+        let ev_c = MessageId(Uuid::new_v4());
+        let ev_d = MessageId(Uuid::new_v4());
+        let mut rmark_room = sample_room(room_rmark_uuid, RoomKind::Direct, false, 2000, 0);
+        rmark_room.fully_read_event_id = Some(ev_b);
+        rmark_room.last_message_id = Some(ev_b);
+        store.sync_rooms(&[rmark_room]).unwrap();
+        let (_, _) = store
+            .upsert_messages_batch(&[TimelineItem {
+                timestamp_ms: 2000,
+                ..sample_echo(room_rmark, ev_b, "B")
+            }])
+            .unwrap();
+        assert_eq!(
+            store
+                .get_room(room_rmark)
+                .unwrap()
+                .unwrap()
+                .fully_read_up_to_ts_ms,
+            Some(2000)
+        );
+        // Another device reads through redacted `C` while `D` remains unread.
+        let mut rmark_adv = sample_room(room_rmark_uuid, RoomKind::Direct, false, 4000, 1);
+        rmark_adv.fully_read_event_id = Some(ev_c);
+        rmark_adv.last_message_id = Some(ev_d);
+        store.sync_rooms(&[rmark_adv]).unwrap();
+        // Hydrate redacted `C` (ts=3000, skipped from `messages`) and visible `D` (ts=4000).
+        let redacted_c = TimelineItem {
+            id: ev_c,
+            matrix_event_id: format!("${}", ev_c.0),
+            room_id: room_rmark,
+            sender_id: ActorId(Uuid::new_v4()),
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 3000,
+            content: MessageContent::Redacted,
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: SendState::Sent,
+        };
+        let visible_d = TimelineItem {
+            timestamp_ms: 4000,
+            ..sample_echo(room_rmark, ev_d, "D")
+        };
+        let (_, rmark_resolved) = store
+            .upsert_messages_batch(&[redacted_c, visible_d])
+            .unwrap();
+        assert!(rmark_resolved);
+        let after_rmark = store.get_room(room_rmark).unwrap().unwrap();
+        assert_eq!(after_rmark.fully_read_event_id, Some(ev_c));
+        assert_eq!(after_rmark.fully_read_up_to_ts_ms, Some(3000));
+        assert_eq!(after_rmark.unread_count, 1);
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.
         let url = "https://alkem.io/messenger";
