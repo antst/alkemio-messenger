@@ -12475,6 +12475,50 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
         .unwrap();
+    acct_store
+        .upsert_messages_batch(&[
+            alkemio_domain::TimelineItem {
+                id: older_event_id,
+                matrix_event_id: codec.format_event(older_event_id),
+                room_id,
+                sender_id: alkemio_domain::ActorId(Uuid::new_v4()),
+                sender_name: Some("Bob".into()),
+                sender_avatar_mxc: None,
+                timestamp_ms: 1000,
+                content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+                    plain: "older msg".into(),
+                    html: None,
+                    mentions: Default::default(),
+                }),
+                is_edited: false,
+                reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: vec![],
+                send_state: alkemio_domain::SendState::Sent,
+            },
+            alkemio_domain::TimelineItem {
+                id: read_event_id,
+                matrix_event_id: codec.format_event(read_event_id),
+                room_id,
+                sender_id: alkemio_domain::ActorId(Uuid::new_v4()),
+                sender_name: Some("Bob".into()),
+                sender_avatar_mxc: None,
+                timestamp_ms: 2000,
+                content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+                    plain: "unread msg".into(),
+                    html: None,
+                    mentions: Default::default(),
+                }),
+                is_edited: false,
+                reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: vec![],
+                send_state: alkemio_domain::SendState::Sent,
+            },
+        ])
+        .unwrap();
 
     // 1. Local room mute persists & emits RoomsUpdated.
     engine.set_room_muted(room_id, true).await.unwrap();

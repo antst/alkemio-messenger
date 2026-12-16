@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     last_message_ts_ms INTEGER,
     summary_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL,
-    membership_gen INTEGER NOT NULL DEFAULT 1
+    membership_gen INTEGER NOT NULL DEFAULT 1,
+    local_read_receipt_ts_ms INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_rooms_sort
@@ -255,6 +256,7 @@ impl LocalStore {
             "clear_unread",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        ensure_column(&conn, "rooms", "local_read_receipt_ts_ms", "INTEGER")?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -365,18 +367,24 @@ impl LocalStore {
 
         let joined_ids: HashSet<String> = joined_rooms.iter().map(|r| r.id.0.to_string()).collect();
 
-        let existing_rows: HashMap<String, RoomSummary> = {
+        let existing_rows: HashMap<String, (RoomSummary, Option<i64>)> = {
             let mut stmt = tx
-                .prepare("SELECT id, summary_json FROM rooms")
+                .prepare("SELECT id, summary_json, local_read_receipt_ts_ms FROM rooms")
                 .map_err(sql_err)?;
             let mut map = HashMap::new();
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                })
                 .map_err(sql_err)?;
             for row in rows {
-                let (id, raw_json) = row.map_err(sql_err)?;
+                let (id, raw_json, local_read_ts) = row.map_err(sql_err)?;
                 if let Ok(parsed) = serde_json::from_str::<RoomSummary>(&raw_json) {
-                    map.insert(id, parsed);
+                    map.insert(id, (parsed, local_read_ts));
                 }
             }
             map
@@ -431,7 +439,7 @@ impl LocalStore {
             let room_key = room.id.0.to_string();
             let mut merged = room.clone();
             let existing = existing_rows.get(&room_key);
-            if let Some(prev) = existing {
+            if let Some((prev, _)) = existing {
                 let incoming_is_same = merged.last_message_id.is_some()
                     && merged.last_message_id == prev.last_message_id;
                 let incoming_is_older = match (merged.last_message_ts_ms, prev.last_message_ts_ms) {
@@ -551,22 +559,16 @@ impl LocalStore {
                 }
                 merged.peer_read_up_to_ts_ms = resolved;
             }
-            // Never allow a delayed Sliding Sync snapshot to restore positive unread/highlight
-            // counts once our monotonic `m.fully_read` marker already covers the room's latest
-            // known message.
-            if let Some(fr_id) = merged.fully_read_event_id
-                && (merged.last_message_id.is_some() || merged.last_message_ts_ms.is_some())
+            // Only suppress stale Sliding Sync unread/highlight counts when THIS client's own
+            // confirmed `m.read` / `m.read.private` receipt (`local_read_receipt_ts_ms`) strictly
+            // covers `merged.last_message_ts_ms`. Never suppress from `m.fully_read` alone because
+            // `server-go` computes unread counters from `m.read` / `m.read.private`.
+            if let (Some(local_read_ts), Some(last_ts)) =
+                (existing.and_then(|(_, ts)| *ts), merged.last_message_ts_ms)
+                && local_read_ts >= last_ts
             {
-                let fr_ts = message_timestamp_on(&tx, &room_key, fr_id)?;
-                if fully_read_covers_latest(
-                    fr_id,
-                    fr_ts,
-                    merged.last_message_id,
-                    merged.last_message_ts_ms,
-                ) {
-                    merged.unread_count = 0;
-                    merged.highlight_count = 0;
-                }
+                merged.unread_count = 0;
+                merged.highlight_count = 0;
             }
             if let Some(last_id) = merged.last_message_id
                 && is_event_redacted_on(&tx, &room_key, &last_id.0.to_string())?
@@ -1614,25 +1616,26 @@ impl LocalStore {
     }
 
     /// Persists an optimistic/confirmed `m.fully_read` update monotonically inside a single SQLite
-    /// transaction. Never regresses `fully_read_event_id` even if HTTP read-back responses arrive
-    /// out of order, preserves all newer pending `'fully_read'` candidates, enqueues any uncached
-    /// anchor into `room_dirty_targets` so reconciliation resolves exact `origin_server_ts`, and
-    /// clears `unread_count`/`highlight_count` ONLY when the confirmed marker is adopted AND covers
-    /// the room's latest known message.
+    /// transaction, along with an optional confirmed `m.read` / `m.read.private` receipt target
+    /// (`read_receipt_event_id`). Never regresses `fully_read_event_id` even if HTTP read-back
+    /// responses arrive out of order, preserves all newer pending `'fully_read'` / `'local_read'`
+    /// candidates, enqueues any uncached anchor into `room_dirty_targets`, and clears
+    /// `unread_count`/`highlight_count` ONLY when the confirmed `m.read` receipt covers the room's
+    /// latest known message timestamp.
     pub fn set_room_fully_read(
         &self,
         room_id: RoomId,
-        event_id: MessageId,
-        clear_unread: bool,
+        fully_read_event_id: MessageId,
+        read_receipt_event_id: Option<MessageId>,
     ) -> DomainResult<Option<RoomSummary>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
-        let Some(raw) = tx
+        let Some((raw, mut local_read_receipt_ts_ms)) = tx
             .query_row(
-                "SELECT summary_json FROM rooms WHERE id = ?1",
+                "SELECT summary_json, local_read_receipt_ts_ms FROM rooms WHERE id = ?1",
                 params![room_key],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
             )
             .optional()
             .map_err(sql_err)?
@@ -1640,18 +1643,19 @@ impl LocalStore {
             return Ok(None);
         };
         let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
-        let new_ts = message_timestamp_on(&tx, &room_key, event_id)?;
+        let new_ts = message_timestamp_on(&tx, &room_key, fully_read_event_id)?;
+        let defer_clear_unread = read_receipt_event_id == Some(fully_read_event_id);
 
         let adopted = match room.fully_read_event_id {
-            Some(prev_id) if prev_id == event_id => true,
+            Some(prev_id) if prev_id == fully_read_event_id => true,
             Some(prev_id) => {
                 let prev_ts = message_timestamp_on(&tx, &room_key, prev_id)?;
                 match (new_ts, prev_ts) {
                     (Some(nt), Some(pt)) if nt >= pt => {
-                        room.fully_read_event_id = Some(event_id);
+                        room.fully_read_event_id = Some(fully_read_event_id);
                         tx.execute(
                             "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = 'fully_read' AND event_id = ?2",
-                            params![room_key, event_id.0.to_string()],
+                            params![room_key, fully_read_event_id.0.to_string()],
                         )
                         .map_err(sql_err)?;
                         true
@@ -1663,7 +1667,11 @@ impl LocalStore {
                              VALUES (?1, 'fully_read', ?2, ?3)
                              ON CONFLICT(room_id, kind, event_id) DO UPDATE
                              SET clear_unread = MAX(room_pending_receipts.clear_unread, excluded.clear_unread)",
-                            params![room_key, event_id.0.to_string(), clear_unread as i64],
+                            params![
+                                room_key,
+                                fully_read_event_id.0.to_string(),
+                                defer_clear_unread as i64
+                            ],
                         )
                         .map_err(sql_err)?;
                         if new_ts.is_none() {
@@ -1671,7 +1679,7 @@ impl LocalStore {
                             tx.execute(
                                 "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
                                  ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
-                                params![room_key, event_id.0.to_string(), rev],
+                                params![room_key, fully_read_event_id.0.to_string(), rev],
                             )
                             .map_err(sql_err)?;
                         }
@@ -1689,28 +1697,96 @@ impl LocalStore {
                 }
             }
             None => {
-                room.fully_read_event_id = Some(event_id);
+                room.fully_read_event_id = Some(fully_read_event_id);
                 true
             }
         };
 
-        // Only clear unread/highlight counts when this confirmed marker was accepted AND covers
-        // the room's latest known message (so a delayed `mark_read` response never hides newer
-        // unread messages that arrived while the HTTP request was in flight!).
-        let covers_latest = fully_read_covers_latest(
-            event_id,
-            new_ts,
-            room.last_message_id,
-            room.last_message_ts_ms,
-        );
-        if clear_unread && adopted && covers_latest {
-            room.unread_count = 0;
-            room.highlight_count = 0;
+        // Only advance `local_read_receipt_ts_ms` and clear unread/highlight counts from the
+        // actual confirmed `m.read` / `m.read.private` receipt (`read_receipt_event_id`) when it
+        // covers the room's latest known message timestamp.
+        if let Some(receipt_id) = read_receipt_event_id {
+            if receipt_id == fully_read_event_id {
+                if adopted {
+                    if let Some(rt) = new_ts {
+                        local_read_receipt_ts_ms =
+                            Some(local_read_receipt_ts_ms.map_or(rt, |prev| prev.max(rt)));
+                        if receipt_covers_latest(
+                            receipt_id,
+                            Some(rt),
+                            room.last_message_id,
+                            room.last_message_ts_ms,
+                        ) {
+                            room.unread_count = 0;
+                            room.highlight_count = 0;
+                        }
+                    } else if receipt_covers_latest(
+                        receipt_id,
+                        None,
+                        room.last_message_id,
+                        room.last_message_ts_ms,
+                    ) {
+                        room.unread_count = 0;
+                        room.highlight_count = 0;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
+                             VALUES (?1, 'local_read', ?2, 1)
+                             ON CONFLICT(room_id, kind, event_id) DO UPDATE SET clear_unread = 1",
+                            params![room_key, receipt_id.0.to_string()],
+                        )
+                        .map_err(sql_err)?;
+                        let rev = allocate_dirty_target_rev_on(&tx)?;
+                        tx.execute(
+                            "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
+                            params![room_key, receipt_id.0.to_string(), rev],
+                        )
+                        .map_err(sql_err)?;
+                    }
+                }
+            } else {
+                let receipt_ts = message_timestamp_on(&tx, &room_key, receipt_id)?;
+                if let Some(rt) = receipt_ts {
+                    local_read_receipt_ts_ms =
+                        Some(local_read_receipt_ts_ms.map_or(rt, |prev| prev.max(rt)));
+                    if receipt_covers_latest(
+                        receipt_id,
+                        Some(rt),
+                        room.last_message_id,
+                        room.last_message_ts_ms,
+                    ) {
+                        room.unread_count = 0;
+                        room.highlight_count = 0;
+                    }
+                } else {
+                    tx.execute(
+                        "INSERT INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
+                         VALUES (?1, 'local_read', ?2, 1)
+                         ON CONFLICT(room_id, kind, event_id) DO UPDATE SET clear_unread = 1",
+                        params![room_key, receipt_id.0.to_string()],
+                    )
+                    .map_err(sql_err)?;
+                    let rev = allocate_dirty_target_rev_on(&tx)?;
+                    tx.execute(
+                        "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
+                        params![room_key, receipt_id.0.to_string(), rev],
+                    )
+                    .map_err(sql_err)?;
+                }
+            }
         }
         let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
         tx.execute(
-            "UPDATE rooms SET unread_count = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
-            params![room.unread_count as i64, updated_json, now_ms(), room_key],
+            "UPDATE rooms SET unread_count = ?1, local_read_receipt_ts_ms = ?2, summary_json = ?3, updated_at_ms = ?4 WHERE id = ?5",
+            params![
+                room.unread_count as i64,
+                local_read_receipt_ts_ms,
+                updated_json,
+                now_ms(),
+                room_key,
+            ],
         )
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
@@ -2746,27 +2822,26 @@ fn message_timestamp_on(
     .map_err(sql_err)
 }
 
-fn fully_read_covers_latest(
-    fully_read_id: MessageId,
-    fully_read_ts: Option<i64>,
+fn receipt_covers_latest(
+    receipt_id: MessageId,
+    receipt_ts: Option<i64>,
     last_message_id: Option<MessageId>,
     last_message_ts_ms: Option<i64>,
 ) -> bool {
-    match (last_message_id, last_message_ts_ms, fully_read_ts) {
-        (None, None, _) => true,
-        (Some(last_id), _, _) if last_id == fully_read_id => true,
-        (_, Some(last_ts), Some(ft)) => ft >= last_ts,
-        _ => false,
+    match (last_message_ts_ms, receipt_ts) {
+        (Some(last_ts), Some(rt)) => rt >= last_ts,
+        (Some(_), None) => false,
+        (None, _) => last_message_id.is_none() || last_message_id == Some(receipt_id),
     }
 }
 
 fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResult<bool> {
     let room_key = room_id.0.to_string();
-    let Some(raw_room) = conn
+    let Some((raw_room, mut local_read_receipt_ts_ms)) = conn
         .query_row(
-            "SELECT summary_json FROM rooms WHERE id = ?1",
+            "SELECT summary_json, local_read_receipt_ts_ms FROM rooms WHERE id = ?1",
             params![room_key],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
         )
         .optional()
         .map_err(sql_err)?
@@ -2781,6 +2856,7 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
     let prev_highlight = room.highlight_count;
     let prev_peer_event = room.peer_read_event_id;
     let prev_peer_ts = room.peer_read_up_to_ts_ms;
+    let prev_local_read_ts = local_read_receipt_ts_ms;
 
     // 1. Resolve `room.peer_read_event_id` if its timestamp was previously unknown.
     if let Some(peer_eid) = room.peer_read_event_id
@@ -2828,6 +2904,25 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
                 params![room_key, event_str],
             )
             .map_err(sql_err)?;
+        } else if kind == "local_read" {
+            local_read_receipt_ts_ms =
+                Some(local_read_receipt_ts_ms.map_or(ts, |prev| prev.max(ts)));
+            if clear_unread
+                && receipt_covers_latest(
+                    eid,
+                    Some(ts),
+                    room.last_message_id,
+                    room.last_message_ts_ms,
+                )
+            {
+                room.unread_count = 0;
+                room.highlight_count = 0;
+            }
+            conn.execute(
+                "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = 'local_read' AND event_id = ?2",
+                params![room_key, event_str],
+            )
+            .map_err(sql_err)?;
         } else if kind == "fully_read" {
             let (can_resolve, adopted) = match room.fully_read_event_id {
                 None => {
@@ -2850,17 +2945,18 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
                 },
             };
             if can_resolve {
-                if adopted
-                    && clear_unread
-                    && fully_read_covers_latest(
+                if adopted && clear_unread {
+                    local_read_receipt_ts_ms =
+                        Some(local_read_receipt_ts_ms.map_or(ts, |prev| prev.max(ts)));
+                    if receipt_covers_latest(
                         eid,
                         Some(ts),
                         room.last_message_id,
                         room.last_message_ts_ms,
-                    )
-                {
-                    room.unread_count = 0;
-                    room.highlight_count = 0;
+                    ) {
+                        room.unread_count = 0;
+                        room.highlight_count = 0;
+                    }
                 }
                 conn.execute(
                     "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = 'fully_read' AND event_id = ?2",
@@ -2871,21 +2967,27 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
         }
     }
 
-    if room.fully_read_event_id == prev_fully_read
-        && room.unread_count == prev_unread
-        && room.highlight_count == prev_highlight
-        && room.peer_read_event_id == prev_peer_event
-        && room.peer_read_up_to_ts_ms == prev_peer_ts
-    {
+    let summary_changed = room.fully_read_event_id != prev_fully_read
+        || room.unread_count != prev_unread
+        || room.highlight_count != prev_highlight
+        || room.peer_read_event_id != prev_peer_event
+        || room.peer_read_up_to_ts_ms != prev_peer_ts;
+    if !summary_changed && local_read_receipt_ts_ms == prev_local_read_ts {
         return Ok(false);
     }
     let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
     conn.execute(
-        "UPDATE rooms SET unread_count = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
-        params![room.unread_count as i64, updated_json, now_ms(), room_key],
+        "UPDATE rooms SET unread_count = ?1, local_read_receipt_ts_ms = ?2, summary_json = ?3, updated_at_ms = ?4 WHERE id = ?5",
+        params![
+            room.unread_count as i64,
+            local_read_receipt_ts_ms,
+            updated_json,
+            now_ms(),
+            room_key,
+        ],
     )
     .map_err(sql_err)?;
-    Ok(true)
+    Ok(summary_changed)
 }
 
 fn clear_room_preview_if_matching_on(
@@ -3992,7 +4094,7 @@ mod tests {
         store.sync_rooms(&[newer_sync_room]).unwrap();
 
         let partial_read = store
-            .set_room_fully_read(room_id, msg2, true)
+            .set_room_fully_read(room_id, msg2, Some(msg2))
             .unwrap()
             .unwrap();
         assert_eq!(partial_read.fully_read_event_id, Some(msg2));
@@ -4004,7 +4106,7 @@ mod tests {
 
         // Marking latest `msg3` read advances `fully_read_event_id` AND clears unread counts.
         let full_read = store
-            .set_room_fully_read(room_id, msg3, true)
+            .set_room_fully_read(room_id, msg3, Some(msg3))
             .unwrap()
             .unwrap();
         assert_eq!(full_read.fully_read_event_id, Some(msg3));
@@ -4058,7 +4160,7 @@ mod tests {
         };
         let (_, _) = store.upsert_messages_batch(&[latest_item]).unwrap();
         let deferred = store
-            .set_room_fully_read(room_ancient, latest_cached, true)
+            .set_room_fully_read(room_ancient, latest_cached, Some(latest_cached))
             .unwrap()
             .unwrap();
         assert_eq!(deferred.fully_read_event_id, Some(uncached_anchor));
@@ -4077,29 +4179,35 @@ mod tests {
         };
         let (_, resolved_on_hydrate) = store.upsert_messages_batch(&[old_anchor_item]).unwrap();
         assert!(resolved_on_hydrate);
-        assert_eq!(
-            store
-                .get_room(room_ancient)
-                .unwrap()
-                .unwrap()
-                .fully_read_event_id,
-            Some(latest_cached)
-        );
-        // Now that both timestamps are cached, `set_room_fully_read(latest_cached, true)` clears
-        // unread, while a delayed out-of-order `set_room_fully_read(uncached_anchor, true)` MUST
-        // NOT regress `fully_read_event_id` back from `latest_cached`!
-        let confirmed_res = store
-            .set_room_fully_read(room_ancient, latest_cached, true)
-            .unwrap()
-            .unwrap();
-        assert_eq!(confirmed_res.fully_read_event_id, Some(latest_cached));
-        assert_eq!(confirmed_res.unread_count, 0);
-
+        let hydrated_ancient = store.get_room(room_ancient).unwrap().unwrap();
+        assert_eq!(hydrated_ancient.fully_read_event_id, Some(latest_cached));
+        assert_eq!(hydrated_ancient.unread_count, 0);
+        // A delayed out-of-order `set_room_fully_read(uncached_anchor, ...)` MUST NOT regress
+        // `fully_read_event_id` back from `latest_cached`!
         let delayed_older_res = store
-            .set_room_fully_read(room_ancient, uncached_anchor, true)
+            .set_room_fully_read(room_ancient, uncached_anchor, Some(uncached_anchor))
             .unwrap()
             .unwrap();
         assert_eq!(delayed_older_res.fully_read_event_id, Some(latest_cached));
+
+        // Contract with `server-go/internal/adapter/postgres/native_sync_unread_test.go:111`:
+        // Setting `m.fully_read` to the latest event via sync WITHOUT a local `m.read` receipt
+        // MUST preserve server-computed `unread_count` and `highlight_count`!
+        let room_sync_only_uuid = Uuid::new_v4();
+        let room_sync_only = RoomId(room_sync_only_uuid);
+        let sync_latest = MessageId(Uuid::new_v4());
+        let mut sync_only_room = sample_room(room_sync_only_uuid, RoomKind::Direct, false, 5000, 4);
+        sync_only_room.highlight_count = 2;
+        sync_only_room.fully_read_event_id = Some(sync_latest);
+        sync_only_room.last_message_id = Some(sync_latest);
+        store.sync_rooms(&[sync_only_room]).unwrap();
+        let after_sync_only = store.get_room(room_sync_only).unwrap().unwrap();
+        assert_eq!(after_sync_only.fully_read_event_id, Some(sync_latest));
+        assert_eq!(
+            after_sync_only.unread_count, 4,
+            "m.fully_read from sync without local m.read must never erase server unread counts"
+        );
+        assert_eq!(after_sync_only.highlight_count, 2);
 
         // An uncached REDACTED old anchor (`redacted_anchor`, ts=1000) skipped by `messages` MUST
         // persist its timestamp in `room_event_timestamps` so pending newer `fully_read` (`ts=5000`)
@@ -4120,7 +4228,7 @@ mod tests {
         let (_, _) = store.upsert_messages_batch(&[newer_item]).unwrap();
         // Deferred because `redacted_anchor` is not cached yet (`clear_unread = true` is persisted).
         let _ = store
-            .set_room_fully_read(room_redacted, newer_marker, true)
+            .set_room_fully_read(room_redacted, newer_marker, Some(newer_marker))
             .unwrap();
         let before_resolve = store.get_room(room_redacted).unwrap().unwrap();
         assert_eq!(before_resolve.fully_read_event_id, Some(redacted_anchor));
@@ -4166,8 +4274,8 @@ mod tests {
             "rooms.unread_count column must be cleared on pending read-marker resolution"
         );
 
-        // Delayed Sliding Sync snapshot with stale positive unread/highlight counts and older
-        // `fully_read_event_id` MUST NOT resurrect unread counts once `newer_marker` covers latest.
+        // Delayed Sliding Sync snapshot with stale positive unread/highlight counts at `ts=5000`
+        // MUST NOT resurrect unread counts once our own `m.read` receipt confirmed `ts=5000`.
         let mut stale_sync = sample_room(room_redacted_uuid, RoomKind::Direct, false, 5000, 3);
         stale_sync.highlight_count = 2;
         stale_sync.fully_read_event_id = Some(redacted_anchor);
@@ -4178,8 +4286,31 @@ mod tests {
         assert_eq!(after_stale.unread_count, 0);
         assert_eq!(after_stale.highlight_count, 0);
 
+        // A snapshot retaining preview ID `newer_marker` (ts=5000) while reporting a NEWER room
+        // activity timestamp (`ts=5500 > 5000`) MUST preserve unread/highlight counts!
+        let mut stale_preview_newer_ts =
+            sample_room(room_redacted_uuid, RoomKind::Direct, false, 5500, 1);
+        stale_preview_newer_ts.highlight_count = 1;
+        stale_preview_newer_ts.fully_read_event_id = Some(newer_marker);
+        stale_preview_newer_ts.last_message_id = Some(newer_marker);
+        store.sync_rooms(&[stale_preview_newer_ts]).unwrap();
+        let after_newer_ts = store.get_room(room_redacted).unwrap().unwrap();
+        assert_eq!(
+            after_newer_ts.unread_count, 1,
+            "matching preview ID must not override newer room activity timestamp"
+        );
+        assert_eq!(after_newer_ts.highlight_count, 1);
+        // Re-sending `set_room_fully_read(newer_marker)` (ts=5000) while room activity is ts=5500
+        // must also preserve unread counts.
+        let still_unread = store
+            .set_room_fully_read(room_redacted, newer_marker, Some(newer_marker))
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_unread.unread_count, 1);
+        assert_eq!(still_unread.highlight_count, 1);
+
         // A genuinely newer message (`ts=6000 > 5000`) arriving in Sliding Sync MUST still surface
-        // positive unread/highlight counts because `fully_read_event_id` no longer covers latest.
+        // positive unread/highlight counts because our receipt (`ts=5000`) does not cover it.
         let even_newer = MessageId(Uuid::new_v4());
         let mut fresh_unread = sample_room(room_redacted_uuid, RoomKind::Direct, false, 6000, 1);
         fresh_unread.highlight_count = 1;

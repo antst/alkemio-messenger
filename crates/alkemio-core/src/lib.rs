@@ -2725,7 +2725,7 @@ impl MessengerEngine {
                 .unwrap_or(event_id);
             if rt
                 .store
-                .set_room_fully_read(room_id, confirmed_id, true)?
+                .set_room_fully_read(room_id, confirmed_id, Some(event_id))?
                 .is_some()
             {
                 // Fence room-list broadcast against account replacement (`Arc::ptr_eq`) so a
