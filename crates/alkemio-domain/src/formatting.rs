@@ -1874,7 +1874,7 @@ fn parse_anchor_href(tag_body: &str) -> Option<String> {
     found_href
 }
 
-fn decode_html_entities(input: &str) -> String {
+pub(crate) fn decode_html_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
@@ -1883,7 +1883,10 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        let max_len = after.len().min(12);
+        let mut max_len = after.len().min(12);
+        while max_len > 0 && !after.is_char_boundary(max_len) {
+            max_len -= 1;
+        }
         let semi = after[..max_len].find(';');
         if let Some(semi_idx) = semi {
             let entity = &after[..semi_idx];
@@ -1894,6 +1897,16 @@ fn decode_html_entities(input: &str) -> String {
                 "quot" => Some('"'),
                 "apos" | "#39" | "#x27" | "#X27" => Some('\''),
                 "nbsp" => Some(' '),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                "hellip" => Some('…'),
+                "lsquo" => Some('‘'),
+                "rsquo" => Some('’'),
+                "ldquo" => Some('“'),
+                "rdquo" => Some('”'),
+                "middot" => Some('·'),
+                "bull" => Some('•'),
+                "copy" => Some('©'),
                 _ if entity.starts_with("#x") || entity.starts_with("#X") => {
                     u32::from_str_radix(&entity[2..], 16)
                         .ok()

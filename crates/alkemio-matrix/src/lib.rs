@@ -13,6 +13,8 @@ use alkemio_domain::{
 };
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::ruma::events::fully_read::{FullyReadEvent, FullyReadEventContent};
+use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType, SyncReceiptEvent};
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::ruma::events::{AnySyncTimelineEvent, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
@@ -45,6 +47,9 @@ pub struct SyncUpdateBatch {
     pub dirty_targets: Vec<(RoomId, MessageId)>,
     pub relation_links: Vec<(RoomId, MessageId, MessageId)>,
     pub redacted_events: Vec<(RoomId, MessageId)>,
+    /// Main-timeline `m.read` receipt event IDs from other room members (`user != self`)
+    /// observed via Sliding Sync `extensions.receipts`, keyed by `RoomId`.
+    pub peer_read_events_by_room: HashMap<RoomId, Vec<MessageId>>,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
@@ -73,6 +78,11 @@ pub struct MatrixAdapter {
     device_id: DeviceId,
     typing_by_room: Arc<RwLock<HashMap<RoomId, Vec<ActorId>>>>,
     typing_dirty_rooms: Arc<AsyncMutex<HashSet<RoomId>>>,
+    /// Latest main-timeline `m.read` event ID per peer user (`user_id != self`) per room,
+    /// populated by Sliding Sync `extensions.receipts`.
+    peer_read_by_room: Arc<RwLock<HashMap<RoomId, HashMap<String, MessageId>>>>,
+    receipt_dirty_rooms: Arc<AsyncMutex<HashSet<RoomId>>>,
+    account_data_dirty_rooms: Arc<AsyncMutex<HashSet<RoomId>>>,
     /// Latest message preview observed in Sliding Sync (`timeline_limit: 1`) so chat list
     /// rows render previews immediately on batch 1 without waiting for `/messages` history.
     latest_preview_by_room: Arc<RwLock<HashMap<RoomId, LatestPreview>>>,
@@ -154,6 +164,9 @@ impl MatrixAdapter {
             device_id: session.device_id.clone(),
             typing_by_room: Arc::new(RwLock::new(HashMap::new())),
             typing_dirty_rooms: Arc::new(AsyncMutex::new(HashSet::new())),
+            peer_read_by_room: Arc::new(RwLock::new(HashMap::new())),
+            receipt_dirty_rooms: Arc::new(AsyncMutex::new(HashSet::new())),
+            account_data_dirty_rooms: Arc::new(AsyncMutex::new(HashSet::new())),
             latest_preview_by_room: Arc::new(RwLock::new(HashMap::new())),
             pending_target_refreshes: Arc::new(AsyncMutex::new(HashSet::new())),
             pending_relation_links: Arc::new(AsyncMutex::new(Vec::new())),
@@ -225,6 +238,62 @@ impl MatrixAdapter {
                     .collect();
                 typing_map.write().await.insert(room_id, actors);
                 typing_dirty.lock().await.insert(room_id);
+            }
+        });
+
+        let peer_reads = self.peer_read_by_room.clone();
+        let receipt_dirty = self.receipt_dirty_rooms.clone();
+        let codec_receipts = self.codec.clone();
+        let my_user_id = self.matrix_user_id.clone();
+        client.add_event_handler(move |ev: SyncReceiptEvent, room: Room| {
+            let peer_reads = peer_reads.clone();
+            let receipt_dirty = receipt_dirty.clone();
+            let codec = codec_receipts.clone();
+            let my_user_id = my_user_id.clone();
+            async move {
+                let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
+                    return;
+                };
+                let mut updates: Vec<(String, MessageId)> = Vec::new();
+                for (event_id, receipts_by_type) in &ev.content.0 {
+                    let Ok(msg_id) = codec.parse_event(event_id.as_str()) else {
+                        continue;
+                    };
+                    if let Some(users) = receipts_by_type.get(&ReceiptType::Read) {
+                        for (user_id, receipt) in users {
+                            if user_id.as_str() == my_user_id {
+                                continue;
+                            }
+                            if matches!(
+                                receipt.thread,
+                                ReceiptThread::Unthreaded | ReceiptThread::Main
+                            ) {
+                                updates.push((user_id.as_str().to_string(), msg_id));
+                            }
+                        }
+                    }
+                }
+                if !updates.is_empty() {
+                    let mut guard = peer_reads.write().await;
+                    let by_user = guard.entry(room_id).or_default();
+                    for (uid, msg_id) in updates {
+                        by_user.insert(uid, msg_id);
+                    }
+                    drop(guard);
+                    receipt_dirty.lock().await.insert(room_id);
+                }
+            }
+        });
+
+        let account_data_dirty = self.account_data_dirty_rooms.clone();
+        let codec_fr = self.codec.clone();
+        client.add_event_handler(move |_ev: FullyReadEvent, room: Room| {
+            let account_data_dirty = account_data_dirty.clone();
+            let codec = codec_fr.clone();
+            async move {
+                if let Ok(room_id) = codec.parse_room(room.room_id().as_str()) {
+                    account_data_dirty.lock().await.insert(room_id);
+                }
             }
         });
 
@@ -588,6 +657,16 @@ impl MatrixAdapter {
                                         let mut typing_dirty = self.typing_dirty_rooms.lock().await;
                                         dirty_projection.extend(typing_dirty.drain());
                                     }
+                                    {
+                                        let mut account_dirty =
+                                            self.account_data_dirty_rooms.lock().await;
+                                        dirty_projection.extend(account_dirty.drain());
+                                    }
+                                    let receipt_dirty: Vec<RoomId> = {
+                                        let mut guard = self.receipt_dirty_rooms.lock().await;
+                                        guard.drain().collect()
+                                    };
+                                    dirty_projection.extend(receipt_dirty.iter().copied());
                                     let (rooms, sdk_rooms_count) = self
                                         .snapshot_rooms_incremental(
                                             &client,
@@ -599,6 +678,22 @@ impl MatrixAdapter {
                                     let snapshot_ms = snap_started.elapsed().as_millis();
                                     let joined_set: HashSet<RoomId> =
                                         rooms.iter().map(|r| r.id).collect();
+                                    let peer_read_events_by_room: HashMap<RoomId, Vec<MessageId>> = {
+                                        let guard = self.peer_read_by_room.read().await;
+                                        let mut map = HashMap::new();
+                                        for rid in dirty_projection.iter().filter(|r| joined_set.contains(r)) {
+                                            if let Some(by_user) = guard.get(rid)
+                                                && !by_user.is_empty()
+                                            {
+                                                let mut ids: Vec<MessageId> =
+                                                    by_user.values().copied().collect();
+                                                ids.sort_by_key(|m| m.0);
+                                                ids.dedup();
+                                                map.insert(*rid, ids);
+                                            }
+                                        }
+                                        map
+                                    };
                                     // Filter changed rooms to joined conversations so leaves/kicks
                                     // and content rooms never enqueue unnecessary reconciliation.
                                     let changed_ids: Vec<RoomId> = summary
@@ -644,6 +739,7 @@ impl MatrixAdapter {
                                         dirty_targets,
                                         relation_links,
                                         redacted_events,
+                                        peer_read_events_by_room,
                                     })
                                     .await;
                                     if *shutdown.borrow() {
@@ -791,6 +887,14 @@ impl MatrixAdapter {
             .cloned()
             .unwrap_or_default();
 
+        let fully_read_event_id = room
+            .account_data_static::<FullyReadEventContent>()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.deserialize().ok())
+            .and_then(|ev| self.codec.parse_event(ev.content.event_id.as_str()).ok());
+
         Some(RoomSummary {
             id,
             matrix_room_id: raw_id.to_string(),
@@ -809,6 +913,9 @@ impl MatrixAdapter {
             is_archived: room.is_low_priority(),
             draft_text: None,
             peer_presence: None,
+            fully_read_event_id,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
             context: None,
             capabilities: RoomCapabilities {
                 can_send_message: true,

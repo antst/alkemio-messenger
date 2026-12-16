@@ -24,6 +24,7 @@
   1. Support an `amsg` APNs transport (e.g., `transport.apns_amsg` or an app-scoped topic config) bound to `amsg`'s Apple bundle ID (`io.alkem.messenger`) so both the main Alkemio app and `amsg` can receive APNs pushes concurrently.
   2. Include structured `room_id` and `event_id` fields in APNs/FCM push data payloads for conversation notifications so tapping a push opens the exact room/message without parsing web URLs.
   3. Confirm Matrix room mute rules (`m.push_rules` / per-room notification settings) suppress `user_conversation_message_direct` / `user_conversation_message_group` push deliveries.
+- **Behavior in `alkemio` until merged:** `/_matrix/client/v3/pushrules/` is currently a stub (`{"global": {}}`) in `server-go` (`internal/adapter/matrixclient/protocol.go:45`), so `alkemio` persists per-room mute locally in `alkemio-store` (`rooms.is_muted`, preserved across Sliding Sync ticks) to suppress local desktop notifications and Dock badge count contribution while remote APNs/FCM mute suppression awaits `#264`.
 
 ## 3. Incoming Call Push (`VoIP` APNs + High-Priority FCM) (Needed for M3/M4/M5)
 

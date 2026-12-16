@@ -56,6 +56,18 @@ pub struct RoomSummary {
     pub is_archived: bool,
     pub draft_text: Option<String>,
     pub peer_presence: Option<PresenceState>,
+    /// My own `m.fully_read` marker event ID (drives Telegram-exact "Unread Messages" divider
+    /// and instant upper-third chat-open positioning).
+    #[serde(default)]
+    pub fully_read_event_id: Option<MessageId>,
+    /// Latest main-timeline event ID with a public `m.read` receipt from any peer
+    /// (`user_id != my_actor_id`), driving Telegram `✓✓` read checkmarks on outgoing messages.
+    #[serde(default)]
+    pub peer_read_event_id: Option<MessageId>,
+    /// Timestamp (ms) of the latest cached main-timeline message read by any peer
+    /// (`<= peer_read_up_to_ts_ms` on sent outgoing messages -> `✓✓` Read).
+    #[serde(default)]
+    pub peer_read_up_to_ts_ms: Option<i64>,
     pub context: Option<RoomContext>,
     pub capabilities: RoomCapabilities,
 }

@@ -778,6 +778,22 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
     let msg_wire = codec.format_event(msg_id);
     let msg_wire_h = msg_wire.clone();
 
+    let peer_actor = ActorId(Uuid::new_v4());
+    let peer_wire = codec.format_user(peer_actor);
+    let fully_read_id = MessageId(Uuid::now_v7());
+    let fully_read_wire = codec.format_event(fully_read_id);
+    let peer_read_id = MessageId(Uuid::now_v7());
+    let peer_read_wire = codec.format_event(peer_read_id);
+    let thread_read_id = MessageId(Uuid::now_v7());
+    let thread_read_wire = codec.format_event(thread_read_id);
+    let thread_root_wire = codec.format_event(MessageId(Uuid::now_v7()));
+
+    let peer_wire_h = peer_wire.clone();
+    let fully_read_wire_h = fully_read_wire.clone();
+    let peer_read_wire_h = peer_read_wire.clone();
+    let thread_read_wire_h = thread_read_wire.clone();
+    let thread_root_wire_h = thread_root_wire.clone();
+
     let (base, recorded) = spawn_mock_server(move |req| {
         if req.path == "/_matrix/client/versions" {
             let body = serde_json::to_vec(&json!({
@@ -888,6 +904,42 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
                         ],
                         "timeline": []
                     }
+                },
+                "extensions": {
+                    "account_data": {
+                        "global": [],
+                        "rooms": {
+                            conv_wire_h.clone(): [
+                                {
+                                    "type": "m.fully_read",
+                                    "content": { "event_id": fully_read_wire_h }
+                                }
+                            ]
+                        }
+                    },
+                    "receipts": {
+                        "rooms": {
+                            conv_wire_h.clone(): {
+                                "type": "m.receipt",
+                                "content": {
+                                    peer_read_wire_h.clone(): {
+                                        "m.read": {
+                                            peer_wire_h.clone(): { "ts": 2600 },
+                                            actor_wire_h.clone(): { "ts": 2601 }
+                                        }
+                                    },
+                                    thread_read_wire_h.clone(): {
+                                        "m.read": {
+                                            peer_wire_h.clone(): {
+                                                "ts": 2700,
+                                                "thread_id": thread_root_wire_h
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }))
             .unwrap();
@@ -921,7 +973,10 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
     .unwrap();
 
     let seen_rooms: Arc<Mutex<Vec<alkemio_domain::RoomSummary>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_peer_reads: Arc<Mutex<std::collections::HashMap<RoomId, Vec<MessageId>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
     let seen_rooms_cb = seen_rooms.clone();
+    let seen_peer_reads_cb = seen_peer_reads.clone();
     let (stop_tx, stop_rx) = watch::channel(false);
     let stop_on_batch = stop_tx.clone();
     let loop_handle = tokio::spawn(async move {
@@ -931,9 +986,11 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
                 |_status| {},
                 move |batch| {
                     let seen_rooms_cb = seen_rooms_cb.clone();
+                    let seen_peer_reads_cb = seen_peer_reads_cb.clone();
                     let stop_on_batch = stop_on_batch.clone();
                     async move {
                         *seen_rooms_cb.lock().unwrap() = batch.rooms;
+                        *seen_peer_reads_cb.lock().unwrap() = batch.peer_read_events_by_room;
                         let _ = stop_on_batch.send(true);
                     }
                 },
@@ -974,8 +1031,9 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
         json!(["m.space"])
     );
 
-    // Verify only the Conversation room survived AND its preview was populated directly from
-    // Sliding Sync's `timeline_limit: 1` event!
+    // Verify only the Conversation room survived, its preview + `m.fully_read` marker were
+    // projected from Sliding Sync, and peer main-timeline `m.read` receipts excluded self and
+    // thread-scoped receipts!
     let rooms = seen_rooms.lock().unwrap();
     assert_eq!(rooms.len(), 1);
     assert_eq!(rooms[0].id, conv_room);
@@ -985,6 +1043,10 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
         Some("Hello from batch 1")
     );
     assert_eq!(rooms[0].last_message_ts_ms, Some(2500));
+    assert_eq!(rooms[0].fully_read_event_id, Some(fully_read_id));
+
+    let peer_reads = seen_peer_reads.lock().unwrap();
+    assert_eq!(peer_reads.get(&conv_room), Some(&vec![peer_read_id]));
 }
 
 #[tokio::test]

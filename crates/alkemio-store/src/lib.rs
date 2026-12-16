@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alkemio_domain::{
     BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode,
     HierarchyScope, MediaVariant, MessageContent, MessageId, OutboxItem, OutboxPayload,
-    OutboxState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
+    OutboxState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, TimelineItem, UrlPreview,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -140,6 +140,14 @@ CREATE TABLE IF NOT EXISTS room_event_write_revs (
     event_id TEXT NOT NULL,
     write_rev INTEGER NOT NULL,
     PRIMARY KEY (room_id, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS url_previews (
+    url TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    preview_json TEXT,
+    expires_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
 );
 "#;
 
@@ -413,6 +421,52 @@ impl LocalStore {
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
+                // Local per-room mute is owned by `alkemio-store` until `server-go` supports
+                // per-room push rules; preserve it across Sliding Sync ticks.
+                merged.is_muted = prev.is_muted;
+                // Preserve `m.fully_read` across sync ticks that omit it or carry an older
+                // event than our already-confirmed local `mark_read` watermark.
+                merged.fully_read_event_id =
+                    match (merged.fully_read_event_id, prev.fully_read_event_id) {
+                        (None, prev_id) => prev_id,
+                        (Some(inc_id), Some(prev_id)) if inc_id != prev_id => {
+                            let inc_ts = message_timestamp_on(&tx, &room_key, inc_id)?;
+                            let prev_ts = message_timestamp_on(&tx, &room_key, prev_id)?;
+                            match (inc_ts, prev_ts) {
+                                (Some(it), Some(pt)) if it < pt => Some(prev_id),
+                                _ => Some(inc_id),
+                            }
+                        }
+                        (Some(inc_id), _) => Some(inc_id),
+                    };
+                // Monotonically preserve peer read receipts (`✓✓` read watermark).
+                let incoming_peer_ts = match merged.peer_read_event_id {
+                    Some(eid) => merged
+                        .peer_read_up_to_ts_ms
+                        .or(message_timestamp_on(&tx, &room_key, eid)?),
+                    None => merged.peer_read_up_to_ts_ms,
+                };
+                match (prev.peer_read_up_to_ts_ms, incoming_peer_ts) {
+                    (Some(old_ts), Some(inc_ts)) if inc_ts < old_ts => {
+                        merged.peer_read_event_id = prev.peer_read_event_id;
+                        merged.peer_read_up_to_ts_ms = Some(old_ts);
+                    }
+                    (Some(old_ts), None) => {
+                        merged.peer_read_event_id = prev.peer_read_event_id;
+                        merged.peer_read_up_to_ts_ms = Some(old_ts);
+                    }
+                    (None, None) if merged.peer_read_event_id.is_none() => {
+                        merged.peer_read_event_id = prev.peer_read_event_id;
+                        merged.peer_read_up_to_ts_ms = prev.peer_read_up_to_ts_ms;
+                    }
+                    (_, ts) => {
+                        merged.peer_read_up_to_ts_ms = ts;
+                    }
+                }
+            } else if let Some(eid) = merged.peer_read_event_id
+                && merged.peer_read_up_to_ts_ms.is_none()
+            {
+                merged.peer_read_up_to_ts_ms = message_timestamp_on(&tx, &room_key, eid)?;
             }
             if let Some(last_id) = merged.last_message_id
                 && is_event_redacted_on(&tx, &room_key, &last_id.0.to_string())?
@@ -1336,9 +1390,18 @@ impl LocalStore {
                 room.last_message_preview = None;
             }
 
+            let prev_peer_ts = room.peer_read_up_to_ts_ms;
+            if let Some(peer_eid) = room.peer_read_event_id
+                && let Some(ts) = message_timestamp_on(&tx, &room_key, peer_eid)?
+                && room.peer_read_up_to_ts_ms.is_none_or(|cur| ts > cur)
+            {
+                room.peer_read_up_to_ts_ms = Some(ts);
+            }
+
             if room.last_message_id != prev_id
                 || room.last_message_preview != prev_preview
                 || room.last_message_ts_ms != prev_ts
+                || room.peer_read_up_to_ts_ms != prev_peer_ts
             {
                 let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
                 tx.execute(
@@ -1425,6 +1488,233 @@ impl LocalStore {
             .transpose()
     }
 
+    /// Updates local per-room mute state atomically across both the `is_muted` column and
+    /// `summary_json` (preserved across Sliding Sync ticks until server-side push rules exist).
+    pub fn set_room_muted(
+        &self,
+        room_id: RoomId,
+        muted: bool,
+    ) -> DomainResult<Option<RoomSummary>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some(raw) = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        room.is_muted = muted;
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE rooms SET is_muted = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![muted as i64, updated_json, now_ms(), room_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(room))
+    }
+
+    /// Persists an optimistic/confirmed local `m.fully_read` update immediately after `mark_read`
+    /// succeeds so chat-open unread dividers and unread badges reflect it without waiting for
+    /// the next Sliding Sync round-trip.
+    pub fn set_room_fully_read(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+        clear_unread: bool,
+    ) -> DomainResult<Option<RoomSummary>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some(raw) = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        // Guard against regressing `fully_read_event_id` if a newer event was already marked read.
+        let should_advance = match room.fully_read_event_id {
+            Some(prev_id) if prev_id != event_id => {
+                match (
+                    message_timestamp_on(&tx, &room_key, event_id)?,
+                    message_timestamp_on(&tx, &room_key, prev_id)?,
+                ) {
+                    (Some(new_ts), Some(prev_ts)) => new_ts >= prev_ts,
+                    _ => true,
+                }
+            }
+            _ => true,
+        };
+        if should_advance {
+            room.fully_read_event_id = Some(event_id);
+        }
+        if clear_unread {
+            room.unread_count = 0;
+            room.highlight_count = 0;
+        }
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE rooms SET unread_count = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![room.unread_count as i64, updated_json, now_ms(), room_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(room))
+    }
+
+    /// Monotonically advances a room's peer read receipt watermark (`peer_read_event_id` and
+    /// `peer_read_up_to_ts_ms`) from any peer `m.read` events observed in Sliding Sync.
+    /// Returns `Some(updated_summary)` only when the room summary actually changed.
+    pub fn record_peer_read_receipts(
+        &self,
+        room_id: RoomId,
+        peer_event_ids: &[MessageId],
+    ) -> DomainResult<Option<RoomSummary>> {
+        if peer_event_ids.is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some(raw) = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        let prev_event = room.peer_read_event_id;
+        let prev_ts = room.peer_read_up_to_ts_ms;
+
+        // Pick the peer-read event with the highest known message timestamp; if none of the
+        // target events are cached locally yet, preserve/adopt the newest event ID so later
+        // message hydration resolves its timestamp automatically.
+        let mut best_cached: Option<(MessageId, i64)> = None;
+        for &eid in peer_event_ids {
+            if let Some(ts) = message_timestamp_on(&tx, &room_key, eid)?
+                && best_cached.is_none_or(|(_, cur_ts)| ts > cur_ts)
+            {
+                best_cached = Some((eid, ts));
+            }
+        }
+
+        if let Some((best_id, best_ts)) = best_cached {
+            if room.peer_read_up_to_ts_ms.is_none_or(|cur| best_ts >= cur) {
+                room.peer_read_event_id = Some(best_id);
+                room.peer_read_up_to_ts_ms = Some(best_ts);
+            }
+        } else if room.peer_read_up_to_ts_ms.is_none()
+            && let Some(&last_id) = peer_event_ids.last()
+        {
+            room.peer_read_event_id = Some(last_id);
+        }
+
+        if room.peer_read_event_id == prev_event && room.peer_read_up_to_ts_ms == prev_ts {
+            return Ok(None);
+        }
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![updated_json, now_ms(), room_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(room))
+    }
+
+    // ---- URL Preview TTL Cache ----
+
+    /// Looks up a cached URL preview.
+    /// - `Ok(None)` = cache miss or expired
+    /// - `Ok(Some(Some(preview)))` = positive hit
+    /// - `Ok(Some(None))` = negative cache hit (page had no preview metadata / non-HTML)
+    pub fn get_cached_url_preview(&self, url: &str) -> DomainResult<Option<Option<UrlPreview>>> {
+        let conn = self.lock()?;
+        let row: Option<(String, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT status, preview_json, expires_at_ms FROM url_previews WHERE url = ?1",
+                params![url],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some((status, json, expires_at_ms)) = row else {
+            return Ok(None);
+        };
+        if expires_at_ms <= now_ms() {
+            let _ = conn.execute("DELETE FROM url_previews WHERE url = ?1", params![url]);
+            return Ok(None);
+        }
+        if status == "empty" {
+            return Ok(Some(None));
+        }
+        match json.and_then(|j| serde_json::from_str::<UrlPreview>(&j).ok()) {
+            Some(preview) => Ok(Some(Some(preview))),
+            None => Ok(None),
+        }
+    }
+
+    /// Stores a positive (`Some(preview)`) or negative (`None`) URL preview cache entry with a
+    /// bounded cache size (500 most-recently-updated rows).
+    pub fn put_cached_url_preview(
+        &self,
+        url: &str,
+        preview: Option<&UrlPreview>,
+        ttl_ms: i64,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_ms();
+        let expires_at_ms = now.saturating_add(ttl_ms.max(0));
+        let (status, json) = match preview {
+            Some(p) => ("ok", Some(serde_json::to_string(p).map_err(ser_err)?)),
+            None => ("empty", None),
+        };
+        tx.execute(
+            r#"
+            INSERT INTO url_previews (url, status, preview_json, expires_at_ms, updated_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(url) DO UPDATE SET
+                status = excluded.status,
+                preview_json = excluded.preview_json,
+                expires_at_ms = excluded.expires_at_ms,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![url, status, json, expires_at_ms, now],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            r#"
+            DELETE FROM url_previews
+            WHERE url NOT IN (
+                SELECT url FROM url_previews ORDER BY updated_at_ms DESC LIMIT 500
+            )
+            "#,
+            [],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
     /// Lists cached conversations ordered Telegram-style: pinned first, then newest activity,
     /// attaching any persisted local draft text.
     pub fn list_conversations(
@@ -1499,12 +1789,17 @@ impl LocalStore {
         let tx = conn.transaction().map_err(sql_err)?;
         let mut sanitized = Vec::with_capacity(items.len());
         let mut preview_cleared = false;
+        let mut touched_rooms: HashSet<RoomId> = HashSet::new();
         for item in items {
             let (stored, cleared) = upsert_message_on(&tx, item)?;
             if let Some(clean) = stored {
+                touched_rooms.insert(clean.room_id);
                 sanitized.push(clean);
             }
             preview_cleared |= cleared;
+        }
+        for rid in touched_rooms {
+            preview_cleared |= refresh_room_peer_read_ts_on(&tx, rid)?;
         }
         tx.commit().map_err(sql_err)?;
         Ok((sanitized, preview_cleared))
@@ -2268,6 +2563,55 @@ fn is_event_redacted_on(conn: &Connection, room_key: &str, event_key: &str) -> D
     Ok(found.is_some())
 }
 
+fn message_timestamp_on(
+    conn: &Connection,
+    room_key: &str,
+    event_id: MessageId,
+) -> DomainResult<Option<i64>> {
+    conn.query_row(
+        "SELECT timestamp_ms FROM messages WHERE room_id = ?1 AND id = ?2",
+        params![room_key, event_id.0.to_string()],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(sql_err)
+}
+
+fn refresh_room_peer_read_ts_on(conn: &Connection, room_id: RoomId) -> DomainResult<bool> {
+    let room_key = room_id.0.to_string();
+    let Some(raw_room) = conn
+        .query_row(
+            "SELECT summary_json FROM rooms WHERE id = ?1",
+            params![room_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+    else {
+        return Ok(false);
+    };
+    let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_room) else {
+        return Ok(false);
+    };
+    let Some(peer_eid) = room.peer_read_event_id else {
+        return Ok(false);
+    };
+    let Some(ts) = message_timestamp_on(conn, &room_key, peer_eid)? else {
+        return Ok(false);
+    };
+    if room.peer_read_up_to_ts_ms.is_some_and(|cur| ts <= cur) {
+        return Ok(false);
+    }
+    room.peer_read_up_to_ts_ms = Some(ts);
+    let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+    conn.execute(
+        "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+        params![updated_json, now_ms(), room_key],
+    )
+    .map_err(sql_err)?;
+    Ok(true)
+}
+
 fn clear_room_preview_if_matching_on(
     conn: &Connection,
     room_key: &str,
@@ -2787,6 +3131,9 @@ mod tests {
             is_archived: false,
             draft_text: None,
             peer_presence: None,
+            fully_read_event_id: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
             context: None,
             capabilities: RoomCapabilities::default(),
         }
@@ -3164,6 +3511,9 @@ mod tests {
                 is_archived: false,
                 draft_text: None,
                 peer_presence: None,
+                fully_read_event_id: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -3263,5 +3613,117 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.list_dirty_targets(room_id).unwrap(), vec![event_id]);
+    }
+
+    #[test]
+    fn mute_fully_read_peer_receipts_and_url_preview_cache_persist_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(tmp.path(), 1024 * 1024).unwrap();
+        let room_uuid = Uuid::new_v4();
+        let room_id = RoomId(room_uuid);
+        let msg1 = MessageId(Uuid::new_v4());
+        let msg2 = MessageId(Uuid::new_v4());
+
+        store
+            .sync_rooms(&[sample_room(room_uuid, RoomKind::Direct, false, 2000, 3)])
+            .unwrap();
+
+        // 1. Local mute survives subsequent Sliding Sync ticks (`is_muted: false` from server).
+        let muted = store.set_room_muted(room_id, true).unwrap().unwrap();
+        assert!(muted.is_muted);
+        store
+            .sync_rooms(&[sample_room(room_uuid, RoomKind::Direct, false, 2500, 4)])
+            .unwrap();
+        assert!(store.get_room(room_id).unwrap().unwrap().is_muted);
+
+        // 2. Peer read receipt arriving BEFORE message hydration resolves timestamp once
+        //    messages hydrate, and never regresses to an older message!
+        let updated = store
+            .record_peer_read_receipts(room_id, &[msg2])
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.peer_read_event_id, Some(msg2));
+        assert_eq!(updated.peer_read_up_to_ts_ms, None);
+
+        let item1 = TimelineItem {
+            timestamp_ms: 1000,
+            ..sample_echo(room_id, msg1, "first")
+        };
+        let item2 = TimelineItem {
+            timestamp_ms: 2000,
+            ..sample_echo(room_id, msg2, "second")
+        };
+        let (_, summary_changed) = store.upsert_messages_batch(&[item1, item2]).unwrap();
+        assert!(summary_changed);
+        let after_hydrate = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_hydrate.peer_read_event_id, Some(msg2));
+        assert_eq!(after_hydrate.peer_read_up_to_ts_ms, Some(2000));
+
+        // Older receipt from another group member (`msg1`, ts=1000) MUST NOT regress watermark!
+        assert!(
+            store
+                .record_peer_read_receipts(room_id, &[msg1])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .get_room(room_id)
+                .unwrap()
+                .unwrap()
+                .peer_read_up_to_ts_ms,
+            Some(2000)
+        );
+
+        // 3. `set_room_fully_read` clears unread count & advances `fully_read_event_id`, and a
+        //    stale sync tick carrying older `msg1` MUST NOT regress it back from `msg2`!
+        let read_room = store
+            .set_room_fully_read(room_id, msg2, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_room.fully_read_event_id, Some(msg2));
+        assert_eq!(read_room.unread_count, 0);
+
+        let mut stale_sync_room = sample_room(room_uuid, RoomKind::Direct, false, 2500, 0);
+        stale_sync_room.fully_read_event_id = Some(msg1);
+        store.sync_rooms(&[stale_sync_room]).unwrap();
+        assert_eq!(
+            store
+                .get_room(room_id)
+                .unwrap()
+                .unwrap()
+                .fully_read_event_id,
+            Some(msg2)
+        );
+
+        // 4. URL preview cache: positive hit, negative hit, and expiration.
+        let url = "https://alkem.io/messenger";
+        assert_eq!(store.get_cached_url_preview(url).unwrap(), None);
+        let preview = UrlPreview {
+            url: url.into(),
+            canonical_url: url.into(),
+            site_name: Some("Alkemio".into()),
+            title: Some("Alkemio Messenger".into()),
+            description: Some("Native Rust + SwiftUI".into()),
+            image_url: None,
+            fetched_at_ms: now_ms(),
+        };
+        store
+            .put_cached_url_preview(url, Some(&preview), 60_000)
+            .unwrap();
+        assert_eq!(
+            store.get_cached_url_preview(url).unwrap(),
+            Some(Some(preview))
+        );
+
+        let empty_url = "https://example.org/plain.txt";
+        store
+            .put_cached_url_preview(empty_url, None, 60_000)
+            .unwrap();
+        assert_eq!(store.get_cached_url_preview(empty_url).unwrap(), Some(None));
+
+        let expired_url = "https://example.org/expired";
+        store.put_cached_url_preview(expired_url, None, 0).unwrap();
+        assert_eq!(store.get_cached_url_preview(expired_url).unwrap(), None);
     }
 }

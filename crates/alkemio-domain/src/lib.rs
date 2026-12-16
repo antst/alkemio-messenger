@@ -7,6 +7,7 @@ pub mod ops;
 pub mod profile;
 pub mod room;
 pub mod session;
+pub mod url_preview;
 
 pub use error::{DomainError, DomainResult};
 pub use formatting::{
@@ -22,7 +23,8 @@ pub use message::{
 };
 pub use ops::{
     CallParticipant, Draft, HierarchyScope, LiveKitJoinCredentials, MediaVariant, OutboxItem,
-    OutboxPayload, OutboxState, RoomMember, RoomMemberRole, SyncStatus, UserDirectoryEntry,
+    OutboxPayload, OutboxState, RoomMember, RoomMemberRole, SyncStatus, UrlPreview,
+    UserDirectoryEntry,
 };
 pub use profile::{
     ActorCapabilities, ActorKind, ActorLink, ActorLocation, ActorProfile, AgentKind,
@@ -30,3 +32,6 @@ pub use profile::{
 };
 pub use room::{PresenceState, RoomCapabilities, RoomKind, RoomSummary};
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};
+pub use url_preview::{
+    extract_html_url_preview, is_public_unicast_ip, sanitize_external_preview_url,
+};

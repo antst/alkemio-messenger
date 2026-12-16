@@ -166,6 +166,18 @@ pub enum SyncStatus {
     Disconnected,
 }
 
+/// Safe OpenGraph / HTML metadata preview unfurled client-side for an HTTP(S) URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrlPreview {
+    pub url: String,
+    pub canonical_url: String,
+    pub site_name: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub image_url: Option<String>,
+    pub fetched_at_ms: i64,
+}
+
 /// Scoped view of a multi-level Alkemio Space/Subspace/Forum hierarchy node,
 /// powering the zero-clutter drill-down sidebar described in `docs/UI-CONCEPT.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

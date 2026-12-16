@@ -10,7 +10,7 @@ use alkemio_domain::{
     InlineSpan, LiveKitJoinCredentials, MediaVariant, Mentions, MessageBody, MessageContent,
     MessageId, OutboxItem, PresenceState, PushTransport, ReactionGroup, RichBlock, RoomId,
     RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchHit, SendState, SyncStatus,
-    TimelineItem, UpdateActorProfileInput, UserDirectoryEntry, parse_message_blocks,
+    TimelineItem, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, parse_message_blocks,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -789,10 +789,14 @@ pub struct FfiRoomSummary {
     pub highlight_count: u32,
     pub last_message_preview: Option<String>,
     pub last_message_ts_ms: Option<i64>,
+    pub typing_actor_ids: Vec<String>,
     pub is_pinned: bool,
     pub is_muted: bool,
     pub is_archived: bool,
     pub draft_text: Option<String>,
+    pub fully_read_event_id: Option<String>,
+    pub peer_read_event_id: Option<String>,
+    pub peer_read_up_to_ts_ms: Option<i64>,
 }
 
 impl From<RoomSummary> for FfiRoomSummary {
@@ -808,10 +812,41 @@ impl From<RoomSummary> for FfiRoomSummary {
             highlight_count: r.highlight_count,
             last_message_preview: r.last_message_preview,
             last_message_ts_ms: r.last_message_ts_ms,
+            typing_actor_ids: r
+                .typing_actors
+                .into_iter()
+                .map(|a| a.0.to_string())
+                .collect(),
             is_pinned: r.is_pinned,
             is_muted: r.is_muted,
             is_archived: r.is_archived,
             draft_text: r.draft_text,
+            fully_read_event_id: r.fully_read_event_id.map(|id| id.0.to_string()),
+            peer_read_event_id: r.peer_read_event_id.map(|id| id.0.to_string()),
+            peer_read_up_to_ts_ms: r.peer_read_up_to_ts_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiUrlPreview {
+    pub url: String,
+    pub canonical_url: String,
+    pub site_name: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub image_url: Option<String>,
+}
+
+impl From<UrlPreview> for FfiUrlPreview {
+    fn from(p: UrlPreview) -> Self {
+        Self {
+            url: p.url,
+            canonical_url: p.canonical_url,
+            site_name: p.site_name,
+            title: p.title,
+            description: p.description,
+            image_url: p.image_url,
         }
     }
 }
@@ -1422,6 +1457,17 @@ impl AlkemioClient {
             .mark_read(room_id, event_id, private, thread_root)
             .await?;
         Ok(())
+    }
+
+    pub async fn set_room_muted(&self, room_uuid: String, muted: bool) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine.set_room_muted(room_id, muted).await?;
+        Ok(())
+    }
+
+    pub async fn fetch_url_preview(&self, url: String) -> Result<Option<FfiUrlPreview>, FfiError> {
+        let preview = self.engine.fetch_url_preview(&url).await?;
+        Ok(preview.map(Into::into))
     }
 
     pub async fn set_presence(

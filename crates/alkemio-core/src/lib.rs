@@ -17,8 +17,11 @@ use alkemio_domain::{
     MediaVariant, MessageBody, MessageContent, MessageId, OutboxItem, OutboxPayload, OutboxState,
     PresenceState, PushSubscriptionInfo, PushTransport, RoomId, RoomMember, RoomMemberRole,
     RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
-    UpdateActorProfileInput, UserDirectoryEntry, ViewerProfile, format_message_markdown,
+    UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
+    format_message_markdown, sanitize_external_preview_url,
 };
+
+mod url_preview;
 use alkemio_graphql::AlkemioGraphqlClient;
 use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
 use alkemio_store::{LocalStore, ReconcileCommitOutcome};
@@ -126,6 +129,9 @@ pub fn account_storage_dir(
         .join(actor_id.0.to_string())
 }
 
+type UrlPreviewWatchRx = watch::Receiver<Option<Option<UrlPreview>>>;
+type InflightUrlPreviews = Arc<StdMutex<HashMap<String, UrlPreviewWatchRx>>>;
+
 struct ActiveRuntime {
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
@@ -135,6 +141,8 @@ struct ActiveRuntime {
     /// or terminal shutdown so detached non-critical requests (e.g. `actor_avatar_mxc`) abort
     /// immediately and release their engine reference + data-dir lock.
     cancel_tx: watch::Sender<bool>,
+    /// Single-flight deduplication for concurrent `fetch_url_preview` calls on the same URL.
+    inflight_url_previews: InflightUrlPreviews,
 }
 
 struct LoginCommitContext {
@@ -1543,6 +1551,7 @@ impl MessengerEngine {
                 store: store.clone(),
                 actor_id: committed_session.actor_id,
                 cancel_tx: watch::channel(false).0,
+                inflight_url_previews: Arc::new(StdMutex::new(HashMap::new())),
             });
 
             // Atomically replace `runtime` + `active_store`, drain any previous session's
@@ -1832,6 +1841,17 @@ impl MessengerEngine {
                             // then return immediately so Sliding Sync never stalls behind `/messages`.
                             if let Err(err) = store_inner.sync_rooms(&batch.rooms) {
                                 warn!(error = %err, "failed to reconcile synced rooms");
+                            }
+                            for (room_id, peer_events) in &batch.peer_read_events_by_room {
+                                if let Err(err) =
+                                    store_inner.record_peer_read_receipts(*room_id, peer_events)
+                                {
+                                    warn!(
+                                        error = %err,
+                                        room = %room_id.0,
+                                        "failed to record peer read receipts"
+                                    );
+                                }
                             }
                             match store_inner.record_redactions(&batch.redacted_events) {
                                 Ok(mutated_rooms) => {
@@ -2689,7 +2709,145 @@ impl MessengerEngine {
         let rt = self.require_runtime().await?;
         rt.matrix
             .mark_read(room_id, event_id, private, thread_root)
-            .await
+            .await?;
+        if thread_root.is_none()
+            && rt
+                .store
+                .set_room_fully_read(room_id, event_id, true)?
+                .is_some()
+            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+        }
+        Ok(())
+    }
+
+    /// Toggles local per-room mute state (persisted in SQLite and preserved across Sliding Sync
+    /// ticks; server-side push mute awaits server-go room notification preferences).
+    pub async fn set_room_muted(&self, room_id: RoomId, muted: bool) -> DomainResult<()> {
+        let rt = self.require_runtime().await?;
+        if rt.store.set_room_muted(room_id, muted)?.is_some()
+            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+        }
+        Ok(())
+    }
+
+    /// Fetches (or returns cached) SSRF-safe OpenGraph / HTML metadata preview for a public
+    /// `http://` or `https://` URL. Deduplicates concurrent in-flight requests for the same URL
+    /// and respects session/shutdown cancellation.
+    pub async fn fetch_url_preview(&self, raw_url: &str) -> DomainResult<Option<UrlPreview>> {
+        let rt = self.require_runtime().await?;
+        let Some(normalized) = sanitize_external_preview_url(raw_url).map(|u| u.to_string()) else {
+            return Ok(None);
+        };
+        if let Some(cached) = rt.store.get_cached_url_preview(&normalized)? {
+            return Ok(cached);
+        }
+
+        // Single-flight lookup / registration using synchronous mutex so Drop cleanup is atomic.
+        enum Flight {
+            Leader(watch::Sender<Option<Option<UrlPreview>>>),
+            Waiter(watch::Receiver<Option<Option<UrlPreview>>>),
+        }
+        let flight = {
+            let mut guard = rt
+                .inflight_url_previews
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing_rx) = guard.get(&normalized) {
+                Flight::Waiter(existing_rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                guard.insert(normalized.clone(), rx);
+                Flight::Leader(tx)
+            }
+        };
+
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+
+        match flight {
+            Flight::Waiter(mut rx) => {
+                loop {
+                    if let Some(result) = rx.borrow().clone() {
+                        return Ok(result);
+                    }
+                    tokio::select! {
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                // Leader dropped/cancelled without publishing; re-check cache once.
+                                return Ok(rt.store.get_cached_url_preview(&normalized)?.flatten());
+                            }
+                        }
+                        _ = rt_cancel.wait_for(|&c| c) => {
+                            return Err(DomainError::Unavailable(
+                                "url preview cancelled by session change".into(),
+                            ));
+                        }
+                        _ = engine_cancel.wait_for(|&c| c) => {
+                            return Err(DomainError::Unavailable(
+                                "url preview cancelled by shutdown".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Flight::Leader(tx) => {
+                struct InflightGuard {
+                    map: InflightUrlPreviews,
+                    key: String,
+                }
+                impl Drop for InflightGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut guard) = self.map.lock() {
+                            guard.remove(&self.key);
+                        }
+                    }
+                }
+                let _cleanup = InflightGuard {
+                    map: rt.inflight_url_previews.clone(),
+                    key: normalized.clone(),
+                };
+
+                let outcome = tokio::select! {
+                    res = url_preview::fetch_url_preview_strict(&normalized) => res,
+                    _ = rt_cancel.wait_for(|&c| c) => {
+                        return Err(DomainError::Unavailable(
+                            "url preview cancelled by session change".into(),
+                        ));
+                    }
+                    _ = engine_cancel.wait_for(|&c| c) => {
+                        return Err(DomainError::Unavailable(
+                            "url preview cancelled by shutdown".into(),
+                        ));
+                    }
+                };
+
+                let result = match outcome {
+                    url_preview::PreviewFetchOutcome::Preview(preview) => {
+                        let _ = rt.store.put_cached_url_preview(
+                            &normalized,
+                            Some(&preview),
+                            url_preview::POSITIVE_CACHE_TTL_MS,
+                        );
+                        Some(preview)
+                    }
+                    url_preview::PreviewFetchOutcome::EmptyCacheable => {
+                        let _ = rt.store.put_cached_url_preview(
+                            &normalized,
+                            None,
+                            url_preview::NEGATIVE_CACHE_TTL_MS,
+                        );
+                        None
+                    }
+                    url_preview::PreviewFetchOutcome::TransientFailure => None,
+                };
+                let _ = tx.send(Some(result.clone()));
+                Ok(result)
+            }
+        }
     }
 
     pub async fn set_presence(
