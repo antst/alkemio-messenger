@@ -91,7 +91,16 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
         threads[threadRootUuid] ?? []
     }
     func cachedTimeline(roomUuid: String, beforeTsMs: Int64?, limit: UInt32) throws -> [FfiTimelineItem] {
-        let all = timelines[roomUuid] ?? []
+        let all = (timelines[roomUuid] ?? [])
+            .filter { item in
+                item.threadRootId == nil && (beforeTsMs == nil || item.timestampMs < beforeTsMs!)
+            }
+            .sorted { lhs, rhs in
+                if lhs.timestampMs == rhs.timestampMs {
+                    return lhs.id < rhs.id
+                }
+                return lhs.timestampMs < rhs.timestampMs
+            }
         return Array(all.suffix(Int(limit)))
     }
     func cancelOutboxItem(txnUuid: String) async throws {}
@@ -493,7 +502,23 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockClient.fetchMediaCount, 2)
 
         // 5. Pinned search hit prefers fresher redacted/edited event on refreshCachedTimeline
-        let staleHitMsg = makeMessage(id: "m-1", roomId: "room-a", ts: 1000, body: "original secret")
+        //    even when the pinned message is OLDER than the newest 100-item timeline window!
+        let staleHitMsg = makeMessage(id: "m-old", roomId: "room-a", ts: 1000, body: "original secret")
+        var redactedOlder = staleHitMsg
+        redactedOlder.isRedacted = true
+        redactedOlder.bodyPlain = ""
+        var roomATimeline = [redactedOlder]
+        for idx in 1...120 {
+            roomATimeline.append(
+                makeMessage(
+                    id: "m-new-\(idx)",
+                    roomId: "room-a",
+                    ts: Int64(2000 + idx),
+                    body: "newer \(idx)"
+                )
+            )
+        }
+        mockClient.timelines["room-a"] = roomATimeline
         store.selectSearchHit(
             FfiSearchHit(
                 roomId: "room-a",
@@ -503,24 +528,30 @@ final class MessengerStoreTests: XCTestCase {
                 eventsAfter: []
             )
         )
-        var redacted = staleHitMsg
-        redacted.isRedacted = true
-        redacted.bodyPlain = ""
-        mockClient.timelines["room-a"] = [redacted]
         store.refreshCachedTimeline(for: "room-a")
-        XCTAssertEqual(store.timeline.first(where: { $0.id == "m-1" })?.isRedacted, true)
+        let resolvedPinned = store.timeline.first(where: { $0.id == "m-old" })
+        XCTAssertEqual(resolvedPinned?.isRedacted, true)
+        XCTAssertEqual(resolvedPinned?.bodyPlain, "")
 
-        // 6. Slow remote revocation after SessionChanged(false) hides UI immediately and
-        //    NEVER clobbers a new signIn() completed before slow logout() returns.
+        // 6. Slow remote revocation after SessionChanged(false) hides UI immediately (including
+        //    clearing threadComposerText), NEVER clobbers a new signIn() completed before slow
+        //    logout() returns, and ignores late events delivered on the superseded subscription.
+        store.threadComposerText = "unsent thread reply from old account"
+        let oldListener = mockClient.listener
         mockClient.emitSessionClearedMidLogout = true
         mockClient.logoutDelayNs = 80_000_000
         let slowSignOut = Task { await store.signOut() }
         try? await Task.sleep(nanoseconds: 15_000_000)
         XCTAssertEqual(store.sessionState, .signedOut)
         XCTAssertTrue(store.rooms.isEmpty)
+        XCTAssertEqual(store.threadComposerText, "")
 
         // Sign in again while the old remote revocation is still in flight
         await store.signIn()
+        XCTAssertEqual(store.sessionState, .signedIn)
+        // Late SessionChanged(false) from the superseded subscription MUST be ignored!
+        oldListener?.onEvent(event: .sessionChanged(authenticated: false))
+        try? await Task.sleep(nanoseconds: 15_000_000)
         XCTAssertEqual(store.sessionState, .signedIn)
         await slowSignOut.value
         XCTAssertEqual(store.sessionState, .signedIn)

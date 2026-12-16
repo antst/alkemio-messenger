@@ -111,6 +111,7 @@ async fn dispatch(globals: CliGlobals, cmd: &str, cmd_args: &[String]) -> Domain
         "create-dm" => cmd_create_dm(globals, cmd_args).await,
         "create-group" => cmd_create_group(globals, cmd_args).await,
         "search" => cmd_search(globals, cmd_args).await,
+        "migrate-legacy" => cmd_migrate_legacy(globals, cmd_args).await,
         "logout" => cmd_logout(globals).await,
         "e2e-headless" => cmd_e2e_headless(globals, cmd_args).await,
         other => Err(DomainError::InvalidConfig(format!(
@@ -625,6 +626,29 @@ async fn cmd_search(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     Ok(())
 }
 
+async fn cmd_migrate_legacy(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
+    let legacy_dir = args.first().ok_or_else(|| {
+        DomainError::InvalidConfig("usage: amsg-cli migrate-legacy <legacy-dir>".into())
+    })?;
+    if args.len() > 1 {
+        return Err(DomainError::InvalidConfig(format!(
+            "unexpected migrate-legacy argument: {}",
+            args[1]
+        )));
+    }
+    let (profile, _device_id) = restore_profile(&globals).await?;
+    let migrated = finish_with_shutdown(
+        &profile.engine,
+        profile
+            .engine
+            .migrate_legacy_store(std::path::Path::new(legacy_dir))
+            .await,
+    )
+    .await?;
+    println!("Migrated {migrated} legacy draft/outbox record(s) from {legacy_dir}.");
+    Ok(())
+}
+
 async fn cmd_logout(globals: CliGlobals) -> DomainResult<()> {
     let (profile, device_id) = restore_profile(&globals).await?;
     let res = logout_with_retry(&profile.engine).await.map_err(|err| {
@@ -755,6 +779,7 @@ SUBCOMMANDS:
   create-dm <peer-uuid>
   create-group <name> [member-uuid...]
   search <query>
+  migrate-legacy <legacy-dir>
   logout
   e2e-headless --email <email> --password <password> [--test-push --disposable-push-account] [--timeout-secs N]"
     );

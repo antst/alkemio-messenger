@@ -48,14 +48,16 @@ public struct TimelineView: View {
             ) { result in
                 let target = pendingPickerTarget
                 pendingPickerTarget = nil
-                if case .success(let urls) = result, let url = urls.first {
-                    Task {
-                        await store.sendAttachment(
-                            fileURL: url,
-                            targetRoomId: target?.roomId,
-                            expectedSessionEpoch: target?.sessionEpoch
-                        )
-                    }
+                guard let target,
+                      case .success(let urls) = result,
+                      let url = urls.first
+                else { return }
+                Task {
+                    await store.sendAttachment(
+                        fileURL: url,
+                        targetRoomId: target.roomId,
+                        expectedSessionEpoch: target.sessionEpoch
+                    )
                 }
             }
         } else {

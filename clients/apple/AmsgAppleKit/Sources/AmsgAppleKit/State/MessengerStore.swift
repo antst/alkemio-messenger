@@ -3,16 +3,21 @@ import Foundation
 import Observation
 
 /// Weak bridge implementing `FfiEventListener` so Rust's event task never retains `MessengerStore`.
+/// Tagged with the owning subscription epoch so late events from a cancelled subscription can
+/// never mutate or tear down a newer session.
 private final class EventListenerBridge: FfiEventListener, @unchecked Sendable {
     weak var store: MessengerStore?
+    private let subscriptionEpoch: UInt64
 
-    init(store: MessengerStore) {
+    init(store: MessengerStore, subscriptionEpoch: UInt64) {
         self.store = store
+        self.subscriptionEpoch = subscriptionEpoch
     }
 
     func onEvent(event: FfiCoreEvent) {
+        let epoch = subscriptionEpoch
         Task { @MainActor [weak store] in
-            store?.handleCoreEvent(event)
+            store?.handleCoreEvent(event, fromSubscriptionEpoch: epoch)
         }
     }
 }
@@ -89,6 +94,10 @@ public final class MessengerStore {
     /// Monotonically increasing session generation counter used to discard stale async
     /// completions from an earlier session or a previously selected room.
     public private(set) var sessionEpoch: UInt64 = 0
+    /// Monotonically increasing event-subscription generation counter; incremented whenever a
+    /// subscription is created or torn down so delayed callbacks from an earlier subscription
+    /// (e.g. a queued `SessionChanged(false)`) are ignored after a newer sign-in.
+    private var activeSubscriptionEpoch: UInt64 = 0
     /// Monotonically increasing room-selection counter (incremented on every `selectRoom` call,
     /// including A -> B -> A) so older history/member fetches for A can never overwrite the new A cursor.
     private var roomSelectionEpoch: UInt64 = 0
@@ -162,6 +171,7 @@ public final class MessengerStore {
         let previousClient = client
 
         if activeConfig != connectionConfig {
+            activeSubscriptionEpoch &+= 1
             eventSubscription?.cancel()
             eventSubscription = nil
             client = nil
@@ -276,6 +286,7 @@ public final class MessengerStore {
 
     private func performLocalSessionTeardown() {
         sessionEpoch &+= 1
+        activeSubscriptionEpoch &+= 1
         roomSelectionEpoch &+= 1
         searchRequestEpoch &+= 1
         eventSubscription?.cancel()
@@ -294,6 +305,7 @@ public final class MessengerStore {
         scrollToMessageId = nil
         pinnedSearchMessage = nil
         threadItems = []
+        threadComposerText = ""
         roomMembers = []
         inspectorMode = .none
         composerText = ""
@@ -306,7 +318,10 @@ public final class MessengerStore {
 
     // MARK: - Core Event Handling
 
-    public func handleCoreEvent(_ event: FfiCoreEvent) {
+    public func handleCoreEvent(_ event: FfiCoreEvent, fromSubscriptionEpoch: UInt64? = nil) {
+        if let fromSubscriptionEpoch, fromSubscriptionEpoch != activeSubscriptionEpoch {
+            return
+        }
         switch event {
         case .sessionChanged(let authenticated):
             // Hide cached conversations and tear down local UI immediately as soon as Rust
@@ -415,9 +430,7 @@ public final class MessengerStore {
             selectRoom(hit.roomId)
         }
         pinnedSearchMessage = hit.message
-        if !timeline.contains(where: { $0.id == hit.message.id }) {
-            timeline = mergeTimelineItems(existing: timeline, incoming: [hit.message])
-        }
+        refreshCachedTimeline(for: hit.roomId)
         scrollToMessageId = hit.message.id
     }
 
@@ -434,20 +447,53 @@ public final class MessengerStore {
                 beforeTsMs: nil,
                 limit: timelineWindowLimit
             )
-            // Prefer fresher SQLite rows (edits/redactions) over the pinned search snapshot!
-            if let pinned = pinnedSearchMessage, pinned.roomId == roomId {
-                if let fresher = loaded.first(where: { $0.id == pinned.id }) {
-                    pinnedSearchMessage = fresher
-                    timeline = loaded
-                } else {
-                    timeline = mergeTimelineItems(existing: [pinned], incoming: loaded)
-                }
-            } else {
-                timeline = loaded
-            }
+            timeline = applyPinnedSearchMessage(client: client, roomId: roomId, window: loaded)
         } catch {
             errorBanner = describeError(error)
         }
+    }
+
+    /// Reconciles `pinnedSearchMessage` against the freshest local SQLite row — checking both
+    /// the loaded newest window and (for older or threaded search hits outside that window) a
+    /// targeted SQLite lookup so redactions/edits are never masked by a stale search snapshot.
+    private func applyPinnedSearchMessage(
+        client: AmsgClientProtocol,
+        roomId: String,
+        window: [FfiTimelineItem]
+    ) -> [FfiTimelineItem] {
+        guard let pinned = pinnedSearchMessage, pinned.roomId == roomId else {
+            return window
+        }
+        if let fresher = window.first(where: { $0.id == pinned.id }) {
+            pinnedSearchMessage = fresher
+            return window
+        }
+        var resolved = pinned
+        if let rootId = pinned.threadRootId {
+            if let threadRows = try? client.cachedThread(
+                roomUuid: roomId,
+                threadRootUuid: rootId,
+                limit: 200
+            ),
+               let fresher = threadRows.first(where: { $0.id == pinned.id })
+            {
+                resolved = fresher
+                pinnedSearchMessage = fresher
+            }
+        } else {
+            let beforeTs: Int64? = pinned.timestampMs < Int64.max ? (pinned.timestampMs + 1) : nil
+            if let nearby = try? client.cachedTimeline(
+                roomUuid: roomId,
+                beforeTsMs: beforeTs,
+                limit: 20
+            ),
+               let fresher = nearby.first(where: { $0.id == pinned.id })
+            {
+                resolved = fresher
+                pinnedSearchMessage = fresher
+            }
+        }
+        return mergeTimelineItems(existing: [resolved], incoming: window)
     }
 
     public func hydrateRoomHistory(roomId: String, paginateOlder: Bool) async {
@@ -489,16 +535,7 @@ public final class MessengerStore {
                 limit: timelineWindowLimit
             )
             let merged = mergeTimelineItems(existing: page.items, incoming: cached)
-            if let pinned = pinnedSearchMessage, pinned.roomId == roomId {
-                if let fresher = merged.first(where: { $0.id == pinned.id }) {
-                    pinnedSearchMessage = fresher
-                    timeline = merged
-                } else {
-                    timeline = mergeTimelineItems(existing: [pinned], incoming: merged)
-                }
-            } else {
-                timeline = merged
-            }
+            timeline = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
@@ -1019,8 +1056,12 @@ public final class MessengerStore {
     }
 
     private func attachAndStartSync(client: AmsgClientProtocol) async {
+        activeSubscriptionEpoch &+= 1
+        let subscriptionEpoch = activeSubscriptionEpoch
         eventSubscription?.cancel()
-        eventSubscription = await client.subscribeEvents(listener: EventListenerBridge(store: self))
+        eventSubscription = await client.subscribeEvents(
+            listener: EventListenerBridge(store: self, subscriptionEpoch: subscriptionEpoch)
+        )
         refreshCachedRooms()
         do {
             try await client.startSync()

@@ -87,6 +87,17 @@ impl EngineConfig {
     }
 }
 
+/// Canonical deployment identity key (`homeserver_url\0graphql_url\0server_name`)
+/// binding account storage and automatic legacy migration to the exact target deployment.
+pub fn deployment_key(homeserver_url: &Url, graphql_url: &Url, server_name: &str) -> String {
+    format!(
+        "{}\0{}\0{}",
+        homeserver_url.as_str(),
+        graphql_url.as_str(),
+        server_name
+    )
+}
+
 /// Computes the server- and actor-namespaced local storage directory so two deployments
 /// (e.g. staging vs production or a cloned server) that share an `ActorId` UUID never share
 /// SQLite cache, outbox, staged attachments, or Matrix sync state.
@@ -97,12 +108,9 @@ pub fn account_storage_dir(
     server_name: &str,
     actor_id: ActorId,
 ) -> PathBuf {
+    let key = deployment_key(homeserver_url, graphql_url, server_name);
     let mut hasher = Sha256::new();
-    hasher.update(homeserver_url.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(graphql_url.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(server_name.as_bytes());
+    hasher.update(key.as_bytes());
     let digest = hasher.finalize();
     let mut server_key = String::with_capacity(32);
     for b in &digest[..16] {
@@ -399,10 +407,6 @@ pub struct MessengerEngine {
     /// Subscriptions already deleted by an in-flight `register_push_token`'s orphan cleanup
     /// while `logout()` was waiting on `push_lock`, keyed by `(ActorId, Uuid)`.
     completed_orphan_unsubscribes: Arc<Mutex<HashSet<PushSubKey>>>,
-    /// Leaf lock serializing `stage_outbox_media` + SQLite outbox insert against startup
-    /// `reclaim_orphaned_outbox_media` so reactivation can never sweep a newly staged attachment
-    /// before its outbox row is committed.
-    outbox_media_lock: Arc<Mutex<()>>,
     events: broadcast::Sender<CoreEvent>,
 }
 
@@ -441,7 +445,6 @@ impl MessengerEngine {
             pending_unconfirmed_push_cleanups: Arc::new(Mutex::new(HashMap::new())),
             pending_matrix_logouts: Arc::new(Mutex::new(Vec::new())),
             completed_orphan_unsubscribes: Arc::new(Mutex::new(HashSet::new())),
-            outbox_media_lock: Arc::new(Mutex::new(())),
             events,
         })
     }
@@ -592,7 +595,12 @@ impl MessengerEngine {
             &account_dir,
             self.config.media_cache_max_bytes,
         )?);
-        store.set_owner_metadata(session.actor_id, &session.server_name)?;
+        let deploy_key = deployment_key(
+            &session.homeserver_url,
+            &session.graphql_url,
+            &session.server_name,
+        );
+        store.set_owner_metadata(session.actor_id, &deploy_key)?;
         let legacy_actor_dir = self
             .config
             .data_dir
@@ -601,19 +609,16 @@ impl MessengerEngine {
         let mut migrated = store.migrate_legacy_root_if_owned(
             &self.config.data_dir,
             session.actor_id,
-            &session.server_name,
+            &deploy_key,
         )?;
-        migrated += store.migrate_legacy_root_if_owned(
-            &legacy_actor_dir,
-            session.actor_id,
-            &session.server_name,
-        )?;
+        migrated +=
+            store.migrate_legacy_root_if_owned(&legacy_actor_dir, session.actor_id, &deploy_key)?;
         if migrated > 0 {
             debug!(
                 actor = %session.actor_id.0,
                 server = %session.server_name,
                 migrated,
-                "migrated server-verified legacy drafts/outbox into account store"
+                "migrated deployment-verified legacy drafts/outbox into account store"
             );
         }
         let matrix_dir = account_dir.join("matrix-store");
@@ -638,7 +643,6 @@ impl MessengerEngine {
         let pending_push_unsubscribes = self.pending_push_unsubscribes.clone();
         let pending_unconfirmed_push_cleanups = self.pending_unconfirmed_push_cleanups.clone();
         let completed_orphan_unsubscribes = self.completed_orphan_unsubscribes.clone();
-        let outbox_media_lock = self.outbox_media_lock.clone();
         let events = self.events.clone();
         let http = self.http.clone();
         let graphql_url = self.config.graphql_url.clone();
@@ -677,8 +681,17 @@ impl MessengerEngine {
             }
 
             {
-                let _media_guard = outbox_media_lock.lock().await;
-                reclaim_orphaned_outbox_media(&account_dir, &store);
+                let acct_for_sweep = account_dir.clone();
+                let store_for_sweep = store.clone();
+                let _ = tokio::task::spawn_blocking(move || match lock_account_outbox_media(&acct_for_sweep) {
+                    Ok(_lock) => {
+                        reclaim_orphaned_outbox_media(&acct_for_sweep, &store_for_sweep);
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "skipped startup outbox media reclamation: lock failed");
+                    }
+                })
+                .await;
             }
 
             let matrix = Arc::new(MatrixAdapter::from_validated(
@@ -1068,6 +1081,19 @@ impl MessengerEngine {
         Ok(item)
     }
 
+    /// Explicitly imports drafts and outbox items belonging to the active actor from a
+    /// pre-deployment-key legacy directory (`<data_dir>` or `<data_dir>/accounts/<actor_uuid>`).
+    pub async fn migrate_legacy_store(&self, legacy_dir: &Path) -> DomainResult<usize> {
+        let rt = self.require_runtime().await?;
+        let migrated = rt
+            .store
+            .import_legacy_dir_explicit(legacy_dir, rt.actor_id)?;
+        if migrated > 0 {
+            self.outbox_notify.notify_one();
+        }
+        Ok(migrated)
+    }
+
     pub async fn enqueue_media_message(
         &self,
         req: EnqueueMediaRequest,
@@ -1077,82 +1103,88 @@ impl MessengerEngine {
         let txn_id = Uuid::new_v4();
         let echo_id = MessageId(Uuid::now_v7());
 
-        // Hold `outbox_media_lock` across staging + SQLite outbox insert so concurrent
-        // reactivation cannot sweep the newly staged file before its outbox row commits.
-        let _media_guard = self.outbox_media_lock.lock().await;
-        let staged_path = stage_outbox_media(&rt.account_dir, txn_id, &req.local_path)?;
+        // Acquire the cross-engine / cross-process OS advisory lock on `<account_dir>/.outbox-media.lock`
+        // across BOTH file staging and SQLite outbox insert so a second engine/process activating
+        // this same account cannot sweep the newly staged file before its outbox row commits.
+        let acct_dir = rt.account_dir.clone();
+        let store_clone = rt.store.clone();
+        let actor_id = rt.actor_id;
+        let room_id = req.room_id;
+        let item = tokio::task::spawn_blocking(move || -> DomainResult<OutboxItem> {
+            let _file_lock = lock_account_outbox_media(&acct_dir)?;
+            let staged_path = stage_outbox_media(&acct_dir, txn_id, &req.local_path)?;
 
-        let placeholder_media = MediaAttachment {
-            mxc_uri: format!("local://{staged_path}"),
-            filename: Some(req.filename.clone()),
-            mime_type: Some(req.mime_type.clone()),
-            size_bytes: None,
-            width: None,
-            height: None,
-            duration_ms: None,
-            thumbnail_mxc_uri: None,
-        };
-        let echo_content = media_content_for_mime(
-            &req.mime_type,
-            req.is_voice_note,
-            req.caption.clone(),
-            placeholder_media,
-        );
+            let placeholder_media = MediaAttachment {
+                mxc_uri: format!("local://{staged_path}"),
+                filename: Some(req.filename.clone()),
+                mime_type: Some(req.mime_type.clone()),
+                size_bytes: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                thumbnail_mxc_uri: None,
+            };
+            let echo_content = media_content_for_mime(
+                &req.mime_type,
+                req.is_voice_note,
+                req.caption.clone(),
+                placeholder_media,
+            );
 
-        let echo = TimelineItem {
-            id: echo_id,
-            matrix_event_id: format!("${}", echo_id.0),
-            room_id: req.room_id,
-            sender_id: rt.actor_id,
-            sender_name: None,
-            sender_avatar_mxc: None,
-            timestamp_ms: now,
-            content: echo_content,
-            is_edited: false,
-            reply_to: req.reply_to.map(|target| amsg_domain::ReplyPreview {
-                target_message_id: target,
-                sender_id: rt.actor_id,
+            let echo = TimelineItem {
+                id: echo_id,
+                matrix_event_id: format!("${}", echo_id.0),
+                room_id,
+                sender_id: actor_id,
                 sender_name: None,
-                snippet: String::new(),
-            }),
-            thread_root_id: req.thread_root,
-            thread_summary: None,
-            reactions: Vec::new(),
-            send_state: SendState::LocalEcho,
-        };
+                sender_avatar_mxc: None,
+                timestamp_ms: now,
+                content: echo_content,
+                is_edited: false,
+                reply_to: req.reply_to.map(|target| amsg_domain::ReplyPreview {
+                    target_message_id: target,
+                    sender_id: actor_id,
+                    sender_name: None,
+                    snippet: String::new(),
+                }),
+                thread_root_id: req.thread_root,
+                thread_summary: None,
+                reactions: Vec::new(),
+                send_state: SendState::LocalEcho,
+            };
 
-        let item = OutboxItem {
-            txn_id,
-            room_id: req.room_id,
-            local_echo_id: echo_id,
-            payload: OutboxPayload::Media {
-                local_path: staged_path.clone(),
-                filename: req.filename,
-                mime_type: req.mime_type,
-                caption: req.caption,
-                is_voice_note: req.is_voice_note,
-                reply_to: req.reply_to,
-                thread_root: req.thread_root,
-                uploaded_mxc: None,
-                uploaded_size: None,
-            },
-            state: OutboxState::Pending,
-            attempts: 0,
-            last_error: None,
-            created_at_ms: now,
-        };
+            let item = OutboxItem {
+                txn_id,
+                room_id,
+                local_echo_id: echo_id,
+                payload: OutboxPayload::Media {
+                    local_path: staged_path.clone(),
+                    filename: req.filename,
+                    mime_type: req.mime_type,
+                    caption: req.caption,
+                    is_voice_note: req.is_voice_note,
+                    reply_to: req.reply_to,
+                    thread_root: req.thread_root,
+                    uploaded_mxc: None,
+                    uploaded_size: None,
+                },
+                state: OutboxState::Pending,
+                attempts: 0,
+                last_error: None,
+                created_at_ms: now,
+            };
 
-        if let Err(err) = rt.store.enqueue_outbox_with_echo(&item, &echo, false) {
-            remove_staged_outbox_media(&rt.account_dir, &staged_path);
-            return Err(err);
-        }
-        drop(_media_guard);
-        let _ = self.events.send(CoreEvent::TimelineUpdated {
-            room_id: req.room_id,
-        });
-        let _ = self.events.send(CoreEvent::OutboxUpdated {
-            room_id: req.room_id,
-        });
+            if let Err(err) = store_clone.enqueue_outbox_with_echo(&item, &echo, false) {
+                remove_staged_outbox_media(&acct_dir, &staged_path);
+                return Err(err);
+            }
+            Ok(item)
+        })
+        .await
+        .map_err(|e| DomainError::Storage(format!("stage media task failed: {e}")))??;
+
+        let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+        let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
         self.outbox_notify.notify_one();
         Ok(item)
     }
@@ -3261,6 +3293,22 @@ async fn execute_pending_unconfirmed_push_cleanup(
     Ok(())
 }
 
+fn lock_account_outbox_media(account_dir: &Path) -> DomainResult<std::fs::File> {
+    std::fs::create_dir_all(account_dir)
+        .map_err(|e| DomainError::Storage(format!("create account dir: {e}")))?;
+    let lock_path = account_dir.join(".outbox-media.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| DomainError::Storage(format!("open outbox media lock: {e}")))?;
+    file.lock()
+        .map_err(|e| DomainError::Storage(format!("acquire outbox media lock: {e}")))?;
+    Ok(file)
+}
+
 fn outbox_media_dir(account_dir: &Path) -> PathBuf {
     account_dir.join("outbox-media")
 }
@@ -3445,5 +3493,22 @@ mod tests {
 
         remove_staged_outbox_media(&dir_prod, &active_staged);
         assert!(!Path::new(&active_staged).exists());
+
+        // Cloned deployments sharing the same `server_name` on different URLs get distinct keys.
+        let prod_key = deployment_key(&prod_hs, &prod_gql, "alkem.io");
+        let clone_key = deployment_key(&staging_hs, &staging_gql, "alkem.io");
+        assert_ne!(prod_key, clone_key);
+
+        // Cross-engine OS advisory lock blocks a second handle until the first handle drops.
+        let lock1 = lock_account_outbox_media(&dir_prod).unwrap();
+        let lock_path = dir_prod.join(".outbox-media.lock");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(probe.try_lock().is_err());
+        drop(lock1);
+        probe.try_lock().unwrap();
     }
 }

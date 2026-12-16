@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS room_relation_targets (
 /// multi-level Space/Forum scopes, and crash-safe optimistic send queues.
 pub struct LocalStore {
     conn: Mutex<Connection>,
+    db_path: PathBuf,
     media_dir: PathBuf,
     media_max_bytes: u64,
 }
@@ -135,13 +136,14 @@ impl LocalStore {
             .map_err(|e| DomainError::Storage(format!("create media_dir: {e}")))?;
 
         let db_path = account_dir.join("amsg-local.sqlite3");
-        let conn = Connection::open(db_path)
+        let conn = Connection::open(&db_path)
             .map_err(|e| DomainError::Storage(format!("open sqlite: {e}")))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| DomainError::Storage(format!("init sqlite schema: {e}")))?;
 
         Ok(Self {
             conn: Mutex::new(conn),
+            db_path,
             media_dir,
             media_max_bytes,
         })
@@ -157,14 +159,12 @@ impl LocalStore {
         .map_err(sql_err)
     }
 
-    /// Ownership- and server-provenance-safe migration from an older `<legacy_dir>/amsg-local.sqlite3`
-    /// layout (either pre-account root `<data_dir>` or pre-server-hash `<data_dir>/accounts/<actor>`)
-    /// into `self` for `(owner_actor_id, expected_server_name)`.
-    /// - Server provenance MUST match `expected_server_name` before ANY sendable outbox row or
-    ///   draft is imported: either `kv_meta.owner_server_name == expected_server_name`, OR (for
-    ///   older DBs without `owner_server_name`) a non-empty `rooms` table whose every
-    ///   `matrix_room_id` ends with `:{expected_server_name}`. Cloned deployments with a different
-    ///   server name never inherit queued sends.
+    /// Ownership- and deployment-provenance-safe automatic migration from an older
+    /// `<legacy_dir>/amsg-local.sqlite3` layout into `self` for `(owner_actor_id, expected_deployment_key)`.
+    /// - Exact deployment provenance (`kv_meta.owner_deployment_key == expected_deployment_key`)
+    ///   is REQUIRED before ANY draft or outbox row is imported automatically. Cloned deployments
+    ///   sharing a Matrix `server_name` on different URLs, or pre-deployment-key legacy DBs, are
+    ///   never auto-imported (use `import_legacy_dir_explicit` for explicit operator recovery).
     /// - Outbox items with a local echo are migrated iff `echo.sender_id == owner_actor_id`.
     /// - Authorless rows (drafts and pre-echo legacy media outbox items without a local echo)
     ///   are migrated ONLY when `kv_meta.owner_actor_id` explicitly records `owner_actor_id`.
@@ -174,10 +174,42 @@ impl LocalStore {
         &self,
         root_data_dir: &Path,
         owner_actor_id: ActorId,
-        expected_server_name: &str,
+        expected_deployment_key: &str,
+    ) -> DomainResult<usize> {
+        self.migrate_legacy_dir_inner(root_data_dir, owner_actor_id, Some(expected_deployment_key))
+    }
+
+    /// Explicit operator-triggered import of drafts and outbox items belonging to `owner_actor_id`
+    /// from a pre-deployment-key legacy directory (`<data_dir>` or `<data_dir>/accounts/<actor>`).
+    ///
+    /// Unlike `migrate_legacy_root_if_owned`, this skips the `kv_meta.owner_deployment_key`
+    /// requirement because the operator explicitly selected the source directory for this
+    /// deployment, while still enforcing actor ownership and exact destination-row verification
+    /// before removing migrated source rows.
+    pub fn import_legacy_dir_explicit(
+        &self,
+        legacy_dir: &Path,
+        owner_actor_id: ActorId,
+    ) -> DomainResult<usize> {
+        self.migrate_legacy_dir_inner(legacy_dir, owner_actor_id, None)
+    }
+
+    fn migrate_legacy_dir_inner(
+        &self,
+        root_data_dir: &Path,
+        owner_actor_id: ActorId,
+        required_deployment_key: Option<&str>,
     ) -> DomainResult<usize> {
         let legacy_path = root_data_dir.join("amsg-local.sqlite3");
         if !legacy_path.exists() {
+            return Ok(0);
+        }
+        // Never treat our own destination database as a legacy source (prevents self-deletion).
+        if let (Ok(src_canon), Ok(dst_canon)) = (
+            fs::canonicalize(&legacy_path),
+            fs::canonicalize(&self.db_path),
+        ) && src_canon == dst_canon
+        {
             return Ok(0);
         }
 
@@ -195,7 +227,7 @@ impl LocalStore {
             return Ok(0);
         }
 
-        // Check explicit owner & server provenance in `kv_meta`.
+        // Check explicit owner & deployment provenance in `kv_meta`.
         let has_kv_meta: bool = legacy
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv_meta')",
@@ -217,26 +249,22 @@ impl LocalStore {
         } else {
             None
         };
-        let explicit_server: Option<String> = if has_kv_meta {
-            legacy
-                .query_row(
-                    "SELECT value FROM kv_meta WHERE key = 'owner_server_name'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(sql_err)?
-        } else {
-            None
-        };
-
-        // Require verified server provenance before importing any drafts or sendable outbox rows.
-        let server_verified = match explicit_server.as_deref() {
-            Some(bound) => bound == expected_server_name,
-            None => legacy_rooms_match_server(&legacy, expected_server_name)?,
-        };
-        if !server_verified {
-            return Ok(0);
+        if let Some(expected_key) = required_deployment_key {
+            let explicit_deployment: Option<String> = if has_kv_meta {
+                legacy
+                    .query_row(
+                        "SELECT value FROM kv_meta WHERE key = 'owner_deployment_key'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+            } else {
+                None
+            };
+            if explicit_deployment.as_deref() != Some(expected_key) {
+                return Ok(0);
+            }
         }
         let explicitly_owned = explicit_owner == Some(owner_actor_id);
 
@@ -365,7 +393,7 @@ impl LocalStore {
         Ok(migrated)
     }
 
-    pub fn set_owner_metadata(&self, owner: ActorId, server_name: &str) -> DomainResult<()> {
+    pub fn set_owner_metadata(&self, owner: ActorId, deployment_key: &str) -> DomainResult<()> {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO kv_meta (key, value) VALUES ('owner_actor_id', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -373,8 +401,8 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
         conn.execute(
-            "INSERT INTO kv_meta (key, value) VALUES ('owner_server_name', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![server_name],
+            "INSERT INTO kv_meta (key, value) VALUES ('owner_deployment_key', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![deployment_key],
         )
         .map_err(sql_err)?;
         Ok(())
@@ -1537,39 +1565,6 @@ impl LocalStore {
     }
 }
 
-fn legacy_rooms_match_server(
-    legacy: &Connection,
-    expected_server_name: &str,
-) -> DomainResult<bool> {
-    let has_rooms: bool = legacy
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rooms')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(sql_err)?;
-    if !has_rooms {
-        return Ok(false);
-    }
-    let suffix = format!(":{expected_server_name}");
-    let mut stmt = legacy
-        .prepare("SELECT summary_json FROM rooms")
-        .map_err(sql_err)?;
-    let mut saw_any = false;
-    for row in stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(sql_err)?
-    {
-        let raw = row.map_err(sql_err)?;
-        let summary: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
-        saw_any = true;
-        if !summary.matrix_room_id.ends_with(&suffix) {
-            return Ok(false);
-        }
-    }
-    Ok(saw_any)
-}
-
 fn synthesize_legacy_echo(item: &OutboxItem, sender_id: ActorId) -> TimelineItem {
     let (content, reply_to, thread_root_id) = match &item.payload {
         OutboxPayload::Text {
@@ -2061,8 +2056,11 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, RoomId(room_stay));
 
-        // Seed legacy DB with explicit owner + server metadata + outbox item + draft authored by `owner`.
-        legacy.set_owner_metadata(owner, "alkem.io").unwrap();
+        // Seed legacy DB with explicit owner + deployment key + outbox item + draft authored by `owner`.
+        let prod_key = "https://alkem.io/\0https://alkem.io/graphql\0alkem.io";
+        let cloned_same_server_name_key =
+            "https://staging.alkem.io/\0https://staging.alkem.io/graphql\0alkem.io";
+        legacy.set_owner_metadata(owner, prod_key).unwrap();
         let echo_id = MessageId(Uuid::new_v4());
         let mut echo = sample_echo(RoomId(room_stay), echo_id, "legacy queued");
         echo.sender_id = owner;
@@ -2102,27 +2100,37 @@ mod tests {
         let other_store = LocalStore::open(&tmp.path().join("acct-other"), 1024 * 1024).unwrap();
         assert_eq!(
             other_store
-                .migrate_legacy_root_if_owned(tmp.path(), other, "alkem.io")
+                .migrate_legacy_root_if_owned(tmp.path(), other, prod_key)
                 .unwrap(),
             0
         );
         assert!(other_store.list_pending_outbox().unwrap().is_empty());
 
-        // The SAME account (`owner`) on a DIFFERENT cloned server must ALSO migrate 0 rows!
+        // The SAME account (`owner`) on a CLONED deployment sharing the same `server_name`
+        // (`alkem.io`) but a different URL must ALSO migrate 0 rows automatically!
         let clone_store = LocalStore::open(&tmp.path().join("acct-clone"), 1024 * 1024).unwrap();
         assert_eq!(
             clone_store
-                .migrate_legacy_root_if_owned(tmp.path(), owner, "staging.alkem.io")
+                .migrate_legacy_root_if_owned(tmp.path(), owner, cloned_same_server_name_key)
                 .unwrap(),
             0
         );
         assert!(clone_store.list_pending_outbox().unwrap().is_empty());
 
-        // The owning account (`owner`) on the matching server migrates BOTH queued send and draft.
+        // Self-migration against the store's own directory must be a safe no-op (never deletes rows).
+        assert_eq!(
+            legacy
+                .import_legacy_dir_explicit(tmp.path(), owner)
+                .unwrap(),
+            0
+        );
+        assert_eq!(legacy.list_pending_outbox().unwrap().len(), 1);
+
+        // The owning account (`owner`) on the matching deployment migrates BOTH queued send and draft.
         let owner_store = LocalStore::open(&tmp.path().join("acct-owner"), 1024 * 1024).unwrap();
         assert_eq!(
             owner_store
-                .migrate_legacy_root_if_owned(tmp.path(), owner, "alkem.io")
+                .migrate_legacy_root_if_owned(tmp.path(), owner, prod_key)
                 .unwrap(),
             2
         );
@@ -2135,6 +2143,56 @@ mod tests {
                 .text,
             "legacy draft"
         );
+
+        // Pre-deployment-key legacy DB (with rooms ending in `:alkem.io` and owned outbox, but
+        // NO `owner_deployment_key`): automatic migration MUST refuse (0 rows), while explicit
+        // operator import (`import_legacy_dir_explicit`) recovers the owned outbox item cleanly!
+        let pre_key_dir = tempfile::tempdir().unwrap();
+        let pre_key_legacy = LocalStore::open(pre_key_dir.path(), 1024 * 1024).unwrap();
+        pre_key_legacy
+            .sync_rooms(&[sample_room(room_stay, RoomKind::Direct, false, 100, 0)])
+            .unwrap();
+        let pre_key_echo_id = MessageId(Uuid::new_v4());
+        let mut pre_key_echo = sample_echo(RoomId(room_stay), pre_key_echo_id, "pre-key queued");
+        pre_key_echo.sender_id = owner;
+        let pre_key_item = OutboxItem {
+            txn_id: Uuid::new_v4(),
+            room_id: RoomId(room_stay),
+            local_echo_id: pre_key_echo_id,
+            payload: OutboxPayload::Text {
+                body: MessageBody {
+                    plain: "pre-key queued".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                reply_to: None,
+                thread_root: None,
+            },
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            created_at_ms: 600,
+        };
+        pre_key_legacy
+            .enqueue_outbox_with_echo(&pre_key_item, &pre_key_echo, false)
+            .unwrap();
+        let pre_key_dest =
+            LocalStore::open(&pre_key_dir.path().join("acct-dest"), 1024 * 1024).unwrap();
+        assert_eq!(
+            pre_key_dest
+                .migrate_legacy_root_if_owned(pre_key_dir.path(), owner, prod_key)
+                .unwrap(),
+            0
+        );
+        assert!(pre_key_dest.list_pending_outbox().unwrap().is_empty());
+        assert_eq!(
+            pre_key_dest
+                .import_legacy_dir_explicit(pre_key_dir.path(), owner)
+                .unwrap(),
+            1
+        );
+        assert_eq!(pre_key_dest.list_pending_outbox().unwrap().len(), 1);
+        assert!(pre_key_legacy.list_pending_outbox().unwrap().is_empty());
 
         // Incoming-only cache WITHOUT `kv_meta.owner_actor_id`:
         // User A's legacy DB contains only an incoming message sent by User B, plus A's draft
@@ -2179,7 +2237,13 @@ mod tests {
         let b_store = LocalStore::open(&incoming_dir.path().join("acct-b"), 1024 * 1024).unwrap();
         assert_eq!(
             b_store
-                .migrate_legacy_root_if_owned(incoming_dir.path(), other, "alkem.io")
+                .migrate_legacy_root_if_owned(incoming_dir.path(), other, prod_key)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            b_store
+                .import_legacy_dir_explicit(incoming_dir.path(), other)
                 .unwrap(),
             0
         );
@@ -2197,7 +2261,7 @@ mod tests {
         // - Legacy draft whose destination room already holds a DIFFERENT draft is preserved untouched!
         let owned_dir = tempfile::tempdir().unwrap();
         let owned_legacy = LocalStore::open(owned_dir.path(), 1024 * 1024).unwrap();
-        owned_legacy.set_owner_metadata(owner, "alkem.io").unwrap();
+        owned_legacy.set_owner_metadata(owner, prod_key).unwrap();
         owned_legacy
             .save_draft(&Draft {
                 room_id: RoomId(room_stay),
@@ -2242,7 +2306,7 @@ mod tests {
         // Only the pre-echo media row migrates (1); the conflicting draft is NOT deleted from legacy DB!
         assert_eq!(
             a_store
-                .migrate_legacy_root_if_owned(owned_dir.path(), owner, "alkem.io")
+                .migrate_legacy_root_if_owned(owned_dir.path(), owner, prod_key)
                 .unwrap(),
             1
         );
