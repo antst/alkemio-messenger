@@ -2711,21 +2711,23 @@ impl MessengerEngine {
             .mark_read(room_id, event_id, private, thread_root)
             .await?;
         if thread_root.is_none() {
-            // Re-read the server's authoritative `m.fully_read` marker (`GET .../account_data/m.fully_read`)
+            // Re-read the server's `m.fully_read` marker (`GET .../account_data/m.fully_read`)
             // because `server-go` returns HTTP 200 even when a stale `/read_markers` request leaves
-            // a newer marker in place (`matrix_read_marks.sql:38`). Fall back to monotonic local
-            // update only if the read-back endpoint is unavailable.
-            let updated = match rt.matrix.fetch_fully_read(room_id).await {
-                Ok(Some(authoritative_id)) => rt
-                    .store
-                    .set_room_fully_read_authoritative(room_id, authoritative_id, true)?
-                    .is_some(),
-                _ => rt
-                    .store
-                    .set_room_fully_read(room_id, event_id, true)?
-                    .is_some(),
-            };
-            if updated {
+            // a newer marker in place (`matrix_read_marks.sql:38`), then apply the result through
+            // our single monotonic SQLite transaction so an out-of-order delayed GET can never move
+            // `fully_read_event_id` backward or delete newer pending candidates.
+            let confirmed_id = rt
+                .matrix
+                .fetch_fully_read(room_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(event_id);
+            if rt
+                .store
+                .set_room_fully_read(room_id, confirmed_id, true)?
+                .is_some()
+            {
                 // Fence room-list broadcast against account replacement (`Arc::ptr_eq`) so a
                 // delayed `mark_read` response from a displaced account can never publish its
                 // room list onto the shared event stream.
@@ -2784,7 +2786,8 @@ impl MessengerEngine {
         let Some(normalized) = policy.sanitize_url(raw_url).map(|u| u.to_string()) else {
             return Ok(None);
         };
-        if let Some(cached) = rt.store.get_cached_url_preview(&normalized)? {
+        let cache_key = format!("{}{normalized}", url_preview::PREVIEW_CACHE_VERSION_PREFIX);
+        if let Some(cached) = rt.store.get_cached_url_preview(&cache_key)? {
             if let Some(mut preview) = cached {
                 // If LRU `media_cache` evicted the thumbnail file since the preview was cached,
                 // drop the stale path instead of returning a dangling file reference.
@@ -2821,6 +2824,7 @@ impl MessengerEngine {
                 let mut rt_cancel_task = rt.cancel_tx.subscribe();
                 let mut engine_cancel_task = self.shutdown_tx.subscribe();
                 let url_task = normalized.clone();
+                let cache_key_task = cache_key.clone();
 
                 tokio::spawn(async move {
                     struct InflightGuard {
@@ -2851,7 +2855,7 @@ impl MessengerEngine {
                     let result = match outcome {
                         url_preview::PreviewFetchOutcome::Preview(preview) => {
                             let _ = rt_task.store.put_cached_url_preview(
-                                &url_task,
+                                &cache_key_task,
                                 Some(&preview),
                                 url_preview::POSITIVE_CACHE_TTL_MS,
                             );
@@ -2859,7 +2863,7 @@ impl MessengerEngine {
                         }
                         url_preview::PreviewFetchOutcome::EmptyCacheable => {
                             let _ = rt_task.store.put_cached_url_preview(
-                                &url_task,
+                                &cache_key_task,
                                 None,
                                 url_preview::NEGATIVE_CACHE_TTL_MS,
                             );

@@ -21,6 +21,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub const POSITIVE_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const NEGATIVE_CACHE_TTL_MS: i64 = 10 * 60 * 1000;
+/// Versioned cache key prefix so any pre-v2 cached previews or raw un-reencoded thumbnails are
+/// automatically invalidated and rebuilt through the sanitized static-PNG pipeline.
+pub const PREVIEW_CACHE_VERSION_PREFIX: &str = "v2:";
+const THUMBNAIL_CACHE_VERSION_PREFIX: &str = "url-preview-img-v2:";
+const MAX_THUMBNAIL_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_THUMBNAIL_OUTPUT_DIM: u32 = 600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreviewFetchOutcome {
@@ -151,7 +157,7 @@ pub(crate) async fn fetch_and_cache_pinned_thumbnail(
     policy: PreviewFetchPolicy,
 ) -> Option<PathBuf> {
     let normalized = policy.sanitize_url(img_url)?.to_string();
-    let cache_key = format!("url-preview-img:{normalized}");
+    let cache_key = format!("{THUMBNAIL_CACHE_VERSION_PREFIX}{normalized}");
     if let Ok(Some(cached)) = store.get_cached_media(&cache_key, MediaVariant::Original) {
         return Some(cached);
     }
@@ -167,9 +173,12 @@ pub(crate) async fn fetch_and_cache_pinned_thumbnail(
     {
         PinnedFetchOutcome::Ok {
             bytes, media_type, ..
-        } if verify_raster_image(&media_type, &bytes) => store
-            .put_cached_media(&cache_key, MediaVariant::Original, &bytes)
-            .ok(),
+        } => {
+            let clean_png = decode_and_reencode_static_png(&media_type, &bytes)?;
+            store
+                .put_cached_media(&cache_key, MediaVariant::Original, &clean_png)
+                .ok()
+        }
         _ => None,
     }
 }
@@ -318,28 +327,60 @@ fn is_safe_raster_image_content_type(media_type: &str) -> bool {
 const MAX_IMAGE_DIMENSION: u32 = 8192;
 const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Decodes the complete raster image using the real `image` crate format decoders with strict
-/// dimension (`1..=8192`) and allocation (`32 MiB`) limits, ensuring every cached thumbnail is a
-/// complete, structurally valid, decodable image matching `media_type` (rejecting `IHDR`+`IEND`
-/// without `IDAT`, `VP8X` without image chunk, truncated files, and decompression bombs).
-fn verify_raster_image(media_type: &str, bytes: &[u8]) -> bool {
+/// Decodes the raster image using the real `image` crate format decoders (with explicit
+/// pre-decode dimension & pixel-count caps plus decode allocation limits), downscales to at most
+/// `600x600`, and re-encodes as a brand-new clean static PNG.
+///
+/// Re-encoding guarantees that NO raw untrusted bytes, trailing payloads, EXIF metadata, or
+/// unverified animated GIF frames ever reach the native platform image decoder.
+fn decode_and_reencode_static_png(media_type: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     let format = match media_type {
         "image/png" => ImageFormat::Png,
         "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
         "image/gif" => ImageFormat::Gif,
         "image/webp" => ImageFormat::WebP,
-        _ => return false,
+        _ => return None,
     };
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
-    reader.limits(limits);
-    match reader.decode() {
-        Ok(img) => img.width() >= 1 && img.height() >= 1,
-        Err(_) => false,
+
+    // Check header dimensions & total pixel count BEFORE allocating any decode buffer so
+    // decompression bombs are rejected deterministically without relying solely on `max_alloc`.
+    let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), format);
+    dim_reader.limits(limits.clone());
+    let (w, h) = dim_reader.into_dimensions().ok()?;
+    if w == 0
+        || h == 0
+        || w > MAX_IMAGE_DIMENSION
+        || h > MAX_IMAGE_DIMENSION
+        || u64::from(w).saturating_mul(u64::from(h)) > MAX_THUMBNAIL_PIXELS
+    {
+        return None;
     }
+
+    let mut decode_reader = ImageReader::with_format(Cursor::new(bytes), format);
+    decode_reader.limits(limits);
+    let img = decode_reader.decode().ok()?;
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    let resized =
+        if img.width() > MAX_THUMBNAIL_OUTPUT_DIM || img.height() > MAX_THUMBNAIL_OUTPUT_DIM {
+            img.thumbnail(MAX_THUMBNAIL_OUTPUT_DIM, MAX_THUMBNAIL_OUTPUT_DIM)
+        } else {
+            img
+        };
+
+    let mut clean_png = Vec::new();
+    resized
+        .write_to(&mut Cursor::new(&mut clean_png), ImageFormat::Png)
+        .ok()?;
+    if clean_png.is_empty() {
+        return None;
+    }
+    Some(clean_png)
 }
 
 enum ResolveOutcome {
@@ -547,14 +588,28 @@ mod tests {
             \x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\
             \x00\x00\x00\x00IEND\xaeB`\x82";
         assert!(
-            !verify_raster_image("image/png", ihdr_iend_only),
+            decode_and_reencode_static_png("image/png", ihdr_iend_only).is_none(),
             "PNG missing IDAT must fail full decode"
         );
         let vp8x_only =
             b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
         assert!(
-            !verify_raster_image("image/webp", vp8x_only),
+            decode_and_reencode_static_png("image/webp", vp8x_only).is_none(),
             "WebP VP8X without image chunk must fail full decode"
+        );
+
+        // A valid GIF with trailing unverified bytes MUST be sanitized & re-encoded as a clean
+        // static PNG so zero unverified/trailing bytes ever reach native decoders!
+        let mut gif_with_trailing = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x00\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec();
+        gif_with_trailing.extend_from_slice(b"UNVERIFIED_TRAILING_FRAME_PAYLOAD");
+        let sanitized = decode_and_reencode_static_png("image/gif", &gif_with_trailing)
+            .expect("valid GIF frame should re-encode cleanly to static PNG");
+        assert!(sanitized.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            !sanitized
+                .windows(b"UNVERIFIED_TRAILING_FRAME_PAYLOAD".len())
+                .any(|w| w == b"UNVERIFIED_TRAILING_FRAME_PAYLOAD"),
+            "re-encoded static PNG must strip all trailing untrusted bytes"
         );
 
         // Oversized > 2 MiB image must be rejected cleanly via Content-Length or streaming overflow.
