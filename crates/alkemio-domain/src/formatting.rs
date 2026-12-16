@@ -596,7 +596,6 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
 
     let bytes = text.as_bytes();
     let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-    let mut double_pipes: Vec<usize> = Vec::new();
     let mut k = 0;
     while k < bytes.len() {
         if bytes[k] == b'`' {
@@ -605,13 +604,46 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
                 k += 1;
             }
             runs_by_len.entry(k - start).or_default().push((start, k));
-        } else if k + 1 < bytes.len() && bytes[k] == b'|' && bytes[k + 1] == b'|' {
-            double_pipes.push(k);
-            k += 2;
         } else {
             k += 1;
         }
     }
+
+    // Collect `||` spoiler delimiter positions while skipping over valid matched backtick
+    // code spans in O(N) so a `||` inside inline code (e.g. `` ||secret `a || b` end|| ``)
+    // can never prematurely close an outer spoiler.
+    let mut double_pipes: Vec<usize> = Vec::new();
+    let mut pipe_scan_cursors: HashMap<usize, usize> = HashMap::new();
+    let mut s = 0;
+    while s < bytes.len() {
+        if bytes[s] == b'`' {
+            let start = s;
+            while s < bytes.len() && bytes[s] == b'`' {
+                s += 1;
+            }
+            let tick_count = s - start;
+            let found = runs_by_len.get(&tick_count).and_then(|runs| {
+                let cursor = pipe_scan_cursors.entry(tick_count).or_insert(0);
+                while *cursor < runs.len() && runs[*cursor].0 < s {
+                    *cursor += 1;
+                }
+                runs.get(*cursor).copied()
+            });
+            if let Some((close_start, close_end)) = found {
+                let raw_code = &text[s..close_start];
+                if !raw_code.is_empty() {
+                    s = close_end;
+                    continue;
+                }
+            }
+        } else if s + 1 < bytes.len() && bytes[s] == b'|' && bytes[s + 1] == b'|' {
+            double_pipes.push(s);
+            s += 2;
+        } else {
+            s += 1;
+        }
+    }
+
     let mut run_cursors: HashMap<usize, usize> = HashMap::new();
     let mut pipe_cursor: usize = 0;
 
@@ -1137,8 +1169,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
     let mut pre_buf = String::new();
     let mut inline_code_buf = String::new();
     let mut skip_tag_depth: usize = 0;
-    // Active `<a href="...">`: `(safe_href, collected_visible_label, emitted_fragment)`
-    let mut active_link: Option<(String, String, bool)> = None;
+    // Active `<a href="...">`: `(safe_href, collected_visible_label, emitted_url_once, had_spoiler)`
+    let mut active_link: Option<(String, String, bool, bool)> = None;
 
     let flush_current = |blocks: &mut Vec<RichBlock>,
                          cur_spans: &mut Vec<InlineSpan>,
@@ -1207,16 +1239,16 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
         if let Some(lt_pos) = rest.find('<') {
             if lt_pos > 0 && skip_tag_depth == 0 {
                 let decoded = decode_html_entities(&rest[..lt_pos]);
-                if in_pre {
-                    pre_buf.push_str(&decoded);
-                } else if spoiler_depth > 0 {
+                if spoiler_depth > 0 {
                     spoiler_buf.push_str(&decoded);
+                } else if in_pre {
+                    pre_buf.push_str(&decoded);
                 } else if in_inline_code {
-                    if let Some((_, ref mut label, _)) = active_link {
+                    if let Some((_, ref mut label, _, _)) = active_link {
                         label.push_str(&decoded);
                     }
                     inline_code_buf.push_str(&decoded);
-                } else if let Some((_, ref mut label, _)) = active_link {
+                } else if let Some((_, ref mut label, _, _)) = active_link {
                     label.push_str(&decoded);
                 } else if let Some((_, ref mut buf)) = active_style {
                     buf.push_str(&decoded);
@@ -1237,10 +1269,10 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
             let Some(gt_pos) = find_html_tag_end(after_lt) else {
                 if skip_tag_depth == 0 {
                     let decoded = decode_html_entities(&rest[lt_pos..]);
-                    if in_pre {
-                        pre_buf.push_str(&decoded);
-                    } else if spoiler_depth > 0 {
+                    if spoiler_depth > 0 {
                         spoiler_buf.push_str(&decoded);
+                    } else if in_pre {
+                        pre_buf.push_str(&decoded);
                     } else if in_inline_code {
                         inline_code_buf.push_str(&decoded);
                     } else {
@@ -1274,9 +1306,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
             }
 
             match tag_name.as_str() {
-                "pre" => {
+                "pre" if spoiler_depth == 0 => {
                     if !is_closing {
-                        flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                         flush_style(&mut cur_spans, &mut active_style);
                         flush_current(
                             &mut blocks,
@@ -1291,12 +1322,16 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         pre_lang = extract_language_class(tag_body);
                         pre_buf.clear();
                     } else if in_pre {
-                        let code = pre_buf.strip_suffix('\n').unwrap_or(&pre_buf).to_string();
-                        blocks.push(RichBlock::CodeBlock {
-                            language: pre_lang.take(),
-                            code,
-                        });
-                        pre_buf.clear();
+                        if !pre_buf.is_empty() {
+                            let code = pre_buf.strip_suffix('\n').unwrap_or(&pre_buf).to_string();
+                            blocks.push(RichBlock::CodeBlock {
+                                language: pre_lang.take(),
+                                code,
+                            });
+                            pre_buf.clear();
+                        } else {
+                            pre_lang = None;
+                        }
                         in_pre = false;
                     }
                 }
@@ -1374,13 +1409,24 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         flush_style(&mut cur_spans, &mut active_style);
                     }
                 }
-                "span" if !in_pre => {
+                "span" => {
                     if !is_closing {
                         let is_spoiler = tag_body.to_ascii_lowercase().contains("data-mx-spoiler");
                         if !raw_tag.ends_with('/') {
                             span_is_spoiler_stack.push(is_spoiler);
                             if is_spoiler {
                                 if spoiler_depth == 0 {
+                                    if in_pre && !pre_buf.is_empty() {
+                                        let code = pre_buf
+                                            .strip_suffix('\n')
+                                            .unwrap_or(&pre_buf)
+                                            .to_string();
+                                        blocks.push(RichBlock::CodeBlock {
+                                            language: pre_lang.clone(),
+                                            code,
+                                        });
+                                        pre_buf.clear();
+                                    }
                                     flush_style(&mut cur_spans, &mut active_style);
                                     if in_inline_code && !inline_code_buf.is_empty() {
                                         if active_link.is_none() {
@@ -1391,17 +1437,26 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                                             inline_code_buf.clear();
                                         }
                                     }
-                                    if let Some((ref href, ref mut label, ref mut emitted)) =
-                                        active_link
+                                    if let Some((
+                                        ref href,
+                                        ref mut label,
+                                        ref mut emitted_url,
+                                        ref mut had_spoiler,
+                                    )) = active_link
                                     {
+                                        *had_spoiler = true;
                                         if !label.is_empty() {
                                             let pre = std::mem::take(label);
-                                            cur_spans.push(InlineSpan::Link {
-                                                label: format_anti_spoof_label(&pre, href),
-                                                url: href.clone(),
-                                            });
+                                            if !*emitted_url {
+                                                cur_spans.push(InlineSpan::Link {
+                                                    label: format_anti_spoof_label(&pre, href),
+                                                    url: href.clone(),
+                                                });
+                                                *emitted_url = true;
+                                            } else {
+                                                push_text_span(&mut cur_spans, pre);
+                                            }
                                         }
-                                        *emitted = true;
                                     }
                                 }
                                 spoiler_depth += 1;
@@ -1413,14 +1468,23 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         spoiler_depth = spoiler_depth.saturating_sub(1);
                         if spoiler_depth == 0 {
                             flush_spoiler(&mut cur_spans, &mut spoiler_buf);
+                            if in_pre {
+                                flush_current(
+                                    &mut blocks,
+                                    &mut cur_spans,
+                                    in_blockquote,
+                                    &mut active_list,
+                                    in_list_item,
+                                );
+                            }
                         }
                     }
                 }
                 "br" => {
-                    if in_pre {
-                        pre_buf.push('\n');
-                    } else if spoiler_depth > 0 {
+                    if spoiler_depth > 0 {
                         spoiler_buf.push('\n');
+                    } else if in_pre {
+                        pre_buf.push('\n');
                     } else if in_inline_code {
                         inline_code_buf.push('\n');
                     } else if let Some((_, ref mut buf)) = active_style {
@@ -1435,20 +1499,26 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                             flush_style(&mut cur_spans, &mut active_style);
                             match parse_anchor_href(tag_body) {
                                 AnchorHref::Safe(href) => {
-                                    active_link = Some((href, String::new(), false));
+                                    active_link = Some((href, String::new(), false, false));
                                 }
                                 AnchorHref::None => {}
                                 AnchorHref::Unpreservable => {
                                     return None;
                                 }
                             }
-                        } else if let Some((href, label, emitted)) = active_link.take()
-                            && (!label.trim().is_empty() || !emitted)
+                        } else if let Some((href, label, emitted_url, had_spoiler)) =
+                            active_link.take()
                         {
-                            cur_spans.push(InlineSpan::Link {
-                                label: format_anti_spoof_label(&label, &href),
-                                url: href,
-                            });
+                            if !emitted_url {
+                                if !label.trim().is_empty() || !had_spoiler {
+                                    cur_spans.push(InlineSpan::Link {
+                                        label: format_anti_spoof_label(&label, &href),
+                                        url: href,
+                                    });
+                                }
+                            } else if !label.is_empty() {
+                                push_text_span(&mut cur_spans, label);
+                            }
                         }
                     }
                 }
@@ -1547,13 +1617,13 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
         } else {
             if skip_tag_depth == 0 {
                 let decoded = decode_html_entities(rest);
-                if in_pre {
-                    pre_buf.push_str(&decoded);
-                } else if spoiler_depth > 0 {
+                if spoiler_depth > 0 {
                     spoiler_buf.push_str(&decoded);
+                } else if in_pre {
+                    pre_buf.push_str(&decoded);
                 } else if in_inline_code {
                     inline_code_buf.push_str(&decoded);
-                } else if let Some((_, ref mut label, _)) = active_link {
+                } else if let Some((_, ref mut label, _, _)) = active_link {
                     label.push_str(&decoded);
                 } else if let Some((_, ref mut buf)) = active_style {
                     buf.push_str(&decoded);
@@ -1567,13 +1637,17 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
 
     flush_spoiler(&mut cur_spans, &mut spoiler_buf);
     flush_style(&mut cur_spans, &mut active_style);
-    if let Some((href, label, emitted)) = active_link.take()
-        && (!label.trim().is_empty() || !emitted)
-    {
-        cur_spans.push(InlineSpan::Link {
-            label: format_anti_spoof_label(&label, &href),
-            url: href,
-        });
+    if let Some((href, label, emitted_url, had_spoiler)) = active_link.take() {
+        if !emitted_url {
+            if !label.trim().is_empty() || !had_spoiler {
+                cur_spans.push(InlineSpan::Link {
+                    label: format_anti_spoof_label(&label, &href),
+                    url: href,
+                });
+            }
+        } else if !label.is_empty() {
+            push_text_span(&mut cur_spans, label);
+        }
     }
     if in_inline_code && !inline_code_buf.is_empty() {
         cur_spans.push(InlineSpan::Code(inline_code_buf));
@@ -2111,7 +2185,8 @@ mod tests {
             Some("Check ████ and a || b || c")
         );
 
-        // HTML `<span data-mx-spoiler>` nested inside `<a href="...">` MUST stay hidden!
+        // HTML `<span data-mx-spoiler>` nested inside `<a href="...">` MUST stay hidden AND
+        // emit the anchor URL at most once so many fragments never multiply URL allocations!
         let link_spoiler = MessageBody {
             plain: "Open docs secret now".into(),
             html: Some(
@@ -2129,16 +2204,96 @@ mod tests {
                         url: "https://alkem.io".into(),
                     },
                     InlineSpan::Spoiler("secret".into()),
-                    InlineSpan::Link {
-                        label: "now".into(),
-                        url: "https://alkem.io".into(),
-                    },
+                    InlineSpan::Text(" now".into()),
                 ],
             }]
         );
         assert_eq!(
             format_preview_text(&link_spoiler.plain, link_spoiler.html.as_deref()).as_deref(),
-            Some("Open████now")
+            Some("Open████ now")
+        );
+
+        // Markdown spoiler containing inline backtick span with `||` inside MUST NOT close early!
+        let md_pipes_in_code = MessageBody {
+            plain: "Look: ||prefix `a || b` suffix|| done".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&md_pipes_in_code),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("Look: ".into()),
+                    InlineSpan::Spoiler("prefix `a || b` suffix".into()),
+                    InlineSpan::Text(" done".into()),
+                ],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(&md_pipes_in_code.plain, None).as_deref(),
+            Some("Look: ████ done")
+        );
+
+        // HTML `<span data-mx-spoiler>` inside `<pre>` AND `<pre>` inside `<span data-mx-spoiler>`
+        // MUST keep spoiler text hidden in both parsed blocks and chat preview!
+        let pre_spoiler = MessageBody {
+            plain: "secret_token".into(),
+            html: Some("<pre><code><span data-mx-spoiler>secret_token</span></code></pre>".into()),
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&pre_spoiler),
+            vec![RichBlock::Paragraph {
+                spans: vec![InlineSpan::Spoiler("secret_token".into())],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(&pre_spoiler.plain, pre_spoiler.html.as_deref()).as_deref(),
+            Some("████")
+        );
+
+        let spoiler_around_pre = MessageBody {
+            plain: "secret_block".into(),
+            html: Some("<span data-mx-spoiler><pre><code>secret_block</code></pre></span>".into()),
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&spoiler_around_pre),
+            vec![RichBlock::Paragraph {
+                spans: vec![InlineSpan::Spoiler("secret_block".into())],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(
+                &spoiler_around_pre.plain,
+                spoiler_around_pre.html.as_deref()
+            )
+            .as_deref(),
+            Some("████")
+        );
+
+        // One long anchor URL with 1,000 interleaved spoilers MUST clone `href` only once!
+        let long_url = format!("https://alkem.io/{}", "a".repeat(2_000));
+        let many_anchor_spoilers = format!(
+            "<p><a href=\"{long_url}\">{}</a></p>",
+            "x<span data-mx-spoiler>s</span>".repeat(1_000)
+        );
+        let parsed_anchor = parse_message_blocks(&MessageBody {
+            plain: "fallback".into(),
+            html: Some(many_anchor_spoilers),
+            mentions: Mentions::default(),
+        });
+        let link_count = parsed_anchor
+            .iter()
+            .flat_map(|b| match b {
+                RichBlock::Paragraph { spans } => spans.as_slice(),
+                _ => &[],
+            })
+            .filter(|s| matches!(s, InlineSpan::Link { .. }))
+            .count();
+        assert_eq!(
+            link_count, 1,
+            "anchor URL must be emitted at most once across spoiler fragments"
         );
     }
 

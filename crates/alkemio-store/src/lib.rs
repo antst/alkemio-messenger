@@ -714,17 +714,19 @@ impl LocalStore {
         let room_key = room_id.0.to_string();
         let target_key = target_id.0.to_string();
         let rxn_key = reaction_event_id.0.to_string();
-        tx.execute(
-            r#"
-            INSERT INTO room_my_reactions (room_id, target_event_id, emoji_key, reaction_event_id)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(room_id, reaction_event_id) DO UPDATE SET
-                target_event_id = excluded.target_event_id,
-                emoji_key = excluded.emoji_key
-            "#,
-            params![room_key, target_key, emoji_key, rxn_key],
-        )
-        .map_err(sql_err)?;
+        if !is_event_redacted_on(&tx, &room_key, &rxn_key)? {
+            tx.execute(
+                r#"
+                INSERT INTO room_my_reactions (room_id, target_event_id, emoji_key, reaction_event_id)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(room_id, reaction_event_id) DO UPDATE SET
+                    target_event_id = excluded.target_event_id,
+                    emoji_key = excluded.emoji_key
+                "#,
+                params![room_key, target_key, emoji_key, rxn_key],
+            )
+            .map_err(sql_err)?;
+        }
         tx.execute(
             r#"
             INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
@@ -758,6 +760,11 @@ impl LocalStore {
         .map_err(sql_err)?;
         for (emoji_key, rxn_id) in reactions {
             let rxn_key = rxn_id.0.to_string();
+            // Enforce persisted redaction tombstones so a delayed `/relations` response can
+            // never resurrect ownership of a reaction already tombstoned by reconciliation.
+            if is_event_redacted_on(&tx, &room_key, &rxn_key)? {
+                continue;
+            }
             tx.execute(
                 r#"
                 INSERT INTO room_my_reactions (room_id, target_event_id, emoji_key, reaction_event_id)
@@ -2245,17 +2252,23 @@ fn upsert_message_on(
             .collect();
         for rxn in &mut effective_item.reactions {
             if let Some(rxn_event_id) = rxn.my_reaction_event_id {
-                conn.execute(
-                    r#"
-                    INSERT INTO room_my_reactions (room_id, target_event_id, emoji_key, reaction_event_id)
-                    VALUES (?1, ?2, ?3, ?4)
-                    ON CONFLICT(room_id, reaction_event_id) DO UPDATE SET
-                        target_event_id = excluded.target_event_id,
-                        emoji_key = excluded.emoji_key
-                    "#,
-                    params![room_key, event_key, rxn.key, rxn_event_id.0.to_string()],
-                )
-                .map_err(sql_err)?;
+                let rxn_key = rxn_event_id.0.to_string();
+                if is_event_redacted_on(conn, &room_key, &rxn_key)? {
+                    rxn.reacted_by_me = false;
+                    rxn.my_reaction_event_id = None;
+                } else {
+                    conn.execute(
+                        r#"
+                        INSERT INTO room_my_reactions (room_id, target_event_id, emoji_key, reaction_event_id)
+                        VALUES (?1, ?2, ?3, ?4)
+                        ON CONFLICT(room_id, reaction_event_id) DO UPDATE SET
+                            target_event_id = excluded.target_event_id,
+                            emoji_key = excluded.emoji_key
+                        "#,
+                        params![room_key, event_key, rxn.key, rxn_key],
+                    )
+                    .map_err(sql_err)?;
+                }
             } else if let Some(&my_rxn_id) = my_map.get(&rxn.key) {
                 rxn.reacted_by_me = true;
                 rxn.my_reaction_event_id = Some(my_rxn_id);

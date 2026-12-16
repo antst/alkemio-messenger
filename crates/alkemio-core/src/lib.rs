@@ -896,9 +896,10 @@ pub struct MessengerEngine {
     /// worker + manual `reconcile_pending_rooms()`) even across sign-out / re-sign-in as the
     /// same actor on the same account SQLite database.
     reconcile_lock: Arc<Mutex<()>>,
-    /// Per-(room, target, emoji) weak lock table serializing rapid concurrent `toggle_reaction`
-    /// calls across the `/relations` read and `/send` or `/redact` write so double-clicks never
-    /// race into duplicate-reaction rejections on `server-go`.
+    /// Per-(room, target) weak lock table serializing concurrent `toggle_reaction` calls on the
+    /// same message across `/relations` read, `/send` or `/redact` write, and `/event` parent
+    /// refresh so neither rapid double-clicks nor different-emoji clicks can race or overwrite
+    /// newer parent-event aggregates in SQLite.
     reaction_toggle_locks: ReactionToggleLocks,
     events: broadcast::Sender<CoreEvent>,
     /// Exclusive in-process + cross-process lock on `<data_dir>/.amsg-engine.lock` enforcing
@@ -909,8 +910,7 @@ pub struct MessengerEngine {
     before_shutdown_lifecycle_lock: TestBarrier,
 }
 
-type ReactionToggleLocks =
-    Arc<StdMutex<HashMap<(RoomId, MessageId, String), std::sync::Weak<Mutex<()>>>>>;
+type ReactionToggleLocks = Arc<StdMutex<HashMap<(RoomId, MessageId), std::sync::Weak<Mutex<()>>>>>;
 
 #[cfg(test)]
 type TestBarrier = Arc<StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
@@ -2471,18 +2471,13 @@ impl MessengerEngine {
         Ok(rxn_id)
     }
 
-    fn reaction_toggle_lock(
-        &self,
-        room_id: RoomId,
-        target: MessageId,
-        emoji_key: &str,
-    ) -> Arc<Mutex<()>> {
+    fn reaction_toggle_lock(&self, room_id: RoomId, target: MessageId) -> Arc<Mutex<()>> {
         let mut map = self
             .reaction_toggle_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         map.retain(|_, weak| weak.strong_count() > 0);
-        let key = (room_id, target, emoji_key.to_string());
+        let key = (room_id, target);
         if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
             existing
         } else {
@@ -2492,12 +2487,24 @@ impl MessengerEngine {
         }
     }
 
+    async fn ensure_same_runtime(&self, expected: &Arc<ActiveRuntime>) -> DomainResult<()> {
+        let current = self.require_runtime().await?;
+        if !Arc::ptr_eq(expected, &current) {
+            return Err(DomainError::Unauthenticated(
+                "session changed while reaction toggle was in progress".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Authoritatively toggles `key` reaction for the current user on `target`.
     ///
     /// Queries `/_matrix/client/v1/rooms/{room}/relations/{target}/m.annotation/m.reaction`
     /// so reactions placed from other clients (e.g. `client-web`) are detected and redacted
     /// cleanly even though `alkem-io/server-go`'s aggregate chunks only carry `{key, count}`.
-    /// Serialized per `(room_id, target, key)` so rapid clicks undo cleanly instead of racing.
+    /// Serialized per `(room_id, target)` and fenced to the originating session runtime so
+    /// neither rapid clicks, different-emoji refreshes, nor queued clicks across an account
+    /// switch can race or mutate the wrong account.
     /// Returns `Ok(true)` if the reaction was added, or `Ok(false)` if removed.
     pub async fn toggle_reaction(
         &self,
@@ -2511,11 +2518,15 @@ impl MessengerEngine {
                 "reaction emoji key cannot be empty".into(),
             ));
         }
-        let toggle_lock = self.reaction_toggle_lock(room_id, target, trimmed);
-        let _toggle_guard = toggle_lock.lock().await;
-
+        // Capture originating session runtime BEFORE waiting on the per-target lock so a
+        // queued click from Account A can NEVER inherit Account B's runtime after a switch.
         let rt = self.require_runtime().await?;
+        let toggle_lock = self.reaction_toggle_lock(room_id, target);
+        let _toggle_guard = toggle_lock.lock().await;
+        self.ensure_same_runtime(&rt).await?;
+
         let my_reactions = rt.matrix.fetch_my_reaction_events(room_id, target).await?;
+        self.ensure_same_runtime(&rt).await?;
         let _ = rt
             .store
             .set_my_reactions_for_target(room_id, target, &my_reactions);
@@ -2563,7 +2574,9 @@ impl MessengerEngine {
                 let _ = rt.store.mark_dirty_targets(&[(room_id, target)]);
             }
         }
-        let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+        if self.ensure_same_runtime(&rt).await.is_ok() {
+            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+        }
         Ok(added_id.is_some())
     }
 

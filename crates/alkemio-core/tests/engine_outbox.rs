@@ -11400,5 +11400,251 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
     );
     assert_eq!(tl[0].reactions[0].my_reaction_event_id, None);
 
+    // Delayed `/relations` write MUST NOT resurrect ownership of a tombstoned reaction ID!
+    acct_store
+        .set_my_reactions_for_target(room_id, target_id, &[("👍".to_string(), my_rxn_id)])
+        .unwrap();
+    acct_store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: target_id,
+            matrix_event_id: codec.format_event(target_id),
+            room_id,
+            sender_id: me,
+            sender_name: Some("Alice".into()),
+            sender_avatar_mxc: None,
+            timestamp_ms: 1000,
+            content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+                plain: "two people reacted".into(),
+                html: None,
+                mentions: alkemio_domain::Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![alkemio_domain::ReactionGroup {
+                key: "👍".into(),
+                count: 1,
+                reacted_by_me: false,
+                my_reaction_event_id: None,
+            }],
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
+    let tl_after_stale = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert!(
+        !tl_after_stale[0].reactions[0].reacted_by_me,
+        "tombstoned reaction ID must never be reinserted by delayed set_my_reactions_for_target"
+    );
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_toggle_reaction_rejected_after_account_switch_and_different_emojis_serialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor_a = ActorId(Uuid::new_v4());
+    let actor_b = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let target_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+
+    let live_reactions: Arc<Mutex<Vec<(String, MessageId)>>> = Arc::new(Mutex::new(Vec::new()));
+    let live_reactions_srv = live_reactions.clone();
+    let saw_b_mutation = Arc::new(AtomicBool::new(false));
+    let saw_b_mutation_srv = saw_b_mutation.clone();
+    let gate_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_entered_srv = gate_entered.clone();
+    let release_gate = Arc::new(AtomicBool::new(false));
+    let release_gate_srv = release_gate.clone();
+    let relations_calls = Arc::new(AtomicUsize::new(0));
+    let relations_calls_srv = relations_calls.clone();
+    let codec_srv = codec.clone();
+
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_target: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(target_id).as_bytes()).collect();
+    let relations_path = format!(
+        "/_matrix/client/v1/rooms/{encoded_room}/relations/{encoded_target}/m.annotation/m.reaction?dir=f&limit=100"
+    );
+    let event_path = format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_target}");
+    let send_rxn_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/send/m.reaction/");
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 0 } },
+                    "rooms": {}
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == relations_path {
+            let call_idx = relations_calls_srv.fetch_add(1, Ordering::SeqCst);
+            if call_idx == 2 {
+                // Hold the 3rd `/relations` call (Account A's first click in phase 2) until switched to B!
+                gate_entered_srv.notify_one();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !release_gate_srv.load(Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            let chunk: Vec<serde_json::Value> = live_reactions_srv
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, id)| {
+                    json!({
+                        "type": "m.reaction",
+                        "event_id": codec_srv.format_event(*id),
+                        "sender": codec_srv.format_user(actor_a),
+                        "origin_server_ts": 2000,
+                        "content": {
+                            "m.relates_to": {
+                                "rel_type": "m.annotation",
+                                "event_id": codec_srv.format_event(target_id),
+                                "key": k
+                            }
+                        }
+                    })
+                })
+                .collect();
+            return (200, serde_json::to_vec(&json!({ "chunk": chunk })).unwrap());
+        }
+        if req.method == "PUT" && req.path.starts_with(&send_rxn_prefix) {
+            if req.auth.as_deref() == Some("Bearer tok-account-b") {
+                saw_b_mutation_srv.store(true, Ordering::SeqCst);
+            }
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            let key = body["m.relates_to"]["key"].as_str().unwrap().to_string();
+            let id = MessageId(Uuid::new_v4());
+            live_reactions_srv.lock().unwrap().push((key, id));
+            return (
+                200,
+                serde_json::to_vec(&json!({ "event_id": codec_srv.format_event(id) })).unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == event_path {
+            let agg: Vec<serde_json::Value> = live_reactions_srv
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, _)| json!({ "type": "m.reaction", "key": k, "count": 1 }))
+                .collect();
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(target_id),
+                    "sender": codec_srv.format_user(actor_a),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "serialize emojis" },
+                    "unsigned": { "m.relations": { "m.annotation": { "chunk": agg } } }
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-a".into()),
+            access_token: "tok-account-a".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    // Phase 1: Two concurrent DIFFERENT emojis on the same message serialize so neither
+    // parent-event refresh overwrites the other!
+    let (r_up, r_fire) = tokio::join!(
+        engine.toggle_reaction(room_id, target_id, "👍"),
+        engine.toggle_reaction(room_id, target_id, "🔥"),
+    );
+    assert!(r_up.unwrap());
+    assert!(r_fire.unwrap());
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl[0].reactions.len(), 2);
+    assert!(tl[0].reactions.iter().all(|g| g.reacted_by_me));
+
+    // Phase 2: Account A starts toggle 1 (blocked at `/relations`), queues toggle 2 on the
+    // per-target lock, then engine switches to Account B. Toggle 2 MUST reject with
+    // `Unauthenticated` and NEVER mutate under Account B's bearer token!
+    let eng1 = engine.clone();
+    let t1 = tokio::spawn(async move { eng1.toggle_reaction(room_id, target_id, "🚀").await });
+    gate_entered.notified().await;
+
+    let eng2 = engine.clone();
+    let t2 = tokio::spawn(async move { eng2.toggle_reaction(room_id, target_id, "🎯").await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Switch session to Account B while `t2` is queued waiting on the per-target lock!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: codec.format_user(actor_b),
+            device_id: DeviceId("dev-b".into()),
+            access_token: "tok-account-b".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    release_gate.store(true, Ordering::SeqCst);
+    let _ = t1.await.unwrap();
+    let res2 = t2.await.unwrap();
+    assert!(
+        matches!(res2, Err(DomainError::Unauthenticated(_))),
+        "queued reaction from Account A must reject after switch to Account B, got {res2:?}"
+    );
+    assert!(
+        !saw_b_mutation.load(Ordering::SeqCst),
+        "displaced Account A toggle must NEVER send a mutation with Account B's bearer token"
+    );
+
     engine.shutdown().await.unwrap();
 }
