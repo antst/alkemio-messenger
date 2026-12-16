@@ -156,6 +156,13 @@ CREATE TABLE IF NOT EXISTS room_pending_receipts (
     event_id TEXT NOT NULL,
     PRIMARY KEY (room_id, kind, event_id)
 );
+
+CREATE TABLE IF NOT EXISTS room_event_timestamps (
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    PRIMARY KEY (room_id, event_id)
+);
 "#;
 
 /// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests
@@ -400,6 +407,11 @@ impl LocalStore {
                 .map_err(sql_err)?;
                 tx.execute(
                     "DELETE FROM room_pending_receipts WHERE room_id = ?1",
+                    params![id],
+                )
+                .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM room_event_timestamps WHERE room_id = ?1",
                     params![id],
                 )
                 .map_err(sql_err)?;
@@ -1910,8 +1922,8 @@ impl LocalStore {
         let mut touched_rooms: HashSet<RoomId> = HashSet::new();
         for item in items {
             let (stored, cleared) = upsert_message_on(&tx, item)?;
+            touched_rooms.insert(item.room_id);
             if let Some(clean) = stored {
-                touched_rooms.insert(clean.room_id);
                 sanitized.push(clean);
             }
             preview_cleared |= cleared;
@@ -2686,9 +2698,21 @@ fn message_timestamp_on(
     room_key: &str,
     event_id: MessageId,
 ) -> DomainResult<Option<i64>> {
+    let event_key = event_id.0.to_string();
+    if let Some(ts) = conn
+        .query_row(
+            "SELECT timestamp_ms FROM messages WHERE room_id = ?1 AND id = ?2",
+            params![room_key, event_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+    {
+        return Ok(Some(ts));
+    }
     conn.query_row(
-        "SELECT timestamp_ms FROM messages WHERE room_id = ?1 AND id = ?2",
-        params![room_key, event_id.0.to_string()],
+        "SELECT timestamp_ms FROM room_event_timestamps WHERE room_id = ?1 AND event_id = ?2",
+        params![room_key, event_key],
         |r| r.get(0),
     )
     .optional()
@@ -2883,7 +2907,18 @@ fn upsert_message_on(
                 }
             }
             Some(None) => {}
-            None => return Ok((None, preview_cleared)),
+            None => {
+                // Persist the fetched `origin_server_ts` independently of `messages` so an
+                // uncached redacted read-marker or receipt anchor can still be ordered by
+                // `resolve_pending_receipts_on` without inserting an unplaced redacted row.
+                conn.execute(
+                    "INSERT INTO room_event_timestamps (room_id, event_id, timestamp_ms) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(room_id, event_id) DO UPDATE SET timestamp_ms = excluded.timestamp_ms",
+                    params![room_key, event_key, effective_item.timestamp_ms],
+                )
+                .map_err(sql_err)?;
+                return Ok((None, preview_cleared));
+            }
         }
     }
     if !effective_item.reactions.is_empty() {
@@ -4002,6 +4037,68 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(delayed_older_res.fully_read_event_id, Some(latest_cached));
+
+        // An uncached REDACTED old anchor (`redacted_anchor`, ts=1000) skipped by `messages` MUST
+        // persist its timestamp in `room_event_timestamps` so pending newer `fully_read` (`ts=5000`)
+        // resolves immediately on reconcile instead of stranding!
+        let room_redacted_uuid = Uuid::new_v4();
+        let room_redacted = RoomId(room_redacted_uuid);
+        let redacted_anchor = MessageId(Uuid::new_v4());
+        let newer_marker = MessageId(Uuid::new_v4());
+        let mut r_room = sample_room(room_redacted_uuid, RoomKind::Direct, false, 5000, 1);
+        r_room.fully_read_event_id = Some(redacted_anchor);
+        r_room.last_message_id = Some(newer_marker);
+        store.sync_rooms(&[r_room]).unwrap();
+        let newer_item = TimelineItem {
+            timestamp_ms: 5000,
+            ..sample_echo(room_redacted, newer_marker, "newer visible")
+        };
+        let (_, _) = store.upsert_messages_batch(&[newer_item]).unwrap();
+        // Deferred because `redacted_anchor` is not cached yet.
+        let _ = store
+            .set_room_fully_read(room_redacted, newer_marker, true)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_room(room_redacted)
+                .unwrap()
+                .unwrap()
+                .fully_read_event_id,
+            Some(redacted_anchor)
+        );
+        // Reconcile fetches the redacted anchor with `timestamp_ms = 1000` (skipped from `messages`!).
+        let redacted_item = TimelineItem {
+            id: redacted_anchor,
+            matrix_event_id: format!("${}", redacted_anchor.0),
+            room_id: room_redacted,
+            sender_id: ActorId(Uuid::new_v4()),
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 1000,
+            content: MessageContent::Redacted,
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: SendState::Sent,
+        };
+        let (_, resolved) = store.upsert_messages_batch(&[redacted_item]).unwrap();
+        assert!(resolved);
+        assert!(
+            store
+                .get_message(room_redacted, redacted_anchor)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .get_room(room_redacted)
+                .unwrap()
+                .unwrap()
+                .fully_read_event_id,
+            Some(newer_marker)
+        );
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.
         let url = "https://alkem.io/messenger";
