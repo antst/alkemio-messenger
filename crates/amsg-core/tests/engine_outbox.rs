@@ -6805,6 +6805,11 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
     let (b_tx, b_rx) = mpsc::channel();
     let (r_tx, r_rx) = mpsc::channel();
     let tmp3 = tempfile::tempdir().unwrap();
+    let wedged_store = Arc::new(WedgedStore {
+        inner: InMemorySecureStore::default(),
+        blocked_tx: Mutex::new(Some(b_tx)),
+        release_rx: Mutex::new(Some(r_rx)),
+    });
     let engine3 = Arc::new(
         MessengerEngine::new(
             EngineConfig::new(
@@ -6814,11 +6819,7 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
                 tmp3.path().to_path_buf(),
                 OidcConfig::default(),
             ),
-            Arc::new(WedgedStore {
-                inner: InMemorySecureStore::default(),
-                blocked_tx: Mutex::new(Some(b_tx)),
-                release_rx: Mutex::new(Some(r_rx)),
-            }),
+            wedged_store.clone(),
         )
         .unwrap(),
     );
@@ -6840,5 +6841,92 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
     .await
     .expect("force_shutdown must not hang on pending_auth.write() held across wedged Keychain");
     let _ = r_tx.send(());
-    let _ = wedged_login.await;
+    let wedged_res = wedged_login.await.unwrap();
+    assert!(
+        matches!(wedged_res, Err(DomainError::Unavailable(_))),
+        "wedged login unblocking after force_shutdown must fail Unavailable, got {wedged_res:?}"
+    );
+    assert!(
+        wedged_store.get("amsg.auth.session.v1").unwrap().is_none(),
+        "failed post-force_shutdown login must be rolled back from SecureStore"
+    );
+
+    // 4. Ambiguous 503 during refresh inside `revoke_matrix_grant()` on 401 MUST NEVER be
+    //    mistaken for confirmed revocation (must return Err to quit prompt, and never replay rt)!
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_hits_srv = refresh_hits.clone();
+    let amb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let amb_addr = amb_listener.local_addr().unwrap();
+    let amb_base = Url::parse(&format!("http://{amb_addr}")).unwrap();
+    let amb_base_str = format!("http://{amb_addr}");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = amb_listener.accept().await else {
+                break;
+            };
+            let b = amb_base_str.clone();
+            let rh = refresh_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let (status, body) = if method == "GET"
+                    && path == "/_matrix/client/v1/auth_metadata"
+                {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{b}/","authorization_endpoint":"{b}/oauth2/auth","token_endpoint":"{b}/oauth2/token"}}"#
+                        ),
+                    )
+                } else if method == "POST" && path == "/oauth2/token" {
+                    if raw.contains("grant_type=refresh_token") {
+                        rh.fetch_add(1, Ordering::SeqCst);
+                        (503, r#"{"error":"server_error"}"#.to_string())
+                    } else {
+                        (
+                            200,
+                            r#"{"access_token":"amb-at","token_type":"Bearer","expires_in":600,"refresh_token":"amb-single-use-rt"}"#.to_string(),
+                        )
+                    }
+                } else if method == "GET" && path == "/_matrix/client/v3/account/whoami" {
+                    // Fail whoami so `RevokeTokenGuard` runs immediately!
+                    (500, r#"{"errcode":"M_UNKNOWN"}"#.to_string())
+                } else if method == "POST" && path == "/_matrix/client/v3/logout" {
+                    // Expired access token -> forces refresh attempt, which returns 503!
+                    (401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#.to_string())
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let tmp4 = tempfile::tempdir().unwrap();
+    let engine4 = MessengerEngine::new(
+        EngineConfig::new(
+            amb_base.clone(),
+            amb_base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp4.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    let req4 = engine4.begin_login().await.unwrap();
+    assert!(engine4.complete_login("c4", &req4.state).await.is_err());
+    // Because refresh failed ambiguously with 503 after spending `amb-single-use-rt`,
+    // `shutdown()` MUST surface an error (NOT silently succeed as confirmed revoked!) and
+    // MUST NOT replay `amb-single-use-rt`!
+    assert!(engine4.shutdown().await.is_err());
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
 }

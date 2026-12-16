@@ -2087,6 +2087,163 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
             .access_token,
         "at-cli-prev"
     );
+
+    // 6. Cold CLI manager where pre-write `get()` ALSO fails -> MUST NOT call `delete()`!
+    struct FailGetAndSetStore {
+        inner: InMemorySecureStore,
+        fail_ops: std::sync::atomic::AtomicBool,
+        delete_calls: AtomicUsize,
+    }
+    impl SecureStore for FailGetAndSetStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            if self.fail_ops.load(Ordering::SeqCst) {
+                return Err(DomainError::Storage("keychain read error".into()));
+            }
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            if self.fail_ops.load(Ordering::SeqCst) {
+                return Err(DomainError::Storage("keychain write error".into()));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete(key)
+        }
+    }
+    let fgs = Arc::new(FailGetAndSetStore {
+        inner: InMemorySecureStore::default(),
+        fail_ops: std::sync::atomic::AtomicBool::new(false),
+        delete_calls: AtomicUsize::new(0),
+    });
+    let mgr_seed = TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        fgs.clone(),
+    );
+    mgr_seed
+        .set_session(make_sess("keep", "at-keep"))
+        .await
+        .unwrap();
+    let cold_mgr = TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        fgs.clone(),
+    );
+    fgs.fail_ops.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        cold_mgr.set_session(make_sess("new", "at-new")).await,
+        Err(DomainError::Storage(_))
+    ));
+    assert_eq!(
+        fgs.delete_calls.load(Ordering::SeqCst),
+        0,
+        "failed pre-write get() must never trigger store.delete()"
+    );
+    fgs.fail_ops.store(false, Ordering::SeqCst);
+    assert_eq!(
+        cold_mgr
+            .read_stored_session()
+            .unwrap()
+            .unwrap()
+            .access_token,
+        "at-keep"
+    );
+
+    // 7. Dirty rotated refresh token (`rot-rt`) in RAM while disk holds WAL-erased `None`:
+    //    a failed account switch MUST restore/preserve `rot-rt` from RAM, NEVER rolling back
+    //    to the stale WAL-erased disk record!
+    let rot_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rot_addr = rot_listener.local_addr().unwrap();
+    let rot_base = Url::parse(&format!("http://{rot_addr}")).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = rot_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"access_token":"dirty-rot-at","token_type":"Bearer","expires_in":600,"refresh_token":"dirty-rot-rt"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    struct FailSpecificWriteStore {
+        inner: InMemorySecureStore,
+        fail_substr: Mutex<Option<String>>,
+    }
+    impl SecureStore for FailSpecificWriteStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            if let Some(ref sub) = *self.fail_substr.lock().unwrap()
+                && value.contains(sub.as_str())
+            {
+                return Err(DomainError::Storage("targeted write failure".into()));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)
+        }
+    }
+    let dirty_store = Arc::new(FailSpecificWriteStore {
+        inner: InMemorySecureStore::default(),
+        fail_substr: Mutex::new(Some("dirty-rot-at".into())),
+    });
+    let dirty_mgr = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        dirty_store.clone(),
+    ));
+    let mut dirty_sess = make_sess("dirty-a", "old-a");
+    dirty_sess.homeserver_url = rot_base.clone();
+    dirty_sess.expires_at_unix_secs = Some(1);
+    let rot_meta = amsg_auth::AuthMetadata {
+        issuer: rot_base.to_string(),
+        authorization_endpoint: rot_base.join("/auth").unwrap().to_string(),
+        token_endpoint: rot_base.join("/token").unwrap().to_string(),
+        revocation_endpoint: None,
+        registration_endpoint: None,
+        account_management_uri: None,
+    };
+    let g_dirty = dirty_mgr
+        .set_session_with_metadata(dirty_sess, Some(rot_meta))
+        .await
+        .unwrap();
+    // Rotation succeeds on server, WAL erased disk to `None`, final persist of `dirty-rot-at` fails.
+    assert!(matches!(
+        dirty_mgr.scoped_provider(g_dirty).access_token().await,
+        Err(DomainError::Storage(_))
+    ));
+    assert!(
+        dirty_mgr
+            .read_stored_session()
+            .unwrap()
+            .unwrap()
+            .refresh_token
+            .is_none()
+    );
+    // Now an account switch to B fails while `dirty-rot-at` ALSO still fails to write ->
+    // `dirty` MUST remain true so `shutdown_and_drain()` still saves `dirty-rot-rt` once storage recovers!
+    *dirty_store.fail_substr.lock().unwrap() = Some("at-switch-b".into());
+    assert!(matches!(
+        dirty_mgr
+            .set_session(make_sess("switch-b", "at-switch-b"))
+            .await,
+        Err(DomainError::Storage(_))
+    ));
+    // Rollback from authoritative RAM restored `dirty-rot-rt` directly to disk!
+    let recovered = dirty_mgr.read_stored_session().unwrap().unwrap();
+    assert_eq!(recovered.access_token, "dirty-rot-at");
+    assert_eq!(recovered.refresh_token.as_deref(), Some("dirty-rot-rt"));
 }
 
 #[tokio::test]

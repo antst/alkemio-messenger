@@ -308,19 +308,6 @@ impl TokenManager {
         }
     }
 
-    /// Constructs an isolated in-memory `TokenProvider` backed by a single-flight ephemeral
-    /// `TokenManager` (used for retrying `/_matrix/client/v3/logout` on an aborted login grant
-    /// even after its 10-minute access token has expired while its 14-day refresh grant lives).
-    pub fn new_ephemeral_provider(
-        oidc: OidcClient,
-        config: OidcConfig,
-        session: AuthSession,
-        metadata: Option<AuthMetadata>,
-    ) -> Arc<dyn TokenProvider> {
-        let (ephemeral, gen_id) = Self::new_ephemeral(oidc, config, session, metadata);
-        Arc::new(ephemeral).scoped_provider(gen_id)
-    }
-
     fn new_ephemeral(
         oidc: OidcClient,
         config: OidcConfig,
@@ -432,19 +419,35 @@ impl TokenManager {
                             "token manager is shut down".into(),
                         ));
                     }
-                    // Snapshot the actual pre-write disk record BEFORE mutating storage so an
-                    // uncertain write error (e.g. post-rename dir sync) reconciles against the
-                    // real pre-write record rather than deleting a previously saved CLI profile
-                    // when `st.session` is `None`.
-                    let prior_disk_raw = store.get(SESSION_STORE_KEY).ok();
+                    // When RAM has no active session (cold CLI login), snapshot the actual
+                    // pre-write disk record BEFORE mutating storage — preserving `Err(_)`
+                    // distinctly from `Ok(None)` so a failed pre-write read can NEVER trigger
+                    // deleting an existing profile on disk.
+                    let prior_disk = if st.session.is_none() {
+                        Some(store.get(SESSION_STORE_KEY))
+                    } else {
+                        None
+                    };
                     match replacement {
                         Some((new_sess, new_meta)) => {
                             let serialized = serde_json::to_string(&new_sess).map_err(|e| {
                                 DomainError::Storage(format!("serialize session: {e}"))
                             })?;
                             if let Err(err) = store.set(SESSION_STORE_KEY, &serialized) {
-                                reconcile_uncertain_store_error(store, st, prior_disk_raw, &err);
+                                reconcile_uncertain_store_error(store, st, prior_disk, &err);
                                 return Err(err);
+                            }
+                            // Re-check lock-free `closed_flag` AFTER `store.set`: if
+                            // `force_shutdown()` fired while Keychain blocked, roll back the
+                            // just-written session so a failed login can NEVER be restored on
+                            // relaunch!
+                            if st.closed || closed_flag.load(Ordering::Acquire) {
+                                st.closed = true;
+                                let unavail = DomainError::Unavailable(
+                                    "token manager shut down during credential save".into(),
+                                );
+                                reconcile_uncertain_store_error(store, st, prior_disk, &unavail);
+                                return Err(unavail);
                             }
                             st.generation += 1;
                             let g = st.generation;
@@ -463,8 +466,16 @@ impl TokenManager {
                         }
                         None => {
                             if let Err(err) = store.delete(SESSION_STORE_KEY) {
-                                reconcile_uncertain_store_error(store, st, prior_disk_raw, &err);
+                                reconcile_uncertain_store_error(store, st, prior_disk, &err);
                                 return Err(err);
+                            }
+                            if st.closed || closed_flag.load(Ordering::Acquire) {
+                                st.closed = true;
+                                let unavail = DomainError::Unavailable(
+                                    "token manager shut down during credential wipe".into(),
+                                );
+                                reconcile_uncertain_store_error(store, st, prior_disk, &unavail);
+                                return Err(unavail);
                             }
                             st.generation += 1;
                             let g = st.generation;
@@ -979,23 +990,32 @@ fn reconcile_dirty_in_state(store: &dyn SecureStore, st: &mut TokenState) -> Dom
 }
 
 /// Handles an uncertain `SecureStore` mutation error (e.g. a post-rename directory fsync
-/// failure where the file on disk may already reflect the aborted write/delete) by immediately
-/// attempting to restore disk to match the actual pre-write disk record (falling back to RAM
-/// `st.session` only if the pre-write read failed). If rollback also fails, marks `dirty = true`
-/// and retains `rollback_raw` so subsequent retries/shutdown reconcile disk without ever wiping
-/// a previously saved profile.
+/// failure where the file on disk may already reflect the aborted write/delete, or a
+/// `force_shutdown()` racing a blocked Keychain write):
+/// - If RAM holds an active session (`st.session.is_some()`), RAM is ALWAYS authoritative
+///   (preserving any freshly rotated dirty refresh token rather than rolling back to a stale
+///   WAL-erased disk record!). Attempts `persist_session_in_state(store, st)`, which keeps
+///   `st.dirty = true` if writing fails.
+/// - If RAM is empty (`st.session.is_none()`, e.g. cold CLI login), reconciles strictly
+///   against the confirmed pre-write disk snapshot:
+///   - `Some(Ok(Some(raw)))` -> restore `raw` (or keep `rollback_raw` + `dirty` on failure).
+///   - `Some(Ok(None))` -> confirmed empty before write -> delete (or keep `rollback_raw` + `dirty`).
+///   - `Some(Err(_))` / `None` -> pre-write disk state unknown -> NEVER delete; mark `dirty`.
 fn reconcile_uncertain_store_error(
     store: &dyn SecureStore,
     st: &mut TokenState,
-    prior_disk_raw: Option<Option<String>>,
+    prior_disk: Option<DomainResult<Option<String>>>,
     err: &DomainError,
 ) {
-    let target_raw = match prior_disk_raw {
-        Some(raw_opt) => raw_opt,
-        None => st
-            .session
-            .as_ref()
-            .and_then(|s| serde_json::to_string(s).ok()),
+    if st.session.is_some() {
+        let _ = persist_session_in_state(store, st);
+        return;
+    }
+    let Some(Ok(target_raw)) = prior_disk else {
+        st.dirty = true;
+        st.rollback_raw = None;
+        st.last_persist_error = Some(err.clone());
+        return;
     };
     let rollback = match &target_raw {
         Some(raw) => store.set(SESSION_STORE_KEY, raw),
