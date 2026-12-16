@@ -1714,15 +1714,19 @@ impl LocalStore {
                     room.unread_count = 0;
                     room.highlight_count = 0;
                 }
-            } else if receipt_covers_latest(
-                receipt_id,
-                None,
-                room.last_message_id,
-                room.last_message_ts_ms,
-            ) {
-                room.unread_count = 0;
-                room.highlight_count = 0;
             } else {
+                if receipt_covers_latest(
+                    receipt_id,
+                    None,
+                    room.last_message_id,
+                    room.last_message_ts_ms,
+                ) {
+                    room.unread_count = 0;
+                    room.highlight_count = 0;
+                }
+                // Always queue an uncached receipt for `local_read_receipt_ts_ms` resolution
+                // even when an immediate clear was safe (e.g. `last_message_ts_ms == None`),
+                // so a delayed sync snapshot cannot resurrect unread counts after hydration.
                 tx.execute(
                     "INSERT INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
                      VALUES (?1, 'local_read', ?2, 1)
@@ -4365,6 +4369,38 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|r| r.id == room_deferred_rcpt)
+        );
+
+        // An uncached receipt on a room whose `last_message_ts_ms` is `None` clears unread
+        // immediately AND STILL queues `kind = 'local_read'` so hydrating the event populates
+        // `local_read_receipt_ts_ms` and blocks delayed sync snapshots from resurrecting unread!
+        let room_nots_uuid = Uuid::new_v4();
+        let room_nots = RoomId(room_nots_uuid);
+        let nots_receipt = MessageId(Uuid::new_v4());
+        let mut nots_room = sample_room(room_nots_uuid, RoomKind::Direct, false, 0, 2);
+        nots_room.last_message_ts_ms = None;
+        nots_room.last_message_id = Some(nots_receipt);
+        store.sync_rooms(&[nots_room]).unwrap();
+        let immediate_clear = store
+            .set_room_fully_read(room_nots, nots_receipt, Some(nots_receipt))
+            .unwrap()
+            .unwrap();
+        assert_eq!(immediate_clear.unread_count, 0);
+        // Hydrate `nots_receipt` at `ts=4000`, resolving `local_read_receipt_ts_ms = 4000`.
+        let (_, _) = store
+            .upsert_messages_batch(&[TimelineItem {
+                timestamp_ms: 4000,
+                ..sample_echo(room_nots, nots_receipt, "hydrated no-ts receipt")
+            }])
+            .unwrap();
+        // Delayed sync snapshot at `ts=4000` with stale `unread_count = 2` MUST be suppressed!
+        let mut stale_nots_sync = sample_room(room_nots_uuid, RoomKind::Direct, false, 4000, 2);
+        stale_nots_sync.last_message_id = Some(nots_receipt);
+        store.sync_rooms(&[stale_nots_sync]).unwrap();
+        assert_eq!(
+            store.get_room(room_nots).unwrap().unwrap().unread_count,
+            0,
+            "resolved local_read_receipt_ts_ms must suppress delayed sync even after immediate no-ts clear"
         );
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.
