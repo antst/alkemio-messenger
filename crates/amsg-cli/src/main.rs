@@ -226,12 +226,7 @@ async fn finish_with_shutdown<T>(
 }
 
 fn build_profile(globals: &CliGlobals, redirect_uri: Url) -> DomainResult<ProfileContext> {
-    // Bind `FileSecureStore` to `globals.binding()` so writing/deleting `amsg.auth.session.v1`
-    // atomically writes/removes `amsg.cli.profile_binding.v1` in a single rename(2).
-    let store = Arc::new(FileSecureStore::new_with_binding(
-        globals.data_dir.join("secrets.json"),
-        Some(globals.binding()),
-    )?);
+    let store = Arc::new(FileSecureStore::new(globals.data_dir.join("secrets.json"))?);
     let engine = MessengerEngine::new(
         EngineConfig::new(
             globals.homeserver_url.clone(),
@@ -300,6 +295,9 @@ async fn cmd_login(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     let loopback = LoopbackCallbackServer::bind().await?;
     let redirect_uri = loopback.redirect_uri().clone();
     let profile = build_profile(&globals, redirect_uri)?;
+    profile
+        .store
+        .verify_binding_if_present(&globals.binding())?;
     let auth_req = profile.engine.begin_login().await?;
 
     println!("Open this URL in your browser to sign in:");

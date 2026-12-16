@@ -7,8 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use amsg_auth::{
-    AuthMetadata, AuthorizationRequest, LogoutTokenProvider, OidcClient, OidcConfig, SecureStore,
-    StaticTokenProvider, TokenManager, TokenProvider,
+    AuthMetadata, AuthorizationRequest, LogoutTokenProvider, OidcClient, OidcConfig,
+    ReplaceSessionError, SecureStore, StaticTokenProvider, TokenEndpointError, TokenManager,
+    TokenProvider,
 };
 use amsg_domain::{
     ActorId, AuthSession, ChatFilter, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
@@ -177,9 +178,6 @@ impl Drop for LoginExchangeGuard {
 struct LoginGrantState {
     access_token: String,
     refresh_token: Option<String>,
-    /// True whenever Hydra originally issued a refresh token for this grant so exhausting it
-    /// via an ambiguous network/5xx error is never mistaken for confirmed server revocation.
-    had_refresh_token: bool,
     metadata: AuthMetadata,
 }
 
@@ -187,6 +185,7 @@ struct LoginGrantState {
 struct PendingLoginRevocation {
     id: Uuid,
     state: Arc<Mutex<LoginGrantState>>,
+    in_flight: Arc<InFlightSlot>,
 }
 
 enum RevokeGrantOutcome {
@@ -236,11 +235,10 @@ struct ArmedLoginRevocation {
 }
 
 /// Cancel-safe guard revoking a freshly exchanged Matrix grant via
-/// `POST /_matrix/client/v3/logout` (with single-use refresh fallback if the 10-minute
-/// access token expired while its 14-day refresh grant lives) if `complete_login` errors OR
-/// its future is dropped before credential commit. Owns `LoginExchangeGuard` so graceful
-/// `shutdown()` waits until even a detached post-cancellation revocation completes, queues
-/// a retry entry, or marks `ambiguous_login_activation` if refresh fails ambiguously.
+/// `POST /_matrix/client/v3/logout` (with detached single-flight `InFlightSlot` execution
+/// shared with `drain_pending_login_revocations()`). Registers the grant in
+/// `pending_revocations` BEFORE spawning revocation so timeouts or overlapping shutdowns
+/// coalesce onto the same detached attempt without losing a rotated refresh token.
 struct RevokeTokenGuard {
     armed: Option<ArmedLoginRevocation>,
 }
@@ -277,9 +275,6 @@ impl RevokeTokenGuard {
 
     async fn revoke_now(&mut self) {
         if let Some(armed) = self.armed.take() {
-            // Transfer to a detached task BEFORE awaiting so cancelling the caller mid-revocation
-            // never drops the outbound `POST /_matrix/client/v3/logout` request, and keep
-            // `login_guard` alive until revocation finishes or records its outcome.
             let _ = tokio::spawn(run_armed_login_revocation(armed)).await;
         }
     }
@@ -296,44 +291,124 @@ impl Drop for RevokeTokenGuard {
 }
 
 async fn run_armed_login_revocation(armed: ArmedLoginRevocation) {
-    match revoke_matrix_grant(
-        &armed.http,
-        &armed.oidc,
-        &armed.oidc_config,
-        &armed.homeserver_url,
-        &armed.state,
+    let entry = PendingLoginRevocation {
+        id: Uuid::new_v4(),
+        state: armed.state,
+        in_flight: InFlightSlot::new(),
+    };
+    // Register BEFORE spawning/awaiting so overlapping `shutdown()` coalesces onto this entry.
+    armed.pending_revocations.lock().await.push(entry.clone());
+    let _ = execute_pending_login_revocation(
+        entry,
+        armed.http,
+        armed.oidc,
+        armed.oidc_config,
+        armed.homeserver_url,
+        armed.pending_revocations,
+        armed.ambiguous_flag,
     )
-    .await
-    {
-        RevokeGrantOutcome::ConfirmedRevoked => {}
-        RevokeGrantOutcome::Retryable(err) => {
-            warn!(error = %err, "aborted login revocation failed; retaining grant for shutdown retry");
-            armed
-                .pending_revocations
-                .lock()
-                .await
-                .push(PendingLoginRevocation {
-                    id: Uuid::new_v4(),
-                    state: armed.state,
+    .await;
+    drop(armed.login_guard);
+}
+
+/// Shared single-flight execution path for both initial aborted-login revocation and
+/// `shutdown()` retries. Spawns a detached task for the slot winner so cancelling/timing out
+/// a caller never loses a Hydra refresh rotation or lets overlapping callers race.
+async fn execute_pending_login_revocation(
+    entry: PendingLoginRevocation,
+    http: reqwest::Client,
+    oidc: OidcClient,
+    oidc_config: OidcConfig,
+    homeserver_url: Url,
+    pending_revocations: Arc<Mutex<Vec<PendingLoginRevocation>>>,
+    ambiguous_flag: Arc<AtomicBool>,
+) -> DomainResult<()> {
+    loop {
+        match entry.in_flight.try_claim() {
+            ClaimOutcome::Claimed(slot_guard) => {
+                let rx_slot = entry.in_flight.clone();
+                let http_bg = http.clone();
+                let oidc_bg = oidc.clone();
+                let oidc_cfg_bg = oidc_config.clone();
+                let homeserver_bg = homeserver_url.clone();
+                let state_bg = entry.state.clone();
+                let entry_id = entry.id;
+                let pending_bg = pending_revocations.clone();
+                let ambiguous_bg = ambiguous_flag.clone();
+                // Synchronously spawn detached task BEFORE any `.await` so cancelling this
+                // caller cannot abort an in-flight Hydra refresh rotation or `/v3/logout`!
+                tokio::spawn(async move {
+                    let outcome = revoke_matrix_grant(
+                        &http_bg,
+                        &oidc_bg,
+                        &oidc_cfg_bg,
+                        &homeserver_bg,
+                        &state_bg,
+                    )
+                    .await;
+                    match outcome {
+                        RevokeGrantOutcome::ConfirmedRevoked => {
+                            pending_bg.lock().await.retain(|e| e.id != entry_id);
+                            slot_guard.finish(&Ok(()), true);
+                        }
+                        RevokeGrantOutcome::Retryable(err) => {
+                            warn!(error = %err, "aborted login revocation failed; retaining grant for retry");
+                            slot_guard.finish(&Err(err), false);
+                        }
+                        RevokeGrantOutcome::Unconfirmable(err) => {
+                            // Set sticky warning BEFORE removing the entry so neither an
+                            // earlier retryable error nor a later timeout can ever mask it.
+                            warn!(error = %err, "aborted login revocation unconfirmable; retaining sticky quit warning");
+                            ambiguous_bg.store(true, Ordering::Release);
+                            pending_bg.lock().await.retain(|e| e.id != entry_id);
+                            slot_guard.finish(&Err(err), true);
+                        }
+                    }
                 });
-        }
-        RevokeGrantOutcome::Unconfirmable(err) => {
-            warn!(error = %err, "aborted login revocation could not be confirmed after interrupted refresh");
-            armed.ambiguous_flag.store(true, Ordering::Release);
+                // Now await the same slot outcome (if we time out here, the detached task continues).
+                match rx_slot.try_claim() {
+                    ClaimOutcome::Running(rx) => {
+                        if let Some(res) = wait_inflight_result(rx).await {
+                            return res;
+                        }
+                        continue;
+                    }
+                    ClaimOutcome::Done(res) => return res,
+                    ClaimOutcome::Claimed(g) => {
+                        drop(g);
+                        let still_pending = pending_revocations
+                            .lock()
+                            .await
+                            .iter()
+                            .any(|e| e.id == entry.id);
+                        if !still_pending {
+                            return Ok(());
+                        }
+                        return Err(DomainError::Unavailable(
+                            "aborted login revocation failed; retry required".into(),
+                        ));
+                    }
+                }
+            }
+            ClaimOutcome::Running(rx) => {
+                if let Some(res) = wait_inflight_result(rx).await {
+                    return res;
+                }
+            }
+            ClaimOutcome::Done(res) => return res,
         }
     }
-    drop(armed.login_guard);
 }
 
 /// Revokes a Matrix device grant via `POST /_matrix/client/v3/logout`, strictly distinguishing:
 /// - `ConfirmedRevoked`: `/v3/logout` returned `2xx`, OR `/v3/logout` returned `401` and
-///   either no refresh token was ever issued OR Hydra explicitly rejected refresh with
-///   `400 invalid_grant` (`DomainError::Unauthenticated`).
+///   Hydra explicitly rejected the refresh token with HTTP 400 `error == "invalid_grant"`
+///   ([`TokenEndpointError::InvalidGrant`]).
 /// - `Retryable`: `/v3/logout` returned `5xx`/network (including after a successful refresh);
-///   keep the entry queued for Retry.
-/// - `Unconfirmable`: refreshing the expired access token failed ambiguously (`5xx`/network)
-///   after dispatching the single-use refresh token, so it cannot be replayed OR treated as
-///   confirmed revoked; surface the failure to the quit prompt.
+///   keeps the entry and latest credentials queued for Retry.
+/// - `Unconfirmable`: `/v3/logout` returned `401` with no usable refresh token, OR refreshing
+///   returned anything other than `400 invalid_grant` (`invalid_client`, 401/403, 5xx,
+///   transport); sets the sticky quit warning rather than falsely claiming confirmation.
 async fn revoke_matrix_grant(
     http: &reqwest::Client,
     oidc: &OidcClient,
@@ -377,34 +452,26 @@ async fn revoke_matrix_grant(
     }
 
     // 401 on `/v3/logout`: access token may have expired while the 14-day refresh grant lives!
-    let (rt_opt, had_refresh, metadata) = {
+    // Only the detached slot winner runs this function, so taking `refresh_token` is exclusive.
+    let (rt_opt, metadata) = {
         let mut guard = state_lock.lock().await;
-        // Take the single-use refresh token BEFORE dispatch so it is NEVER replayed!
-        (
-            guard.refresh_token.take(),
-            guard.had_refresh_token,
-            guard.metadata.clone(),
-        )
+        (guard.refresh_token.take(), guard.metadata.clone())
     };
     let Some(rt) = rt_opt else {
-        return if had_refresh {
-            RevokeGrantOutcome::Unconfirmable(DomainError::Network(
-                "login revocation could not be confirmed after refresh token was spent".into(),
-            ))
-        } else {
-            RevokeGrantOutcome::ConfirmedRevoked
-        };
+        return RevokeGrantOutcome::Unconfirmable(DomainError::Network(
+            "login revocation could not be confirmed: access token rejected (401) and no refresh token available".into(),
+        ));
     };
 
-    let rotated = match oidc.refresh(&metadata, oidc_config, &rt).await {
+    let rotated = match oidc.refresh_typed(&metadata, oidc_config, &rt).await {
         Ok(r) => r,
-        Err(DomainError::Unauthenticated(_)) => {
-            // Hydra explicitly confirmed `400 invalid_grant` -> device grant is dead!
+        Err(TokenEndpointError::InvalidGrant) => {
+            // Hydra explicitly returned HTTP 400 `error == "invalid_grant"`.
             return RevokeGrantOutcome::ConfirmedRevoked;
         }
-        Err(err) => {
-            // Ambiguous 5xx/network failure after dispatching single-use `rt`: NEVER replay
-            // and NEVER mistake local credential loss for confirmed revocation!
+        Err(TokenEndpointError::Other(err)) => {
+            // Any non-`invalid_grant` rejection (`invalid_client`, 401/403, 5xx, transport)
+            // does NOT confirm device revocation; surface sticky warning without replaying `rt`.
             return RevokeGrantOutcome::Unconfirmable(err);
         }
     };
@@ -860,28 +927,27 @@ impl MessengerEngine {
 
         let token_resp = match self
             .oidc
-            .exchange_code(&metadata, &self.config.oidc, code, &pending.pkce_verifier)
+            .exchange_code_typed(&metadata, &self.config.oidc, code, &pending.pkce_verifier)
             .await
         {
             Ok(resp) => {
                 login_guard.mark_exchange_resolved();
                 resp
             }
-            Err(err) => {
-                // Clean `Unauthenticated` (`400 invalid_grant`) means Hydra rejected the code
-                // without activating a device; any other error (or future drop before return)
-                // leaves `login_guard.in_exchange == true`, which marks
-                // `ambiguous_login_activation` in `Drop` BEFORE decrementing the counter.
-                if matches!(err, DomainError::Unauthenticated(_)) {
-                    login_guard.mark_exchange_resolved();
-                }
+            Err(TokenEndpointError::InvalidGrant) => {
+                // Only HTTP 400 `error == "invalid_grant"` confirms Hydra rejected the code
+                // without activating a device; any other error or future drop leaves
+                // `login_guard.in_exchange == true`, setting the sticky quit warning in `Drop`.
+                login_guard.mark_exchange_resolved();
+                return Err(TokenEndpointError::InvalidGrant.into_domain_error());
+            }
+            Err(TokenEndpointError::Other(err)) => {
                 return Err(err);
             }
         };
 
         let grant_state = Arc::new(Mutex::new(LoginGrantState {
             access_token: token_resp.access_token.clone(),
-            had_refresh_token: token_resp.refresh_token.is_some(),
             refresh_token: token_resp.refresh_token.clone(),
             metadata: metadata.clone(),
         }));
@@ -989,7 +1055,12 @@ impl MessengerEngine {
         {
             return Ok(Some(active));
         }
-        let Some(session) = self.tokens.read_stored_session()? else {
+        let tokens_for_read = self.tokens.clone();
+        let Some(session) =
+            tokio::task::spawn_blocking(move || tokens_for_read.read_stored_session())
+                .await
+                .map_err(|e| DomainError::Storage(format!("restore read task panicked: {e}")))??
+        else {
             return Ok(None);
         };
         let activated = self
@@ -1080,6 +1151,7 @@ impl MessengerEngine {
         let pending_auth = self.pending_auth.clone();
         let auth_seq = self.auth_seq.clone();
         let shut_down = self.shut_down.clone();
+        let ambiguous_login_activation = self.ambiguous_login_activation.clone();
         let sync_worker = self.sync_worker.clone();
         let outbox_worker = self.outbox_worker.clone();
         let outbox_notify = self.outbox_notify.clone();
@@ -1104,17 +1176,21 @@ impl MessengerEngine {
             // `pending_auth.write()` so a concurrent `begin_login()`, `logout()`, or terminal
             // `shutdown()` cannot interleave between checks and credential commit.
             let (committed_session, generation, displaced_auth) = if let Some(mut ctx) = login_ctx {
-                let commit_res = {
+                let commit_res: Result<_, ReplaceSessionError> = {
                     let _auth_guard = pending_auth.write().await;
                     if shut_down.load(Ordering::Acquire) {
-                        Err(DomainError::Unavailable("engine is shut down".into()))
+                        Err(DomainError::Unavailable("engine is shut down".into()).into())
                     } else if auth_seq.load(Ordering::Acquire) != ctx.attempt_seq {
                         Err(DomainError::Unauthenticated(
                             "login cancelled by concurrent logout or newer login".into(),
-                        ))
+                        )
+                        .into())
                     } else {
                         tokens
-                            .replace_session_with_metadata(session.clone(), Some(ctx.metadata))
+                            .replace_session_with_metadata_checked(
+                                session.clone(),
+                                Some(ctx.metadata),
+                            )
                             .await
                     }
                 };
@@ -1124,11 +1200,17 @@ impl MessengerEngine {
                         (session, g, displaced)
                     }
                     Err(err) => {
-                        // Release `lifecycle_lock` BEFORE remote revocation so a stalled
-                        // `/v3/logout` never blocks subsequent sign-out or sign-in.
                         drop(_lifecycle);
-                        ctx.revoke_guard.revoke_now().await;
-                        return Err(err);
+                        if err.may_have_persisted {
+                            // Never revoke a credential that may have already become the
+                            // selected restorable session on disk; disarm revocation and
+                            // surface the sticky quit warning.
+                            ctx.revoke_guard.disarm();
+                            ambiguous_login_activation.store(true, Ordering::Release);
+                        } else {
+                            ctx.revoke_guard.revoke_now().await;
+                        }
+                        return Err(err.error);
                     }
                 }
             } else if persist_to_store {
@@ -1481,20 +1563,23 @@ impl MessengerEngine {
             let mut login_rx = self.active_login_exchanges.subscribe();
             let _ = login_rx.wait_for(|&count| count == 0).await;
 
-            // Retry any aborted-login `/v3/logout` revocations that failed transiently (5xx /
-            // transport) BEFORE closing, surfacing errors to the quit prompt so Retry can
-            // complete revocation cleanly.
-            self.drain_pending_login_revocations().await?;
+            // 1. Retry any pending aborted-login `/v3/logout` revocations (through shared
+            //    detached `InFlightSlot` execution so timeouts never lose rotated tokens).
+            let revoc_res = self.drain_pending_login_revocations().await;
 
-            // If an in-flight `exchange_code` lost its HTTP response (no bearer returned to
-            // revoke), surface a one-shot warning error to this quit attempt so the user can
-            // choose Cancel or Quit Anyway.
-            if self
-                .ambiguous_login_activation
-                .swap(false, Ordering::AcqRel)
-            {
+            // 2. Always perform a reversible, non-closing credential flush BEFORE returning
+            //    any remote revocation error or sticky warning so an unconfirmed remote
+            //    warning never blocks saving recoverable dirty Keychain credentials!
+            self.tokens.drain_inflight_refresh().await?;
+
+            revoc_res?;
+
+            // 3. Sticky non-consuming read: Retry NEVER silently acknowledges an unconfirmable
+            //    remote activation/revocation; only explicit `force_shutdown()` ("Quit Anyway")
+            //    acknowledges that risk.
+            if self.ambiguous_login_activation.load(Ordering::Acquire) {
                 return Err(DomainError::Network(
-                    "sign-in response was lost before completion; a newly activated device may remain on the server".into(),
+                    "sign-in or login revocation could not be confirmed on the server; an active device may remain".into(),
                 ));
             }
 
@@ -1519,7 +1604,6 @@ impl MessengerEngine {
         if let Some(lifecycle_guard) = lifecycle_opt {
             // Synchronous spawn with ZERO `.await` after `shutdown_and_drain()` commits
             // `closed = true`, so cancellation after commit still finishes terminal teardown.
-            // Pass `deadline` so worker joins stay strictly bounded within the caller's timeout.
             let teardown = self.spawn_terminal_teardown(Some(lifecycle_guard), false, deadline);
             let _ = teardown.await;
         }
@@ -1527,47 +1611,25 @@ impl MessengerEngine {
     }
 
     async fn drain_pending_login_revocations(&self) -> DomainResult<()> {
-        // Cancel-safe: NEVER drain the queue before awaiting `/v3/logout`. Snapshot pending
-        // entries and remove each entry by ID ONLY after confirmed revocation (or when refresh
-        // fails ambiguously and cannot be replayed, in which case we still return `Err`!).
         let snapshot = self.pending_login_revocations.lock().await.clone();
         if snapshot.is_empty() {
             return Ok(());
         }
         let mut first_err: Option<DomainError> = None;
         for entry in snapshot {
-            match revoke_matrix_grant(
-                &self.http,
-                &self.oidc,
-                &self.config.oidc,
-                &self.config.homeserver_url,
-                &entry.state,
+            if let Err(err) = execute_pending_login_revocation(
+                entry,
+                self.http.clone(),
+                self.oidc.clone(),
+                self.config.oidc.clone(),
+                self.config.homeserver_url.clone(),
+                self.pending_login_revocations.clone(),
+                self.ambiguous_login_activation.clone(),
             )
             .await
+                && first_err.is_none()
             {
-                RevokeGrantOutcome::ConfirmedRevoked => {
-                    self.pending_login_revocations
-                        .lock()
-                        .await
-                        .retain(|e| e.id != entry.id);
-                }
-                RevokeGrantOutcome::Retryable(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                RevokeGrantOutcome::Unconfirmable(err) => {
-                    // Single-use refresh token was already dispatched ambiguously; remove the
-                    // un-retriable entry so Retry does not infinite-loop, while ALWAYS
-                    // surfacing the error to THIS quit attempt!
-                    self.pending_login_revocations
-                        .lock()
-                        .await
-                        .retain(|e| e.id != entry.id);
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
+                first_err = Some(err);
             }
         }
         if let Some(err) = first_err {
@@ -1576,16 +1638,14 @@ impl MessengerEngine {
         Ok(())
     }
 
-    /// Explicit forced terminal shutdown ("Quit Anyway"): NEVER blocks on a stalled OAuth
-    /// request, a wedged Keychain write, or a hung worker HTTP call. Immediately marks
-    /// `shut_down = true`, closes `TokenManager` lock-free, and aborts background workers.
+    /// Strictly non-blocking forced terminal shutdown ("Quit Anyway"): sets terminal fences
+    /// atomically, closes `TokenManager` lock-free via [`PublishGate`] CAS, schedules
+    /// detached worker-abort teardown, and returns immediately without joining any locks.
     pub async fn force_shutdown(&self) {
         self.shut_down.store(true, Ordering::Release);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
         self.tokens.force_shutdown().await;
-        let lifecycle_guard = self.lifecycle_lock.clone().try_lock_owned().ok();
-        let teardown = self.spawn_terminal_teardown(lifecycle_guard, true, None);
-        let _ = teardown.await;
+        drop(self.spawn_terminal_teardown(None, true, None));
     }
 
     fn spawn_terminal_teardown(

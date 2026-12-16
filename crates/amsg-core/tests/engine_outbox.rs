@@ -3256,6 +3256,9 @@ async fn logout_round16_secure_store_cancel_handoff_stalled_switch_and_overlap()
             self.inner.get(key)
         }
         fn set(&self, key: &str, value: &str) -> amsg_domain::DomainResult<()> {
+            if key == "amsg.auth.session.head" && self.fail_delete.swap(false, Ordering::SeqCst) {
+                return Err(DomainError::Storage("keychain temporarily locked".into()));
+            }
             self.inner.set(key, value)
         }
         fn delete(&self, key: &str) -> amsg_domain::DomainResult<()> {
@@ -6462,8 +6465,13 @@ async fn shutdown_retries_failed_login_revocation_surfaces_lost_exchange_bounds_
         engine2.shutdown().await,
         Err(DomainError::Network(_))
     ));
-    // Warning surfaced once; subsequent retry succeeds cleanly.
-    engine2.shutdown().await.unwrap();
+    // Warning is STICKY: Retry MUST NOT silently acknowledge an unconfirmed activation!
+    assert!(matches!(
+        engine2.shutdown().await,
+        Err(DomainError::Network(_))
+    ));
+    // Only explicit `force_shutdown()` ("Quit Anyway") acknowledges the risk and closes.
+    engine2.force_shutdown().await;
 
     // 3. Hung sync worker MUST NOT exceed `shutdown_with_timeout()` deadline!
     let tmp3 = tempfile::tempdir().unwrap();
@@ -6723,7 +6731,10 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
     ));
     let _ = login1.await;
 
-    // Now stall `/v3/logout` and time out `shutdown_with_timeout()` -> entry MUST stay queued!
+    // Now stall `/v3/logout` and time out `shutdown_with_timeout()` -> detached revocation task
+    // stays in flight and the entry MUST stay queued! Releasing it settles its 503 (coalesced
+    // if a retry arrives before it finishes); then with mode=2 the next retry gets 401 for
+    // `expired-initial-at`, refreshes via `live-14day-rt`, and revokes `Bearer refreshed-logout-at`!
     logout_mode.store(1, Ordering::SeqCst);
     assert!(matches!(
         engine1
@@ -6731,7 +6742,16 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
             .await,
         Err(DomainError::Unavailable(_))
     ));
+    // Re-attach to the stalled detached revocation before releasing so we deterministically
+    // observe its 503 settle without spawning a duplicate HTTP call.
+    let e1_coalesced = engine1.clone();
+    let coalesced = tokio::spawn(async move { e1_coalesced.shutdown().await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     logout_release.notify_waiters();
+    assert!(matches!(
+        coalesced.await.unwrap(),
+        Err(DomainError::Unavailable(_))
+    ));
 
     // Now server returns 401 for `expired-initial-at` -> shutdown MUST refresh via `live-14day-rt`
     // and call `/v3/logout` with `Bearer refreshed-logout-at`!
@@ -6833,13 +6853,22 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
         .await
         .unwrap();
 
-    // `commit_task` is now holding `pending_auth.write()` inside wedged `Keychain::set`!
+    // `commit_task` is now blocked inside wedged `Keychain::set` on the INACTIVE slot!
+    // Crash snapshot BEFORE `force_shutdown()` or releasing `r_tx` MUST see NO restorable session!
+    assert!(
+        amsg_auth::read_stored_session_record(&*wedged_store)
+            .unwrap()
+            .is_none(),
+        "staged inactive-slot write must be invisible to fresh restore before publication"
+    );
     tokio::time::timeout(
         std::time::Duration::from_millis(250),
         engine3.force_shutdown(),
     )
     .await
     .expect("force_shutdown must not hang on pending_auth.write() held across wedged Keychain");
+    // Even AFTER `r_tx` releases the blocked slot write, `PublishGate` CAS fails before writing
+    // `head`, so fresh restore STILL sees `None` (no reliance on post-write rollback)!
     let _ = r_tx.send(());
     let wedged_res = wedged_login.await.unwrap();
     assert!(
@@ -6847,8 +6876,10 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
         "wedged login unblocking after force_shutdown must fail Unavailable, got {wedged_res:?}"
     );
     assert!(
-        wedged_store.get("amsg.auth.session.v1").unwrap().is_none(),
-        "failed post-force_shutdown login must be rolled back from SecureStore"
+        amsg_auth::read_stored_session_record(&*wedged_store)
+            .unwrap()
+            .is_none(),
+        "aborted post-force_shutdown login must never be restorable"
     );
 
     // 4. Ambiguous 503 during refresh inside `revoke_matrix_grant()` on 401 MUST NEVER be
@@ -6929,4 +6960,252 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
     // MUST NOT replay `amb-single-use-rt`!
     assert!(engine4.shutdown().await.is_err());
     assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn detached_login_revocation_survives_shutdown_timeout_coalesces_overlaps_and_keeps_sticky_warnings()
+ {
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_hits_srv = refresh_hits.clone();
+    let refresh_started = Arc::new(tokio::sync::Notify::new());
+    let refresh_started_srv = refresh_started.clone();
+    let refresh_release = Arc::new(tokio::sync::Notify::new());
+    let refresh_release_srv = refresh_release.clone();
+    let pause_refresh = Arc::new(AtomicBool::new(false));
+    let pause_refresh_srv = pause_refresh.clone();
+    let refresh_invalid_client = Arc::new(AtomicBool::new(false));
+    let refresh_invalid_client_srv = refresh_invalid_client.clone();
+    let fail_first_logout = Arc::new(AtomicBool::new(true));
+    let fail_first_logout_srv = fail_first_logout.clone();
+    let stall_logout_b = Arc::new(AtomicBool::new(false));
+    let stall_logout_b_srv = stall_logout_b.clone();
+    let logout_b_release = Arc::new(tokio::sync::Notify::new());
+    let logout_b_release_srv = logout_b_release.clone();
+    let token_seq = Arc::new(AtomicUsize::new(0));
+    let token_seq_srv = token_seq.clone();
+    let revoked_ok: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let revoked_ok_srv = revoked_ok.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let b = base_str.clone();
+            let rh = refresh_hits_srv.clone();
+            let rs = refresh_started_srv.clone();
+            let rr = refresh_release_srv.clone();
+            let pr = pause_refresh_srv.clone();
+            let ric = refresh_invalid_client_srv.clone();
+            let ffl = fail_first_logout_srv.clone();
+            let slb = stall_logout_b_srv.clone();
+            let lbr = logout_b_release_srv.clone();
+            let tseq = token_seq_srv.clone();
+            let rok = revoked_ok_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let auth = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if method == "GET"
+                    && path == "/_matrix/client/v1/auth_metadata"
+                {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{b}/","authorization_endpoint":"{b}/oauth2/auth","token_endpoint":"{b}/oauth2/token"}}"#
+                        ),
+                    )
+                } else if method == "POST" && path == "/oauth2/token" {
+                    if raw.contains("grant_type=refresh_token") {
+                        rh.fetch_add(1, Ordering::SeqCst);
+                        if pr.load(Ordering::SeqCst) {
+                            rs.notify_waiters();
+                            rr.notified().await;
+                        }
+                        if ric.load(Ordering::SeqCst) {
+                            (400, r#"{"error":"invalid_client"}"#.to_string())
+                        } else {
+                            (
+                                200,
+                                r#"{"access_token":"detached-rot-at","token_type":"Bearer","expires_in":600,"refresh_token":"detached-rot-rt"}"#.to_string(),
+                            )
+                        }
+                    } else {
+                        let n = tseq.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            200,
+                            format!(
+                                r#"{{"access_token":"init-at-{n}","token_type":"Bearer","expires_in":600,"refresh_token":"init-rt-{n}"}}"#
+                            ),
+                        )
+                    }
+                } else if method == "GET" && path == "/_matrix/client/v3/account/whoami" {
+                    // Fail whoami so RevokeTokenGuard runs on every test login!
+                    (500, r#"{"errcode":"M_UNKNOWN"}"#.to_string())
+                } else if method == "POST" && path == "/_matrix/client/v3/logout" {
+                    if auth == "Bearer detached-rot-at" {
+                        rok.lock().unwrap().push(auth);
+                        (200, "{}".to_string())
+                    } else if auth == "Bearer init-at-1" {
+                        if ffl.swap(false, Ordering::SeqCst) {
+                            (503, r#"{"errcode":"M_UNKNOWN"}"#.to_string())
+                        } else {
+                            (401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#.to_string())
+                        }
+                    } else if auth == "Bearer init-at-2" {
+                        // Retryable A in test 2
+                        if ffl.load(Ordering::SeqCst) {
+                            (503, r#"{"errcode":"M_UNKNOWN"}"#.to_string())
+                        } else {
+                            rok.lock().unwrap().push(auth);
+                            (200, "{}".to_string())
+                        }
+                    } else if auth == "Bearer init-at-3" {
+                        // Unconfirmable B (`401` -> `400 invalid_client`)
+                        (401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#.to_string())
+                    } else if auth == "Bearer init-at-4" {
+                        if slb.load(Ordering::SeqCst) {
+                            lbr.notified().await;
+                        }
+                        (503, r#"{"errcode":"M_UNKNOWN"}"#.to_string())
+                    } else {
+                        (401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#.to_string())
+                    }
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 1. Shutdown timeout during Hydra refresh + two overlapping shutdown calls:
+    //    detached InFlightSlot keeps running, completes rotation & `/v3/logout` with EXACTLY 1
+    //    refresh POST, and follow-up `shutdown()` succeeds cleanly!
+    let tmp1 = tempfile::tempdir().unwrap();
+    let engine1 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp1.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let r1 = engine1.begin_login().await.unwrap();
+    assert!(engine1.complete_login("c1", &r1.state).await.is_err());
+
+    // Now pause Hydra refresh and run TWO overlapping `shutdown_with_timeout()` calls!
+    pause_refresh.store(true, Ordering::SeqCst);
+    let e1_a = engine1.clone();
+    let s1 = tokio::spawn(async move {
+        e1_a.shutdown_with_timeout(Some(std::time::Duration::from_millis(80)))
+            .await
+    });
+    refresh_started.notified().await;
+    let e1_b = engine1.clone();
+    let s2 = tokio::spawn(async move {
+        e1_b.shutdown_with_timeout(Some(std::time::Duration::from_millis(80)))
+            .await
+    });
+    assert!(matches!(
+        s1.await.unwrap(),
+        Err(DomainError::Unavailable(_))
+    ));
+    assert!(matches!(
+        s2.await.unwrap(),
+        Err(DomainError::Unavailable(_))
+    ));
+    // Release Hydra AFTER both shutdown callers timed out -> detached task finishes `/v3/logout`!
+    refresh_release.notify_waiters();
+    engine1.shutdown().await.unwrap();
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        revoked_ok
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Bearer detached-rot-at")
+    );
+
+    // 2. Retryable A (`init-at-2` 503) + Unconfirmable B (`init-at-3` 401 -> 400 `invalid_client`)
+    //    + Stalled C (`init-at-4` timeout): B's sticky warning MUST NEVER be masked by A's
+    //    retryable error OR erased by C's timeout, and remains observable after A recovers!
+    pause_refresh.store(false, Ordering::SeqCst);
+    fail_first_logout.store(true, Ordering::SeqCst);
+    refresh_invalid_client.store(true, Ordering::SeqCst);
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let engine2 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp2.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    // Queue Retryable A (`init-at-2`)
+    let r2 = engine2.begin_login().await.unwrap();
+    assert!(engine2.complete_login("c2", &r2.state).await.is_err());
+    // Trigger Unconfirmable B (`init-at-3`: 401 -> 400 invalid_client -> sets sticky warning!)
+    let r3 = engine2.begin_login().await.unwrap();
+    assert!(engine2.complete_login("c3", &r3.state).await.is_err());
+    // Queue Stalled C (`init-at-4`)
+    let r4 = engine2.begin_login().await.unwrap();
+    assert!(engine2.complete_login("c4", &r4.state).await.is_err());
+
+    // Timeout on stalled C MUST NOT erase B's sticky warning!
+    stall_logout_b.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        engine2
+            .shutdown_with_timeout(Some(std::time::Duration::from_millis(80)))
+            .await,
+        Err(DomainError::Unavailable(_))
+    ));
+    stall_logout_b.store(false, Ordering::SeqCst);
+    logout_b_release.notify_waiters();
+
+    // Recover A (`init-at-2` now 200) -> even after A succeeds, B's sticky warning MUST STILL
+    // block graceful shutdown (only `force_shutdown()` acknowledges it)!
+    fail_first_logout.store(false, Ordering::SeqCst);
+    assert!(engine2.shutdown().await.is_err());
+    assert!(
+        revoked_ok
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Bearer init-at-2")
+    );
+    engine2.force_shutdown().await;
 }

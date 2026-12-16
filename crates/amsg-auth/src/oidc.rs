@@ -59,6 +59,35 @@ pub struct TokenResponse {
     pub scope: Option<String>,
 }
 
+/// Typed classification of OAuth 2.0 token endpoint failures.
+///
+/// Only an HTTP `400` response whose parsed JSON body carries `"error": "invalid_grant"`
+/// maps to [`Self::InvalidGrant`]. All other rejections (`invalid_client`, 401/403, 5xx,
+/// malformed JSON, transport errors) map to [`Self::Other`].
+#[derive(Debug, Clone)]
+pub enum TokenEndpointError {
+    /// Confirmed HTTP 400 with parsed OAuth JSON `error == "invalid_grant"`.
+    InvalidGrant,
+    /// Any other token endpoint error; does NOT prove `invalid_grant`.
+    Other(DomainError),
+}
+
+impl TokenEndpointError {
+    pub fn into_domain_error(self) -> DomainError {
+        match self {
+            Self::InvalidGrant => {
+                DomainError::Unauthenticated("OAuth grant rejected (invalid_grant)".into())
+            }
+            Self::Other(err) => err,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthErrorBody {
+    error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct OidcClient {
     http: reqwest::Client,
@@ -158,6 +187,18 @@ impl OidcClient {
         code: &str,
         pkce_verifier: &str,
     ) -> DomainResult<TokenResponse> {
+        self.exchange_code_typed(metadata, config, code, pkce_verifier)
+            .await
+            .map_err(TokenEndpointError::into_domain_error)
+    }
+
+    pub async fn exchange_code_typed(
+        &self,
+        metadata: &AuthMetadata,
+        config: &OidcConfig,
+        code: &str,
+        pkce_verifier: &str,
+    ) -> Result<TokenResponse, TokenEndpointError> {
         let form = [
             ("grant_type", "authorization_code"),
             ("client_id", config.client_id.as_str()),
@@ -175,6 +216,17 @@ impl OidcClient {
         config: &OidcConfig,
         refresh_token: &str,
     ) -> DomainResult<TokenResponse> {
+        self.refresh_typed(metadata, config, refresh_token)
+            .await
+            .map_err(TokenEndpointError::into_domain_error)
+    }
+
+    pub async fn refresh_typed(
+        &self,
+        metadata: &AuthMetadata,
+        config: &OidcConfig,
+        refresh_token: &str,
+    ) -> Result<TokenResponse, TokenEndpointError> {
         let form = [
             ("grant_type", "refresh_token"),
             ("client_id", config.client_id.as_str()),
@@ -188,31 +240,52 @@ impl OidcClient {
         &self,
         token_endpoint: &str,
         form: &[(&str, &str)],
-    ) -> DomainResult<TokenResponse> {
+    ) -> Result<TokenResponse, TokenEndpointError> {
         let resp = self
             .http
             .post(token_endpoint)
             .form(form)
             .send()
             .await
-            .map_err(|e| DomainError::Network(format!("token endpoint error: {e}")))?;
+            .map_err(|e| {
+                TokenEndpointError::Other(DomainError::Network(format!(
+                    "token endpoint error: {e}"
+                )))
+            })?;
 
         let status = resp.status();
-        if matches!(status.as_u16(), 400 | 401 | 403) {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(DomainError::Unauthenticated(format!(
-                "token exchange rejected ({status}): {body}"
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            let bytes = resp.bytes().await.unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_slice::<OAuthErrorBody>(&bytes) {
+                if parsed.error.as_deref() == Some("invalid_grant") {
+                    return Err(TokenEndpointError::InvalidGrant);
+                }
+                if let Some(code) = parsed.error {
+                    return Err(TokenEndpointError::Other(DomainError::Unauthenticated(
+                        format!("OAuth token request rejected (HTTP 400, error={code})"),
+                    )));
+                }
+            }
+            return Err(TokenEndpointError::Other(DomainError::Unauthenticated(
+                "OAuth token request rejected (HTTP 400)".into(),
+            )));
+        }
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(TokenEndpointError::Other(DomainError::Unauthenticated(
+                format!("OAuth token request rejected (HTTP {status})"),
             )));
         }
         if !status.is_success() {
-            return Err(DomainError::Unavailable(format!(
-                "token endpoint returned HTTP {status}"
+            return Err(TokenEndpointError::Other(DomainError::Unavailable(
+                format!("OAuth token endpoint returned HTTP {status}"),
             )));
         }
 
-        resp.json::<TokenResponse>()
-            .await
-            .map_err(|e| DomainError::Protocol(format!("invalid token response JSON: {e}")))
+        resp.json::<TokenResponse>().await.map_err(|e| {
+            TokenEndpointError::Other(DomainError::Protocol(format!(
+                "invalid token response JSON: {e}"
+            )))
+        })
     }
 }
 
@@ -251,5 +324,98 @@ mod tests {
             Some("urn:matrix:client:api:* urn:matrix:client:device:dev-123")
         );
         assert!(!query.contains_key("audience"));
+    }
+
+    #[tokio::test]
+    async fn oauth_error_classification_matrix_only_maps_http_400_invalid_grant() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cases: Vec<(u16, &'static str)> = vec![
+            (
+                400,
+                r#"{"error":"invalid_grant","error_description":"revoked"}"#,
+            ),
+            (
+                400,
+                r#"{"error":"invalid_client","error_description":"bad client"}"#,
+            ),
+            (401, r#"{"error":"invalid_grant"}"#),
+            (403, r#"{"error":"invalid_grant"}"#),
+            (503, r#"{"error":"temporarily_unavailable"}"#),
+            (200, "not-valid-json"),
+        ];
+        let cases_srv = Arc::new(cases);
+        let idx = Arc::new(AtomicUsize::new(0));
+        let idx_srv = idx.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = cases_srv.clone();
+                let i = idx_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let n = i.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = c[n];
+                    let resp = format!(
+                        "HTTP/1.1 {status} ERR\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = OidcClient::hardened().unwrap();
+        let meta = AuthMetadata {
+            issuer: base.to_string(),
+            authorization_endpoint: base.join("/auth").unwrap().to_string(),
+            token_endpoint: base.join("/token").unwrap().to_string(),
+            revocation_endpoint: None,
+            registration_endpoint: None,
+            account_management_uri: None,
+        };
+        let cfg = OidcConfig::default();
+
+        // 0: HTTP 400 + error == "invalid_grant" -> InvalidGrant
+        assert!(matches!(
+            client.refresh_typed(&meta, &cfg, "rt").await,
+            Err(TokenEndpointError::InvalidGrant)
+        ));
+        // 1: HTTP 400 + error == "invalid_client" -> Other(Unauthenticated)
+        assert!(matches!(
+            client.refresh_typed(&meta, &cfg, "rt").await,
+            Err(TokenEndpointError::Other(DomainError::Unauthenticated(_)))
+        ));
+        // 2: HTTP 401 + body "invalid_grant" -> Other(Unauthenticated)
+        assert!(matches!(
+            client.refresh_typed(&meta, &cfg, "rt").await,
+            Err(TokenEndpointError::Other(DomainError::Unauthenticated(_)))
+        ));
+        // 3: HTTP 403 + body "invalid_grant" -> Other(Unauthenticated)
+        assert!(matches!(
+            client.refresh_typed(&meta, &cfg, "rt").await,
+            Err(TokenEndpointError::Other(DomainError::Unauthenticated(_)))
+        ));
+        // 4: HTTP 503 -> Other(Unavailable)
+        assert!(matches!(
+            client.refresh_typed(&meta, &cfg, "rt").await,
+            Err(TokenEndpointError::Other(DomainError::Unavailable(_)))
+        ));
+        // 5: HTTP 200 malformed JSON -> Other(Protocol)
+        assert!(matches!(
+            client.refresh_typed(&meta, &cfg, "rt").await,
+            Err(TokenEndpointError::Other(DomainError::Protocol(_)))
+        ));
     }
 }

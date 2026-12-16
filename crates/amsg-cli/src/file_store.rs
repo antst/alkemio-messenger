@@ -4,15 +4,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use amsg_auth::SecureStore;
-use amsg_domain::{AuthSession, DomainError, DomainResult};
+use amsg_auth::{SecureStore, StoredSessionRecord, read_stored_session_record};
+use amsg_domain::{DomainError, DomainResult};
 use serde::{Deserialize, Serialize};
 
-const SESSION_STORE_KEY: &str = "amsg.auth.session.v1";
-const PROFILE_BINDING_KEY: &str = "amsg.cli.profile_binding.v1";
-
-/// Persisted server/client identity bound to a CLI profile so a saved bearer token
-/// can never be sent to a different `--homeserver`, `--graphql`, `--server-name`, or `--client-id`.
+/// Expected server/client identity for a CLI profile so a saved bearer token can never
+/// be restored or sent to a different `--homeserver`, `--graphql`, `--server-name`, or
+/// `--client-id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileBinding {
     pub homeserver_url: String,
@@ -66,30 +64,21 @@ impl ProfileLock {
     }
 }
 
-/// File-backed `SecureStore` for CLI sessions and dev/QA harnesses.
+/// Pure atomic key/value file-backed `SecureStore` for CLI sessions and dev/QA harnesses.
 ///
 /// Persists secrets as JSON in `<data_dir>/secrets.json` using atomic temp-file
-/// write-and-rename and `0600` permissions on Unix. When configured with a
-/// `ProfileBinding`, writing or deleting `amsg.auth.session.v1` atomically commits
-/// or removes `amsg.cli.profile_binding.v1` in the same `rename(2)` so the session
-/// and its server/client binding can never diverge on disk.
+/// write-and-rename, parent-directory `fsync`, and `0600` permissions on Unix.
+/// Profile binding is derived directly from `amsg-auth`'s self-contained
+/// [`StoredSessionRecord`] with zero implicit side-effect mutations inside `set`/`delete`.
 ///
 /// Production native shells MUST use OS keychains (`FfiSecureStore`), not this CLI adapter.
 pub struct FileSecureStore {
     path: PathBuf,
-    binding: Option<ProfileBinding>,
     lock: Mutex<()>,
 }
 
 impl FileSecureStore {
     pub fn new(path: impl Into<PathBuf>) -> DomainResult<Self> {
-        Self::new_with_binding(path, None)
-    }
-
-    pub fn new_with_binding(
-        path: impl Into<PathBuf>,
-        binding: Option<ProfileBinding>,
-    ) -> DomainResult<Self> {
         let path = path.into();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -103,7 +92,6 @@ impl FileSecureStore {
         }
         Ok(Self {
             path,
-            binding,
             lock: Mutex::new(()),
         })
     }
@@ -112,65 +100,24 @@ impl FileSecureStore {
         &self.path
     }
 
-    pub fn load_binding(&self) -> DomainResult<Option<ProfileBinding>> {
-        let Some(raw) = self.get(PROFILE_BINDING_KEY)? else {
-            return Ok(None);
+    /// Rejects restoring a saved session when the caller's target server/client differs
+    /// from the self-contained stored session record.
+    pub fn verify_binding(&self, expected: &ProfileBinding) -> DomainResult<()> {
+        let Some(record) = read_stored_session_record(self)? else {
+            return Err(DomainError::Unauthenticated(
+                "no saved session found — run `amsg-cli login` first".into(),
+            ));
         };
-        let binding = serde_json::from_str(&raw)
-            .map_err(|e| DomainError::Storage(format!("corrupt profile binding: {e}")))?;
-        Ok(Some(binding))
+        validate_record_binding(&record, expected)
     }
 
-    /// Rejects restoring a saved session when the caller's target server/client differs
-    /// from the profile's bound server/client.
-    ///
-    /// For legacy profiles created before `PROFILE_BINDING_KEY` existed, falls back to
-    /// inspecting the saved `AuthSession`'s embedded `homeserver_url`, `graphql_url`,
-    /// and `server_name` so existing sessions can still be restored or logged out safely.
-    pub fn verify_binding(&self, expected: &ProfileBinding) -> DomainResult<()> {
-        if let Some(bound) = self.load_binding()? {
-            if bound == *expected {
-                return Ok(());
-            }
-            return Err(DomainError::InvalidConfig(format!(
-                "profile server mismatch: saved session is bound to homeserver={} graphql={} server_name={} client_id={}, \
-                 but command requested homeserver={} graphql={} server_name={} client_id={}; use a separate --data-dir or log out first",
-                bound.homeserver_url,
-                bound.graphql_url,
-                bound.server_name,
-                bound.client_id,
-                expected.homeserver_url,
-                expected.graphql_url,
-                expected.server_name,
-                expected.client_id
-            )));
-        }
-
-        // Legacy profile recovery: validate embedded session URLs before allowing restore/logout.
-        if let Some(raw_session) = self.get(SESSION_STORE_KEY)? {
-            let session: AuthSession = serde_json::from_str(&raw_session)
-                .map_err(|e| DomainError::Storage(format!("corrupt legacy saved session: {e}")))?;
-            if session.homeserver_url.as_str() == expected.homeserver_url
-                && session.graphql_url.as_str() == expected.graphql_url
-                && session.server_name == expected.server_name
-            {
-                return Ok(());
-            }
-            return Err(DomainError::InvalidConfig(format!(
-                "legacy profile server mismatch: saved session belongs to homeserver={} graphql={} server_name={}, \
-                 but command requested homeserver={} graphql={} server_name={}; pass matching flags or use a separate --data-dir",
-                session.homeserver_url,
-                session.graphql_url,
-                session.server_name,
-                expected.homeserver_url,
-                expected.graphql_url,
-                expected.server_name
-            )));
-        }
-
-        Err(DomainError::Unauthenticated(
-            "no saved session found — run `amsg-cli login` first".into(),
-        ))
+    /// Defense-in-depth check before `amsg-cli login`: if a saved session already exists in
+    /// this `--data-dir` for a different server/client, reject before starting OAuth.
+    pub fn verify_binding_if_present(&self, expected: &ProfileBinding) -> DomainResult<()> {
+        let Some(record) = read_stored_session_record(self)? else {
+            return Ok(());
+        };
+        validate_record_binding(&record, expected)
     }
 
     fn read_map(&self) -> DomainResult<BTreeMap<String, String>> {
@@ -252,6 +199,36 @@ impl FileSecureStore {
     }
 }
 
+fn validate_record_binding(
+    record: &StoredSessionRecord,
+    expected: &ProfileBinding,
+) -> DomainResult<()> {
+    let urls_match = record.session.homeserver_url.as_str() == expected.homeserver_url
+        && record.session.graphql_url.as_str() == expected.graphql_url
+        && record.session.server_name == expected.server_name;
+    let client_matches =
+        record.oauth_client_id.is_empty() || record.oauth_client_id == expected.client_id;
+    if urls_match && client_matches {
+        return Ok(());
+    }
+    Err(DomainError::InvalidConfig(format!(
+        "profile server mismatch: saved session is bound to homeserver={} graphql={} server_name={} client_id={}, \
+         but command requested homeserver={} graphql={} server_name={} client_id={}; use a separate --data-dir or log out first",
+        record.session.homeserver_url,
+        record.session.graphql_url,
+        record.session.server_name,
+        if record.oauth_client_id.is_empty() {
+            "<legacy>"
+        } else {
+            record.oauth_client_id.as_str()
+        },
+        expected.homeserver_url,
+        expected.graphql_url,
+        expected.server_name,
+        expected.client_id
+    )))
+}
+
 fn open_private_file(path: &Path) -> DomainResult<fs::File> {
     #[cfg(unix)]
     {
@@ -292,14 +269,6 @@ impl SecureStore for FileSecureStore {
             .map_err(|_| DomainError::Storage("file secure store lock poisoned".into()))?;
         let mut map = self.read_map()?;
         map.insert(key.to_string(), value.to_string());
-        // Atomically commit the session and its profile binding in one rename(2).
-        if key == SESSION_STORE_KEY
-            && let Some(ref binding) = self.binding
-        {
-            let raw = serde_json::to_string(binding)
-                .map_err(|e| DomainError::Storage(format!("serialize profile binding: {e}")))?;
-            map.insert(PROFILE_BINDING_KEY.to_string(), raw);
-        }
         self.write_map(&map)
     }
 
@@ -309,13 +278,7 @@ impl SecureStore for FileSecureStore {
             .lock()
             .map_err(|_| DomainError::Storage("file secure store lock poisoned".into()))?;
         let mut map = self.read_map()?;
-        let removed_primary = map.remove(key).is_some();
-        let removed_binding = if key == SESSION_STORE_KEY {
-            map.remove(PROFILE_BINDING_KEY).is_some()
-        } else {
-            false
-        };
-        if removed_primary || removed_binding {
+        if map.remove(key).is_some() {
             self.write_map(&map)?;
         }
         Ok(())
@@ -325,7 +288,9 @@ impl SecureStore for FileSecureStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use amsg_domain::{ActorId, DeviceId};
+    use amsg_auth::{OidcClient, OidcConfig, TokenManager};
+    use amsg_domain::{ActorId, AuthSession, DeviceId};
+    use std::sync::Arc;
     use url::Url;
 
     #[test]
@@ -358,8 +323,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn profile_lock_atomic_binding_and_legacy_recovery() {
+    #[tokio::test]
+    async fn profile_lock_self_contained_binding_and_legacy_recovery() {
         let dir = std::env::temp_dir().join(format!("amsg-cli-lock-{}", uuid::Uuid::new_v4()));
         let lock1 = ProfileLock::acquire(&dir).unwrap();
         assert!(matches!(
@@ -376,30 +341,15 @@ mod tests {
             client_id: "alkemio-messenger".into(),
         };
 
-        // 1. Atomic commit: writing SESSION_STORE_KEY writes PROFILE_BINDING_KEY together
-        let store =
-            FileSecureStore::new_with_binding(dir.join("secrets.json"), Some(bound.clone()))
-                .unwrap();
-        store.set(SESSION_STORE_KEY, "{\"dummy\":true}").unwrap();
-        store.verify_binding(&bound).unwrap();
+        let store = Arc::new(FileSecureStore::new(dir.join("secrets.json")).unwrap());
+        store.verify_binding_if_present(&bound).unwrap();
 
-        let different_graphql = ProfileBinding {
-            graphql_url: "https://evil.example/graphql".into(),
-            ..bound.clone()
-        };
-        assert!(matches!(
-            store.verify_binding(&different_graphql),
-            Err(DomainError::InvalidConfig(_))
-        ));
-
-        // Deleting SESSION_STORE_KEY clears PROFILE_BINDING_KEY atomically
-        store.delete(SESSION_STORE_KEY).unwrap();
-        assert_eq!(store.load_binding().unwrap(), None);
-
-        // 2. Legacy profile (session without PROFILE_BINDING_KEY) recovers when URLs match
-        //    and still rejects mismatched servers.
-        let legacy_store = FileSecureStore::new(dir.join("secrets.json")).unwrap();
-        let legacy_session = AuthSession {
+        let mgr = TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            store.clone(),
+        );
+        let sess = AuthSession {
             homeserver_url: Url::parse("http://localhost:3620/").unwrap(),
             graphql_url: Url::parse("http://localhost:3620/graphql").unwrap(),
             server_name: "localhost:3620".into(),
@@ -410,13 +360,54 @@ mod tests {
             refresh_token: Some("rt".into()),
             expires_at_unix_secs: None,
         };
+        mgr.set_session(sess.clone()).await.unwrap();
+
+        // Fresh store validates both deployment URLs AND embedded OAuth client_id.
+        let fresh_store = FileSecureStore::new(dir.join("secrets.json")).unwrap();
+        fresh_store.verify_binding(&bound).unwrap();
+        fresh_store.verify_binding_if_present(&bound).unwrap();
+
+        let different_graphql = ProfileBinding {
+            graphql_url: "https://evil.example/graphql".into(),
+            ..bound.clone()
+        };
+        let different_client = ProfileBinding {
+            client_id: "other-client".into(),
+            ..bound.clone()
+        };
+        assert!(matches!(
+            fresh_store.verify_binding(&different_graphql),
+            Err(DomainError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            fresh_store.verify_binding(&different_client),
+            Err(DomainError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            fresh_store.verify_binding_if_present(&different_client),
+            Err(DomainError::InvalidConfig(_))
+        ));
+
+        // Clear session -> binding check reports Unauthenticated, login check allows fresh login.
+        mgr.clear_session().await.unwrap();
+        assert!(matches!(
+            fresh_store.verify_binding(&bound),
+            Err(DomainError::Unauthenticated(_))
+        ));
+        fresh_store
+            .verify_binding_if_present(&different_client)
+            .unwrap();
+
+        // Legacy v1 record (no `amsg.auth.session.head`) recovers when URLs match.
+        let legacy_dir =
+            std::env::temp_dir().join(format!("amsg-cli-legacy-{}", uuid::Uuid::new_v4()));
+        let legacy_store = FileSecureStore::new(legacy_dir.join("secrets.json")).unwrap();
         legacy_store
             .set(
-                SESSION_STORE_KEY,
-                &serde_json::to_string(&legacy_session).unwrap(),
+                "amsg.auth.session.v1",
+                &serde_json::to_string(&sess).unwrap(),
             )
             .unwrap();
-        assert_eq!(legacy_store.load_binding().unwrap(), None);
         legacy_store.verify_binding(&bound).unwrap();
         assert!(matches!(
             legacy_store.verify_binding(&different_graphql),
@@ -424,5 +415,6 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&legacy_dir);
     }
 }

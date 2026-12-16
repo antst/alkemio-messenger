@@ -1947,9 +1947,11 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
     use amsg_domain::DomainResult;
     use std::sync::atomic::AtomicU8;
 
-    // Simulates a post-rename directory fsync failure: mutates storage BEFORE returning Err!
-    // mode 0 = normal, mode 1 = mutate-then-fail ONCE (rollback succeeds),
-    // mode 2 = mutate-then-fail ALL writes (rollback fails -> dirty flag reconciles on recovery).
+    // Simulates post-rename directory fsync failures on `amsg.auth.session.head` (or all keys):
+    // mode 0 = normal
+    // mode 1 = mutate-then-fail ONCE on `head` (rollback succeeds)
+    // mode 2 = mutate-then-fail ALL writes on `head` (rollback fails -> RestoreHead reconciles on recovery)
+    // mode 3 = fail BEFORE mutating on inactive slot write
     struct PostRenameFailStore {
         inner: InMemorySecureStore,
         mode: AtomicU8,
@@ -1960,26 +1962,31 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
             self.inner.get(key)
         }
         fn set(&self, key: &str, value: &str) -> DomainResult<()> {
-            self.inner.set(key, value)?;
-            match self.mode.load(Ordering::SeqCst) {
-                1 => {
-                    self.mode.store(0, Ordering::SeqCst);
-                    Err(DomainError::Storage("dir sync failed after rename".into()))
-                }
-                2 => Err(DomainError::Storage("dir sync persistently failing".into())),
-                _ => Ok(()),
+            let m = self.mode.load(Ordering::SeqCst);
+            if m == 3 && key != "amsg.auth.session.head" {
+                return Err(DomainError::Storage("slot write failed".into()));
             }
+            self.inner.set(key, value)?;
+            if key == "amsg.auth.session.head" {
+                match m {
+                    1 => {
+                        self.mode.store(0, Ordering::SeqCst);
+                        return Err(DomainError::Storage(
+                            "dir sync failed after head rename".into(),
+                        ));
+                    }
+                    2 => {
+                        return Err(DomainError::Storage(
+                            "dir sync persistently failing on head".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
         }
         fn delete(&self, key: &str) -> DomainResult<()> {
-            self.inner.delete(key)?;
-            match self.mode.load(Ordering::SeqCst) {
-                1 => {
-                    self.mode.store(0, Ordering::SeqCst);
-                    Err(DomainError::Storage("dir sync failed after delete".into()))
-                }
-                2 => Err(DomainError::Storage("dir sync persistently failing".into())),
-                _ => Ok(()),
-            }
+            self.inner.delete(key)
         }
     }
 
@@ -2008,33 +2015,48 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         }
     };
 
-    // 1. Initial login fails post-rename -> rollback scrubs uncommitted session from disk!
+    // 1. Initial login fails post-rename on `head` (rollback succeeds) -> confirmed not persisted!
     store.mode.store(1, Ordering::SeqCst);
-    assert!(matches!(
-        mgr.set_session(make_sess("init", "at-init")).await,
-        Err(DomainError::Storage(_))
-    ));
+    let init_err = mgr
+        .replace_session_with_metadata_checked(make_sess("init", "at-init"), None)
+        .await
+        .err()
+        .expect("expected Storage error");
+    assert!(matches!(init_err.error, DomainError::Storage(_)));
+    assert!(!init_err.may_have_persisted);
     assert!(mgr.read_stored_session().unwrap().is_none());
 
-    // 2. Active session A -> switch to B fails post-rename with rollback succeeding -> disk has A!
+    // 2. Active session A -> switch to B fails on inactive slot write -> `head` stays cleanly on A!
     let sess_a = make_sess("dev-a", "at-a");
     let sess_b = make_sess("dev-b", "at-b");
     mgr.set_session(sess_a.clone()).await.unwrap();
-    store.mode.store(1, Ordering::SeqCst);
-    assert!(matches!(
-        mgr.set_session(sess_b.clone()).await,
-        Err(DomainError::Storage(_))
-    ));
+    store.mode.store(3, Ordering::SeqCst);
+    let slot_err = mgr
+        .replace_session_with_metadata_checked(sess_b.clone(), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(!slot_err.may_have_persisted);
     assert_eq!(
         mgr.read_stored_session().unwrap().unwrap().access_token,
         "at-a"
     );
 
-    // 3. Active session A -> switch to B fails persistently -> dirty flag blocks clean drain until
-    //    storage recovers, at which point drain reconciles disk back to A (NEVER leaving B on disk!).
+    // 3. Active session A -> switch to B mutates `head` then fails persistently (rollback ALSO
+    //    fails!): MUST report `may_have_persisted == true` (so caller NEVER revokes a restorable
+    //    credential), reject subsequent logins until reconciled (preserving original rollback
+    //    target A!), and reconcile `head` cleanly back to A once storage recovers!
     store.mode.store(2, Ordering::SeqCst);
+    let head_err = mgr
+        .replace_session_with_metadata_checked(sess_b, None)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(head_err.error, DomainError::Storage(_)));
+    assert!(head_err.may_have_persisted);
+    // Subsequent login while `RestoreHead(A)` is pending MUST fail without losing target A!
     assert!(matches!(
-        mgr.set_session(sess_b).await,
+        mgr.set_session(make_sess("dev-c", "at-c")).await,
         Err(DomainError::Storage(_))
     ));
     assert!(matches!(
@@ -2048,8 +2070,7 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         "at-a"
     );
 
-    // 4. Active session A -> logout fails post-rename -> rollback restores A on disk so the user
-    //    stays cleanly signed in and can retry logout to revoke remote device!
+    // 4. Active session A -> logout fails post-rename on `head` (rollback succeeds) -> disk has A!
     store.mode.store(1, Ordering::SeqCst);
     assert!(matches!(
         mgr.take_session_for_logout().await,
@@ -2062,49 +2083,52 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
     assert!(mgr.take_session_for_logout().await.unwrap().is_some());
     assert!(mgr.read_stored_session().unwrap().is_none());
 
-    // 5. Fresh CLI manager (`st.session == None`) when disk ALREADY holds a saved profile:
-    //    a failed `set_session` (both pre-write and post-rename) MUST preserve the saved profile
-    //    and NEVER delete it!
-    let pre_existing = make_sess("cli-prev", "at-cli-prev");
-    mgr.set_session(pre_existing).await.unwrap();
-    let fresh_cli_mgr = TokenManager::new(
-        OidcClient::hardened().unwrap(),
-        OidcConfig::default(),
-        store.clone(),
-    );
+    // 5. Fresh CLI manager (`st.session == None`) with a different `client_id` failing on `head`
+    //    MUST preserve BOTH session A AND A's self-contained `oauth_client_id`!
+    let cfg_a = OidcConfig {
+        client_id: "client-a".into(),
+        ..OidcConfig::default()
+    };
+    let cfg_b = OidcConfig {
+        client_id: "client-b".into(),
+        ..OidcConfig::default()
+    };
+    let mgr_a = TokenManager::new(OidcClient::hardened().unwrap(), cfg_a, store.clone());
+    mgr_a
+        .set_session(make_sess("cli-prev", "at-cli-prev"))
+        .await
+        .unwrap();
+    let fresh_cli_b = TokenManager::new(OidcClient::hardened().unwrap(), cfg_b, store.clone());
     store.mode.store(1, Ordering::SeqCst);
     assert!(matches!(
-        fresh_cli_mgr
+        fresh_cli_b
             .set_session(make_sess("cli-new", "at-cli-new"))
             .await,
         Err(DomainError::Storage(_))
     ));
-    assert_eq!(
-        fresh_cli_mgr
-            .read_stored_session()
-            .unwrap()
-            .expect("existing saved CLI profile must never be deleted on failed new login")
-            .access_token,
-        "at-cli-prev"
-    );
+    let preserved = amsg_auth::read_stored_session_record(&*store)
+        .unwrap()
+        .expect("saved session A must survive failed login B");
+    assert_eq!(preserved.session.access_token, "at-cli-prev");
+    assert_eq!(preserved.oauth_client_id, "client-a");
 
-    // 6. Cold CLI manager where pre-write `get()` ALSO fails -> MUST NOT call `delete()`!
-    struct FailGetAndSetStore {
+    // 6. Cold manager where pre-write `get()` fails while `set()` would succeed ->
+    //    MUST fail BEFORE touching storage (ZERO `set` and ZERO `delete` calls)!
+    struct FailGetOnlyStore {
         inner: InMemorySecureStore,
-        fail_ops: std::sync::atomic::AtomicBool,
+        fail_get: std::sync::atomic::AtomicBool,
+        set_calls: AtomicUsize,
         delete_calls: AtomicUsize,
     }
-    impl SecureStore for FailGetAndSetStore {
+    impl SecureStore for FailGetOnlyStore {
         fn get(&self, key: &str) -> DomainResult<Option<String>> {
-            if self.fail_ops.load(Ordering::SeqCst) {
+            if self.fail_get.load(Ordering::SeqCst) {
                 return Err(DomainError::Storage("keychain read error".into()));
             }
             self.inner.get(key)
         }
         fn set(&self, key: &str, value: &str) -> DomainResult<()> {
-            if self.fail_ops.load(Ordering::SeqCst) {
-                return Err(DomainError::Storage("keychain write error".into()));
-            }
+            self.set_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.set(key, value)
         }
         fn delete(&self, key: &str) -> DomainResult<()> {
@@ -2112,36 +2136,44 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
             self.inner.delete(key)
         }
     }
-    let fgs = Arc::new(FailGetAndSetStore {
+    let fgo = Arc::new(FailGetOnlyStore {
         inner: InMemorySecureStore::default(),
-        fail_ops: std::sync::atomic::AtomicBool::new(false),
+        fail_get: std::sync::atomic::AtomicBool::new(false),
+        set_calls: AtomicUsize::new(0),
         delete_calls: AtomicUsize::new(0),
     });
     let mgr_seed = TokenManager::new(
         OidcClient::hardened().unwrap(),
         OidcConfig::default(),
-        fgs.clone(),
+        fgo.clone(),
     );
     mgr_seed
         .set_session(make_sess("keep", "at-keep"))
         .await
         .unwrap();
+    let sets_before = fgo.set_calls.load(Ordering::SeqCst);
+    let dels_before = fgo.delete_calls.load(Ordering::SeqCst);
     let cold_mgr = TokenManager::new(
         OidcClient::hardened().unwrap(),
         OidcConfig::default(),
-        fgs.clone(),
+        fgo.clone(),
     );
-    fgs.fail_ops.store(true, Ordering::SeqCst);
+    fgo.fail_get.store(true, Ordering::SeqCst);
     assert!(matches!(
         cold_mgr.set_session(make_sess("new", "at-new")).await,
         Err(DomainError::Storage(_))
     ));
     assert_eq!(
-        fgs.delete_calls.load(Ordering::SeqCst),
-        0,
-        "failed pre-write get() must never trigger store.delete()"
+        fgo.set_calls.load(Ordering::SeqCst),
+        sets_before,
+        "failed cold pre-write get() must perform ZERO set() calls"
     );
-    fgs.fail_ops.store(false, Ordering::SeqCst);
+    assert_eq!(
+        fgo.delete_calls.load(Ordering::SeqCst),
+        dels_before,
+        "failed cold pre-write get() must perform ZERO delete() calls"
+    );
+    fgo.fail_get.store(false, Ordering::SeqCst);
     assert_eq!(
         cold_mgr
             .read_stored_session()
@@ -2151,9 +2183,9 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         "at-keep"
     );
 
-    // 7. Dirty rotated refresh token (`rot-rt`) in RAM while disk holds WAL-erased `None`:
-    //    a failed account switch MUST restore/preserve `rot-rt` from RAM, NEVER rolling back
-    //    to the stale WAL-erased disk record!
+    // 7. Dirty rotated refresh token (`dirty-rot-rt`) in RAM while disk holds WAL-erased `None`:
+    //    failed switch MUST NOT clear `SaveCurrent`, AND refresh WAL followed by restart MUST
+    //    NEVER resurrect `R0` from inactive slot or legacy key!
     let rot_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rot_addr = rot_listener.local_addr().unwrap();
     let rot_base = Url::parse(&format!("http://{rot_addr}")).unwrap();
@@ -2214,25 +2246,33 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         registration_endpoint: None,
         account_management_uri: None,
     };
+    // Plant a stale legacy v1 key containing `R0` too — restart after WAL MUST NEVER fall back to it!
+    dirty_store
+        .set(
+            "amsg.auth.session.v1",
+            &serde_json::to_string(&dirty_sess).unwrap(),
+        )
+        .unwrap();
     let g_dirty = dirty_mgr
         .set_session_with_metadata(dirty_sess, Some(rot_meta))
         .await
         .unwrap();
-    // Rotation succeeds on server, WAL erased disk to `None`, final persist of `dirty-rot-at` fails.
     assert!(matches!(
         dirty_mgr.scoped_provider(g_dirty).access_token().await,
         Err(DomainError::Storage(_))
     ));
-    assert!(
-        dirty_mgr
-            .read_stored_session()
-            .unwrap()
-            .unwrap()
-            .refresh_token
-            .is_none()
+    // Restart snapshot right after WAL + failed rotated persist MUST have `refresh_token: None` (NEVER R0)!
+    let crash_mgr = TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        dirty_store.clone(),
     );
-    // Now an account switch to B fails while `dirty-rot-at` ALSO still fails to write ->
-    // `dirty` MUST remain true so `shutdown_and_drain()` still saves `dirty-rot-rt` once storage recovers!
+    let (crash_restored, _) = crash_mgr.restore_session().await.unwrap().unwrap();
+    assert!(
+        crash_restored.refresh_token.is_none(),
+        "restart after refresh WAL must never resurrect R0 from inactive slot or legacy key"
+    );
+    // Failed switch to B leaves `SaveCurrent` intact so `drain_inflight_refresh()` saves `dirty-rot-rt`!
     *dirty_store.fail_substr.lock().unwrap() = Some("at-switch-b".into());
     assert!(matches!(
         dirty_mgr
@@ -2240,7 +2280,8 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
             .await,
         Err(DomainError::Storage(_))
     ));
-    // Rollback from authoritative RAM restored `dirty-rot-rt` directly to disk!
+    *dirty_store.fail_substr.lock().unwrap() = None;
+    dirty_mgr.drain_inflight_refresh().await.unwrap();
     let recovered = dirty_mgr.read_stored_session().unwrap().unwrap();
     assert_eq!(recovered.access_token, "dirty-rot-at");
     assert_eq!(recovered.refresh_token.as_deref(), Some("dirty-rot-rt"));
