@@ -966,11 +966,23 @@ public final class MessengerStore {
 
     public func beginReply(to item: FfiTimelineItem) {
         composerMode = .reply(target: item)
+        if let roomId = selectedRoomId {
+            roomDraftRevisions[roomId, default: 0] &+= 1
+            restoredFailedDraftRevisionByScope.removeValue(
+                forKey: stagingScopeKey(roomId: roomId, threadRootId: nil)
+            )
+        }
     }
 
     public func beginEdit(item: FfiTimelineItem) {
         composerMode = .edit(target: item)
         composerText = item.bodyPlain
+        if let roomId = selectedRoomId {
+            roomDraftRevisions[roomId, default: 0] &+= 1
+            restoredFailedDraftRevisionByScope.removeValue(
+                forKey: stagingScopeKey(roomId: roomId, threadRootId: nil)
+            )
+        }
     }
 
     public func cancelComposerMode() {
@@ -978,6 +990,12 @@ public final class MessengerStore {
             composerText = ""
         }
         composerMode = .normal
+        if let roomId = selectedRoomId {
+            roomDraftRevisions[roomId, default: 0] &+= 1
+            restoredFailedDraftRevisionByScope.removeValue(
+                forKey: stagingScopeKey(roomId: roomId, threadRootId: nil)
+            )
+        }
     }
 
     private func stagingScopeKey(roomId: String, threadRootId: String? = nil) -> String {

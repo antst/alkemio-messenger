@@ -2898,4 +2898,91 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testRetryingFailedAttachmentDoesNotEraseNewlyOpenedEdit() async throws {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!room-a:alkem.io",
+                kind: .group,
+                title: "Room A",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+
+        let existingMsg = FfiTimelineItem(
+            id: "msg-edit-1",
+            matrixEventId: "$evt-edit-1",
+            roomId: "room-a",
+            senderId: "actor-1",
+            senderName: "Alice",
+            timestampMs: 1_700_000_000_000,
+            bodyPlain: "Existing message to edit",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Existing message to edit")])],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.timelines["room-a"] = [existingMsg]
+
+        let failedFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("edit-iso-\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x44]).write(to: failedFile)
+        defer { try? FileManager.default.removeItem(at: failedFile) }
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-edit-iso-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-a")
+
+        // 1. Captioned attachment send fails while composer is untouched (caption restored)
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.stagePastedAttachments([PastedAttachment(url: failedFile, isTemporary: false)])
+        store.onComposerTextChanged("Original attachment caption")
+        await store.submitComposerMessage()
+        XCTAssertEqual(store.composerText, "Original attachment caption")
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+
+        // 2. User opens an edit on an existing message
+        store.beginEdit(item: existingMsg)
+        XCTAssertEqual(store.composerMode, .edit(target: existingMsg))
+        XCTAssertEqual(store.composerText, "Existing message to edit")
+
+        // 3. Submit retries ONLY the failed attachment with its original preserved caption,
+        //    leaving the active edit mode & text completely intact!
+        mockClient.sendMediaError = nil
+        await store.submitComposerMessage()
+
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].localPath, failedFile.path)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].captionPlain, "Original attachment caption")
+        XCTAssertTrue(store.currentStagedAttachments.isEmpty)
+        XCTAssertEqual(store.composerMode, .edit(target: existingMsg))
+        XCTAssertEqual(store.composerText, "Existing message to edit")
+
+        await store.signOut()
+    }
 }
