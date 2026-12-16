@@ -145,12 +145,20 @@ struct AlkemioMacApp: App {
         store.onRoomMarkedRead = { roomId in
             MacNotificationCoordinator.shared.clearDeliveredNotifications(for: roomId)
         }
+        store.onClearAllNotifications = {
+            MacNotificationCoordinator.shared.clearAllNotifications()
+        }
         MacNotificationCoordinator.shared.isRoomActivelyVisible = { roomId in
             AlkemioMacAppDelegate.isMainWindowActivelyShowing(roomId: roomId)
         }
-        MacNotificationCoordinator.shared.onSelectRoom = { [weak store] roomId in
+        MacNotificationCoordinator.shared.activeAccountId = { [weak store] in
+            store?.activeNotificationAccountId
+        }
+        MacNotificationCoordinator.shared.onSelectRoom = { [weak store] roomId, accountId in
+            guard store?.handleNotificationTap(roomId: roomId, accountId: accountId) == true else {
+                return
+            }
             AlkemioMacAppDelegate.bringMainWindowToFront()
-            store?.selectRoom(roomId)
         }
         AlkemioMacAppDelegate.sharedStore = store
         self._store = State(initialValue: store)

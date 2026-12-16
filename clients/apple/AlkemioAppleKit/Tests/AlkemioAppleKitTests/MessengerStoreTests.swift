@@ -119,8 +119,10 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
 
     var sentMessages: [(roomId: String, plain: String, replyTo: String?, threadRoot: String?)] = []
     var markedReadCalls: [(roomId: String, eventId: String, threadRootId: String?)] = []
+    var markReadError: Error?
     var mutedCalls: [(roomId: String, muted: Bool)] = []
     var urlPreviewsByUrl: [String: FfiUrlPreview] = [:]
+    var fetchUrlPreviewError: Error?
     var fetchedPreviewUrls: [String] = []
     var sentMediaRequests: [FfiSendMediaRequest] = []
     var editedMessages: [(roomId: String, targetId: String, plain: String)] = []
@@ -330,6 +332,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         loggedOut = true
     }
     func markRead(roomUuid: String, eventUuid: String, `private`: Bool, threadRootUuid: String?) async throws {
+        if let markReadError {
+            throw markReadError
+        }
         markedReadCalls.append((roomUuid, eventUuid, threadRootUuid))
         if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
             rooms[idx].unreadCount = 0
@@ -398,6 +403,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func setRoomPinned(roomUuid: String, pinned: Bool) async throws {}
     func fetchUrlPreview(url: String) async throws -> FfiUrlPreview? {
         fetchedPreviewUrls.append(url)
+        if let fetchUrlPreviewError {
+            throw fetchUrlPreviewError
+        }
         return urlPreviewsByUrl[url]
     }
     func setTyping(roomUuid: String, typing: Bool) async throws {}
@@ -3292,6 +3300,155 @@ final class MessengerStoreTests: XCTestCase {
         await store.signOut()
         XCTAssertEqual(store.totalUnmutedUnreadCount, 0)
         XCTAssertNil(store.dockBadgeLabel)
+    }
+
+    func testWPM2eReviewFixesMarkReadFailureNotificationIsolationAndPreviewRetry() async {
+        let mockClient = MockAlkemioClient()
+        let room = FfiRoomSummary(
+            id: "room-fix",
+            matrixRoomId: "!fix:alkem.io",
+            kind: .direct,
+            title: "Bob",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 1,
+            highlightCount: 0,
+            lastMessagePreview: "Unread msg",
+            lastMessageTsMs: 2_000,
+            typingActorIds: [],
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil,
+            fullyReadEventId: "evt-1",
+            peerReadEventId: nil,
+            peerReadUpToTsMs: nil
+        )
+        let msg1 = FfiTimelineItem(
+            id: "evt-1", matrixEventId: "$1", roomId: "room-fix",
+            senderId: "actor-bob", senderName: "Bob", timestampMs: 1_000,
+            bodyPlain: "Read", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Read")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        let msg2 = FfiTimelineItem(
+            id: "evt-2", matrixEventId: "$2", roomId: "room-fix",
+            senderId: "actor-bob", senderName: "Bob", timestampMs: 2_000,
+            bodyPlain: "Unread", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Unread")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        let msg3 = FfiTimelineItem(
+            id: "evt-3", matrixEventId: "$3", roomId: "room-fix",
+            senderId: "actor-bob", senderName: "Bob", timestampMs: 3_000,
+            bodyPlain: "Live tail", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Live tail")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        mockClient.rooms = [room]
+        mockClient.timelines["room-fix"] = [msg1, msg2]
+
+        var markedReadRoomCallbacks: [String] = []
+        var clearAllNotificationsCount = 0
+        var incomingNotifications: [IncomingMessageNotification] = []
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-m2e-fixes-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        store.onRoomMarkedRead = { markedReadRoomCallbacks.append($0) }
+        store.onClearAllNotifications = { clearAllNotificationsCount += 1 }
+        store.onIncomingUnreadNotification = { incomingNotifications.append($0) }
+
+        await store.signIn(with: AppConnectionConfig())
+        let firstAccountId = store.activeNotificationAccountId
+        XCTAssertNotNil(firstAccountId)
+
+        // Finding #3: Failed markRead preserves unread divider & does NOT clear notifications
+        store.selectRoom("room-fix")
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-2")
+        mockClient.markReadError = FfiError.Network(message: "offline")
+        await store.markCurrentRoomReadIfNeeded()
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-2")
+        XCTAssertTrue(markedReadRoomCallbacks.isEmpty)
+
+        // Once markRead succeeds, unread divider & delivered notifications clear
+        mockClient.markReadError = nil
+        await store.markCurrentRoomReadIfNeeded()
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+        XCTAssertEqual(markedReadRoomCallbacks, ["room-fix"])
+        XCTAssertEqual(mockClient.markedReadCalls.last?.eventId, "evt-2")
+
+        // Finding #4: New sent message arriving at tail while already at bottom advances markRead
+        mockClient.timelines["room-fix"] = [msg1, msg2, msg3]
+        store.refreshCachedTimeline(for: "room-fix")
+        await store.markCurrentRoomReadIfNeeded()
+        XCTAssertEqual(mockClient.markedReadCalls.last?.eventId, "evt-3")
+
+        // Finding #5: Preview card always opens message's own validated http/https URL
+        XCTAssertEqual(
+            UrlPreviewCardView.openTargetURL(messageURL: "https://alkem.io/docs")?.absoluteString,
+            "https://alkem.io/docs"
+        )
+        XCTAssertNil(UrlPreviewCardView.openTargetURL(messageURL: "javascript:alert(1)"))
+        XCTAssertNil(UrlPreviewCardView.openTargetURL(messageURL: "file:///etc/passwd"))
+
+        // Finding #7: Transient nil/error URL preview is NOT cached in Swift; subsequent retry succeeds
+        mockClient.fetchUrlPreviewError = FfiError.Network(message: "transient")
+        let failedPreview = await store.urlPreview(for: "https://retry.example")
+        XCTAssertNil(failedPreview)
+        XCTAssertEqual(mockClient.fetchedPreviewUrls, ["https://retry.example"])
+
+        mockClient.fetchUrlPreviewError = nil
+        mockClient.urlPreviewsByUrl["https://retry.example"] = FfiUrlPreview(
+            url: "https://retry.example",
+            canonicalUrl: "https://other.example",
+            siteName: "Retry",
+            title: "Recovered",
+            description: nil,
+            imageLocalPath: nil
+        )
+        let retriedPreview = await store.urlPreview(for: "https://retry.example")
+        XCTAssertEqual(retriedPreview?.title, "Recovered")
+        XCTAssertEqual(mockClient.fetchedPreviewUrls.count, 2)
+        // Successful preview IS cached in memory
+        _ = await store.urlPreview(for: "https://retry.example")
+        XCTAssertEqual(mockClient.fetchedPreviewUrls.count, 2)
+
+        // Finding #6: Notifications carry accountId, clear on signOut, and stale taps are rejected
+        mockClient.rooms[0].unreadCount = 2
+        mockClient.rooms[0].lastMessageTsMs = 4_000
+        store.refreshCachedRooms()
+        XCTAssertEqual(incomingNotifications.last?.accountId, firstAccountId)
+
+        await store.signOut()
+        XCTAssertEqual(clearAllNotificationsCount, 1)
+        XCTAssertNil(store.activeNotificationAccountId)
+        XCTAssertFalse(store.handleNotificationTap(roomId: "room-fix", accountId: firstAccountId))
+        XCTAssertNil(store.selectedRoomId)
+
+        // Re-sign-in gets a fresh notification accountId; stale tap from prior session is rejected
+        await store.signIn(with: AppConnectionConfig())
+        let secondAccountId = store.activeNotificationAccountId
+        XCTAssertNotNil(secondAccountId)
+        XCTAssertNotEqual(firstAccountId, secondAccountId)
+        XCTAssertFalse(store.handleNotificationTap(roomId: "room-fix", accountId: firstAccountId))
+        XCTAssertNil(store.selectedRoomId)
+        XCTAssertTrue(store.handleNotificationTap(roomId: "room-fix", accountId: secondAccountId))
+        XCTAssertEqual(store.selectedRoomId, "room-fix")
+
+        await store.signOut()
     }
 }
 

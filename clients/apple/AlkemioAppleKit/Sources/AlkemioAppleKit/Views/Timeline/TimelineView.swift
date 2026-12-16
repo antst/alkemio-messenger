@@ -317,6 +317,23 @@ public struct TimelineView: View {
                         proxy.scrollTo(Self.bottomAnchorId, anchor: .bottom)
                     }
                 }
+
+                // Bottom sentinel `.onAppear` does not re-fire when already visible at the tail,
+                // so explicitly advance `markRead` when a newer sent message arrives while at bottom.
+                if isSameOpenRoom, isNewTail, isAtBottom,
+                   hasCompletedInitialPositioningForRoomId == room.id,
+                   store.timeline.last?.sendState == .sent
+                {
+                    Task { await store.markCurrentRoomReadIfNeeded() }
+                }
+            }
+            .onChange(of: room.unreadCount) { _, newUnread in
+                if newUnread > 0,
+                   isAtBottom,
+                   hasCompletedInitialPositioningForRoomId == room.id
+                {
+                    Task { await store.markCurrentRoomReadIfNeeded() }
+                }
             }
         }
     }

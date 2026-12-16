@@ -88,21 +88,33 @@ public struct UrlPreviewCardView: View {
     public let store: MessengerStore
 
     @Environment(\.openURL) private var openURL
-    @State private var preview: FfiUrlPreview?
+    @State private var loadedPreview: (url: String, preview: FfiUrlPreview)?
 
     public init(url: String, store: MessengerStore) {
         self.url = url
         self.store = store
     }
 
+    /// Always opens the message's own validated `http`/`https` URL (never a page-supplied
+    /// `canonicalUrl` / `og:url` that could redirect the user to an unexpected host).
+    public static func openTargetURL(messageURL: String) -> URL? {
+        guard let target = URL(string: messageURL),
+              let scheme = target.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = target.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        return target
+    }
+
     public var body: some View {
         Group {
-            if let preview, hasVisibleMetadata(preview) {
+            if let loaded = loadedPreview, loaded.url == url, hasVisibleMetadata(loaded.preview) {
+                let preview = loaded.preview
                 Button {
-                    if let target = URL(string: preview.canonicalUrl),
-                       let scheme = target.scheme?.lowercased(),
-                       scheme == "https" || scheme == "http"
-                    {
+                    if let target = Self.openTargetURL(messageURL: url) {
                         openURL(target)
                     }
                 } label: {
@@ -154,11 +166,21 @@ public struct UrlPreviewCardView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help(preview.canonicalUrl)
+                .help(url)
             }
         }
         .task(id: url) {
-            preview = await store.urlPreview(for: url)
+            let requestedURL = url
+            if loadedPreview?.url != requestedURL {
+                loadedPreview = nil
+            }
+            let fetched = await store.urlPreview(for: requestedURL)
+            guard !Task.isCancelled, self.url == requestedURL else { return }
+            if let fetched {
+                loadedPreview = (url: requestedURL, preview: fetched)
+            } else {
+                loadedPreview = nil
+            }
         }
     }
 

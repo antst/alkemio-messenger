@@ -94,12 +94,20 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
 
 /// Notification payload emitted when a new unread message arrives in an unmuted room.
 public struct IncomingMessageNotification: Equatable, Sendable {
+    public let accountId: String
     public let roomId: String
     public let roomTitle: String
     public let body: String
     public let timestampMs: Int64?
 
-    public init(roomId: String, roomTitle: String, body: String, timestampMs: Int64?) {
+    public init(
+        accountId: String,
+        roomId: String,
+        roomTitle: String,
+        body: String,
+        timestampMs: Int64?
+    ) {
+        self.accountId = accountId
         self.roomId = roomId
         self.roomTitle = roomTitle
         self.body = body
@@ -188,6 +196,8 @@ public final class MessengerStore {
     public var onIncomingUnreadNotification: ((IncomingMessageNotification) -> Void)?
     /// Called when a room is marked read so delivered notifications for that room can be cleared.
     public var onRoomMarkedRead: ((String) -> Void)?
+    /// Called on sign-out / account switch / session teardown to clear all pending & delivered notifications.
+    public var onClearAllNotifications: (() -> Void)?
 
     // MARK: - Dependencies & Internal Isolation State
 
@@ -211,11 +221,7 @@ public final class MessengerStore {
     private var typingResetTask: Task<Void, Never>?
     private var highlightClearTask: Task<Void, Never>?
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
-    private enum UrlPreviewCacheEntry {
-        case loaded(FfiUrlPreview)
-        case empty
-    }
-    private var urlPreviewCache: [String: UrlPreviewCacheEntry] = [:]
+    private var urlPreviewCache: [String: FfiUrlPreview] = [:]
     private var inflightUrlPreviewTasks: [String: Task<FfiUrlPreview?, Never>] = [:]
     /// Snapshot of unread state captured on `selectRoom` so cold history hydration can still place
     /// the `"Unread Messages"` divider accurately and defer `markRead` until the user reaches bottom.
@@ -226,6 +232,7 @@ public final class MessengerStore {
     private var hasPrimedNotificationSnapshot: Bool = false
     private var lastRoomNotificationSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?)] = [:]
     private var lastPublishedDockBadge: String?
+    private var notificationSessionToken: String = UUID().uuidString
     /// Per-(room, threadRoot) in-memory reply drafts so switching threads or rooms can never
     /// leak or accidentally submit a draft into a different thread.
     private var threadDrafts: [String: String] = [:]
@@ -287,6 +294,26 @@ public final class MessengerStore {
 
     public var myActorId: String? {
         myProfile?.id
+    }
+
+    /// Stable session-scoped account identifier for tagging OS notifications so taps from a
+    /// signed-out or switched account are ignored.
+    public var activeNotificationAccountId: String? {
+        guard sessionState == .signedIn else { return nil }
+        return "\(connectionConfig.homeserverURL)#\(notificationSessionToken)"
+    }
+
+    /// Routes an OS notification tap ONLY when its `accountId` matches the active signed-in session.
+    @discardableResult
+    public func handleNotificationTap(roomId: String, accountId: String?) -> Bool {
+        guard let activeId = activeNotificationAccountId,
+              let accountId,
+              accountId == activeId
+        else {
+            return false
+        }
+        selectRoom(roomId)
+        return true
     }
 
     public var totalUnmutedUnreadCount: UInt32 {
@@ -846,7 +873,9 @@ public final class MessengerStore {
         allNonArchivedRooms = []
         hasPrimedNotificationSnapshot = false
         lastRoomNotificationSnapshot.removeAll()
+        notificationSessionToken = UUID().uuidString
         publishDockBadgeIfChanged()
+        onClearAllNotifications?()
         selectedRoomId = nil
         timeline = []
         timelineWindowLimit = Self.initialTimelineWindow
@@ -981,9 +1010,10 @@ public final class MessengerStore {
             } else {
                 unreadIncreased = true
             }
-            if unreadIncreased {
+            if unreadIncreased, let accountId = activeNotificationAccountId {
                 let body = room.lastMessagePreview?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let notification = IncomingMessageNotification(
+                    accountId: accountId,
                     roomId: room.id,
                     roomTitle: room.title,
                     body: (body?.isEmpty == false ? body! : "New message"),
@@ -1087,14 +1117,26 @@ public final class MessengerStore {
                newest.sendState == .sent,
                newest.id != initialFullyReadEventId
             {
-                await self.markLatestRead(roomId: roomId, eventId: newest.id, threadRootId: nil)
+                let marked = await self.markLatestRead(
+                    roomId: roomId,
+                    eventId: newest.id,
+                    threadRootId: nil
+                )
+                guard marked,
+                      self.sessionEpoch == capturedEpoch,
+                      self.roomSelectionEpoch == capturedSelection,
+                      self.selectedRoomId == roomId
+                else { return }
                 self.onRoomMarkedRead?(roomId)
             }
         }
     }
 
     /// Marks the currently open room read up to the latest sent timeline item when the user
-    /// reaches the bottom of the timeline or taps the floating scroll-to-bottom button.
+    /// reaches the bottom of the timeline, receives a new sent message while at the bottom,
+    /// or taps the floating scroll-to-bottom button.
+    ///
+    /// Preserves the unread divider and delivered notifications if `client.markRead(...)` fails.
     public func markCurrentRoomReadIfNeeded(force: Bool = false) async {
         guard let roomId = selectedRoomId,
               let newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })
@@ -1103,17 +1145,22 @@ public final class MessengerStore {
         let currentUnread = selectedRoom?.unreadCount ?? 0
         let hasUnreadDivider = unreadDividerBeforeEventId != nil
         let hasPendingUnread = (pendingUnreadOpenState?.unreadCount ?? 0) > 0
-        guard force || currentUnread > 0 || hasUnreadDivider || hasPendingUnread else { return }
+        let behindFullyRead = selectedRoom?.fullyReadEventId != newest.id
+        guard force || currentUnread > 0 || hasUnreadDivider || hasPendingUnread || behindFullyRead else {
+            return
+        }
 
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
-        unreadDividerBeforeEventId = nil
-        pendingUnreadOpenState = nil
-        await markLatestRead(roomId: roomId, eventId: newest.id, threadRootId: nil)
-        guard sessionEpoch == capturedEpoch,
+        let marked = await markLatestRead(roomId: roomId, eventId: newest.id, threadRootId: nil)
+        guard marked,
+              sessionEpoch == capturedEpoch,
               roomSelectionEpoch == capturedSelection,
               selectedRoomId == roomId
         else { return }
+
+        unreadDividerBeforeEventId = nil
+        pendingUnreadOpenState = nil
         onRoomMarkedRead?(roomId)
         refreshCachedRooms()
     }
@@ -2238,10 +2285,7 @@ public final class MessengerStore {
     public func urlPreview(for url: String) async -> FfiUrlPreview? {
         guard linkPreviewsEnabled else { return nil }
         if let cached = urlPreviewCache[url] {
-            switch cached {
-            case .loaded(let preview): return preview
-            case .empty: return nil
-            }
+            return cached
         }
         if let inflight = inflightUrlPreviewTasks[url] {
             return await inflight.value
@@ -2255,9 +2299,7 @@ public final class MessengerStore {
         if self.sessionEpoch == capturedEpoch {
             inflightUrlPreviewTasks.removeValue(forKey: url)
             if let resolved {
-                urlPreviewCache[url] = .loaded(resolved)
-            } else {
-                urlPreviewCache[url] = .empty
+                urlPreviewCache[url] = resolved
             }
         }
         return resolved
@@ -2813,13 +2855,20 @@ public final class MessengerStore {
         }
     }
 
-    private func markLatestRead(roomId: String, eventId: String, threadRootId: String?) async {
-        try? await client?.markRead(
-            roomUuid: roomId,
-            eventUuid: eventId,
-            private: false,
-            threadRootUuid: threadRootId
-        )
+    @discardableResult
+    private func markLatestRead(roomId: String, eventId: String, threadRootId: String?) async -> Bool {
+        guard let client else { return false }
+        do {
+            try await client.markRead(
+                roomUuid: roomId,
+                eventUuid: eventId,
+                private: false,
+                threadRootUuid: threadRootId
+            )
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func describeError(_ error: Error) -> String {

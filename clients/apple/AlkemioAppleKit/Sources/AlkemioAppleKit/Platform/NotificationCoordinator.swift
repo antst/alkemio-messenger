@@ -14,7 +14,8 @@ public final class MacNotificationCoordinator: NSObject {
     public static let shared = MacNotificationCoordinator()
 
     public var isRoomActivelyVisible: ((String) -> Bool)?
-    public var onSelectRoom: ((String) -> Void)?
+    public var activeAccountId: (() -> String?)?
+    public var onSelectRoom: ((String, String?) -> Void)?
 
     private var isConfigured = false
 
@@ -45,11 +46,24 @@ public final class MacNotificationCoordinator: NSObject {
         content.body = notification.body
         content.sound = .default
         content.threadIdentifier = notification.roomId
-        content.userInfo = ["roomId": notification.roomId]
+        content.userInfo = [
+            "roomId": notification.roomId,
+            "accountId": notification.accountId,
+        ]
 
-        let requestId = "alkemio-msg-\(notification.roomId)-\(notification.timestampMs ?? 0)-\(UUID().uuidString.prefix(6))"
+        let sanitizedAccount = notification.accountId
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        let requestId = "alkemio-\(sanitizedAccount)-msg-\(notification.roomId)-\(notification.timestampMs ?? 0)-\(UUID().uuidString.prefix(6))"
         let request = UNNotificationRequest(identifier: requestId, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
+    }
+
+    public func clearAllNotifications() {
+        guard Self.isRunningInsideAppBundle else { return }
+        let center = UNUserNotificationCenter.current()
+        center.removeAllPendingNotificationRequests()
+        center.removeAllDeliveredNotifications()
     }
 
     public func clearDeliveredNotifications(for roomId: String) {
@@ -85,9 +99,15 @@ extension MacNotificationCoordinator: @preconcurrency UNUserNotificationCenterDe
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        if let roomId = response.notification.request.content.userInfo["roomId"] as? String {
-            onSelectRoom?(roomId)
+        let userInfo = response.notification.request.content.userInfo
+        guard let roomId = userInfo["roomId"] as? String else { return }
+        let notifAccountId = userInfo["accountId"] as? String
+        guard let currentAccountId = activeAccountId?(),
+              notifAccountId == currentAccountId
+        else {
+            return
         }
+        onSelectRoom?(roomId, notifAccountId)
     }
 }
 #endif
