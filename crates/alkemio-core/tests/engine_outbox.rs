@@ -11852,3 +11852,213 @@ async fn stale_background_reconcile_does_not_overwrite_newer_reaction_toggle_agg
 
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_reaction_toggle_refresh_does_not_overwrite_newer_reconciliation() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let target_id = MessageId(Uuid::new_v4());
+    let rxn_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+
+    let toggle_in_event = Arc::new(tokio::sync::Notify::new());
+    let toggle_in_event_srv = toggle_in_event.clone();
+    let release_toggle_event = Arc::new(AtomicBool::new(false));
+    let release_toggle_event_srv = release_toggle_event.clone();
+    let codec_srv = codec.clone();
+
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_target: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(target_id).as_bytes()).collect();
+    let messages_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/messages");
+    let relations_path = format!(
+        "/_matrix/client/v1/rooms/{encoded_room}/relations/{encoded_target}/m.annotation/m.reaction?dir=f&limit=100"
+    );
+    let event_path = format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_target}");
+    let send_rxn_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/send/m.reaction/");
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 0 } },
+                    "rooms": {}
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == relations_path {
+            return (200, b"{\"chunk\":[]}".to_vec());
+        }
+        if req.method == "PUT" && req.path.starts_with(&send_rxn_prefix) {
+            return (
+                200,
+                serde_json::to_vec(&json!({ "event_id": codec_srv.format_event(rxn_id) })).unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == event_path {
+            // `toggle_reaction`'s `/event` fetch stalls while holding an older snapshot (count: 1, original body).
+            let older_toggle_resp = serde_json::to_vec(&json!({
+                "type": "m.room.message",
+                "event_id": codec_srv.format_event(target_id),
+                "sender": codec_srv.format_user(me),
+                "origin_server_ts": 1000,
+                "content": { "msgtype": "m.text", "body": "original body" },
+                "unsigned": {
+                    "m.relations": {
+                        "m.annotation": {
+                            "chunk": [{ "type": "m.reaction", "key": "🔥", "count": 1 }]
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            toggle_in_event_srv.notify_one();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !release_toggle_event_srv.load(Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            return (200, older_toggle_resp);
+        }
+        if req.method == "GET" && req.path.starts_with(&messages_prefix) {
+            // Newer post-mutation reconciliation fetches BOTH an edit AND count: 2!
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [{
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(target_id),
+                        "sender": codec_srv.format_user(me),
+                        "origin_server_ts": 1000,
+                        "content": { "msgtype": "m.text", "body": "edited newer body" },
+                        "unsigned": {
+                            "m.relations": {
+                                "m.annotation": {
+                                    "chunk": [{ "type": "m.reaction", "key": "🔥", "count": 2 }]
+                                }
+                            }
+                        }
+                    }]
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-rxn-reverse".into()),
+            access_token: "tok-rxn-reverse".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Peer".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: Some(target_id),
+            last_message_preview: Some("original body".into()),
+            last_message_ts_ms: Some(1000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+
+    // 1. Start `toggle_reaction`: mutates server, bumps `mutation_write_rev`, then stalls on `/event`.
+    let eng_toggle = engine.clone();
+    let toggle_task = tokio::spawn(async move {
+        eng_toggle
+            .toggle_reaction(room_id, target_id, "🔥")
+            .await
+            .unwrap()
+    });
+    toggle_in_event.notified().await;
+
+    // 2. While `toggle_reaction`'s `/event` is stalled, a newer reconciliation runs and commits
+    //    `edited newer body` + `count: 2`, bumping `room_event_write_revs` past `mutation_write_rev`.
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+    engine.reconcile_pending_rooms().await.unwrap();
+
+    // 3. Release stalled `toggle_reaction` `/event` response (older `original body` + `count: 1`).
+    release_toggle_event.store(true, Ordering::SeqCst);
+    assert!(toggle_task.await.unwrap());
+
+    // 4. Cached message MUST retain the newer reconciliation (`edited newer body`, `count: 2`, `reacted_by_me: true`)!
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl.len(), 1);
+    match &tl[0].content {
+        alkemio_domain::MessageContent::Text(b) => assert_eq!(b.plain, "edited newer body"),
+        other => panic!("expected edited newer body, got {other:?}"),
+    }
+    assert_eq!(tl[0].reactions.len(), 1);
+    assert_eq!(tl[0].reactions[0].key, "🔥");
+    assert_eq!(tl[0].reactions[0].count, 2);
+    assert!(tl[0].reactions[0].reacted_by_me);
+
+    engine.shutdown().await.unwrap();
+}

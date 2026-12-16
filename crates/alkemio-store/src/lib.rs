@@ -821,21 +821,36 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Allocates and records a fresh monotonic write revision for `(room_id, event_id)` right
+    /// after a foreground mutation succeeds on the server, fencing out older in-flight
+    /// reconciliations while allowing newer reconciliations to supersede a stalled foreground
+    /// `/event` refresh.
+    pub fn bump_event_write_rev(&self, room_id: RoomId, event_id: MessageId) -> DomainResult<i64> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let rev = bump_event_write_rev_on(&tx, &room_id.0.to_string(), &event_id.0.to_string())?;
+        tx.commit().map_err(sql_err)?;
+        Ok(rev)
+    }
+
     /// Applies an immediate local reaction delta to the cached message row (used as a
-    /// fallback when `/event/{id}` refresh fails transiently after a successful toggle) and
-    /// bumps `room_event_write_revs` so an older in-flight reconcile cannot overwrite it.
+    /// fallback when `/event/{id}` refresh fails transiently after a successful toggle)
+    /// only if no newer writer has bumped `room_event_write_revs` past `max_write_rev`.
     pub fn apply_my_reaction_delta(
         &self,
         room_id: RoomId,
         target_id: MessageId,
         emoji_key: &str,
         added: Option<MessageId>,
+        max_write_rev: i64,
     ) -> DomainResult<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let target_key = target_id.0.to_string();
-        let _ = bump_event_write_rev(&tx, &room_key, &target_key)?;
+        if event_write_rev_exceeds(&tx, &room_key, &target_key, max_write_rev)? {
+            return Ok(());
+        }
         let existing: Option<String> = tx
             .query_row(
                 "SELECT item_json FROM messages WHERE id = ?1 AND room_id = ?2",
@@ -845,7 +860,6 @@ impl LocalStore {
             .optional()
             .map_err(sql_err)?;
         let Some(raw) = existing else {
-            tx.commit().map_err(sql_err)?;
             return Ok(());
         };
         let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
@@ -879,22 +893,33 @@ impl LocalStore {
             params![updated, target_key, room_key],
         )
         .map_err(sql_err)?;
+        let _ = bump_event_write_rev_on(&tx, &room_key, &target_key)?;
         tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
     /// Upserts a message refreshed directly by a foreground mutation (e.g. `toggle_reaction`)
-    /// and bumps `room_event_write_revs` atomically so any older in-flight background
-    /// reconciliation pass cannot overwrite this newer aggregate with a stale pre-mutation read.
-    pub fn upsert_message_from_direct_mutation(&self, item: &TimelineItem) -> DomainResult<()> {
+    /// only if no newer writer (such as a post-mutation background reconciliation) has bumped
+    /// `room_event_write_revs` past `max_write_rev`, then bumps `room_event_write_revs`
+    /// atomically on commit.
+    pub fn upsert_message_from_direct_mutation(
+        &self,
+        item: &TimelineItem,
+        max_write_rev: i64,
+    ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = item.room_id.0.to_string();
         let event_key = item.id.0.to_string();
-        let _ = bump_event_write_rev(&tx, &room_key, &event_key)?;
+        if item.content != MessageContent::Redacted
+            && event_write_rev_exceeds(&tx, &room_key, &event_key, max_write_rev)?
+        {
+            return Ok(false);
+        }
         let _ = upsert_message_on(&tx, item)?;
+        let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
         tx.commit().map_err(sql_err)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Looks up the parent target message for a previously observed relation event ID.
@@ -1141,25 +1166,21 @@ impl LocalStore {
         }
         let mut preview_cleared = false;
         for item in items {
-            // If a direct foreground mutation (e.g. `toggle_reaction`) updated this message
-            // AFTER this reconciliation pass snapshotted `max_event_write_seq`, skip overwriting
-            // it with an older non-redacted snapshot so newer reaction aggregates survive.
+            let event_key = item.id.0.to_string();
+            // Symmetric freshness check: if another writer (foreground `toggle_reaction` or a
+            // newer reconcile) updated this message AFTER `max_event_write_seq`, skip overwriting
+            // it with an older non-redacted snapshot; otherwise write and bump `write_rev` so a
+            // stalled foreground `/event` refresh cannot overwrite this newer reconciliation.
             if let Some(max_seq) = max_event_write_seq
                 && item.content != MessageContent::Redacted
+                && event_write_rev_exceeds(&tx, &room_key, &event_key, max_seq)?
             {
-                let latest_rev: Option<i64> = tx
-                    .query_row(
-                        "SELECT write_rev FROM room_event_write_revs WHERE room_id = ?1 AND event_id = ?2",
-                        params![room_key, item.id.0.to_string()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_err)?;
-                if latest_rev.is_some_and(|rev| rev > max_seq) {
-                    continue;
-                }
+                continue;
             }
-            let (_, cleared) = upsert_message_on(&tx, item)?;
+            let (stored, cleared) = upsert_message_on(&tx, item)?;
+            if stored.is_some() {
+                let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
+            }
             preview_cleared |= cleared;
         }
         for (target_id, captured_rev) in cleared_targets {
@@ -2545,7 +2566,24 @@ fn current_event_write_seq(conn: &Connection) -> DomainResult<i64> {
         .unwrap_or(0))
 }
 
-fn bump_event_write_rev(
+fn event_write_rev_exceeds(
+    conn: &Connection,
+    room_key: &str,
+    event_key: &str,
+    max_write_rev: i64,
+) -> DomainResult<bool> {
+    let latest_rev: Option<i64> = conn
+        .query_row(
+            "SELECT write_rev FROM room_event_write_revs WHERE room_id = ?1 AND event_id = ?2",
+            params![room_key, event_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(latest_rev.is_some_and(|rev| rev > max_write_rev))
+}
+
+fn bump_event_write_rev_on(
     tx: &rusqlite::Transaction<'_>,
     room_key: &str,
     event_key: &str,

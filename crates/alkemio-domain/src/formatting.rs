@@ -597,6 +597,10 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
     let bytes = text.as_bytes();
     let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     let mut all_double_pipes: Vec<usize> = Vec::new();
+    let mut backtick_prefix: Vec<usize> = vec![0; bytes.len() + 1];
+    for (idx_b, &b) in bytes.iter().enumerate() {
+        backtick_prefix[idx_b + 1] = backtick_prefix[idx_b] + usize::from(b == b'`');
+    }
     let mut k = 0;
     while k < bytes.len() {
         if bytes[k] == b'`' {
@@ -711,6 +715,14 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
             let close_pos = unquoted_double_pipes
                 .get(unquoted_pipe_cursor)
                 .copied()
+                .filter(|&unquoted_close| {
+                    // Only accept an unquoted closer if backticks inside `[content_start..unquoted_close]`
+                    // are balanced (even count); an odd count means a literal backtick inside this spoiler
+                    // paired across the boundary with a later code span, so we must close at the real
+                    // inner `||` instead of stealing a subsequent spoiler's opener!
+                    (backtick_prefix[unquoted_close] - backtick_prefix[content_start])
+                        .is_multiple_of(2)
+                })
                 .or_else(|| all_double_pipes.get(all_pipe_cursor).copied());
             if let Some(close) = close_pos {
                 let inner = &text[content_start..close];
@@ -2272,6 +2284,30 @@ mod tests {
         assert_eq!(
             format_preview_text(&md_literal_tick_in_spoiler.plain, None).as_deref(),
             Some("████ then public")
+        );
+
+        // Literal backtick inside first spoiler followed by code AND a second spoiler MUST
+        // close the first spoiler at its real `||` so the second spoiler stays masked too!
+        let md_two_spoilers_with_tick = MessageBody {
+            plain: "||first `literal|| then `public` and ||second||".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&md_two_spoilers_with_tick),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Spoiler("first `literal".into()),
+                    InlineSpan::Text(" then ".into()),
+                    InlineSpan::Code("public".into()),
+                    InlineSpan::Text(" and ".into()),
+                    InlineSpan::Spoiler("second".into()),
+                ],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(&md_two_spoilers_with_tick.plain, None).as_deref(),
+            Some("████ then public and ████")
         );
 
         // HTML `<span data-mx-spoiler>` inside `<pre>` AND `<pre>` inside `<span data-mx-spoiler>`

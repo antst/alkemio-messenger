@@ -2557,20 +2557,37 @@ impl MessengerEngine {
             Some(rxn_id)
         };
 
+        // Record our mutation's monotonic write revision BEFORE fetching `/event/{target}`:
+        // - Any older in-flight reconciliation (`max_seq < mutation_write_rev`) is fenced out.
+        // - Any newer reconciliation started after this point (`max_seq >= mutation_write_rev`)
+        //   will bump `room_event_write_revs` past `mutation_write_rev`, so if our `/event`
+        //   fetch stalls and returns late, it will NOT overwrite the newer reconciliation.
+        let mutation_write_rev = rt.store.bump_event_write_rev(room_id, target)?;
+
         match rt.matrix.fetch_event_info(room_id, target).await {
             Ok(info) => {
                 if let Some(item) = info.item {
-                    let _ = rt.store.upsert_message_from_direct_mutation(&item);
-                } else {
                     let _ = rt
                         .store
-                        .apply_my_reaction_delta(room_id, target, trimmed, added_id);
+                        .upsert_message_from_direct_mutation(&item, mutation_write_rev);
+                } else {
+                    let _ = rt.store.apply_my_reaction_delta(
+                        room_id,
+                        target,
+                        trimmed,
+                        added_id,
+                        mutation_write_rev,
+                    );
                 }
             }
             Err(_) => {
-                let _ = rt
-                    .store
-                    .apply_my_reaction_delta(room_id, target, trimmed, added_id);
+                let _ = rt.store.apply_my_reaction_delta(
+                    room_id,
+                    target,
+                    trimmed,
+                    added_id,
+                    mutation_write_rev,
+                );
                 let _ = rt.store.mark_dirty_targets(&[(room_id, target)]);
             }
         }
