@@ -2061,4 +2061,163 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
     );
     assert!(mgr.take_session_for_logout().await.unwrap().is_some());
     assert!(mgr.read_stored_session().unwrap().is_none());
+
+    // 5. Fresh CLI manager (`st.session == None`) when disk ALREADY holds a saved profile:
+    //    a failed `set_session` (both pre-write and post-rename) MUST preserve the saved profile
+    //    and NEVER delete it!
+    let pre_existing = make_sess("cli-prev", "at-cli-prev");
+    mgr.set_session(pre_existing).await.unwrap();
+    let fresh_cli_mgr = TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        store.clone(),
+    );
+    store.mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        fresh_cli_mgr
+            .set_session(make_sess("cli-new", "at-cli-new"))
+            .await,
+        Err(DomainError::Storage(_))
+    ));
+    assert_eq!(
+        fresh_cli_mgr
+            .read_stored_session()
+            .unwrap()
+            .expect("existing saved CLI profile must never be deleted on failed new login")
+            .access_token,
+        "at-cli-prev"
+    );
+}
+
+#[tokio::test]
+async fn timed_out_shutdown_does_not_close_token_manager_when_keychain_save_finishes_later() {
+    use amsg_auth::SecureStore;
+    use amsg_domain::DomainResult;
+    use std::sync::atomic::AtomicU8;
+    use std::sync::mpsc;
+
+    // mode 0 = ok, mode 1 = fail rotated write, mode 2 = block next write until released
+    struct DelayedRecoveryStore {
+        inner: InMemorySecureStore,
+        mode: AtomicU8,
+        blocked_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl SecureStore for DelayedRecoveryStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            match self.mode.load(Ordering::SeqCst) {
+                1 if value.contains("rot-at-later") => {
+                    Err(DomainError::Storage("temporary keychain lock".into()))
+                }
+                2 => {
+                    self.mode.store(0, Ordering::SeqCst);
+                    if let Some(tx) = self.blocked_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    self.inner.set(key, value)
+                }
+                _ => self.inner.set(key, value),
+            }
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"access_token":"rot-at-later","token_type":"Bearer","expires_in":600,"refresh_token":"rot-rt-later"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (blocked_tx, blocked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let store = Arc::new(DelayedRecoveryStore {
+        inner: InMemorySecureStore::default(),
+        mode: AtomicU8::new(0),
+        blocked_tx: Mutex::new(Some(blocked_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        store.clone(),
+    ));
+    let meta = amsg_auth::AuthMetadata {
+        issuer: base.to_string(),
+        authorization_endpoint: base.join("/auth").unwrap().to_string(),
+        token_endpoint: base.join("/token").unwrap().to_string(),
+        revocation_endpoint: None,
+        registration_endpoint: None,
+        account_management_uri: None,
+    };
+    let actor = ActorId(Uuid::new_v4());
+    let g = mgr
+        .set_session_with_metadata(
+            AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: format!("@{}:alkem.io", actor.0),
+                device_id: DeviceId("dev-cancel-save".into()),
+                access_token: "old-at".into(),
+                refresh_token: Some("rt-0".into()),
+                expires_at_unix_secs: Some(1),
+            },
+            Some(meta),
+        )
+        .await
+        .unwrap();
+    let p = mgr.scoped_provider(g);
+
+    // Make session dirty via failed rotated write.
+    store.mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        p.access_token().await,
+        Err(DomainError::Storage(_))
+    ));
+
+    // Next shutdown flush blocks in Keychain -> shutdown times out (user cancels quit).
+    store.mode.store(2, Ordering::SeqCst);
+    let shut_res = tokio::time::timeout(
+        std::time::Duration::from_millis(80),
+        mgr.shutdown_and_drain(),
+    )
+    .await;
+    assert!(shut_res.is_err());
+    tokio::task::spawn_blocking(move || blocked_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // Keychain save now finishes AFTER the shutdown caller timed out -> manager MUST stay OPEN
+    // (still serving `rot-at-later`) AND credentials are durably persisted!
+    let _ = release_tx.send(());
+    assert_eq!(p.access_token().await.unwrap(), "rot-at-later");
+    assert_eq!(
+        mgr.read_stored_session().unwrap().unwrap().access_token,
+        "rot-at-later"
+    );
 }

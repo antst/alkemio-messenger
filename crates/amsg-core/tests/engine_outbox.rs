@@ -6564,3 +6564,281 @@ async fn shutdown_retries_failed_login_revocation_surfaces_lost_exchange_bounds_
         Err(DomainError::Unauthenticated(_))
     ));
 }
+
+#[tokio::test]
+async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shutdown_skips_wedged_keychain_commit()
+ {
+    use std::sync::mpsc;
+
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let matrix_user = codec.format_user(actor);
+    let device_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let device_slot_srv = device_slot.clone();
+
+    let logout_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    // 0 = 503, 1 = stall until release, 2 = 401 on initial bearer + 200 on refreshed bearer
+    let logout_mode_srv = logout_mode.clone();
+    let logout_stalled = Arc::new(tokio::sync::Notify::new());
+    let logout_stalled_srv = logout_stalled.clone();
+    let logout_release = Arc::new(tokio::sync::Notify::new());
+    let logout_release_srv = logout_release.clone();
+    let token_pause = Arc::new(AtomicBool::new(false));
+    let token_pause_srv = token_pause.clone();
+    let token_started = Arc::new(tokio::sync::Notify::new());
+    let token_started_srv = token_started.clone();
+    let token_release = Arc::new(tokio::sync::Notify::new());
+    let token_release_srv = token_release.clone();
+    let revoked_bearers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let revoked_bearers_srv = revoked_bearers.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_str.clone();
+            let user = matrix_user.clone();
+            let dev_slot = device_slot_srv.clone();
+            let lo_mode = logout_mode_srv.clone();
+            let lo_stalled = logout_stalled_srv.clone();
+            let lo_release = logout_release_srv.clone();
+            let tok_pause = token_pause_srv.clone();
+            let tok_started = token_started_srv.clone();
+            let tok_release = token_release_srv.clone();
+            let revoked = revoked_bearers_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let auth = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if method == "GET"
+                    && path == "/_matrix/client/v1/auth_metadata"
+                {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/oauth2/auth","token_endpoint":"{base_url}/oauth2/token"}}"#
+                        ),
+                    )
+                } else if method == "POST" && path == "/oauth2/token" {
+                    if tok_pause.load(Ordering::SeqCst) {
+                        tok_started.notify_waiters();
+                        tok_release.notified().await;
+                    }
+                    if raw.contains("grant_type=refresh_token") {
+                        (
+                            200,
+                            r#"{"access_token":"refreshed-logout-at","token_type":"Bearer","expires_in":600,"refresh_token":"refreshed-logout-rt"}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            200,
+                            r#"{"access_token":"expired-initial-at","token_type":"Bearer","expires_in":600,"refresh_token":"live-14day-rt"}"#.to_string(),
+                        )
+                    }
+                } else if method == "GET" && path == "/_matrix/client/v3/account/whoami" {
+                    let dev = dev_slot.lock().unwrap().clone().unwrap_or_default();
+                    (
+                        200,
+                        format!(r#"{{"user_id":"{user}","device_id":"{dev}"}}"#),
+                    )
+                } else if method == "POST" && path == "/_matrix/client/v3/logout" {
+                    match lo_mode.load(Ordering::SeqCst) {
+                        0 => (503, r#"{"errcode":"M_UNKNOWN"}"#.to_string()),
+                        1 => {
+                            lo_stalled.notify_waiters();
+                            lo_release.notified().await;
+                            (503, r#"{"errcode":"M_UNKNOWN"}"#.to_string())
+                        }
+                        _ => {
+                            if auth == "Bearer expired-initial-at" {
+                                (401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#.to_string())
+                            } else {
+                                revoked.lock().unwrap().push(auth);
+                                (200, "{}".to_string())
+                            }
+                        }
+                    }
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 1. Aborted login fails `/v3/logout` with 503 -> queued for shutdown retry.
+    //    Timeout during `shutdown_with_timeout()` MUST NOT erase the pending entry!
+    //    Then on Retry, server returns 401 for the expired initial bearer -> client MUST refresh
+    //    via `live-14day-rt` and revoke `Bearer refreshed-logout-at` on `/v3/logout`!
+    let tmp1 = tempfile::tempdir().unwrap();
+    let engine1 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp1.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let req1 = engine1.begin_login().await.unwrap();
+    token_pause.store(true, Ordering::SeqCst);
+    let e1_login = engine1.clone();
+    let st1 = req1.state.clone();
+    let login1 = tokio::spawn(async move { e1_login.complete_login("c1", &st1).await });
+    token_started.notified().await;
+    let e1_shut = engine1.clone();
+    let shut_first = tokio::spawn(async move { e1_shut.shutdown().await });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    token_release.notify_waiters();
+    assert!(matches!(
+        shut_first.await.unwrap(),
+        Err(DomainError::Unavailable(_))
+    ));
+    let _ = login1.await;
+
+    // Now stall `/v3/logout` and time out `shutdown_with_timeout()` -> entry MUST stay queued!
+    logout_mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        engine1
+            .shutdown_with_timeout(Some(std::time::Duration::from_millis(80)))
+            .await,
+        Err(DomainError::Unavailable(_))
+    ));
+    logout_release.notify_waiters();
+
+    // Now server returns 401 for `expired-initial-at` -> shutdown MUST refresh via `live-14day-rt`
+    // and call `/v3/logout` with `Bearer refreshed-logout-at`!
+    token_pause.store(false, Ordering::SeqCst);
+    logout_mode.store(2, Ordering::SeqCst);
+    engine1.shutdown().await.unwrap();
+    assert!(
+        revoked_bearers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Bearer refreshed-logout-at"),
+        "401 on expired login bearer must refresh and revoke the live refresh grant"
+    );
+
+    // 2. Cancelling `complete_login()` mid-`exchange_code` MUST record `ambiguous_login_activation`
+    //    BEFORE decrementing `active_login_exchanges`, so graceful `shutdown()` surfaces `Network`.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let engine2 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp2.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let req2 = engine2.begin_login().await.unwrap();
+    token_pause.store(true, Ordering::SeqCst);
+    let e2_login = engine2.clone();
+    let st2 = req2.state.clone();
+    let cancel_login = tokio::spawn(async move { e2_login.complete_login("c2", &st2).await });
+    token_started.notified().await;
+    cancel_login.abort();
+    let _ = cancel_login.await;
+    token_release.notify_waiters();
+    assert!(matches!(
+        engine2.shutdown().await,
+        Err(DomainError::Network(_))
+    ));
+
+    // 3. `force_shutdown()` ("Quit Anyway") MUST return immediately even when `complete_login()`'s
+    //    `commit_task` is holding `pending_auth.write()` across a wedged Keychain write!
+    struct WedgedStore {
+        inner: InMemorySecureStore,
+        blocked_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+    impl SecureStore for WedgedStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            if let Some(tx) = self.blocked_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    let (b_tx, b_rx) = mpsc::channel();
+    let (r_tx, r_rx) = mpsc::channel();
+    let tmp3 = tempfile::tempdir().unwrap();
+    let engine3 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp3.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(WedgedStore {
+                inner: InMemorySecureStore::default(),
+                blocked_tx: Mutex::new(Some(b_tx)),
+                release_rx: Mutex::new(Some(r_rx)),
+            }),
+        )
+        .unwrap(),
+    );
+    token_pause.store(false, Ordering::SeqCst);
+    let req3 = engine3.begin_login().await.unwrap();
+    *device_slot.lock().unwrap() = Some(req3.device_id.as_str().to_string());
+    let e3_login = engine3.clone();
+    let st3 = req3.state.clone();
+    let wedged_login = tokio::spawn(async move { e3_login.complete_login("c3", &st3).await });
+    tokio::task::spawn_blocking(move || b_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // `commit_task` is now holding `pending_auth.write()` inside wedged `Keychain::set`!
+    tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        engine3.force_shutdown(),
+    )
+    .await
+    .expect("force_shutdown must not hang on pending_auth.write() held across wedged Keychain");
+    let _ = r_tx.send(());
+    let _ = wedged_login.await;
+}
