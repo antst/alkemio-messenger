@@ -2462,10 +2462,33 @@ final class MessengerStoreTests: XCTestCase {
         await store.signIn(with: AppConnectionConfig())
         store.selectRoom("room-a")
 
-        // 1. Start sending attachment + original caption while gated & configured to fail
+        // 1. Start sending a REPLY with attachment + original caption while gated & configured to fail
+        let replyTarget = FfiTimelineItem(
+            id: "msg-1",
+            matrixEventId: "$evt-1",
+            roomId: "room-a",
+            senderId: "actor-2",
+            senderName: "Bob",
+            timestampMs: 1_700_000_000_000,
+            bodyPlain: "Original message",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Original message")])],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: "thread-root-9",
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
         let gate = AsyncGate()
         mockClient.sendMediaGate = gate
         mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.beginReply(to: replyTarget)
         store.stagePastedAttachments([PastedAttachment(url: tempFile, isTemporary: false)])
         store.onComposerTextChanged("Original photo caption")
         let failedSend = Task { await store.submitComposerMessage() }
@@ -2476,24 +2499,39 @@ final class MessengerStoreTests: XCTestCase {
         await gate.release()
         await failedSend.value
 
-        // Newer draft must remain intact, and the requeued attachment must carry the original caption
+        // Newer draft must remain intact, and the requeued attachment must carry original caption + reply/thread context
         XCTAssertEqual(store.composerText, "Brand new message draft")
         XCTAssertEqual(store.currentStagedAttachments.count, 1)
         XCTAssertEqual(store.currentStagedAttachments[0].preservedCaption, "Original photo caption")
+        XCTAssertEqual(store.currentStagedAttachments[0].preservedReplyToId, "msg-1")
+        XCTAssertEqual(store.currentStagedAttachments[0].preservedThreadRootId, "thread-root-9")
 
-        // 3. Retry send: must send attachment with original caption WITHOUT consuming/clobbering newer draft
+        // 3. Retry send: must send attachment with original caption + replyToUuid + threadRootUuid
+        //    WITHOUT consuming/clobbering newer draft or cancelling its pending SQLite draft save!
         mockClient.sendMediaGate = nil
         mockClient.sendMediaError = nil
         await store.submitComposerMessage()
 
         XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
         XCTAssertEqual(mockClient.sentMediaRequests[0].captionPlain, "Original photo caption")
+        XCTAssertEqual(mockClient.sentMediaRequests[0].replyToUuid, "msg-1")
+        XCTAssertEqual(mockClient.sentMediaRequests[0].threadRootUuid, "thread-root-9")
         XCTAssertTrue(store.currentStagedAttachments.isEmpty)
         XCTAssertEqual(
             store.composerText,
             "Brand new message draft",
             "retrying preserved-caption attachment must leave the user's newer draft untouched"
         )
+        // Wait for the debounced draft save (250ms) to confirm retry did NOT cancel it!
+        let draftSaved = expectation(description: "newer draft persisted to SQLite")
+        Task { @MainActor in
+            while mockClient.savedDrafts["room-a"] != "Brand new message draft" {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            draftSaved.fulfill()
+        }
+        await fulfillment(of: [draftSaved], timeout: 1.0)
+        XCTAssertEqual(mockClient.savedDrafts["room-a"], "Brand new message draft")
 
         // 4. Same check for thread composer!
         let threadGate = AsyncGate()
