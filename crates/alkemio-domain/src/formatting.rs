@@ -513,10 +513,19 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         } else if let Some((href, label)) = active_link.take() {
                             let trimmed_label = label.trim();
                             if !trimmed_label.contains(&href) {
-                                if trimmed_label.is_empty() {
-                                    push_text_span(&mut cur_spans, href);
+                                let suffix = if trimmed_label.is_empty() {
+                                    href
                                 } else {
-                                    push_text_span(&mut cur_spans, format!(" ({href})"));
+                                    format!(" ({href})")
+                                };
+                                if !cur_spans.is_empty() {
+                                    push_text_span(&mut cur_spans, suffix);
+                                } else if let Some(RichBlock::Paragraph { spans }) =
+                                    blocks.last_mut()
+                                {
+                                    push_text_span(spans, suffix);
+                                } else {
+                                    push_text_span(&mut cur_spans, suffix);
                                 }
                             }
                         }
@@ -524,11 +533,6 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 }
                 "p" | "div" | "blockquote" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     if !in_pre {
-                        if active_link.is_some() {
-                            // Block-level markup nested inside an anchor cannot be reliably
-                            // preserved across paragraph flushes; fall back to `body.plain`.
-                            return None;
-                        }
                         flush_html_paragraph(&mut blocks, &mut cur_spans);
                     }
                 }
@@ -960,10 +964,10 @@ mod tests {
             }]
         );
 
-        // Block elements nested inside an anchor fall back cleanly to `body.plain` so the
-        // link destination is never erased.
+        // Block elements nested inside an anchor preserve BOTH code styling AND the HTML-only
+        // link destination across paragraph flushes even when `body.plain` omits both!
         let block_in_link = MessageBody {
-            plain: "Run `make ci` Docs (https://alkem.io/docs)".into(),
+            plain: "Run make ci. Docs".into(),
             html: Some(
                 "<code>make ci</code><a href=\"https://alkem.io/docs\"><div>Docs</div></a>".into(),
             ),
@@ -972,13 +976,14 @@ mod tests {
         let block_link_blocks = parse_message_blocks(&block_in_link);
         assert_eq!(
             block_link_blocks,
-            vec![RichBlock::Paragraph {
-                spans: vec![
-                    InlineSpan::Text("Run ".into()),
-                    InlineSpan::Code("make ci".into()),
-                    InlineSpan::Text(" Docs (https://alkem.io/docs)".into()),
-                ],
-            }]
+            vec![
+                RichBlock::Paragraph {
+                    spans: vec![InlineSpan::Code("make ci".into())],
+                },
+                RichBlock::Paragraph {
+                    spans: vec![InlineSpan::Text("Docs (https://alkem.io/docs)".into())],
+                },
+            ]
         );
     }
 

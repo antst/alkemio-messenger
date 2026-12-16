@@ -1203,8 +1203,17 @@ final class MessengerStoreTests: XCTestCase {
         // Switch sheet to another actor while own-profile save is still in flight;
         // `isSavingProfile` MUST remain true across reopening my profile, refusing any concurrent
         // second save (bounded with a 1.0s expectation so a regression can never hang!).
+        mockClient.avatarMxcByActorId["actor-vc"] = "mxc://alkem.io/other-actor-avatar"
         await store.openActorProfile(actorId: "actor-vc")
         XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-vc")
+        let peerAvatarReady = expectation(description: "peer avatar hydrated while self save in flight")
+        Task { @MainActor in
+            while store.inspectedProfile?.avatarMxcUri != "mxc://alkem.io/other-actor-avatar" {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+            peerAvatarReady.fulfill()
+        }
+        await fulfillment(of: [peerAvatarReady], timeout: 1.0)
         XCTAssertTrue(store.isSavingProfile)
         await store.openMyProfile()
         XCTAssertTrue(store.isSavingProfile)
@@ -1241,6 +1250,7 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertFalse(store.isSavingProfile)
         XCTAssertEqual(try XCTUnwrap(store.myProfile).displayName, "Ada Late")
         XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).displayName, "Ada Late")
+        XCTAssertNotEqual(store.myProfile?.avatarMxcUri, "mxc://alkem.io/other-actor-avatar")
         mockClient.profileUpdateGate = nil
 
         // Also verify that if a read started during an in-flight save finishes AFTER the save
