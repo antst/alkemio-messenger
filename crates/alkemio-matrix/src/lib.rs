@@ -62,6 +62,8 @@ struct LatestPreview {
     ts_ms: i64,
 }
 
+type PeerReadReceiptsMap = HashMap<RoomId, HashMap<(String, bool), MessageId>>;
+
 /// Matrix transport adapter combining:
 /// 1. `matrix-sdk` (E2EE disabled) for SQLite sync state & Simplified Sliding Sync (`MSC3575`),
 ///    rebuilt with the latest `TokenProvider` bearer on reconnect so token rotation never stalls sync.
@@ -78,9 +80,11 @@ pub struct MatrixAdapter {
     device_id: DeviceId,
     typing_by_room: Arc<RwLock<HashMap<RoomId, Vec<ActorId>>>>,
     typing_dirty_rooms: Arc<AsyncMutex<HashSet<RoomId>>>,
-    /// Latest main-timeline `m.read` event ID per peer user (`user_id != self`) per room,
-    /// populated by Sliding Sync `extensions.receipts`.
-    peer_read_by_room: Arc<RwLock<HashMap<RoomId, HashMap<String, MessageId>>>>,
+    /// Latest main-timeline `m.read` event ID per `(peer_user_id, is_main_thread)` per room,
+    /// populated by Sliding Sync `extensions.receipts`. Keying by thread category ensures an
+    /// unthreaded receipt and a `main`-thread receipt from the same peer in the same batch both
+    /// reach `alkemio-store` instead of overwriting each other in arbitrary map order.
+    peer_read_by_room: Arc<RwLock<PeerReadReceiptsMap>>,
     receipt_dirty_rooms: Arc<AsyncMutex<HashSet<RoomId>>>,
     account_data_dirty_rooms: Arc<AsyncMutex<HashSet<RoomId>>>,
     /// Latest message preview observed in Sliding Sync (`timeline_limit: 1`) so chat list
@@ -254,7 +258,7 @@ impl MatrixAdapter {
                 let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
                     return;
                 };
-                let mut updates: Vec<(String, MessageId)> = Vec::new();
+                let mut updates: Vec<((String, bool), MessageId)> = Vec::new();
                 for (event_id, receipts_by_type) in &ev.content.0 {
                     let Ok(msg_id) = codec.parse_event(event_id.as_str()) else {
                         continue;
@@ -264,11 +268,13 @@ impl MatrixAdapter {
                             if user_id.as_str() == my_user_id {
                                 continue;
                             }
-                            if matches!(
-                                receipt.thread,
-                                ReceiptThread::Unthreaded | ReceiptThread::Main
-                            ) {
-                                updates.push((user_id.as_str().to_string(), msg_id));
+                            let is_main = match receipt.thread {
+                                ReceiptThread::Unthreaded => Some(false),
+                                ReceiptThread::Main => Some(true),
+                                _ => None,
+                            };
+                            if let Some(is_main) = is_main {
+                                updates.push(((user_id.as_str().to_string(), is_main), msg_id));
                             }
                         }
                     }
@@ -276,8 +282,8 @@ impl MatrixAdapter {
                 if !updates.is_empty() {
                     let mut guard = peer_reads.write().await;
                     let by_user = guard.entry(room_id).or_default();
-                    for (uid, msg_id) in updates {
-                        by_user.insert(uid, msg_id);
+                    for (key, msg_id) in updates {
+                        by_user.insert(key, msg_id);
                     }
                     drop(guard);
                     receipt_dirty.lock().await.insert(room_id);

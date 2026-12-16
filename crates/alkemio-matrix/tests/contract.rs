@@ -784,6 +784,8 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
     let fully_read_wire = codec.format_event(fully_read_id);
     let peer_read_id = MessageId(Uuid::now_v7());
     let peer_read_wire = codec.format_event(peer_read_id);
+    let peer_main_read_id = MessageId(Uuid::now_v7());
+    let peer_main_read_wire = codec.format_event(peer_main_read_id);
     let thread_read_id = MessageId(Uuid::now_v7());
     let thread_read_wire = codec.format_event(thread_read_id);
     let thread_root_wire = codec.format_event(MessageId(Uuid::now_v7()));
@@ -791,6 +793,7 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
     let peer_wire_h = peer_wire.clone();
     let fully_read_wire_h = fully_read_wire.clone();
     let peer_read_wire_h = peer_read_wire.clone();
+    let peer_main_read_wire_h = peer_main_read_wire.clone();
     let thread_read_wire_h = thread_read_wire.clone();
     let thread_root_wire_h = thread_root_wire.clone();
 
@@ -928,6 +931,14 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
                                             actor_wire_h.clone(): { "ts": 2601 }
                                         }
                                     },
+                                    peer_main_read_wire_h.clone(): {
+                                        "m.read": {
+                                            peer_wire_h.clone(): {
+                                                "ts": 2650,
+                                                "thread_id": "main"
+                                            }
+                                        }
+                                    },
                                     thread_read_wire_h.clone(): {
                                         "m.read": {
                                             peer_wire_h.clone(): {
@@ -1046,7 +1057,9 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
     assert_eq!(rooms[0].fully_read_event_id, Some(fully_read_id));
 
     let peer_reads = seen_peer_reads.lock().unwrap();
-    assert_eq!(peer_reads.get(&conv_room), Some(&vec![peer_read_id]));
+    let mut expected_peer_reads = vec![peer_read_id, peer_main_read_id];
+    expected_peer_reads.sort_by_key(|m| m.0);
+    assert_eq!(peer_reads.get(&conv_room), Some(&expected_peer_reads));
 }
 
 #[tokio::test]

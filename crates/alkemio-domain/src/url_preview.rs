@@ -177,7 +177,6 @@ pub fn extract_html_url_preview(
             .find(|c: char| c.is_ascii_whitespace() || c == '/')
             .unwrap_or(name_src.len());
         let tag_name = &name_src[..name_end];
-        let is_self_closing = trimmed.trim_end().ends_with('/');
 
         if is_closing {
             if tag_name.eq_ignore_ascii_case("head") {
@@ -190,33 +189,31 @@ pub fn extract_html_url_preview(
             break;
         }
 
-        // Raw-text elements inside `<head>`: skip directly to their true closing tag so strings
-        // like `"</head>"` or `"<body>"` inside `<script>` / `<style>` never terminate `<head>`;
-        // per HTML5 raw-text rules, an unclosed raw-text element consumes to EOF (`break`),
-        // guaranteeing strict O(N) runtime even on thousands of repeated unclosed openers.
-        if !is_self_closing {
-            let raw_close = if tag_name.eq_ignore_ascii_case("script") {
-                Some("</script")
-            } else if tag_name.eq_ignore_ascii_case("style") {
-                Some("</style")
-            } else if tag_name.eq_ignore_ascii_case("textarea") {
-                Some("</textarea")
-            } else if tag_name.eq_ignore_ascii_case("xmp") {
-                Some("</xmp")
+        // Raw-text elements inside `<head>`: per the HTML5 parsing standard, `<script>`,
+        // `<style>`, `<textarea>`, `<xmp>`, and `<title>` are NEVER self-closing in HTML
+        // (even if an unquoted attribute ends with `/`, e.g. `<script id=config/>`). Skip
+        // directly to their closing tag, or break to EOF if unclosed (strict O(N)).
+        let raw_close = if tag_name.eq_ignore_ascii_case("script") {
+            Some("</script")
+        } else if tag_name.eq_ignore_ascii_case("style") {
+            Some("</style")
+        } else if tag_name.eq_ignore_ascii_case("textarea") {
+            Some("</textarea")
+        } else if tag_name.eq_ignore_ascii_case("xmp") {
+            Some("</xmp")
+        } else {
+            None
+        };
+        if let Some(close_tag) = raw_close {
+            if let Some(after_close) = skip_raw_text_element(rest, close_tag) {
+                rest = after_close;
+                continue;
             } else {
-                None
-            };
-            if let Some(close_tag) = raw_close {
-                if let Some(after_close) = skip_raw_text_element(rest, close_tag) {
-                    rest = after_close;
-                    continue;
-                } else {
-                    break;
-                }
+                break;
             }
         }
 
-        if !is_self_closing && tag_name.eq_ignore_ascii_case("title") {
+        if tag_name.eq_ignore_ascii_case("title") {
             if let Some(close_idx) = find_closing_tag_start(rest, "</title") {
                 if html_title.is_none() {
                     html_title = normalize_text(&rest[..close_idx], MAX_TITLE_CHARS);
@@ -558,6 +555,7 @@ mod tests {
         <html>
         <head>
           <!-- </head><body> fake comment -->
+          <script type="application/json" id=config/>{"html":"</head><body><meta property='og:title' content='Fake'/>"}</script>
           <script>const html = "</head><body><meta property='og:title' content='Fake'/>";</script>
           <style>.x::after { content: "</head>"; }</style>
           <title>Fallback Title</title>

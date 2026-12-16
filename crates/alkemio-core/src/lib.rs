@@ -1568,7 +1568,7 @@ impl MessengerEngine {
                 }
                 let prev = rt_guard.replace(rt.clone());
                 if let Some(ref prev_rt) = prev {
-                    let _ = prev_rt.cancel_tx.send(true);
+                    let _ = prev_rt.cancel_tx.send_replace(true);
                 }
                 if let Ok(mut guard) = active_store.write() {
                     *guard = Some(store.clone());
@@ -2088,7 +2088,7 @@ impl MessengerEngine {
     /// detached worker-abort teardown, and returns immediately without joining any locks.
     pub async fn force_shutdown(&self) {
         self.shut_down.store(true, Ordering::Release);
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.shutdown_tx.send_replace(true);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
         self.tokens.force_shutdown().await;
         drop(self.spawn_terminal_teardown(None, true, None));
@@ -2114,7 +2114,7 @@ impl MessengerEngine {
         tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
             shut_down.store(true, Ordering::Release);
-            let _ = shutdown_tx.send(true);
+            let _ = shutdown_tx.send_replace(true);
             auth_seq.fetch_add(1, Ordering::AcqRel);
             if abort_workers {
                 // Forced shutdown ("Quit Anyway") MUST NOT block on `pending_auth.write()`,
@@ -2129,7 +2129,7 @@ impl MessengerEngine {
             let drained_calls = {
                 let mut rt_guard = runtime.write().await;
                 if let Some(prev_rt) = rt_guard.take() {
-                    let _ = prev_rt.cancel_tx.send(true);
+                    let _ = prev_rt.cancel_tx.send_replace(true);
                 }
                 if let Ok(mut guard) = active_store.write() {
                     *guard = None;
@@ -2763,6 +2763,13 @@ impl MessengerEngine {
         policy: url_preview::PreviewFetchPolicy,
     ) -> DomainResult<Option<UrlPreview>> {
         let rt = self.require_runtime().await?;
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        if *rt_cancel.borrow() || *engine_cancel.borrow() {
+            return Err(DomainError::Unavailable(
+                "url preview cancelled by session change or shutdown".into(),
+            ));
+        }
         let Some(normalized) = policy.sanitize_url(raw_url).map(|u| u.to_string()) else {
             return Ok(None);
         };
@@ -2781,11 +2788,18 @@ impl MessengerEngine {
         }
 
         // Single-flight lookup or spawn of a detached runtime-scoped fetch task.
+        // Re-check persisted `cancel_tx` / `shutdown_tx` (set via `send_replace(true)`) so a
+        // caller that captured `rt` just before account switch/shutdown never starts a fetch.
         let mut rx = {
             let mut guard = rt
                 .inflight_url_previews
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if *rt.cancel_tx.borrow() || *self.shutdown_tx.borrow() {
+                return Err(DomainError::Unavailable(
+                    "url preview cancelled by session change or shutdown".into(),
+                ));
+            }
             if let Some(existing_rx) = guard.get(&normalized) {
                 existing_rx.clone()
             } else {
@@ -2813,6 +2827,9 @@ impl MessengerEngine {
                         map: rt_task.inflight_url_previews.clone(),
                         key: url_task.clone(),
                     };
+                    if *rt_cancel_task.borrow() || *engine_cancel_task.borrow() {
+                        return;
+                    }
 
                     let outcome = tokio::select! {
                         res = url_preview::fetch_url_preview_with_policy(&url_task, &rt_task.store, policy) => res,
@@ -2846,8 +2863,6 @@ impl MessengerEngine {
             }
         };
 
-        let mut rt_cancel = rt.cancel_tx.subscribe();
-        let mut engine_cancel = self.shutdown_tx.subscribe();
         loop {
             if let Some(result) = rx.borrow().clone() {
                 return Ok(result);
@@ -3603,7 +3618,7 @@ impl MessengerEngine {
             let drained_calls = {
                 let mut rt_guard = runtime.write().await;
                 if let Some(prev_rt) = rt_guard.take() {
-                    let _ = prev_rt.cancel_tx.send(true);
+                    let _ = prev_rt.cancel_tx.send_replace(true);
                 }
                 let calls = active_calls
                     .write()
@@ -5497,6 +5512,29 @@ mod tests {
             .expect("waiter must receive shared preview after leader cancellation");
         assert_eq!(preview.title.as_deref(), Some("Shared Preview"));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Account replacement with 0 active subscribers MUST persist `cancel_tx = true` via
+        // `send_replace(true)` so a late subscriber on the displaced runtime observes `true`!
+        let old_rt = engine.require_runtime().await.unwrap();
+        let actor2 = ActorId(Uuid::new_v4());
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor2,
+                matrix_user_id: codec.format_user(actor2),
+                device_id: DeviceId("dev-shared-prev-2".into()),
+                access_token: "at-prev-2".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+        assert!(
+            *old_rt.cancel_tx.subscribe().borrow(),
+            "displaced runtime cancel_tx must persist true for late subscribers"
+        );
 
         engine.force_shutdown().await;
     }
