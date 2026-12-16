@@ -376,10 +376,10 @@ pub struct MessengerEngine {
     active_store: Arc<StdRwLock<Option<Arc<LocalStore>>>>,
     runtime: Arc<RwLock<Option<Arc<ActiveRuntime>>>>,
     pending_auth: Arc<RwLock<Option<(AuthMetadata, AuthorizationRequest, u64)>>>,
-    /// Monotonic counter incremented under `lifecycle_lock` on every committed `logout()` so
-    /// an in-flight `complete_login()` that started before `logout()` cannot commit credentials
-    /// after sign-out.
-    logout_seq: Arc<AtomicU64>,
+    /// Monotonic counter incremented by `begin_login()` and `logout()` (atomically with
+    /// `pending_auth`) so a stalled discovery or in-flight code exchange can never overwrite
+    /// a newer flow or commit credentials after sign-out.
+    auth_seq: Arc<AtomicU64>,
     sync_worker: Arc<RwLock<Option<WorkerHandle>>>,
     outbox_notify: Arc<Notify>,
     outbox_worker: Arc<RwLock<Option<WorkerHandle>>>,
@@ -437,7 +437,7 @@ impl MessengerEngine {
             active_store: Arc::new(StdRwLock::new(None)),
             runtime: Arc::new(RwLock::new(None)),
             pending_auth: Arc::new(RwLock::new(None)),
-            logout_seq: Arc::new(AtomicU64::new(0)),
+            auth_seq: Arc::new(AtomicU64::new(0)),
             sync_worker: Arc::new(RwLock::new(None)),
             outbox_notify: Arc::new(Notify::new()),
             outbox_worker: Arc::new(RwLock::new(None)),
@@ -460,18 +460,27 @@ impl MessengerEngine {
     // ---- Authentication & Session Lifecycle ----
 
     pub async fn begin_login(&self) -> DomainResult<AuthorizationRequest> {
-        let login_logout_seq = self.logout_seq.load(Ordering::Acquire);
+        let attempt_seq = self.auth_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let metadata = self.oidc.discover(&self.config.homeserver_url).await?;
-        self.tokens
-            .set_metadata(self.config.homeserver_url.clone(), metadata.clone())
-            .await;
-
         let device_id = DeviceId::generate();
         let req = self
             .oidc
             .build_authorization_request(&metadata, &self.config.oidc, device_id)?;
 
-        *self.pending_auth.write().await = Some((metadata, req.clone(), login_logout_seq));
+        // Check-and-publish under `pending_auth`'s write lock so a stalled discovery can never
+        // overwrite a newer `begin_login()` or a concurrent `logout()`.
+        let mut guard = self.pending_auth.write().await;
+        if self.auth_seq.load(Ordering::Acquire) != attempt_seq {
+            return Err(DomainError::Unauthenticated(
+                "login flow superseded by logout or newer login".into(),
+            ));
+        }
+        *guard = Some((metadata.clone(), req.clone(), attempt_seq));
+        drop(guard);
+
+        self.tokens
+            .set_metadata(self.config.homeserver_url.clone(), metadata)
+            .await;
         Ok(req)
     }
 
@@ -483,71 +492,87 @@ impl MessengerEngine {
         code: &str,
         returned_state: &str,
     ) -> DomainResult<AuthSession> {
-        let (metadata, pending, login_logout_seq) = self
-            .pending_auth
-            .write()
-            .await
-            .take()
-            .ok_or_else(|| DomainError::Unauthenticated("no pending login flow".into()))?;
-
-        if pending.state != returned_state {
-            return Err(DomainError::Unauthenticated("OAuth state mismatch".into()));
-        }
+        // Validate `returned_state` BEFORE removing `pending_auth` so a stale callback never
+        // consumes a newer pending login flow.
+        let (metadata, pending, attempt_seq) = {
+            let mut guard = self.pending_auth.write().await;
+            match guard.as_ref() {
+                None => {
+                    return Err(DomainError::Unauthenticated("no pending login flow".into()));
+                }
+                Some((_, p, _)) if p.state != returned_state => {
+                    return Err(DomainError::Unauthenticated("OAuth state mismatch".into()));
+                }
+                Some(_) => guard.take().expect("checked Some above"),
+            }
+        };
 
         let token_resp = self
             .oidc
             .exchange_code(&metadata, &self.config.oidc, code, &pending.pkce_verifier)
             .await?;
 
-        let codec = MatrixIdCodec::new(&self.config.server_name)?;
-        let whoami = fetch_whoami(
-            &self.http,
-            &self.config.homeserver_url,
-            &codec,
-            &token_resp.access_token,
-        )
-        .await?;
-
-        if whoami.device_id != pending.device_id {
-            return Err(DomainError::Unauthenticated(format!(
-                "whoami device mismatch: expected {}, got {}",
-                pending.device_id.as_str(),
-                whoami.device_id.as_str()
-            )));
-        }
-
-        let now = now_secs();
-        let session = AuthSession {
-            homeserver_url: self.config.homeserver_url.clone(),
-            graphql_url: self.config.graphql_url.clone(),
-            server_name: self.config.server_name.clone(),
-            actor_id: whoami.actor_id,
-            matrix_user_id: whoami.matrix_user_id,
-            device_id: whoami.device_id,
-            access_token: token_resp.access_token,
-            refresh_token: token_resp.refresh_token,
-            expires_at_unix_secs: token_resp.expires_in.map(|s| now + s as i64),
-        };
-
-        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
-        if self.logout_seq.load(Ordering::Acquire) != login_logout_seq {
-            drop(lifecycle_guard);
-            let cleanup = MatrixAdapter::from_validated(
-                &session,
-                &self.config.data_dir,
-                self.http.clone(),
-                Arc::new(amsg_auth::StaticTokenProvider::new(&session.access_token)),
-                codec,
-            );
-            let _ = cleanup.logout().await;
-            return Err(DomainError::Unauthenticated(
-                "login cancelled by concurrent logout".into(),
-            ));
-        }
-        let _ = self
-            .activate_session_locked(lifecycle_guard, session.clone(), true)
+        let finish: DomainResult<AuthSession> = async {
+            let codec = MatrixIdCodec::new(&self.config.server_name)?;
+            let whoami = fetch_whoami(
+                &self.http,
+                &self.config.homeserver_url,
+                &codec,
+                &token_resp.access_token,
+            )
             .await?;
-        Ok(session)
+
+            if whoami.device_id != pending.device_id {
+                return Err(DomainError::Unauthenticated(format!(
+                    "whoami device mismatch: expected {}, got {}",
+                    pending.device_id.as_str(),
+                    whoami.device_id.as_str()
+                )));
+            }
+
+            let now = now_secs();
+            let session = AuthSession {
+                homeserver_url: self.config.homeserver_url.clone(),
+                graphql_url: self.config.graphql_url.clone(),
+                server_name: self.config.server_name.clone(),
+                actor_id: whoami.actor_id,
+                matrix_user_id: whoami.matrix_user_id,
+                device_id: whoami.device_id,
+                access_token: token_resp.access_token.clone(),
+                refresh_token: token_resp.refresh_token.clone(),
+                expires_at_unix_secs: token_resp.expires_in.map(|s| now + s as i64),
+            };
+
+            let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+            if self.auth_seq.load(Ordering::Acquire) != attempt_seq {
+                return Err(DomainError::Unauthenticated(
+                    "login cancelled by concurrent logout or newer login".into(),
+                ));
+            }
+            let _ = self
+                .activate_session_locked(lifecycle_guard, session.clone(), true)
+                .await?;
+            Ok(session)
+        }
+        .await;
+
+        if finish.is_err() {
+            // Best-effort revoke the freshly issued Matrix device grant on ANY post-exchange
+            // failure (`whoami` error, device mismatch, cancellation by logout, or pre-commit
+            // activation error) so no issued device grant escapes cleanup.
+            if let Ok(url) = self.config.homeserver_url.join("/_matrix/client/v3/logout") {
+                let _ = self
+                    .http
+                    .post(url)
+                    .bearer_auth(&token_resp.access_token)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body("{}")
+                    .send()
+                    .await;
+            }
+        }
+
+        finish
     }
 
     /// Directly activates a pre-obtained `AuthSession` (useful for dev prototyping and tests).
@@ -1891,7 +1916,7 @@ impl MessengerEngine {
         let runtime = self.runtime.clone();
         let active_store = self.active_store.clone();
         let pending_auth = self.pending_auth.clone();
-        let logout_seq = self.logout_seq.clone();
+        let auth_seq = self.auth_seq.clone();
         let active_calls = self.active_calls.clone();
         let active_push_subscriptions = self.active_push_subscriptions.clone();
         let active_unconfirmed_endpoints = self.active_unconfirmed_endpoints.clone();
@@ -1905,10 +1930,14 @@ impl MessengerEngine {
         let local_logout_task = tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
             let logout_ctx = tokens.take_session_for_logout().await?;
-            // Invalidate any pending or in-flight `begin_login`/`complete_login` BEFORE releasing
-            // `lifecycle_lock` so an in-flight code exchange can never recreate a session after logout.
-            *pending_auth.write().await = None;
-            logout_seq.fetch_add(1, Ordering::AcqRel);
+            // Atomically invalidate any pending or in-flight `begin_login`/`complete_login`
+            // under `pending_auth`'s write lock BEFORE releasing `lifecycle_lock` so neither a
+            // stalled discovery nor an in-flight code exchange can recreate a session after logout.
+            {
+                let mut pending = pending_auth.write().await;
+                auth_seq.fetch_add(1, Ordering::AcqRel);
+                *pending = None;
+            }
             let current_actor = logout_ctx.as_ref().map(|(s, _)| s.actor_id);
 
             // Infallible local teardown (zero `?` returns after credentials are deleted):

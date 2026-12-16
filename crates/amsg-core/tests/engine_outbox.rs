@@ -5725,6 +5725,20 @@ async fn logout_during_inflight_complete_login_prevents_session_commit() {
     let release_token = Arc::new(tokio::sync::Notify::new());
     let token_started_srv = token_started.clone();
     let release_token_srv = release_token.clone();
+    let pause_token = Arc::new(AtomicBool::new(true));
+    let pause_token_srv = pause_token.clone();
+    let discover_started = Arc::new(tokio::sync::Notify::new());
+    let release_discover = Arc::new(tokio::sync::Notify::new());
+    let discover_started_srv = discover_started.clone();
+    let release_discover_srv = release_discover.clone();
+    let pause_discover = Arc::new(AtomicBool::new(false));
+    let pause_discover_srv = pause_discover.clone();
+    let fail_whoami = Arc::new(AtomicBool::new(false));
+    let fail_whoami_srv = fail_whoami.clone();
+    let token_seq = Arc::new(AtomicUsize::new(0));
+    let token_seq_srv = token_seq.clone();
+    let logout_bearers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logout_bearers_srv = logout_bearers.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5741,34 +5755,70 @@ async fn logout_during_inflight_complete_login_prevents_session_commit() {
             let dev_slot = expected_device_srv.clone();
             let started = token_started_srv.clone();
             let release = release_token_srv.clone();
+            let pause_tok = pause_token_srv.clone();
+            let disc_started = discover_started_srv.clone();
+            let disc_release = release_discover_srv.clone();
+            let pause_disc = pause_discover_srv.clone();
+            let fail_who = fail_whoami_srv.clone();
+            let tok_seq = token_seq_srv.clone();
+            let revoked = logout_bearers_srv.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
                 let raw = String::from_utf8_lossy(&buf[..n]);
                 let first = raw.lines().next().unwrap_or("");
-                let path = first.split_whitespace().nth(1).unwrap_or("");
-                let (status, body) = if path == "/_matrix/client/v1/auth_metadata" {
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let auth = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if method == "GET"
+                    && path == "/_matrix/client/v1/auth_metadata"
+                {
+                    if pause_disc.load(Ordering::SeqCst) {
+                        disc_started.notify_waiters();
+                        disc_release.notified().await;
+                    }
                     (
                         200,
                         format!(
                             r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/oauth2/auth","token_endpoint":"{base_url}/oauth2/token"}}"#
                         ),
                     )
-                } else if path == "/oauth2/token" {
-                    started.notify_waiters();
-                    release.notified().await;
+                } else if method == "POST" && path == "/oauth2/token" {
+                    let seq = tok_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    if pause_tok.load(Ordering::SeqCst) {
+                        started.notify_waiters();
+                        release.notified().await;
+                    }
                     (
                         200,
-                        r#"{"access_token":"late-login-at","token_type":"Bearer","expires_in":600,"refresh_token":"late-login-rt"}"#.to_string(),
+                        format!(
+                            r#"{{"access_token":"late-login-at-{seq}","token_type":"Bearer","expires_in":600,"refresh_token":"late-login-rt-{seq}"}}"#
+                        ),
                     )
-                } else if path == "/_matrix/client/v3/account/whoami" {
-                    let dev = dev_slot.lock().unwrap().clone().unwrap_or_default();
-                    (
-                        200,
-                        format!(r#"{{"user_id":"{matrix_user}","device_id":"{dev}"}}"#),
-                    )
-                } else {
+                } else if method == "GET" && path == "/_matrix/client/v3/account/whoami" {
+                    if fail_who.load(Ordering::SeqCst) {
+                        (500, r#"{"errcode":"M_UNKNOWN","error":"boom"}"#.to_string())
+                    } else {
+                        let dev = dev_slot.lock().unwrap().clone().unwrap_or_default();
+                        (
+                            200,
+                            format!(r#"{{"user_id":"{matrix_user}","device_id":"{dev}"}}"#),
+                        )
+                    }
+                } else if method == "POST" && path == "/_matrix/client/v3/logout" {
+                    revoked.lock().unwrap().push(auth);
                     (200, "{}".to_string())
+                } else {
+                    (404, r#"{"errcode":"M_NOT_FOUND"}"#.to_string())
                 };
                 let resp = format!(
                     "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -5795,21 +5845,60 @@ async fn logout_during_inflight_complete_login_prevents_session_commit() {
         .unwrap(),
     );
 
+    // 1. Stale callback state MUST NOT consume the active `pending_auth` flow.
     let req = engine.begin_login().await.unwrap();
     *expected_device.lock().unwrap() = Some(req.device_id.as_str().to_string());
+    let mismatch = engine.complete_login("stale-code", "wrong-state").await;
+    assert!(matches!(mismatch, Err(DomainError::Unauthenticated(_))));
 
+    // 2. Concurrent `logout()` during in-flight `complete_login()` prevents commit AND revokes
+    //    the discarded bearer on `POST /_matrix/client/v3/logout`.
     let eng_login = engine.clone();
     let state = req.state.clone();
     let login_task =
         tokio::spawn(async move { eng_login.complete_login("auth-code", &state).await });
 
-    // Wait until `complete_login` is mid-token-exchange, then run `logout()`!
     token_started.notified().await;
     engine.logout().await.unwrap();
     release_token.notify_waiters();
 
-    // `complete_login` MUST fail at the commit boundary without persisting credentials!
     let err = login_task.await.unwrap().unwrap_err();
     assert!(matches!(err, DomainError::Unauthenticated(_)));
     assert!(engine.restore_session().await.unwrap().is_none());
+    assert!(
+        logout_bearers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Bearer late-login-at-1"),
+        "expected cancelled login bearer to be revoked via POST /_matrix/client/v3/logout"
+    );
+
+    // 3. `whoami` failure after code exchange MUST also revoke the newly issued Matrix grant.
+    pause_token.store(false, Ordering::SeqCst);
+    fail_whoami.store(true, Ordering::SeqCst);
+    let req2 = engine.begin_login().await.unwrap();
+    let err2 = engine.complete_login("auth-code-2", &req2.state).await;
+    assert!(err2.is_err());
+    assert!(engine.restore_session().await.unwrap().is_none());
+    assert!(
+        logout_bearers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Bearer late-login-at-2"),
+        "expected whoami-failed login bearer to be revoked via POST /_matrix/client/v3/logout"
+    );
+
+    // 4. Stalled `begin_login()` discovery superseded by `logout()` MUST NOT publish `pending_auth`.
+    pause_discover.store(true, Ordering::SeqCst);
+    let eng_disc = engine.clone();
+    let stalled_begin = tokio::spawn(async move { eng_disc.begin_login().await });
+    discover_started.notified().await;
+    engine.logout().await.unwrap();
+    release_discover.notify_waiters();
+    assert!(matches!(
+        stalled_begin.await.unwrap(),
+        Err(DomainError::Unauthenticated(_))
+    ));
 }
