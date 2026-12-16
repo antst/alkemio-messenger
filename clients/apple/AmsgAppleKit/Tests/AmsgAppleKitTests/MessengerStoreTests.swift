@@ -39,6 +39,47 @@ private final class MockOAuthAuthorizer: OAuthAuthorizer {
     }
 }
 
+/// Actor-isolated async gate for synchronizing mock nonisolated callbacks with `@MainActor` tests.
+private actor AsyncGate {
+    private var entered = false
+    private var released = false
+    private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+    private var gateWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        entered = true
+        let waiters = enterWaiters
+        enterWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+        if released { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            gateWaiters.append(cont)
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            enterWaiters.append(cont)
+        }
+    }
+
+    func isReleased() -> Bool {
+        released
+    }
+
+    func release() {
+        released = true
+        let waiters = gateWaiters
+        gateWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+}
+
 private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     var restoreResult: Bool = false
     var loginRequest = FfiLoginRequest(
@@ -64,8 +105,7 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     var logoutError: Error?
     var logoutDelayNs: UInt64 = 0
     var emitSessionClearedMidLogout = false
-    var logoutGate: CheckedContinuation<Void, Never>?
-    var waitForLogoutGate = false
+    var logoutGate: AsyncGate?
     var sendDelayNs: UInt64 = 0
     var sendError: Error?
     var fetchMediaCount = 0
@@ -184,10 +224,8 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
         if logoutDelayNs > 0 {
             try? await Task.sleep(nanoseconds: logoutDelayNs)
         }
-        if waitForLogoutGate {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                logoutGate = cont
-            }
+        if let logoutGate {
+            await logoutGate.enterAndWait()
         }
         loggedOut = true
     }
@@ -835,9 +873,10 @@ final class MessengerStoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
+        let gate = AsyncGate()
         let client1 = MockAmsgClient()
         client1.emitSessionClearedMidLogout = true
-        client1.waitForLogoutGate = true
+        client1.logoutGate = gate
         var factoryCalls = 0
 
         let store = MessengerStore(
@@ -853,10 +892,8 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signIn()
         let signOutTask = Task { await store.signOut() }
-        // Wait until `logout()` emitted `SessionChanged(false)` and suspended on `logoutGate`.
-        while client1.logoutGate == nil {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
+        // Wait via actor-isolated gate until `logout()` emitted `SessionChanged(false)` and suspended.
+        await gate.waitUntilEntered()
         XCTAssertEqual(store.sessionState, .signedOut)
 
         let altConfig = AppConnectionConfig(
@@ -866,19 +903,23 @@ final class MessengerStoreTests: XCTestCase {
             oauthClientID: "alkemio-messenger",
             oauthRedirectURI: "io.alkem.messenger:/callback"
         )
-        await store.signIn(with: altConfig)
+        let switchFinished = expectation(description: "server switch times out while logout is gated")
+        Task { @MainActor in
+            await store.signIn(with: altConfig)
+            switchFinished.fulfill()
+        }
+        await fulfillment(of: [switchFinished], timeout: 1.0)
 
-        // MUST have timed out WHILE `logoutGate` is STILL blocked (client1 still not loggedOut)!
+        // MUST have timed out WHILE `gate` is STILL unreleased (client1 still not loggedOut)!
+        let gateReleased = await gate.isReleased()
+        XCTAssertFalse(gateReleased)
         XCTAssertFalse(client1.loggedOut)
-        XCTAssertNotNil(client1.logoutGate)
         XCTAssertEqual(store.sessionState, .signedOut)
         XCTAssertEqual(factoryCalls, 1)
         XCTAssertNotNil(store.errorBanner)
 
-        // Now release `logoutGate`: signOut completes cleanly, and retrying server switch succeeds!
-        let gate = client1.logoutGate
-        client1.logoutGate = nil
-        gate?.resume()
+        // Now release `gate`: signOut completes cleanly, and retrying server switch succeeds!
+        await gate.release()
         await signOutTask.value
         XCTAssertTrue(client1.loggedOut)
         await store.signIn(with: altConfig)

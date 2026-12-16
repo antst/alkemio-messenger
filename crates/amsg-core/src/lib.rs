@@ -1792,11 +1792,18 @@ impl MessengerEngine {
         let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
         let drain = async {
             let mut closing_guard = ClosingLoginsGuard::new(self.closing_login_waiters.clone());
-            // Acquire & release `pending_auth.write()` as a happens-before fence with
-            // `complete_login()`: any exchange admitted prior to `closing_login_waiters += 1`
-            // has already incremented `active_login_exchanges`, and any later call is rejected.
+            // Acquire & release `pending_auth.write()` and `active_push_registrations.lock()` as
+            // happens-before fences with `complete_login()` and `register_push_token()`: any call
+            // admitted prior to `closing_login_waiters += 1` is already registered, and any later
+            // call sees `is_closing_or_shut_down() == true` and is rejected immediately.
             {
                 let _fence = self.pending_auth.write().await;
+            }
+            {
+                let _push_fence = self
+                    .active_push_registrations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
             }
             let mut login_rx = self.active_login_exchanges.subscribe();
             let _ = login_rx.wait_for(|&count| count == 0).await;
@@ -1843,11 +1850,19 @@ impl MessengerEngine {
                     closing_guard.disarm();
                     return Ok(None);
                 }
-                // Re-check under `lifecycle_lock` that no concurrent `logout()` or push
-                // registration enqueued new remote cleanups while we were waiting for the lock;
-                // once `tokens.shutdown_and_drain()` commits `closed = true`, no new `logout()`
+                // Re-check under `lifecycle_lock` that no concurrent `logout()` or admitted
+                // `register_push_token()` enqueued new remote cleanups (or left an active
+                // registration running) while we were waiting for the lock; once
+                // `tokens.shutdown_and_drain()` commits `closed = true`, no new `logout()`
                 // can succeed in clearing credentials or enqueuing further cleanups.
-                let has_new_cleanups = !self.pending_matrix_logouts.lock().await.is_empty()
+                let has_active_push_regs = self
+                    .active_push_registrations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|(_, rx)| !*rx.borrow());
+                let has_new_cleanups = has_active_push_regs
+                    || !self.pending_matrix_logouts.lock().await.is_empty()
                     || !self.pending_push_unsubscribes.lock().await.is_empty()
                     || !self
                         .pending_unconfirmed_push_cleanups
@@ -1858,6 +1873,21 @@ impl MessengerEngine {
                 if has_new_cleanups {
                     drop(lifecycle_guard);
                     continue;
+                }
+                // Re-check the sticky warning under `lifecycle_lock` AFTER confirming queues
+                // are empty so a concurrent `logout()` that set `ambiguous_login_activation`
+                // and removed its entry before we acquired the lock is never missed!
+                if self.ambiguous_login_activation.load(Ordering::Acquire)
+                    || !self
+                        .deferred_uncertain_login_revocations
+                        .lock()
+                        .await
+                        .entries
+                        .is_empty()
+                {
+                    return Err(DomainError::Network(
+                        "sign-in or login revocation could not be confirmed on the server; an active device may remain".into(),
+                    ));
                 }
                 self.tokens.shutdown_and_drain().await?;
                 closing_guard.disarm();
@@ -2758,6 +2788,9 @@ impl MessengerEngine {
                 .active_push_registrations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if self.is_closing_or_shut_down() {
+                return Err(DomainError::Unavailable("engine is shutting down".into()));
+            }
             reg.retain(|(_, rx)| !*rx.borrow());
             reg.push((rt.actor_id, done_rx));
         }

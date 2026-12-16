@@ -5792,9 +5792,37 @@ async fn logout_during_inflight_complete_login_prevents_session_commit() {
             let tok_seq = token_seq_srv.clone();
             let revoked = logout_bearers_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let raw = String::from_utf8_lossy(&buf[..n]);
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw_bytes.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
                 let first = raw.lines().next().unwrap_or("");
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or("");
@@ -6040,9 +6068,37 @@ async fn shutdown_is_reversible_on_storage_failure_and_terminal_shutdown_fences_
             let logouts = logout_bearers_srv.clone();
             let seq = token_seq_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let raw = String::from_utf8_lossy(&buf[..n]);
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw_bytes.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
                 let first = raw.lines().next().unwrap_or("");
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or("");
@@ -6329,9 +6385,37 @@ async fn shutdown_retries_failed_login_revocation_surfaces_lost_exchange_bounds_
             let s_started = sync_started_srv.clone();
             let rev_ok = revoked_ok_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let raw = String::from_utf8_lossy(&buf[..n]);
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw_bytes.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
                 let first = raw.lines().next().unwrap_or("");
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or("");
@@ -6621,9 +6705,37 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
             let tok_release = token_release_srv.clone();
             let revoked = revoked_bearers_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let raw = String::from_utf8_lossy(&buf[..n]);
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw_bytes.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
                 let first = raw.lines().next().unwrap_or("");
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or("");
@@ -6898,9 +7010,37 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
             let b = amb_base_str.clone();
             let rh = refresh_hits_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let raw = String::from_utf8_lossy(&buf[..n]);
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw_bytes.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
                 let first = raw.lines().next().unwrap_or("");
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or("");
@@ -7237,9 +7377,37 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
             let b_mx = actor_b_mx.clone();
             let ldev = last_device_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let raw = String::from_utf8_lossy(&buf[..n]);
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw_bytes.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
                 let first = raw.lines().next().unwrap_or("");
                 let auth = raw
                     .lines()
@@ -7616,7 +7784,7 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
                 } else if first.starts_with("POST /_matrix/client/v3/logout") {
                     if auth == "Bearer at-lo-conc" {
                         if stall.load(Ordering::SeqCst) {
-                            hit.notify_waiters();
+                            hit.notify_one();
                             rel.notified().await;
                         }
                         rev.lock().unwrap().push(auth);
@@ -7723,4 +7891,165 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
         Err(DomainError::Network(_))
     ));
     engine5.force_shutdown().await;
+    drop(engine5);
+
+    // Part 5 (Round 26 Findings 1 & 2):
+    // In-flight `register_push_token` admitted before `shutdown()` while a concurrent `logout()`
+    // clears the session -> compensating orphan `unsubscribePush` returns 503 -> `shutdown()`
+    // MUST wait for the admitted registration, reject any late `register_push_token` during
+    // shutdown, fail reversibly while orphan `unsubscribePush` returns 503, and succeed once
+    // orphan `unsubscribePush` recovers!
+    let sub_orphan_id = Uuid::new_v4();
+    let sub_hit = Arc::new(tokio::sync::Notify::new());
+    let sub_hit_srv = sub_hit.clone();
+    let sub_release = Arc::new(tokio::sync::Notify::new());
+    let sub_release_srv = sub_release.clone();
+    let fail_unsub = Arc::new(AtomicBool::new(true));
+    let fail_unsub_srv = fail_unsub.clone();
+    let unsub_ok = Arc::new(AtomicBool::new(false));
+    let unsub_ok_srv = unsub_ok.clone();
+    let listener5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr5 = listener5.local_addr().unwrap();
+    let base5 = Url::parse(&format!("http://{addr5}")).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener5.accept().await else {
+                break;
+            };
+            let hit = sub_hit_srv.clone();
+            let rel = sub_release_srv.clone();
+            let fail_u = fail_unsub_srv.clone();
+            let u_ok = unsub_ok_srv.clone();
+            tokio::spawn(async move {
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw_bytes.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
+                let first = raw.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("POST /_matrix/client/v3/logout") {
+                    (200, "{}".to_string())
+                } else if first.starts_with("POST /graphql") && raw.contains("unsubscribePush") {
+                    if fail_u.load(Ordering::SeqCst) {
+                        (503, r#"{"errors":[{"message":"db down"}]}"#.to_string())
+                    } else {
+                        u_ok.store(true, Ordering::SeqCst);
+                        (200, r#"{"data":{"unsubscribePush":true}}"#.to_string())
+                    }
+                } else if first.starts_with("POST /graphql") && raw.contains("subscribePush") {
+                    hit.notify_one();
+                    rel.notified().await;
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "subscribePush": {
+                                    "id": sub_orphan_id.to_string(),
+                                    "transport": "apns",
+                                    "status": "ACTIVE",
+                                    "userAgent": null
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let engine6 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base5.clone(),
+                base5.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    engine6
+        .login_with_session(AuthSession {
+            homeserver_url: base5.clone(),
+            graphql_url: base5.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-push-shut".into()),
+            access_token: "at-push-shut".into(),
+            refresh_token: Some("rt-push-shut".into()),
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+    let e6_reg = engine6.clone();
+    let reg_task = tokio::spawn(async move {
+        e6_reg
+            .register_push_token(amsg_domain::PushTransport::Apns, "ep-orphan-shut", None)
+            .await
+    });
+    sub_hit.notified().await;
+    // Start graceful `shutdown()` while `subscribePush` is still in flight; late registration
+    // during shutdown MUST be fenced out, and `shutdown()` must wait for the admitted one!
+    let e6_shut = engine6.clone();
+    let shut_task = tokio::spawn(async move { e6_shut.shutdown().await });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(matches!(
+        engine6
+            .register_push_token(amsg_domain::PushTransport::Apns, "ep-late-shut", None)
+            .await,
+        Err(DomainError::Unavailable(_))
+    ));
+    // Logout clears the session while `subscribePush` is still stalled, then release `subscribePush`
+    // -> compensating `unsubscribePush` gets 503 and queues orphan cleanup -> `shutdown()` MUST
+    // fail reversibly (NOT return Ok(())!) until orphan `unsubscribePush` succeeds!
+    let e6_lo = engine6.clone();
+    let lo6 = tokio::spawn(async move { e6_lo.logout().await });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    sub_release.notify_waiters();
+    let _ = reg_task.await;
+    let _ = lo6.await;
+    assert!(
+        shut_task.await.unwrap().is_err(),
+        "shutdown must fail while admitted push registration's orphan unsubscribePush returns 503"
+    );
+    // Heal `unsubscribePush` -> retry `shutdown()` drains the orphan unsubscribe and succeeds!
+    fail_unsub.store(false, Ordering::SeqCst);
+    engine6.shutdown().await.unwrap();
+    assert!(unsub_ok.load(Ordering::SeqCst));
 }
