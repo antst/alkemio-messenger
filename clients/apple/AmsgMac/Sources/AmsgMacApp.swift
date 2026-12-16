@@ -22,7 +22,7 @@ struct AmsgMacApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Alkemio Messenger") {
+        Window("Alkemio Messenger", id: "main") {
             MessengerShellView(store: store)
                 .frame(minWidth: 820, minHeight: 540)
                 .task {

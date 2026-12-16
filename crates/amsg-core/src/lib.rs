@@ -545,20 +545,6 @@ impl MessengerEngine {
         let Some(session) = self.tokens.read_stored_session()? else {
             return Ok(None);
         };
-        if session.homeserver_url != self.config.homeserver_url
-            || session.graphql_url != self.config.graphql_url
-            || session.server_name != self.config.server_name
-        {
-            return Err(DomainError::InvalidConfig(format!(
-                "stored session belongs to homeserver={} graphql={} server_name={}, which does not match configured homeserver={} graphql={} server_name={}",
-                session.homeserver_url,
-                session.graphql_url,
-                session.server_name,
-                self.config.homeserver_url,
-                self.config.graphql_url,
-                self.config.server_name
-            )));
-        }
         let activated = self
             .activate_session_locked(lifecycle_guard, session, false)
             .await?;
@@ -580,9 +566,22 @@ impl MessengerEngine {
         persist_to_store: bool,
     ) -> DomainResult<AuthSession> {
         // 1. Perform ALL fallible setup BEFORE mutating credentials or stopping the active
-        //    session's workers: open account store, tag its owner metadata, run legacy root
-        //    migration (which touches only the legacy root DB, never an active account store),
-        //    and validate the Matrix SQLite store.
+        //    session's workers: enforce exact deployment match against `EngineConfig`, open
+        //    the deployment+actor-scoped account store, tag owner metadata, and validate Matrix store.
+        if session.homeserver_url != self.config.homeserver_url
+            || session.graphql_url != self.config.graphql_url
+            || session.server_name != self.config.server_name
+        {
+            return Err(DomainError::InvalidConfig(format!(
+                "session belongs to homeserver={} graphql={} server_name={}, which does not match configured homeserver={} graphql={} server_name={}",
+                session.homeserver_url,
+                session.graphql_url,
+                session.server_name,
+                self.config.homeserver_url,
+                self.config.graphql_url,
+                self.config.server_name
+            )));
+        }
         let account_dir = account_storage_dir(
             &self.config.data_dir,
             &session.homeserver_url,
@@ -600,31 +599,6 @@ impl MessengerEngine {
             &session.server_name,
         );
         store.set_owner_metadata(session.actor_id, &deploy_key)?;
-        let legacy_actor_dir = self
-            .config
-            .data_dir
-            .join("accounts")
-            .join(session.actor_id.0.to_string());
-        let mut migrated = 0usize;
-        for legacy_dir in [&self.config.data_dir, &legacy_actor_dir] {
-            match store.migrate_legacy_root_if_owned(legacy_dir, session.actor_id, &deploy_key) {
-                Ok(n) => migrated += n,
-                Err(err) => warn!(
-                    actor = %session.actor_id.0,
-                    legacy_dir = %legacy_dir.display(),
-                    error = %err,
-                    "partial/failed automatic legacy migration; remaining rows preserved in legacy store"
-                ),
-            }
-        }
-        if migrated > 0 {
-            debug!(
-                actor = %session.actor_id.0,
-                server = %session.server_name,
-                migrated,
-                "migrated deployment-verified legacy drafts/outbox into account store"
-            );
-        }
         let matrix_dir = account_dir.join("matrix-store");
         let codec = MatrixAdapter::validate_store(&session, &matrix_dir).await?;
 
@@ -1089,25 +1063,6 @@ impl MessengerEngine {
         self.outbox_notify.notify_one();
 
         Ok(item)
-    }
-
-    /// Explicitly imports drafts and outbox items belonging to the active actor from a
-    /// pre-deployment-key legacy directory (`<data_dir>` or `<data_dir>/accounts/<actor_uuid>`).
-    /// Refuses sources recorded for a different deployment key and stages pending media files.
-    pub async fn migrate_legacy_store(&self, legacy_dir: &Path) -> DomainResult<usize> {
-        let rt = self.require_runtime().await?;
-        let deploy_key = deployment_key(
-            &self.config.homeserver_url,
-            &self.config.graphql_url,
-            &self.config.server_name,
-        );
-        let migrated = rt
-            .store
-            .import_legacy_dir_explicit(legacy_dir, rt.actor_id, &deploy_key)?;
-        if migrated > 0 {
-            self.outbox_notify.notify_one();
-        }
-        Ok(migrated)
     }
 
     pub async fn enqueue_media_message(

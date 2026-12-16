@@ -6,9 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use amsg_domain::{
     ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
-    HierarchyNode, HierarchyScope, MediaAttachment, MediaVariant, MessageContent, MessageId,
-    OutboxItem, OutboxPayload, OutboxState, ReplyPreview, RoomId, RoomKind, RoomSummary, SendState,
-    TimelineItem,
+    HierarchyNode, HierarchyScope, MediaVariant, MessageId, OutboxItem, OutboxPayload, OutboxState,
+    RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -123,7 +122,6 @@ CREATE TABLE IF NOT EXISTS room_relation_targets (
 pub struct LocalStore {
     conn: Mutex<Connection>,
     account_dir: PathBuf,
-    db_path: PathBuf,
     media_dir: PathBuf,
     media_max_bytes: u64,
 }
@@ -145,7 +143,6 @@ impl LocalStore {
         Ok(Self {
             conn: Mutex::new(conn),
             account_dir: account_dir.to_path_buf(),
-            db_path,
             media_dir,
             media_max_bytes,
         })
@@ -173,17 +170,26 @@ impl LocalStore {
         Ok(file)
     }
 
-    /// Copies attachment bytes into `<account_dir>/outbox-media/<txn_id>` so pending uploads
-    /// remain readable even if the original picker/legacy file is removed.
+    /// Atomically copies attachment bytes into `<account_dir>/outbox-media/<txn_id>` via a
+    /// `.part` temporary file + `rename` so pending uploads are never partially published and
+    /// remain readable even if the original picker file is removed.
     pub fn stage_outbox_media(&self, txn_id: Uuid, source_path: &str) -> DomainResult<String> {
         let dir = self.account_dir.join("outbox-media");
         fs::create_dir_all(&dir)
             .map_err(|e| DomainError::Storage(format!("create outbox media dir: {e}")))?;
+        let tmp = dir.join(format!("{txn_id}.part"));
         let dest = dir.join(txn_id.to_string());
-        if !is_same_file(Path::new(source_path), &dest) {
-            fs::copy(source_path, &dest).map_err(|e| {
-                DomainError::Storage(format!("stage media attachment {source_path}: {e}"))
-            })?;
+        if let Err(e) = fs::copy(source_path, &tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(DomainError::Storage(format!(
+                "stage media attachment {source_path}: {e}"
+            )));
+        }
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(DomainError::Storage(format!(
+                "publish staged media attachment {source_path}: {e}"
+            )));
         }
         Ok(dest.to_string_lossy().into_owned())
     }
@@ -233,296 +239,6 @@ impl LocalStore {
         .map_err(sql_err)
     }
 
-    /// Ownership- and deployment-provenance-safe automatic migration from an older
-    /// `<legacy_dir>/amsg-local.sqlite3` layout into `self` for `(owner_actor_id, expected_deployment_key)`.
-    /// - Exact deployment provenance (`kv_meta.owner_deployment_key == expected_deployment_key`)
-    ///   is REQUIRED before ANY draft or outbox row is imported automatically. Cloned deployments
-    ///   sharing a Matrix `server_name` on different URLs, or pre-deployment-key legacy DBs, are
-    ///   never auto-imported (use `import_legacy_dir_explicit` for explicit operator recovery).
-    /// - Pending unuploaded media attachments are staged into destination `<account_dir>/outbox-media/<txn_id>`
-    ///   before consuming their source row; rows whose files are missing are preserved and reported.
-    /// - Outbox items with a local echo are migrated iff `echo.sender_id == owner_actor_id`.
-    /// - Authorless rows (drafts and pre-echo legacy media outbox items without a local echo)
-    ///   are migrated ONLY when `kv_meta.owner_actor_id` explicitly records `owner_actor_id`.
-    /// - Source rows are deleted ONLY after verifying the destination store holds the exact
-    ///   matching `txn_id` + `payload_json` (or exact matching `Draft`).
-    pub fn migrate_legacy_root_if_owned(
-        &self,
-        root_data_dir: &Path,
-        owner_actor_id: ActorId,
-        expected_deployment_key: &str,
-    ) -> DomainResult<usize> {
-        self.migrate_legacy_dir_inner(root_data_dir, owner_actor_id, expected_deployment_key, true)
-    }
-
-    /// Explicit operator-triggered import of drafts and outbox items belonging to `owner_actor_id`
-    /// from a pre-deployment-key legacy directory (`<data_dir>` or `<data_dir>/accounts/<actor>`).
-    ///
-    /// Allows a legacy DB whose `kv_meta.owner_deployment_key` is absent (or matches
-    /// `expected_deployment_key`), and **refuses** any DB explicitly bound to a DIFFERENT
-    /// deployment key. Pending media attachments are staged into the destination account before
-    /// deleting legacy rows.
-    pub fn import_legacy_dir_explicit(
-        &self,
-        legacy_dir: &Path,
-        owner_actor_id: ActorId,
-        expected_deployment_key: &str,
-    ) -> DomainResult<usize> {
-        self.migrate_legacy_dir_inner(legacy_dir, owner_actor_id, expected_deployment_key, false)
-    }
-
-    fn migrate_legacy_dir_inner(
-        &self,
-        root_data_dir: &Path,
-        owner_actor_id: ActorId,
-        expected_deployment_key: &str,
-        require_deployment_key: bool,
-    ) -> DomainResult<usize> {
-        let legacy_path = root_data_dir.join("amsg-local.sqlite3");
-        if !legacy_path.exists() {
-            return Ok(0);
-        }
-        // Never treat our own destination database as a legacy source (catches symlinks & hard links).
-        if is_same_file(&legacy_path, &self.db_path) {
-            return Ok(0);
-        }
-
-        let mut legacy = Connection::open(&legacy_path)
-            .map_err(|e| DomainError::Storage(format!("open legacy sqlite: {e}")))?;
-
-        let has_outbox: bool = legacy
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(sql_err)?;
-        if !has_outbox {
-            return Ok(0);
-        }
-
-        // Check explicit owner & deployment provenance in `kv_meta`.
-        let has_kv_meta: bool = legacy
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv_meta')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(sql_err)?;
-        let explicit_owner: Option<ActorId> = if has_kv_meta {
-            legacy
-                .query_row(
-                    "SELECT value FROM kv_meta WHERE key = 'owner_actor_id'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(sql_err)?
-                .and_then(|raw| Uuid::parse_str(&raw).ok())
-                .map(ActorId)
-        } else {
-            None
-        };
-        let explicit_deployment: Option<String> = if has_kv_meta {
-            legacy
-                .query_row(
-                    "SELECT value FROM kv_meta WHERE key = 'owner_deployment_key'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(sql_err)?
-        } else {
-            None
-        };
-        match (require_deployment_key, explicit_deployment.as_deref()) {
-            (true, Some(bound)) if bound == expected_deployment_key => {}
-            (true, _) => return Ok(0),
-            (false, None) => {}
-            (false, Some(bound)) if bound == expected_deployment_key => {}
-            (false, Some(_)) => {
-                return Err(DomainError::InvalidConfig(
-                    "legacy store is bound to a different deployment; refusing cross-deployment import"
-                        .into(),
-                ));
-            }
-        }
-        let explicitly_owned = explicit_owner == Some(owner_actor_id);
-
-        // 1. Collect outbox items (LEFT JOIN messages so pre-echo legacy media queues are visible).
-        let mut owned_outbox: Vec<(OutboxItem, TimelineItem, bool)> = Vec::new();
-        {
-            let mut stmt = legacy
-                .prepare(
-                    r#"
-                    SELECT o.txn_id, o.room_id, o.local_echo_id, o.state, o.attempts, o.last_error, o.payload_json, o.created_at_ms, m.item_json
-                    FROM outbox o
-                    LEFT JOIN messages m ON m.id = o.local_echo_id
-                    "#,
-                )
-                .map_err(sql_err)?;
-
-            let rows = stmt
-                .query_map([], |row| {
-                    let outbox_res = decode_outbox_row(row)?;
-                    let item_json: Option<String> = row.get(8)?;
-                    Ok((outbox_res, item_json))
-                })
-                .map_err(sql_err)?;
-
-            for row in rows {
-                let (outbox_res, item_json) = row.map_err(sql_err)?;
-                let mut item = outbox_res?;
-                if item.state == OutboxState::Sending {
-                    item.state = OutboxState::Pending;
-                }
-                match item_json {
-                    Some(raw) => {
-                        let echo: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
-                        if echo.sender_id == owner_actor_id {
-                            owned_outbox.push((item, echo, true));
-                        }
-                    }
-                    None if explicitly_owned => {
-                        let echo = synthesize_legacy_echo(&item, owner_actor_id);
-                        owned_outbox.push((item, echo, false));
-                    }
-                    None => {
-                        // Authorless legacy row without independent owner record: preserve untouched.
-                    }
-                }
-            }
-        }
-
-        // 2. Drafts carry no author column; migrate ONLY when `kv_meta.owner_actor_id`
-        //    independently proves ownership.
-        let mut owned_drafts: Vec<Draft> = Vec::new();
-        if explicitly_owned {
-            let mut draft_stmt = legacy
-                .prepare("SELECT draft_json FROM drafts")
-                .map_err(sql_err)?;
-            for row in draft_stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(sql_err)?
-            {
-                let raw = row.map_err(sql_err)?;
-                let draft: Draft = serde_json::from_str(&raw).map_err(ser_err)?;
-                owned_drafts.push(draft);
-            }
-        }
-
-        // 3. Copy to destination, staging any unuploaded media attachments into destination
-        //    `<account_dir>/outbox-media/<txn_id>` and verifying exact matching row equality
-        //    BEFORE deleting anything from the legacy DB. Missing media files and conflicting
-        //    drafts preserve their legacy source rows untouched.
-        let mut confirmed_outbox: Vec<(OutboxItem, bool)> = Vec::new();
-        let mut missing_media_errors: Vec<String> = Vec::new();
-        for (orig_item, orig_echo, had_legacy_echo) in &owned_outbox {
-            let mut item = orig_item.clone();
-            let mut echo = orig_echo.clone();
-            let mut media_lock: Option<fs::File> = None;
-            let mut staged_copy: Option<String> = None;
-
-            if let OutboxPayload::Media {
-                ref mut local_path,
-                uploaded_mxc: None,
-                ..
-            } = item.payload
-            {
-                media_lock = Some(self.lock_outbox_media()?);
-                let dest_path = self
-                    .account_dir
-                    .join("outbox-media")
-                    .join(item.txn_id.to_string());
-                let staged = if dest_path.is_file() {
-                    dest_path.to_string_lossy().into_owned()
-                } else {
-                    match self.stage_outbox_media(item.txn_id, local_path) {
-                        Ok(p) => {
-                            staged_copy = Some(p.clone());
-                            p
-                        }
-                        Err(err) => {
-                            missing_media_errors.push(format!("txn {}: {err}", item.txn_id));
-                            continue;
-                        }
-                    }
-                };
-                *local_path = staged.clone();
-                rewrite_echo_local_media_uri(&mut echo, &staged);
-            }
-
-            let expected_payload = serde_json::to_string(&item.payload).map_err(ser_err)?;
-            if !self.has_matching_outbox_row(item.txn_id, &expected_payload)?
-                && let Err(err) = self.enqueue_outbox_with_echo(&item, &echo, false)
-            {
-                if let Some(ref staged) = staged_copy {
-                    self.remove_staged_outbox_media(staged);
-                }
-                return Err(err);
-            }
-            if self.has_matching_outbox_row(item.txn_id, &expected_payload)? {
-                confirmed_outbox.push((item, *had_legacy_echo));
-            }
-            drop(media_lock);
-        }
-
-        let mut confirmed_drafts: Vec<Draft> = Vec::new();
-        for draft in &owned_drafts {
-            match self.get_draft(draft.room_id)? {
-                None => {
-                    self.save_draft(draft)?;
-                    if self.get_draft(draft.room_id)?.as_ref() == Some(draft) {
-                        confirmed_drafts.push(draft.clone());
-                    }
-                }
-                Some(ref existing) if existing == draft => {
-                    confirmed_drafts.push(draft.clone());
-                }
-                Some(_) => {
-                    // Destination already holds a different draft; preserve source untouched.
-                }
-            }
-        }
-
-        let migrated = confirmed_outbox.len() + confirmed_drafts.len();
-        if migrated > 0 {
-            let tx = legacy.transaction().map_err(sql_err)?;
-            for (item, had_legacy_echo) in &confirmed_outbox {
-                tx.execute(
-                    "DELETE FROM outbox WHERE txn_id = ?1",
-                    params![item.txn_id.to_string()],
-                )
-                .map_err(sql_err)?;
-                if *had_legacy_echo {
-                    tx.execute(
-                        "DELETE FROM messages WHERE id = ?1",
-                        params![item.local_echo_id.0.to_string()],
-                    )
-                    .map_err(sql_err)?;
-                }
-            }
-            for draft in &confirmed_drafts {
-                tx.execute(
-                    "DELETE FROM drafts WHERE room_id = ?1",
-                    params![draft.room_id.0.to_string()],
-                )
-                .map_err(sql_err)?;
-            }
-            tx.commit().map_err(sql_err)?;
-        }
-
-        if !missing_media_errors.is_empty() {
-            return Err(DomainError::Storage(format!(
-                "migrated {migrated} record(s), but {} legacy media outbox item(s) could not be staged and were preserved in legacy store: {}",
-                missing_media_errors.len(),
-                missing_media_errors.join("; ")
-            )));
-        }
-
-        Ok(migrated)
-    }
-
     pub fn set_owner_metadata(&self, owner: ActorId, deployment_key: &str) -> DomainResult<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -536,23 +252,6 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
         Ok(())
-    }
-
-    fn has_matching_outbox_row(
-        &self,
-        txn_id: Uuid,
-        expected_payload_json: &str,
-    ) -> DomainResult<bool> {
-        let conn = self.lock()?;
-        let found: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM outbox WHERE txn_id = ?1",
-                params![txn_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        Ok(found.as_deref() == Some(expected_payload_json))
     }
 
     // ---- Rooms ----
@@ -1714,115 +1413,6 @@ impl LocalStore {
     }
 }
 
-fn is_same_file(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
-            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-        }
-    }
-    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb)
-}
-
-fn rewrite_echo_local_media_uri(echo: &mut TimelineItem, staged_path: &str) {
-    let replacement = format!("local://{staged_path}");
-    match &mut echo.content {
-        MessageContent::Image { media, .. }
-        | MessageContent::Video { media, .. }
-        | MessageContent::Audio { media, .. }
-        | MessageContent::File { media, .. }
-            if media.mxc_uri.starts_with("local://") =>
-        {
-            media.mxc_uri = replacement;
-        }
-        _ => {}
-    }
-}
-
-fn synthesize_legacy_echo(item: &OutboxItem, sender_id: ActorId) -> TimelineItem {
-    let (content, reply_to, thread_root_id) = match &item.payload {
-        OutboxPayload::Text {
-            body,
-            reply_to,
-            thread_root,
-        } => (MessageContent::Text(body.clone()), *reply_to, *thread_root),
-        OutboxPayload::Media {
-            local_path,
-            filename,
-            mime_type,
-            caption,
-            is_voice_note,
-            reply_to,
-            thread_root,
-            uploaded_mxc,
-            uploaded_size,
-        } => {
-            let media = MediaAttachment {
-                mxc_uri: uploaded_mxc
-                    .clone()
-                    .unwrap_or_else(|| format!("local://{local_path}")),
-                filename: Some(filename.clone()),
-                mime_type: Some(mime_type.clone()),
-                size_bytes: *uploaded_size,
-                width: None,
-                height: None,
-                duration_ms: None,
-                thumbnail_mxc_uri: None,
-            };
-            let content = if mime_type.starts_with("image/") {
-                MessageContent::Image {
-                    caption: caption.clone(),
-                    media,
-                }
-            } else if mime_type.starts_with("video/") {
-                MessageContent::Video {
-                    caption: caption.clone(),
-                    media,
-                }
-            } else if mime_type.starts_with("audio/") || *is_voice_note {
-                MessageContent::Audio {
-                    caption: caption.clone(),
-                    media,
-                    is_voice_note: *is_voice_note,
-                }
-            } else {
-                MessageContent::File {
-                    caption: caption.clone(),
-                    media,
-                }
-            };
-            (content, *reply_to, *thread_root)
-        }
-        _ => (MessageContent::Redacted, None, None),
-    };
-
-    TimelineItem {
-        id: item.local_echo_id,
-        matrix_event_id: format!("${}", item.local_echo_id.0),
-        room_id: item.room_id,
-        sender_id,
-        sender_name: None,
-        sender_avatar_mxc: None,
-        timestamp_ms: item.created_at_ms,
-        content,
-        is_edited: false,
-        reply_to: reply_to.map(|target| ReplyPreview {
-            target_message_id: target,
-            sender_id,
-            sender_name: None,
-            snippet: String::new(),
-        }),
-        thread_root_id,
-        thread_summary: None,
-        reactions: Vec::new(),
-        send_state: match item.state {
-            OutboxState::Failed => SendState::Failed,
-            OutboxState::Pending | OutboxState::Sending => SendState::LocalEcho,
-        },
-    }
-}
-
 fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<()> {
     let json = serde_json::to_string(item).map_err(ser_err)?;
     conn.execute(
@@ -2198,23 +1788,22 @@ mod tests {
     }
 
     #[test]
-    fn sync_rooms_removes_departed_rooms_and_legacy_migration_respects_ownership() {
+    fn sync_rooms_removes_departed_rooms_and_get_message_finds_any_cached_event() {
         let tmp = tempfile::tempdir().unwrap();
-        let legacy = LocalStore::open(tmp.path(), 1024 * 1024).unwrap();
+        let store = LocalStore::open(tmp.path(), 1024 * 1024).unwrap();
 
         let owner = ActorId(Uuid::new_v4());
-        let other = ActorId(Uuid::new_v4());
         let room_stay = Uuid::new_v4();
         let room_leave = Uuid::new_v4();
 
-        legacy
+        store
             .sync_rooms(&[
                 sample_room(room_stay, RoomKind::Direct, false, 100, 0),
                 sample_room(room_leave, RoomKind::Group, false, 200, 0),
             ])
             .unwrap();
         assert_eq!(
-            legacy
+            store
                 .list_conversations(&ChatFilter::All, false)
                 .unwrap()
                 .len(),
@@ -2222,363 +1811,71 @@ mod tests {
         );
         // Departing `room_leave` must remove it from Chats.
         assert_eq!(
-            legacy
+            store
                 .sync_rooms(&[sample_room(room_stay, RoomKind::Direct, false, 100, 0)])
                 .unwrap(),
             1
         );
-        let remaining = legacy.list_conversations(&ChatFilter::All, false).unwrap();
+        let remaining = store.list_conversations(&ChatFilter::All, false).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, RoomId(room_stay));
 
-        // Seed legacy DB with explicit owner + deployment key + outbox item + draft authored by `owner`.
-        let prod_key = "https://alkem.io/\0https://alkem.io/graphql\0alkem.io";
-        let cloned_same_server_name_key =
-            "https://staging.alkem.io/\0https://staging.alkem.io/graphql\0alkem.io";
-        legacy.set_owner_metadata(owner, prod_key).unwrap();
-        let echo_id = MessageId(Uuid::new_v4());
-        let mut echo = sample_echo(RoomId(room_stay), echo_id, "legacy queued");
-        echo.sender_id = owner;
-        let outbox_item = OutboxItem {
-            txn_id: Uuid::new_v4(),
-            room_id: RoomId(room_stay),
-            local_echo_id: echo_id,
-            payload: OutboxPayload::Text {
-                body: MessageBody {
-                    plain: "legacy queued".into(),
-                    html: None,
-                    mentions: Mentions::default(),
-                },
-                reply_to: None,
-                thread_root: None,
-            },
-            state: OutboxState::Pending,
-            attempts: 0,
-            last_error: None,
-            created_at_ms: 500,
-        };
-        legacy
-            .enqueue_outbox_with_echo(&outbox_item, &echo, false)
-            .unwrap();
-        legacy
-            .save_draft(&Draft {
-                room_id: RoomId(room_stay),
-                text: "legacy draft".into(),
-                reply_to_message_id: None,
-                thread_root_id: None,
-                editing_message_id: None,
-                updated_at_ms: 501,
-            })
-            .unwrap();
-
-        // A DIFFERENT account (`other`) must migrate 0 rows!
-        let other_store = LocalStore::open(&tmp.path().join("acct-other"), 1024 * 1024).unwrap();
-        assert_eq!(
-            other_store
-                .migrate_legacy_root_if_owned(tmp.path(), other, prod_key)
-                .unwrap(),
-            0
-        );
-        assert!(other_store.list_pending_outbox().unwrap().is_empty());
-
-        // The SAME account (`owner`) on a CLONED deployment sharing the same `server_name`
-        // (`alkem.io`) but a different URL must ALSO migrate 0 rows automatically!
-        let clone_store = LocalStore::open(&tmp.path().join("acct-clone"), 1024 * 1024).unwrap();
-        assert_eq!(
-            clone_store
-                .migrate_legacy_root_if_owned(tmp.path(), owner, cloned_same_server_name_key)
-                .unwrap(),
-            0
-        );
-        assert!(clone_store.list_pending_outbox().unwrap().is_empty());
-
-        // Explicit import MUST refuse a source DB explicitly bound to a DIFFERENT deployment!
-        assert!(matches!(
-            clone_store.import_legacy_dir_explicit(tmp.path(), owner, cloned_same_server_name_key),
-            Err(DomainError::InvalidConfig(_))
-        ));
-        assert!(clone_store.list_pending_outbox().unwrap().is_empty());
-
-        // Self-migration against the store's own directory (or a hard-linked alias) must be a
-        // safe no-op and never delete rows.
-        assert_eq!(
-            legacy
-                .import_legacy_dir_explicit(tmp.path(), owner, prod_key)
-                .unwrap(),
-            0
-        );
-        #[cfg(unix)]
-        {
-            let hardlink_dir = tmp.path().join("hardlink-alias");
-            fs::create_dir_all(&hardlink_dir).unwrap();
-            fs::hard_link(
-                tmp.path().join("amsg-local.sqlite3"),
-                hardlink_dir.join("amsg-local.sqlite3"),
+        store
+            .set_owner_metadata(
+                owner,
+                "https://alkem.io/\0https://alkem.io/graphql\0alkem.io",
             )
             .unwrap();
-            assert_eq!(
-                legacy
-                    .import_legacy_dir_explicit(&hardlink_dir, owner, prod_key)
-                    .unwrap(),
-                0
-            );
-        }
-        assert_eq!(legacy.list_pending_outbox().unwrap().len(), 1);
 
-        // The owning account (`owner`) on the matching deployment migrates BOTH queued send and draft.
-        let owner_store = LocalStore::open(&tmp.path().join("acct-owner"), 1024 * 1024).unwrap();
+        // Direct O(1) lookup by `(room_id, message_id)` works for both top-level and deep thread replies.
+        let top_id = MessageId(Uuid::new_v4());
+        let reply_id = MessageId(Uuid::new_v4());
+        store
+            .upsert_message(&sample_echo(RoomId(room_stay), top_id, "root"))
+            .unwrap();
+        let mut reply = sample_echo(RoomId(room_stay), reply_id, "deep thread reply");
+        reply.thread_root_id = Some(top_id);
+        store.upsert_message(&reply).unwrap();
+
         assert_eq!(
-            owner_store
-                .migrate_legacy_root_if_owned(tmp.path(), owner, prod_key)
-                .unwrap(),
-            2
-        );
-        assert_eq!(owner_store.list_pending_outbox().unwrap().len(), 1);
-        assert_eq!(
-            owner_store
-                .get_message(RoomId(room_stay), echo_id)
+            store
+                .get_message(RoomId(room_stay), top_id)
                 .unwrap()
                 .unwrap()
                 .id,
-            echo_id
+            top_id
         );
         assert_eq!(
-            owner_store
-                .get_draft(RoomId(room_stay))
+            store
+                .get_message(RoomId(room_stay), reply_id)
                 .unwrap()
                 .unwrap()
-                .text,
-            "legacy draft"
+                .id,
+            reply_id
         );
-
-        // Pre-deployment-key legacy DB (with rooms ending in `:alkem.io` and owned outbox, but
-        // NO `owner_deployment_key`): automatic migration MUST refuse (0 rows), while explicit
-        // operator import (`import_legacy_dir_explicit`) recovers the owned outbox item cleanly!
-        let pre_key_dir = tempfile::tempdir().unwrap();
-        let pre_key_legacy = LocalStore::open(pre_key_dir.path(), 1024 * 1024).unwrap();
-        pre_key_legacy
-            .sync_rooms(&[sample_room(room_stay, RoomKind::Direct, false, 100, 0)])
-            .unwrap();
-        let pre_key_echo_id = MessageId(Uuid::new_v4());
-        let mut pre_key_echo = sample_echo(RoomId(room_stay), pre_key_echo_id, "pre-key queued");
-        pre_key_echo.sender_id = owner;
-        let pre_key_item = OutboxItem {
-            txn_id: Uuid::new_v4(),
-            room_id: RoomId(room_stay),
-            local_echo_id: pre_key_echo_id,
-            payload: OutboxPayload::Text {
-                body: MessageBody {
-                    plain: "pre-key queued".into(),
-                    html: None,
-                    mentions: Mentions::default(),
-                },
-                reply_to: None,
-                thread_root: None,
-            },
-            state: OutboxState::Pending,
-            attempts: 0,
-            last_error: None,
-            created_at_ms: 600,
-        };
-        pre_key_legacy
-            .enqueue_outbox_with_echo(&pre_key_item, &pre_key_echo, false)
-            .unwrap();
-        let pre_key_dest =
-            LocalStore::open(&pre_key_dir.path().join("acct-dest"), 1024 * 1024).unwrap();
-        assert_eq!(
-            pre_key_dest
-                .migrate_legacy_root_if_owned(pre_key_dir.path(), owner, prod_key)
-                .unwrap(),
-            0
-        );
-        assert!(pre_key_dest.list_pending_outbox().unwrap().is_empty());
-        assert_eq!(
-            pre_key_dest
-                .import_legacy_dir_explicit(pre_key_dir.path(), owner, prod_key)
-                .unwrap(),
-            1
-        );
-        assert_eq!(pre_key_dest.list_pending_outbox().unwrap().len(), 1);
-        assert!(pre_key_legacy.list_pending_outbox().unwrap().is_empty());
-
-        // Incoming-only cache WITHOUT `kv_meta.owner_actor_id`:
-        // User A's legacy DB contains only an incoming message sent by User B, plus A's draft
-        // and A's pre-echo media upload. User B MUST NOT claim or delete A's draft or upload!
-        let incoming_dir = tempfile::tempdir().unwrap();
-        let incoming_legacy = LocalStore::open(incoming_dir.path(), 1024 * 1024).unwrap();
-        let mut msg_from_b = sample_echo(RoomId(room_stay), MessageId(Uuid::new_v4()), "from B");
-        msg_from_b.sender_id = other;
-        incoming_legacy.upsert_message(&msg_from_b).unwrap();
-        incoming_legacy
-            .save_draft(&Draft {
-                room_id: RoomId(room_stay),
-                text: "user A private draft".into(),
-                reply_to_message_id: None,
-                thread_root_id: None,
-                editing_message_id: None,
-                updated_at_ms: 999,
-            })
-            .unwrap();
-        let pre_echo_txn = Uuid::new_v4();
-        let pre_echo_id = MessageId(Uuid::new_v4());
-        {
-            let conn = incoming_legacy.lock().unwrap();
-            let payload_json = serde_json::to_string(&OutboxPayload::Media {
-                local_path: "/tmp/pic.png".into(),
-                filename: "pic.png".into(),
-                mime_type: "image/png".into(),
-                caption: None,
-                is_voice_note: false,
-                reply_to: None,
-                thread_root: None,
-                uploaded_mxc: None,
-                uploaded_size: None,
-            })
-            .unwrap();
-            conn.execute(
-                "INSERT INTO outbox (txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms) VALUES (?1, ?2, ?3, 'pending', 0, NULL, ?4, 1000)",
-                params![pre_echo_txn.to_string(), room_stay.to_string(), pre_echo_id.0.to_string(), payload_json],
-            )
-            .unwrap();
-        }
-        let b_store = LocalStore::open(&incoming_dir.path().join("acct-b"), 1024 * 1024).unwrap();
-        assert_eq!(
-            b_store
-                .migrate_legacy_root_if_owned(incoming_dir.path(), other, prod_key)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            b_store
-                .import_legacy_dir_explicit(incoming_dir.path(), other, prod_key)
-                .unwrap(),
-            0
-        );
-        // Draft & pre-echo media row are preserved intact in legacy DB!
         assert!(
-            incoming_legacy
-                .get_draft(RoomId(room_stay))
+            store
+                .get_message(RoomId(room_leave), top_id)
                 .unwrap()
-                .is_some()
+                .is_none()
         );
-        assert_eq!(incoming_legacy.list_pending_outbox().unwrap().len(), 1);
 
-        // Explicitly-owned legacy DB with a real pre-echo media attachment, a MISSING media
-        // attachment, AND a conflicting draft:
-        // - Real media attachment is staged into destination `<acct-a>/outbox-media/<txn_id>`,
-        //   payload `local_path` is rewritten, and bytes survive legacy file deletion.
-        // - Missing media attachment returns an error and preserves its legacy outbox row.
-        // - Conflicting draft is preserved untouched in the legacy DB!
-        let owned_dir = tempfile::tempdir().unwrap();
-        let owned_legacy = LocalStore::open(owned_dir.path(), 1024 * 1024).unwrap();
-        owned_legacy.set_owner_metadata(owner, prod_key).unwrap();
-        let legacy_media_file = owned_dir.path().join("solo.png");
-        fs::write(&legacy_media_file, b"png-bytes").unwrap();
-        owned_legacy
-            .save_draft(&Draft {
-                room_id: RoomId(room_stay),
-                text: "older legacy draft".into(),
-                reply_to_message_id: None,
-                thread_root_id: None,
-                editing_message_id: None,
-                updated_at_ms: 800,
-            })
+        // Atomic staging publishes complete bytes via `.part` + `rename` and sweeps orphans.
+        let src = tmp.path().join("photo.png");
+        fs::write(&src, b"png-bytes").unwrap();
+        let txn = Uuid::new_v4();
+        let staged = store
+            .stage_outbox_media(txn, src.to_str().unwrap())
             .unwrap();
-        let missing_media_txn = Uuid::new_v4();
-        let missing_media_echo = MessageId(Uuid::new_v4());
-        {
-            let conn = owned_legacy.lock().unwrap();
-            let valid_payload = serde_json::to_string(&OutboxPayload::Media {
-                local_path: legacy_media_file.to_string_lossy().into_owned(),
-                filename: "solo.png".into(),
-                mime_type: "image/png".into(),
-                caption: None,
-                is_voice_note: false,
-                reply_to: None,
-                thread_root: None,
-                uploaded_mxc: None,
-                uploaded_size: None,
-            })
-            .unwrap();
-            conn.execute(
-                "INSERT INTO outbox (txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms) VALUES (?1, ?2, ?3, 'pending', 0, NULL, ?4, 1000)",
-                params![pre_echo_txn.to_string(), room_stay.to_string(), pre_echo_id.0.to_string(), valid_payload],
-            )
-            .unwrap();
-            let missing_payload = serde_json::to_string(&OutboxPayload::Media {
-                local_path: owned_dir
-                    .path()
-                    .join("gone.png")
-                    .to_string_lossy()
-                    .into_owned(),
-                filename: "gone.png".into(),
-                mime_type: "image/png".into(),
-                caption: None,
-                is_voice_note: false,
-                reply_to: None,
-                thread_root: None,
-                uploaded_mxc: None,
-                uploaded_size: None,
-            })
-            .unwrap();
-            conn.execute(
-                "INSERT INTO outbox (txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms) VALUES (?1, ?2, ?3, 'pending', 0, NULL, ?4, 1001)",
-                params![missing_media_txn.to_string(), room_stay.to_string(), missing_media_echo.0.to_string(), missing_payload],
-            )
-            .unwrap();
-        }
-        let a_store = LocalStore::open(&owned_dir.path().join("acct-a"), 1024 * 1024).unwrap();
-        a_store
-            .save_draft(&Draft {
-                room_id: RoomId(room_stay),
-                text: "newer account draft".into(),
-                reply_to_message_id: None,
-                thread_root_id: None,
-                editing_message_id: None,
-                updated_at_ms: 900,
-            })
-            .unwrap();
-        // Migration reports the missing media item while committing the valid staged attachment!
-        let mig_err = a_store
-            .migrate_legacy_root_if_owned(owned_dir.path(), owner, prod_key)
-            .unwrap_err();
-        assert!(matches!(mig_err, DomainError::Storage(_)));
-
-        // Valid attachment migrated AND was staged inside `acct-a/outbox-media/<txn>` so it
-        // survives deletion of the legacy source file!
-        fs::remove_file(&legacy_media_file).unwrap();
-        let migrated_items = a_store.list_pending_outbox().unwrap();
-        assert_eq!(migrated_items.len(), 1);
-        assert_eq!(migrated_items[0].txn_id, pre_echo_txn);
-        if let OutboxPayload::Media { ref local_path, .. } = migrated_items[0].payload {
-            assert!(Path::new(local_path).starts_with(a_store.account_dir().join("outbox-media")));
-            assert_eq!(fs::read(local_path).unwrap(), b"png-bytes");
-        } else {
-            panic!("expected migrated media payload");
-        }
-        // Missing media row is preserved in legacy DB; valid row was deleted!
-        let remaining_legacy = owned_legacy.list_pending_outbox().unwrap();
-        assert_eq!(remaining_legacy.len(), 1);
-        assert_eq!(remaining_legacy[0].txn_id, missing_media_txn);
-        assert_eq!(
-            a_store
-                .list_timeline(RoomId(room_stay), None, 10)
-                .unwrap()
-                .len(),
-            1
+        assert_eq!(fs::read(&staged).unwrap(), b"png-bytes");
+        assert!(
+            !tmp.path()
+                .join("outbox-media")
+                .join(format!("{txn}.part"))
+                .exists()
         );
-        assert_eq!(
-            a_store.get_draft(RoomId(room_stay)).unwrap().unwrap().text,
-            "newer account draft"
-        );
-        assert_eq!(
-            owned_legacy
-                .get_draft(RoomId(room_stay))
-                .unwrap()
-                .unwrap()
-                .text,
-            "older legacy draft"
-        );
+        store.reclaim_orphaned_outbox_media();
+        assert!(!Path::new(&staged).exists());
     }
 
     #[test]

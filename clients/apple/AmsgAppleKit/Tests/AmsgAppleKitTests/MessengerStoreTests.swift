@@ -73,7 +73,7 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     var listener: FfiEventListener?
     var subscribeDelaysNs: [UInt64] = []
     var issuedSubscriptions: [FakeSubscription] = []
-    let subscription = FakeSubscription()
+    var latestSubscription: FakeSubscription? { issuedSubscriptions.last }
 
     func banMember(roomUuid: String, actorUuid: String, reason: String?) async throws {}
     func beginLogin() async throws -> FfiLoginRequest { loginRequest }
@@ -415,13 +415,13 @@ final class MessengerStoreTests: XCTestCase {
         mockClient.logoutError = FfiError.Storage(message: "Keychain locked")
         await store.signOut()
         XCTAssertEqual(store.sessionState, .signedIn)
-        XCTAssertFalse(mockClient.subscription.cancelled)
+        XCTAssertEqual(mockClient.latestSubscription?.cancelled, false)
 
-        // Successful logout clears UI state and cancels subscription cleanly
+        // Successful logout clears UI state and cancels the active subscription cleanly
         mockClient.logoutError = nil
         await store.signOut()
         XCTAssertTrue(mockClient.loggedOut)
-        XCTAssertTrue(mockClient.subscription.cancelled)
+        XCTAssertEqual(mockClient.latestSubscription?.cancelled, true)
         XCTAssertEqual(store.sessionState, .signedOut)
         XCTAssertTrue(store.rooms.isEmpty)
         XCTAssertNil(store.selectedRoomId)
@@ -578,20 +578,33 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.sessionState, .signedIn)
         XCTAssertEqual(store.rooms.count, 2)
 
-        // 7. Overlapping bootstrap() whose subscribeEvents returns AFTER a newer signIn() MUST
-        //    cancel the late subscription rather than replacing the current listener!
-        mockClient.restoreResult = true
-        mockClient.subscribeDelaysNs = [60_000_000, 0]
+        // 7. Serialized auth transitions + late subscription cancellation:
+        //    - bootstrap() while already signedIn or during signIn() is a no-op (never overwrites).
+        //    - A late subscribeEvents returning after SessionChanged(false) teardown is cancelled.
         let prevSubCount = mockClient.issuedSubscriptions.count
-        let slowBootstrap = Task { await store.bootstrap() }
-        try? await Task.sleep(nanoseconds: 10_000_000)
-        await store.signIn()
-        await slowBootstrap.value
-        XCTAssertEqual(mockClient.issuedSubscriptions.count, prevSubCount + 2)
-        let staleSub = mockClient.issuedSubscriptions[prevSubCount]
-        let currentSub = mockClient.issuedSubscriptions[prevSubCount + 1]
-        XCTAssertTrue(staleSub.cancelled)
-        XCTAssertFalse(currentSub.cancelled)
+        await store.bootstrap() // already signed in -> no-op
         XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertEqual(mockClient.issuedSubscriptions.count, prevSubCount)
+
+        // Fresh store: signOut -> signIn with delayed subscribeEvents -> teardown mid-subscribe
+        let freshClient = MockAmsgClient()
+        freshClient.rooms = [roomA]
+        freshClient.subscribeDelaysNs = [60_000_000]
+        let freshStore = MessengerStore(
+            dataDir: tmpDir.path,
+            secureStore: MemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in freshClient }
+        )
+        let pendingSignIn = Task { await freshStore.signIn() }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        // Overlapping bootstrap() during signIn() MUST be ignored (cannot overwrite .signingIn)
+        await freshStore.bootstrap()
+        XCTAssertEqual(freshStore.sessionState, .signingIn)
+        // Teardown mid-subscribe MUST cause the late subscription handle to be cancelled on arrival
+        await freshStore.signOut()
+        await pendingSignIn.value
+        XCTAssertEqual(freshStore.sessionState, .signedOut)
+        XCTAssertEqual(freshClient.issuedSubscriptions.first?.cancelled, true)
     }
 }

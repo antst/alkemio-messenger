@@ -94,6 +94,11 @@ public final class MessengerStore {
     /// Monotonically increasing session generation counter used to discard stale async
     /// completions from an earlier session or a previously selected room.
     public private(set) var sessionEpoch: UInt64 = 0
+    /// Monotonically increasing auth-transition counter serializing `bootstrap()`, `signIn()`,
+    /// and `handleIncomingOAuthURL()` so overlapping windows or triggers never clobber each other.
+    private var authTransitionEpoch: UInt64 = 0
+    private var isAuthenticating: Bool = false
+    private var hasBootstrapped: Bool = false
     /// Monotonically increasing event-subscription generation counter; incremented whenever a
     /// subscription is created or torn down so delayed callbacks from an earlier subscription
     /// (e.g. a queued `SessionChanged(false)`) are ignored after a newer sign-in.
@@ -143,27 +148,41 @@ public final class MessengerStore {
 
     // MARK: - Lifecycle & Authentication
 
-    /// Attempts to restore an existing Keychain session on app launch and start Sliding Sync.
+    /// Attempts to restore an existing Keychain session once on app launch and start Sliding Sync.
+    /// No-op if already bootstrapped, already signed in, or another auth transition is in progress.
     public func bootstrap() async {
-        let startEpoch = sessionEpoch
+        guard !hasBootstrapped, sessionState == .signedOut, !isAuthenticating else { return }
+        hasBootstrapped = true
+        authTransitionEpoch &+= 1
+        let transitionEpoch = authTransitionEpoch
+        let startSessionEpoch = sessionEpoch
+        isAuthenticating = true
         sessionState = .restoring
         errorBanner = nil
+        defer {
+            if authTransitionEpoch == transitionEpoch {
+                isAuthenticating = false
+            }
+        }
+
         do {
             let client = try ensureClient()
             let restored = try await client.restoreSession()
-            guard sessionEpoch == startEpoch, sessionState == .restoring else { return }
+            guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
+                return
+            }
             if restored {
                 sessionEpoch &+= 1
                 let restoredEpoch = sessionEpoch
                 await attachAndStartSync(client: client, expectedSessionEpoch: restoredEpoch)
-                if sessionEpoch == restoredEpoch {
+                if authTransitionEpoch == transitionEpoch, sessionEpoch == restoredEpoch {
                     sessionState = .signedIn
                 }
             } else {
                 sessionState = .signedOut
             }
         } catch {
-            if sessionEpoch == startEpoch, sessionState == .restoring {
+            if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
                 sessionState = .signedOut
                 errorBanner = describeError(error)
             }
@@ -172,7 +191,19 @@ public final class MessengerStore {
 
     /// Runs the OAuth 2.0 PKCE sign-in flow via system browser (`ASWebAuthenticationSession`),
     /// exchanges the code, verifies identity via `/account/whoami`, and starts Sliding Sync.
+    /// Serialized against `bootstrap()` and concurrent `signIn()` calls via `isAuthenticating`.
     public func signIn(with candidateConfig: AppConnectionConfig? = nil) async {
+        guard sessionState == .signedOut, !isAuthenticating else { return }
+        authTransitionEpoch &+= 1
+        let transitionEpoch = authTransitionEpoch
+        let startSessionEpoch = sessionEpoch
+        isAuthenticating = true
+        defer {
+            if authTransitionEpoch == transitionEpoch {
+                isAuthenticating = false
+            }
+        }
+
         let activeConfig = candidateConfig ?? connectionConfig
         let previousConfig = connectionConfig
         let previousClient = client
@@ -193,6 +224,9 @@ public final class MessengerStore {
             }
             let client = try ensureClient()
             let request = try await client.beginLogin()
+            guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
+                return
+            }
             guard let authorizeURL = URL(string: request.authorizeUrl) else {
                 throw OAuthAuthorizerError.malformedCallback("invalid authorize URL from core")
             }
@@ -201,28 +235,49 @@ public final class MessengerStore {
                 expectedRedirectURI: expectedRedirectURI,
                 expectedState: request.state
             )
+            guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
+                return
+            }
             try await client.completeLogin(code: callback.code, state: callback.state)
+            guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
+                return
+            }
             sessionEpoch &+= 1
             let loginEpoch = sessionEpoch
             onConfigCommitted?(activeConfig)
             await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
-            if sessionEpoch == loginEpoch {
+            if authTransitionEpoch == transitionEpoch, sessionEpoch == loginEpoch {
                 sessionState = .signedIn
             }
         } catch OAuthAuthorizerError.cancelled {
-            connectionConfig = previousConfig
-            client = previousClient
-            sessionState = .signedOut
+            if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
+                connectionConfig = previousConfig
+                client = previousClient
+                sessionState = .signedOut
+            }
         } catch {
-            connectionConfig = previousConfig
-            client = previousClient
-            sessionState = .signedOut
-            errorBanner = describeError(error)
+            if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
+                connectionConfig = previousConfig
+                client = previousClient
+                sessionState = .signedOut
+                errorBanner = describeError(error)
+            }
         }
     }
 
     /// Completes an OAuth callback received via external `onOpenURL` (`io.alkem.messenger:/callback`).
     public func handleIncomingOAuthURL(_ url: URL, expectedState: String) async {
+        guard sessionState == .signedOut, !isAuthenticating else { return }
+        authTransitionEpoch &+= 1
+        let transitionEpoch = authTransitionEpoch
+        let startSessionEpoch = sessionEpoch
+        isAuthenticating = true
+        defer {
+            if authTransitionEpoch == transitionEpoch {
+                isAuthenticating = false
+            }
+        }
+
         do {
             guard let expectedRedirectURI = URL(string: connectionConfig.oauthRedirectURI) else {
                 throw OAuthAuthorizerError.malformedCallback("invalid configured redirect URI")
@@ -234,15 +289,20 @@ public final class MessengerStore {
             )
             let client = try ensureClient()
             try await client.completeLogin(code: payload.code, state: payload.state)
+            guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
+                return
+            }
             sessionEpoch &+= 1
             let loginEpoch = sessionEpoch
             onConfigCommitted?(connectionConfig)
             await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
-            if sessionEpoch == loginEpoch {
+            if authTransitionEpoch == transitionEpoch, sessionEpoch == loginEpoch {
                 sessionState = .signedIn
             }
         } catch {
-            errorBanner = describeError(error)
+            if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
+                errorBanner = describeError(error)
+            }
         }
     }
 
@@ -299,6 +359,8 @@ public final class MessengerStore {
 
     private func performLocalSessionTeardown() {
         sessionEpoch &+= 1
+        authTransitionEpoch &+= 1
+        isAuthenticating = false
         activeSubscriptionEpoch &+= 1
         roomSelectionEpoch &+= 1
         searchRequestEpoch &+= 1
