@@ -8410,3 +8410,107 @@ async fn markdown_code_blocks_format_on_send_and_edit_and_actor_profile_derives_
 
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn stalled_avatar_lookup_is_interrupted_on_shutdown_and_releases_dir_lock() {
+    let actor_id = Uuid::new_v4();
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let profile_hit = Arc::new(tokio::sync::Notify::new());
+    let profile_hit_srv = profile_hit.clone();
+    let hold_socket = Arc::new(tokio::sync::Notify::new());
+    let hold_socket_srv = hold_socket.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hit = profile_hit_srv.clone();
+            let hold = hold_socket_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("GET /_matrix/client/v3/profile/") {
+                    hit.notify_one();
+                    // Deliberately stall the response forever until test finishes.
+                    hold.notified().await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().to_path_buf();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                data_dir.clone(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: ActorId(actor_id),
+            matrix_user_id: codec.format_user(ActorId(actor_id)),
+            device_id: DeviceId("dev-stalled-avatar".into()),
+            access_token: "at-stalled-avatar".into(),
+            refresh_token: Some("rt-stalled-avatar".into()),
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    // Launch avatar lookup holding an `Arc<MessengerEngine>` (mirroring UniFFI async task).
+    let eng_for_avatar = engine.clone();
+    let avatar_task =
+        tokio::spawn(async move { eng_for_avatar.actor_avatar_mxc(ActorId(actor_id)).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), profile_hit.notified())
+        .await
+        .expect("timed out waiting for stalled profile request");
+
+    // Graceful shutdown interrupts the stalled avatar lookup immediately so `avatar_task`
+    // drops its `Arc<MessengerEngine>` and releases `EngineDirLock` for a replacement engine!
+    tokio::time::timeout(std::time::Duration::from_secs(3), engine.shutdown())
+        .await
+        .expect("shutdown timed out")
+        .unwrap();
+    let avatar_res = tokio::time::timeout(std::time::Duration::from_secs(2), avatar_task)
+        .await
+        .expect("stalled avatar lookup was not interrupted by shutdown")
+        .unwrap();
+    assert!(matches!(avatar_res, Err(DomainError::Unavailable(_))));
+
+    drop(engine);
+
+    // Opening a replacement engine on the SAME data_dir must succeed immediately!
+    let replacement = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            data_dir,
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .expect("replacement engine should acquire data_dir lock immediately");
+    replacement.shutdown().await.unwrap();
+    hold_socket.notify_waiters();
+}

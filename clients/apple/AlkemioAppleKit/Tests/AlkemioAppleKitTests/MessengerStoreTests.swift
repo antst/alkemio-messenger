@@ -1190,12 +1190,32 @@ final class MessengerStoreTests: XCTestCase {
         }
         await fulfillment(of: [enteredSave], timeout: 1.0)
 
-        // Switch sheet to another actor while own-profile save is still in flight
+        // Switch sheet to another actor while own-profile save is still in flight;
+        // `isSavingProfile` MUST remain true across reopening my profile, refusing any concurrent
+        // second save until the first finishes!
         await store.openActorProfile(actorId: "actor-vc")
         XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-vc")
+        XCTAssertTrue(store.isSavingProfile)
+        await store.openMyProfile()
+        XCTAssertTrue(store.isSavingProfile)
+        let concurrentSaveRefused = await store.updateMyProfile(
+            FfiUpdateActorProfileInput(
+                displayName: "Concurrent Clobber",
+                tagline: nil,
+                description: nil,
+                handle: nil,
+                firstName: nil,
+                lastName: nil,
+                phone: nil
+            ),
+            expectedActorId: "actor-me"
+        )
+        XCTAssertFalse(concurrentSaveRefused)
+        await store.openActorProfile(actorId: "actor-vc")
         await saveGate.release()
         let lateResult = await lateSaveTask.value
         XCTAssertFalse(lateResult)
+        XCTAssertFalse(store.isSavingProfile)
         XCTAssertEqual(try XCTUnwrap(store.myProfile).displayName, "Ada Late")
         XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-vc")
         mockClient.profileUpdateGate = nil

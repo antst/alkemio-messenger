@@ -129,6 +129,10 @@ struct ActiveRuntime {
     graphql: AlkemioGraphqlClient,
     store: Arc<LocalStore>,
     actor_id: ActorId,
+    /// Signalled (`true`) whenever this runtime is displaced by account switch, `logout()`,
+    /// or terminal shutdown so detached non-critical requests (e.g. `actor_avatar_mxc`) abort
+    /// immediately and release their engine reference + data-dir lock.
+    cancel_tx: watch::Sender<bool>,
 }
 
 struct LoginCommitContext {
@@ -835,6 +839,9 @@ pub struct MessengerEngine {
     auth_seq: Arc<AtomicU64>,
     /// Set atomically once terminal `shutdown()` / `force_shutdown()` commits.
     shut_down: Arc<AtomicBool>,
+    /// Broadcast signal set to `true` on terminal shutdown / `force_shutdown()` so in-flight
+    /// background lookups (e.g. `actor_avatar_mxc`) abort immediately without holding engine refs.
+    shutdown_tx: Arc<watch::Sender<bool>>,
     /// Non-zero while graceful `shutdown()` is draining in-flight `complete_login()` exchanges;
     /// reverts to 0 if graceful shutdown fails, times out, or is cancelled.
     closing_login_waiters: Arc<AtomicUsize>,
@@ -993,6 +1000,7 @@ impl MessengerEngine {
             pending_auth: Arc::new(RwLock::new(None)),
             auth_seq: Arc::new(AtomicU64::new(0)),
             shut_down: Arc::new(AtomicBool::new(false)),
+            shutdown_tx: Arc::new(watch::channel(false).0),
             closing_login_waiters: Arc::new(AtomicUsize::new(0)),
             active_login_exchanges: Arc::new(watch::channel(0).0),
             pending_login_revocations: Arc::new(Mutex::new(Vec::new())),
@@ -1519,6 +1527,7 @@ impl MessengerEngine {
                 graphql,
                 store: store.clone(),
                 actor_id: committed_session.actor_id,
+                cancel_tx: watch::channel(false).0,
             });
 
             // Atomically replace `runtime` + `active_store`, drain any previous session's
@@ -1534,6 +1543,9 @@ impl MessengerEngine {
                     return Err(DomainError::Unavailable("engine is shut down".into()));
                 }
                 let prev = rt_guard.replace(rt.clone());
+                if let Some(ref prev_rt) = prev {
+                    let _ = prev_rt.cancel_tx.send(true);
+                }
                 if let Ok(mut guard) = active_store.write() {
                     *guard = Some(store.clone());
                 }
@@ -1964,6 +1976,7 @@ impl MessengerEngine {
     /// detached worker-abort teardown, and returns immediately without joining any locks.
     pub async fn force_shutdown(&self) {
         self.shut_down.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
         self.tokens.force_shutdown().await;
         drop(self.spawn_terminal_teardown(None, true, None));
@@ -1976,6 +1989,7 @@ impl MessengerEngine {
         deadline: Option<tokio::time::Instant>,
     ) -> JoinHandle<()> {
         let shut_down = self.shut_down.clone();
+        let shutdown_tx = self.shutdown_tx.clone();
         let pending_auth = self.pending_auth.clone();
         let auth_seq = self.auth_seq.clone();
         let runtime = self.runtime.clone();
@@ -1988,6 +2002,7 @@ impl MessengerEngine {
         tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
             shut_down.store(true, Ordering::Release);
+            let _ = shutdown_tx.send(true);
             auth_seq.fetch_add(1, Ordering::AcqRel);
             if abort_workers {
                 // Forced shutdown ("Quit Anyway") MUST NOT block on `pending_auth.write()`,
@@ -2001,7 +2016,9 @@ impl MessengerEngine {
             }
             let drained_calls = {
                 let mut rt_guard = runtime.write().await;
-                let _ = rt_guard.take();
+                if let Some(prev_rt) = rt_guard.take() {
+                    let _ = prev_rt.cancel_tx.send(true);
+                }
                 if let Ok(mut guard) = active_store.write() {
                     *guard = None;
                 }
@@ -2795,10 +2812,26 @@ impl MessengerEngine {
 
     /// Resolves the server-issued Matrix `avatar_url` (`mxc://<server_name>/<locator_id>`)
     /// via `GET /_matrix/client/v3/profile/{userId}` independently of GraphQL profile reads/saves.
+    ///
+    /// Interruptible by `logout()`, account switch, `shutdown()`, and `force_shutdown()` so a
+    /// stalled Matrix profile response never pins the engine or its `EngineDirLock` during
+    /// server switching or app termination.
     pub async fn actor_avatar_mxc(&self, actor_id: ActorId) -> DomainResult<Option<String>> {
         let rt = self.require_runtime().await?;
-        let (_, avatar_url) = rt.matrix.get_profile(actor_id).await?;
-        Ok(avatar_url)
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        tokio::select! {
+            res = rt.matrix.get_profile(actor_id) => {
+                let (_, avatar_url) = res?;
+                Ok(avatar_url)
+            }
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable("avatar lookup cancelled by session change".into()))
+            }
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable("avatar lookup cancelled by shutdown".into()))
+            }
+        }
     }
 
     pub async fn register_push_token(
@@ -3064,7 +3097,9 @@ impl MessengerEngine {
             // Infallible local teardown (zero `?` returns after credentials are deleted):
             let drained_calls = {
                 let mut rt_guard = runtime.write().await;
-                let _ = rt_guard.take();
+                if let Some(prev_rt) = rt_guard.take() {
+                    let _ = prev_rt.cancel_tx.send(true);
+                }
                 let calls = active_calls
                     .write()
                     .await

@@ -123,8 +123,11 @@ public final class MessengerStore {
     /// Monotonically increasing profile request counter so overlapping profile lookups never
     /// overwrite a newly opened actor profile or leak across sessions.
     private var profileRequestEpoch: UInt64 = 0
-    /// Monotonically increasing profile save counter so late save completions never clobber
-    /// a newly opened actor sheet or clear a newer save's loading state.
+    /// Monotonically increasing own-profile generation counter so late avatar hydrations
+    /// from an older self-profile fetch never overwrite a newer avatar after a change.
+    private var myProfileEpoch: UInt64 = 0
+    /// Monotonically increasing profile save counter so saves stay serialized across sheet
+    /// reopenings and late completions never clear a newer save's loading state.
     private var profileSaveEpoch: UInt64 = 0
     /// Search hit pinned into `timeline` so background refreshes do not erase an older jumped-to hit.
     private var pinnedSearchMessage: FfiTimelineItem?
@@ -546,6 +549,7 @@ public final class MessengerStore {
         profileError = nil
         showActorProfileSheet = false
         profileRequestEpoch &+= 1
+        myProfileEpoch &+= 1
         profileSaveEpoch &+= 1
     }
 
@@ -1261,11 +1265,15 @@ public final class MessengerStore {
             {
                 profile.avatarMxcUri = prev.avatarMxcUri
             }
+            myProfileEpoch &+= 1
+            let capturedSelfEpoch = myProfileEpoch
             myProfile = profile
             hydrateProfileAvatar(
                 actorId: profile.id,
+                expectedAvatarFileId: profile.avatarFileId,
                 sessionEpoch: capturedSession,
                 profileEpoch: nil,
+                selfProfileEpoch: capturedSelfEpoch,
                 client: client
             )
         } catch {
@@ -1283,7 +1291,8 @@ public final class MessengerStore {
         inspectedProfile = myProfile?.id == actorId ? myProfile : nil
         profileError = nil
         isLoadingProfile = true
-        isSavingProfile = false
+        // Note: intentionally do NOT clear `isSavingProfile` when opening/reopening the sheet
+        // so an in-flight own-profile save stays serialized until it actually finishes.
         showActorProfileSheet = true
         do {
             var profile = try await client.getActorProfile(actorUuid: actorId)
@@ -1298,14 +1307,19 @@ public final class MessengerStore {
                 profile.avatarMxcUri = prev.avatarMxcUri
             }
             inspectedProfile = profile
+            var capturedSelfEpoch: UInt64? = nil
             if myProfile?.id == profile.id {
+                myProfileEpoch &+= 1
+                capturedSelfEpoch = myProfileEpoch
                 myProfile = profile
             }
             isLoadingProfile = false
             hydrateProfileAvatar(
                 actorId: profile.id,
+                expectedAvatarFileId: profile.avatarFileId,
                 sessionEpoch: capturedSession,
                 profileEpoch: capturedProfile,
+                selfProfileEpoch: capturedSelfEpoch,
                 client: client
             )
         } catch {
@@ -1325,7 +1339,7 @@ public final class MessengerStore {
         inspectedProfile = myProfile
         profileError = nil
         isLoadingProfile = true
-        isSavingProfile = false
+        // Keep `isSavingProfile` untouched across sheet reopen so concurrent saves cannot race.
         showActorProfileSheet = true
         do {
             var profile = try await client.getMyProfile()
@@ -1339,13 +1353,17 @@ public final class MessengerStore {
             {
                 profile.avatarMxcUri = prev.avatarMxcUri
             }
+            myProfileEpoch &+= 1
+            let capturedSelfEpoch = myProfileEpoch
             myProfile = profile
             inspectedProfile = profile
             isLoadingProfile = false
             hydrateProfileAvatar(
                 actorId: profile.id,
+                expectedAvatarFileId: profile.avatarFileId,
                 sessionEpoch: capturedSession,
                 profileEpoch: capturedProfile,
+                selfProfileEpoch: capturedSelfEpoch,
                 client: client
             )
         } catch {
@@ -1363,6 +1381,9 @@ public final class MessengerStore {
         expectedActorId: String? = nil
     ) async -> Bool {
         guard let client, sessionState == .signedIn else { return false }
+        // Serialize own-profile saves even across sheet close/reopen so two mutations can never
+        // race out of order on `server-go`.
+        guard !isSavingProfile else { return false }
         // Require BOTH ownership (`isSelf`) and `can.update` before saving so a managed
         // Organization or Agent with `can.update == true` can never accidentally overwrite
         // the signed-in user's own profile.
@@ -1399,7 +1420,9 @@ public final class MessengerStore {
                 updated.avatarMxcUri = previousAvatarMxc
             }
             if profileSaveEpoch == capturedSave {
+                myProfileEpoch &+= 1
                 myProfile = updated
+                isSavingProfile = false
             }
             let stillSameSheet =
                 profileRequestEpoch == capturedProfile
@@ -1407,28 +1430,28 @@ public final class MessengerStore {
             if stillSameSheet {
                 inspectedProfile = updated
             }
-            if profileSaveEpoch == capturedSave && profileRequestEpoch == capturedProfile {
-                isSavingProfile = false
-            }
             return stillSameSheet
         } catch {
             guard sessionEpoch == capturedSession else { return false }
+            if profileSaveEpoch == capturedSave {
+                isSavingProfile = false
+            }
             if profileRequestEpoch == capturedProfile {
                 profileError = describeError(error)
-                if profileSaveEpoch == capturedSave {
-                    isSavingProfile = false
-                }
             }
             return false
         }
     }
 
     /// Hydrates the server-issued Matrix `avatar_url` locator ID asynchronously without
-    /// blocking initial GraphQL profile display or profile saves.
+    /// blocking initial GraphQL profile display or profile saves. Validates both request
+    /// generation and `avatarFileId` so stale lookups never restore an outdated avatar.
     private func hydrateProfileAvatar(
         actorId: String,
+        expectedAvatarFileId: String?,
         sessionEpoch capturedSession: UInt64,
         profileEpoch capturedProfile: UInt64?,
+        selfProfileEpoch capturedSelfEpoch: UInt64?,
         client: AlkemioClientProtocol
     ) {
         Task { @MainActor [weak self] in
@@ -1438,14 +1461,18 @@ public final class MessengerStore {
             else {
                 return
             }
-            if self.myProfile?.id == actorId {
+            if let capturedSelfEpoch,
+               self.myProfileEpoch == capturedSelfEpoch,
+               self.myProfile?.id == actorId,
+               self.myProfile?.avatarFileId == expectedAvatarFileId
+            {
                 self.myProfile?.avatarMxcUri = avatarMxc
             }
-            if let capturedProfile {
-                if self.profileRequestEpoch == capturedProfile, self.inspectedProfile?.id == actorId {
-                    self.inspectedProfile?.avatarMxcUri = avatarMxc
-                }
-            } else if self.inspectedProfile?.id == actorId {
+            if let capturedProfile,
+               self.profileRequestEpoch == capturedProfile,
+               self.inspectedProfile?.id == actorId,
+               self.inspectedProfile?.avatarFileId == expectedAvatarFileId
+            {
                 self.inspectedProfile?.avatarMxcUri = avatarMxc
             }
         }

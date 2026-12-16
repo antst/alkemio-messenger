@@ -78,11 +78,11 @@ pub fn format_message_markdown(plain: &str) -> Option<String> {
 ///   link whose full URL only appears in `body.plain`), falls back to parsing Markdown
 ///   fences/backticks in `body.plain` so non-code formatted content is never discarded.
 pub fn parse_message_blocks(body: &MessageBody) -> Vec<RichBlock> {
-    if let Some(html) = body.html.as_deref().filter(|s| !s.trim().is_empty()) {
-        let blocks = parse_matrix_html_blocks(html);
-        if has_code_markup(&blocks) {
-            return blocks;
-        }
+    if let Some(html) = body.html.as_deref().filter(|s| !s.trim().is_empty())
+        && let Some(blocks) = parse_matrix_html_blocks(html)
+        && has_code_markup(&blocks)
+    {
+        return blocks;
     }
     parse_markdown_blocks(&body.plain)
 }
@@ -253,17 +253,17 @@ fn flush_prose_lines(blocks: &mut Vec<RichBlock>, prose_lines: &mut Vec<&str>) {
     if prose_lines.is_empty() {
         return;
     }
-    // Trim blank separator lines adjacent to fenced code blocks while keeping internal newlines.
-    while prose_lines.first().is_some_and(|l| l.is_empty()) {
-        prose_lines.remove(0);
-    }
-    while prose_lines.last().is_some_and(|l| l.is_empty()) {
-        prose_lines.pop();
-    }
-    if prose_lines.is_empty() {
+    // Trim blank separator lines adjacent to fenced code blocks in O(N) via slice bounds
+    // (never `Vec::remove(0)` in a loop, which would be O(N^2) on large blank prefixes).
+    let Some(first) = prose_lines.iter().position(|l| !l.is_empty()) else {
+        prose_lines.clear();
         return;
-    }
-    let joined = prose_lines.join("\n");
+    };
+    let last = prose_lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .unwrap_or(first);
+    let joined = prose_lines[first..=last].join("\n");
     prose_lines.clear();
     let spans = parse_inline_code(&joined);
     if !spans.is_empty() {
@@ -369,7 +369,7 @@ fn push_text_span(spans: &mut Vec<InlineSpan>, text: String) {
 
 // ---- Matrix HTML (`org.matrix.custom.html`) Safe Parser ----
 
-fn parse_matrix_html_blocks(html: &str) -> Vec<RichBlock> {
+fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
     let mut blocks: Vec<RichBlock> = Vec::new();
     let mut cur_spans: Vec<InlineSpan> = Vec::new();
     let mut in_pre = false;
@@ -378,8 +378,9 @@ fn parse_matrix_html_blocks(html: &str) -> Vec<RichBlock> {
     let mut pre_buf = String::new();
     let mut inline_code_buf = String::new();
     let mut skip_tag_depth: usize = 0;
-    // Active `<a href="...">` stack: `(safe_href, collected_visible_label)` so mixed
-    // code + link HTML messages never lose link URLs when rendered.
+    // Active `<a href="...">` state: `(safe_href, collected_visible_label)` so mixed
+    // code + link HTML messages never lose link URLs when rendered. If an anchor carries a
+    // destination we cannot reliably parse/preserve, return `None` to fall back to `plain`.
     let mut active_link: Option<(String, String)> = None;
 
     let mut rest = html;
@@ -486,8 +487,16 @@ fn parse_matrix_html_blocks(html: &str) -> Vec<RichBlock> {
                 "a" => {
                     if !in_pre {
                         if !is_closing {
-                            if let Some(href) = extract_safe_href(tag_body) {
-                                active_link = Some((href, String::new()));
+                            match parse_anchor_href(tag_body) {
+                                AnchorHref::Safe(href) => {
+                                    active_link = Some((href, String::new()));
+                                }
+                                AnchorHref::None => {}
+                                AnchorHref::Unpreservable => {
+                                    // Anchor had an unreadable or non-http/https href; fall back
+                                    // to `body.plain` so we never silently drop or mangle a link.
+                                    return None;
+                                }
                             }
                         } else if let Some((href, label)) = active_link.take() {
                             let trimmed_label = label.trim();
@@ -537,7 +546,7 @@ fn parse_matrix_html_blocks(html: &str) -> Vec<RichBlock> {
         });
     }
     flush_html_paragraph(&mut blocks, &mut cur_spans);
-    blocks
+    Some(blocks)
 }
 
 fn flush_html_paragraph(blocks: &mut Vec<RichBlock>, spans: &mut Vec<InlineSpan>) {
@@ -568,25 +577,102 @@ fn extract_language_class(tag_body: &str) -> Option<String> {
     sanitize_language_tag(&raw)
 }
 
-fn extract_safe_href(tag_body: &str) -> Option<String> {
-    let lower = tag_body.to_ascii_lowercase();
-    let idx = lower.find("href=")?;
-    let after = tag_body[idx + "href=".len()..].trim_start();
-    let raw = if let Some(rest) = after.strip_prefix('"') {
-        rest.split('"').next()?
-    } else if let Some(rest) = after.strip_prefix('\'') {
-        rest.split('\'').next()?
-    } else {
-        after
-            .split(|c: char| c.is_ascii_whitespace() || c == '>')
-            .next()?
+enum AnchorHref {
+    Safe(String),
+    None,
+    Unpreservable,
+}
+
+/// Parses HTML tag attributes respecting tag/attribute boundaries, whitespace around `=`,
+/// and quoted values, so `data-href="..."` or text inside another attribute never masquerades
+/// as `href`.
+fn parse_anchor_href(tag_body: &str) -> AnchorHref {
+    // Skip tag name (`a`).
+    let mut rest = tag_body.trim_start();
+    let name_end = rest
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(rest.len());
+    rest = &rest[name_end..];
+
+    let mut found_href: Option<String> = None;
+    let mut saw_malformed_href = false;
+
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('/') {
+            break;
+        }
+        // Parse attribute name up to whitespace, `=`, or `/`.
+        let attr_end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/')
+            .unwrap_or(rest.len());
+        if attr_end == 0 {
+            // Unexpected punctuation inside tag; stop cleanly.
+            break;
+        }
+        let attr_name = &rest[..attr_end];
+        rest = rest[attr_end..].trim_start();
+
+        let attr_value = if let Some(after_eq) = rest.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            if let Some(after_q) = after_eq.strip_prefix('"') {
+                if let Some(close_q) = after_q.find('"') {
+                    let val = &after_q[..close_q];
+                    rest = &after_q[close_q + 1..];
+                    Some(val)
+                } else {
+                    if attr_name.eq_ignore_ascii_case("href") {
+                        saw_malformed_href = true;
+                    }
+                    break;
+                }
+            } else if let Some(after_q) = after_eq.strip_prefix('\'') {
+                if let Some(close_q) = after_q.find('\'') {
+                    let val = &after_q[..close_q];
+                    rest = &after_q[close_q + 1..];
+                    Some(val)
+                } else {
+                    if attr_name.eq_ignore_ascii_case("href") {
+                        saw_malformed_href = true;
+                    }
+                    break;
+                }
+            } else {
+                let val_end = after_eq
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                    .unwrap_or(after_eq.len());
+                let val = &after_eq[..val_end];
+                rest = &after_eq[val_end..];
+                Some(val)
+            }
+        } else {
+            None
+        };
+
+        if attr_name.eq_ignore_ascii_case("href") {
+            match attr_value {
+                Some(raw) if !raw.trim().is_empty() => {
+                    found_href = Some(decode_html_entities(raw.trim()));
+                }
+                _ => {
+                    saw_malformed_href = true;
+                }
+            }
+        }
+    }
+
+    if saw_malformed_href {
+        return AnchorHref::Unpreservable;
+    }
+    let Some(href) = found_href else {
+        return AnchorHref::None;
     };
-    let decoded = decode_html_entities(raw.trim());
-    let lower_href = decoded.to_ascii_lowercase();
-    if lower_href.starts_with("https://") || lower_href.starts_with("http://") {
-        Some(decoded)
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    {
+        AnchorHref::Safe(href)
     } else {
-        None
+        AnchorHref::Unpreservable
     }
 }
 
@@ -775,11 +861,12 @@ mod tests {
     }
 
     #[test]
-    fn mixed_code_and_link_html_preserves_link_destination() {
+    fn mixed_code_and_link_html_parses_exact_href_attribute_and_falls_back_when_unreadable() {
+        // `data-href` must NOT masquerade as `href`, and whitespace around `=` MUST parse!
         let body = MessageBody {
             plain: "Run `make ci` and read the docs (https://alkem.io/docs)".into(),
             html: Some(
-                "<p>Run <code>make ci</code> and read <a href=\"https://alkem.io/docs?a=1&amp;b=2\">the docs</a> or <a href=\"https://alkem.io\">https://alkem.io</a></p>"
+                "<p>Run <code>make ci</code> and read <a data-href=\"https://evil.example\" title=\"href='https://fake.example'\" href = \"https://alkem.io/docs?a=1&amp;b=2\">the docs</a> or <a href=\"https://alkem.io\">https://alkem.io</a></p>"
                     .into(),
             ),
             mentions: Mentions::default(),
@@ -798,10 +885,31 @@ mod tests {
                 ],
             }]
         );
+
+        // Anchor with an unpreservable/unreadable href falls back cleanly to `body.plain`!
+        let fallback_body = MessageBody {
+            plain: "Run `make ci` and see custom://target".into(),
+            html: Some(
+                "<p>Run <code>make ci</code> and see <a href=\"custom://target\">target</a></p>"
+                    .into(),
+            ),
+            mentions: Mentions::default(),
+        };
+        let fallback_blocks = parse_message_blocks(&fallback_body);
+        assert_eq!(
+            fallback_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("Run ".into()),
+                    InlineSpan::Code("make ci".into()),
+                    InlineSpan::Text(" and see custom://target".into()),
+                ],
+            }]
+        );
     }
 
     #[test]
-    fn unmatched_fences_and_backticks_stay_linear_on_large_inputs() {
+    fn unmatched_fences_backticks_and_leading_blank_lines_stay_linear_on_large_inputs() {
         let many_fences = "```rust\n".repeat(5_000);
         let started = std::time::Instant::now();
         let fence_blocks = parse_message_blocks(&MessageBody {
@@ -829,5 +937,27 @@ mod tests {
             started2.elapsed()
         );
         assert_eq!(tick_blocks.len(), 1);
+
+        let many_blanks = format!("{}hello `world`", "\n".repeat(50_000));
+        let started3 = std::time::Instant::now();
+        let blank_blocks = parse_message_blocks(&MessageBody {
+            plain: many_blanks,
+            html: None,
+            mentions: Mentions::default(),
+        });
+        assert!(
+            started3.elapsed() < std::time::Duration::from_secs(1),
+            "leading blank line trimming took too long: {:?}",
+            started3.elapsed()
+        );
+        assert_eq!(
+            blank_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("hello ".into()),
+                    InlineSpan::Code("world".into()),
+                ],
+            }]
+        );
     }
 }

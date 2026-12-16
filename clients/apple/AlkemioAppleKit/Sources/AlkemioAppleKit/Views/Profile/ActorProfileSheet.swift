@@ -37,7 +37,7 @@ public struct ActorProfileSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(store.isLoadingProfile)
+                    .disabled(store.isLoadingProfile || store.isSavingProfile)
                 }
                 Button(isEditing ? "Cancel" : "Done") {
                     if isEditing {
