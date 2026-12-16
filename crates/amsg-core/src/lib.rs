@@ -156,7 +156,14 @@ impl RevokeTokenGuard {
 
     async fn revoke_now(&mut self) {
         if let Some((http, homeserver_url, access_token)) = self.armed.take() {
-            revoke_matrix_bearer_best_effort(http, homeserver_url, access_token).await;
+            // Transfer to a detached task BEFORE awaiting so cancelling the caller mid-revocation
+            // never drops the outbound `POST /_matrix/client/v3/logout` request.
+            let _ = tokio::spawn(revoke_matrix_bearer_best_effort(
+                http,
+                homeserver_url,
+                access_token,
+            ))
+            .await;
         }
     }
 }
@@ -716,6 +723,9 @@ impl MessengerEngine {
         let (store, matrix_dir, codec) = match prep {
             Ok(ok) => ok,
             Err(err) => {
+                // Release `lifecycle_lock` BEFORE remote revocation so a stalled `/v3/logout`
+                // can never block subsequent `logout()` or session activation.
+                drop(lifecycle_guard);
                 if let Some(ref mut ctx) = login_ctx {
                     ctx.revoke_guard.revoke_now().await;
                 }
@@ -751,9 +761,9 @@ impl MessengerEngine {
         let commit_task = tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
 
-            // Fence `auth_seq` check, `TokenManager::replace_session`, and OIDC discovery metadata
-            // publication under `pending_auth.write()` so a concurrent `begin_login()` or `logout()`
-            // cannot interleave between sequence check and credential commit.
+            // Fence `auth_seq` check and atomic `(session, metadata)` commit under
+            // `pending_auth.write()` so a concurrent `begin_login()` or `logout()` cannot
+            // interleave between sequence check and credential commit.
             let (committed_session, generation, displaced_auth) = if let Some(mut ctx) = login_ctx {
                 let commit_res = {
                     let _auth_guard = pending_auth.write().await;
@@ -762,13 +772,9 @@ impl MessengerEngine {
                             "login cancelled by concurrent logout or newer login".into(),
                         ))
                     } else {
-                        let res = tokens.replace_session(session.clone()).await;
-                        if res.is_ok() {
-                            tokens
-                                .set_metadata(session.homeserver_url.clone(), ctx.metadata)
-                                .await;
-                        }
-                        res
+                        tokens
+                            .replace_session_with_metadata(session.clone(), Some(ctx.metadata))
+                            .await
                     }
                 };
                 match commit_res {
@@ -777,6 +783,9 @@ impl MessengerEngine {
                         (session, g, displaced)
                     }
                     Err(err) => {
+                        // Release `lifecycle_lock` BEFORE remote revocation so a stalled
+                        // `/v3/logout` never blocks subsequent sign-out or sign-in.
+                        drop(_lifecycle);
                         ctx.revoke_guard.revoke_now().await;
                         return Err(err);
                     }

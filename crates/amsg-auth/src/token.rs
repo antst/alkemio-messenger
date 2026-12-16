@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -183,13 +182,15 @@ impl TokenProvider for LogoutTokenProvider {
     }
 }
 
-/// Session + generation + active single-flight refresh published atomically under one lock
-/// so readers can never observe a new account's bearer paired with an older account's
-/// generation, and concurrent/restarted callers coalesce onto the same detached rotation.
+/// Session + generation + bound OIDC discovery metadata + active single-flight refresh
+/// published atomically under one lock so readers can never observe a new account's bearer
+/// or token endpoint paired with an older account's generation, and concurrent/restarted
+/// callers coalesce onto the same detached rotation.
 #[derive(Default)]
 struct TokenState {
     generation: u64,
     session: Option<AuthSession>,
+    metadata: Option<AuthMetadata>,
     inflight_refresh: Option<InflightRefresh>,
     /// Records any `SecureStore` persistence failure after a rotated token was accepted by Hydra
     /// so `drain_inflight_refresh()` surfaces the error even if the refresh task finished before
@@ -204,9 +205,6 @@ struct TokenManagerInner {
     /// endpoint can never block `set_session`, `clear_session`, account switching, or logout.
     store_lock: Mutex<()>,
     oidc: OidcClient,
-    /// OIDC discovery cache strictly keyed by `homeserver_url` and populated only when
-    /// the discovering generation is still active, preventing cross-provider token leakage.
-    metadata_by_homeserver: RwLock<HashMap<Url, AuthMetadata>>,
     config: OidcConfig,
     store: Arc<dyn SecureStore>,
 }
@@ -218,7 +216,8 @@ struct TokenManagerInner {
 /// - Stalled refreshes from an old session NEVER block `set_session` / `clear_session` /
 ///   `take_session_for_logout` / account switches, and immediately wake superseded waiters
 ///   with `Unauthenticated`.
-/// - Late responses from superseded generations never overwrite storage or discovery cache.
+/// - Discovery metadata is strictly bound to each session generation so a queued refresh
+///   never sends a previous session's refresh token to a replacement session's token endpoint.
 pub struct TokenManager {
     inner: Arc<TokenManagerInner>,
 }
@@ -230,28 +229,10 @@ impl TokenManager {
                 state: RwLock::new(TokenState::default()),
                 store_lock: Mutex::new(()),
                 oidc,
-                metadata_by_homeserver: RwLock::new(HashMap::new()),
                 config,
                 store,
             }),
         }
-    }
-
-    pub async fn set_metadata(&self, homeserver_url: Url, metadata: AuthMetadata) {
-        self.inner
-            .metadata_by_homeserver
-            .write()
-            .await
-            .insert(homeserver_url, metadata);
-    }
-
-    pub async fn cached_metadata(&self, homeserver_url: &Url) -> Option<AuthMetadata> {
-        self.inner
-            .metadata_by_homeserver
-            .read()
-            .await
-            .get(homeserver_url)
-            .cloned()
     }
 
     /// Persists a new session to `SecureStore` first, then atomically updates both
@@ -259,6 +240,14 @@ impl TokenManager {
     /// of a superseded refresh with `Unauthenticated`. Never blocks on an in-flight network
     /// refresh from a prior session, and a `SecureStore` failure leaves the prior session intact.
     pub async fn set_session(&self, session: AuthSession) -> DomainResult<u64> {
+        self.set_session_with_metadata(session, None).await
+    }
+
+    pub async fn set_session_with_metadata(
+        &self,
+        session: AuthSession,
+        metadata: Option<AuthMetadata>,
+    ) -> DomainResult<u64> {
         let _store_guard = self.inner.store_lock.lock().await;
         let serialized = serde_json::to_string(&session)
             .map_err(|e| DomainError::Storage(format!("serialize session: {e}")))?;
@@ -267,6 +256,7 @@ impl TokenManager {
         let mut st = self.inner.state.write().await;
         st.generation += 1;
         st.session = Some(session);
+        st.metadata = metadata;
         st.last_persist_error = None;
         if let Some(old) = st.inflight_refresh.take() {
             let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
@@ -284,7 +274,17 @@ impl TokenManager {
         &self,
         session: AuthSession,
     ) -> DomainResult<(u64, Option<(AuthSession, Arc<LogoutTokenProvider>)>)> {
-        let (new_gen, prev_session, inflight_raw, cached_meta) = {
+        self.replace_session_with_metadata(session, None).await
+    }
+
+    /// Like `replace_session`, atomically binding the session's discovery `metadata` to the
+    /// new generation so no concurrent or prior session can observe or overwrite it.
+    pub async fn replace_session_with_metadata(
+        &self,
+        session: AuthSession,
+        metadata: Option<AuthMetadata>,
+    ) -> DomainResult<(u64, Option<(AuthSession, Arc<LogoutTokenProvider>)>)> {
+        let (new_gen, prev_session, inflight_raw, prev_meta) = {
             let _store_guard = self.inner.store_lock.lock().await;
             let serialized = serde_json::to_string(&session)
                 .map_err(|e| DomainError::Storage(format!("serialize session: {e}")))?;
@@ -294,6 +294,7 @@ impl TokenManager {
             st.generation += 1;
             let new_gen = st.generation;
             let prev = st.session.replace(session);
+            let prev_meta = std::mem::replace(&mut st.metadata, metadata);
             st.last_persist_error = None;
             let raw_rx = st.inflight_refresh.take().map(|old| {
                 let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
@@ -301,18 +302,7 @@ impl TokenManager {
                 ))));
                 old.raw_rx
             });
-            drop(st);
-            let meta = match prev {
-                Some(ref s) => self
-                    .inner
-                    .metadata_by_homeserver
-                    .read()
-                    .await
-                    .get(&s.homeserver_url)
-                    .cloned(),
-                None => None,
-            };
-            (new_gen, prev, raw_rx, meta)
+            (new_gen, prev, raw_rx, prev_meta)
         };
 
         let Some(prev) = prev_session else {
@@ -328,12 +318,9 @@ impl TokenManager {
             self.inner.config.clone(),
             Arc::new(InMemorySecureStore::default()),
         ));
-        if let Some(meta) = cached_meta {
-            ephemeral
-                .set_metadata(ephemeral_session.homeserver_url.clone(), meta)
-                .await;
-        }
-        let ephemeral_gen = ephemeral.set_session(ephemeral_session).await?;
+        let ephemeral_gen = ephemeral
+            .set_session_with_metadata(ephemeral_session, prev_meta)
+            .await?;
         let provider = Arc::new(LogoutTokenProvider {
             inflight: Mutex::new(inflight_raw),
             ephemeral,
@@ -368,6 +355,7 @@ impl TokenManager {
         let mut st = self.inner.state.write().await;
         st.generation += 1;
         st.session = Some(session.clone());
+        st.metadata = None;
         if let Some(old) = st.inflight_refresh.take() {
             let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
                 "session restored".into(),
@@ -405,6 +393,7 @@ impl TokenManager {
         let mut st = self.inner.state.write().await;
         st.generation += 1;
         st.session = Some(latest.clone());
+        st.metadata = None;
         st.last_persist_error = None;
         if let Some(old) = st.inflight_refresh.take() {
             let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
@@ -432,26 +421,21 @@ impl TokenManager {
     pub async fn take_session_for_logout(
         &self,
     ) -> DomainResult<Option<(AuthSession, Arc<LogoutTokenProvider>)>> {
-        let (captured_session, inflight_raw, cached_meta) = {
+        let (captured_session, inflight_raw, prev_meta) = {
             let _store_guard = self.inner.store_lock.lock().await;
             self.inner.store.delete(SESSION_STORE_KEY)?;
             let mut st = self.inner.state.write().await;
             st.generation += 1;
             st.last_persist_error = None;
             let session = st.session.take();
+            let prev_meta = st.metadata.take();
             let raw_rx = st.inflight_refresh.take().map(|old| {
                 let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
                     "session logged out".into(),
                 ))));
                 old.raw_rx
             });
-            drop(st);
-            let mut meta_map = self.inner.metadata_by_homeserver.write().await;
-            let meta = session
-                .as_ref()
-                .and_then(|s| meta_map.get(&s.homeserver_url).cloned());
-            meta_map.clear();
-            (session, raw_rx, meta)
+            (session, raw_rx, prev_meta)
         };
 
         let Some(session) = captured_session else {
@@ -470,12 +454,9 @@ impl TokenManager {
             self.inner.config.clone(),
             Arc::new(InMemorySecureStore::default()),
         ));
-        if let Some(meta) = cached_meta {
-            ephemeral
-                .set_metadata(ephemeral_session.homeserver_url.clone(), meta)
-                .await;
-        }
-        let ephemeral_gen = ephemeral.set_session(ephemeral_session).await?;
+        let ephemeral_gen = ephemeral
+            .set_session_with_metadata(ephemeral_session, prev_meta)
+            .await?;
         let provider = Arc::new(LogoutTokenProvider {
             inflight: Mutex::new(inflight_raw),
             ephemeral,
@@ -552,6 +533,7 @@ impl TokenManager {
                     DomainError::Unauthenticated("session has no refresh token".into())
                 })?;
                 let homeserver_url = session.homeserver_url.clone();
+                let bound_metadata = st.metadata.clone();
                 let (caller_tx, caller_rx) = watch::channel(None);
                 let (raw_tx, raw_rx) = watch::channel(None);
                 st.inflight_refresh = Some(InflightRefresh {
@@ -562,9 +544,14 @@ impl TokenManager {
 
                 let inner = self.inner.clone();
                 tokio::spawn(async move {
-                    let (caller_outcome, raw_outcome) =
-                        run_detached_refresh(inner, expected_gen, homeserver_url, refresh_token)
-                            .await;
+                    let (caller_outcome, raw_outcome) = run_detached_refresh(
+                        inner,
+                        expected_gen,
+                        homeserver_url,
+                        bound_metadata,
+                        refresh_token,
+                    )
+                    .await;
                     let _ = raw_tx.send(Some(raw_outcome));
                     let _ = caller_tx.send(Some(caller_outcome));
                 });
@@ -605,24 +592,25 @@ impl TokenManager {
 
 async fn fetch_rotated_tokens(
     inner: &TokenManagerInner,
+    expected_gen: u64,
     homeserver_url: &Url,
+    bound_metadata: Option<AuthMetadata>,
     refresh_token: &str,
 ) -> DomainResult<(TokenResponse, Option<AuthMetadata>)> {
-    let cached_metadata = {
-        inner
-            .metadata_by_homeserver
-            .read()
-            .await
-            .get(homeserver_url)
-            .cloned()
-    };
-    let (metadata, newly_discovered) = match cached_metadata {
+    let (metadata, newly_discovered) = match bound_metadata {
         Some(m) => (m, None),
         None => {
             // Do NOT cache discovered metadata yet — cache only after verifying
             // `st.generation == expected_gen` so a superseded session's discovery
-            // can never pollute a newer session's metadata cache.
+            // can never pollute a newer session's metadata.
             let discovered = inner.oidc.discover(homeserver_url).await?;
+            // Recheck generation BEFORE dispatching the refresh token so a superseded
+            // session never sends its refresh token after a replacement session took over.
+            if inner.state.read().await.generation != expected_gen {
+                return Err(DomainError::Unauthenticated(
+                    "session changed before refresh dispatch".into(),
+                ));
+            }
             (discovered.clone(), Some(discovered))
         }
     };
@@ -643,9 +631,17 @@ async fn run_detached_refresh(
     inner: Arc<TokenManagerInner>,
     expected_gen: u64,
     homeserver_url: Url,
+    bound_metadata: Option<AuthMetadata>,
     refresh_token: String,
 ) -> (DomainResult<String>, DomainResult<TokenResponse>) {
-    let fetch_res = fetch_rotated_tokens(&inner, &homeserver_url, &refresh_token).await;
+    let fetch_res = fetch_rotated_tokens(
+        &inner,
+        expected_gen,
+        &homeserver_url,
+        bound_metadata,
+        &refresh_token,
+    )
+    .await;
 
     let _store_guard = inner.store_lock.lock().await;
     let mut st = inner.state.write().await;
@@ -671,11 +667,7 @@ async fn run_detached_refresh(
     st.inflight_refresh = None;
 
     if let Some(meta) = newly_discovered {
-        inner
-            .metadata_by_homeserver
-            .write()
-            .await
-            .insert(homeserver_url, meta);
+        st.metadata = Some(meta);
     }
 
     let Some(mut session) = st.session.clone() else {
