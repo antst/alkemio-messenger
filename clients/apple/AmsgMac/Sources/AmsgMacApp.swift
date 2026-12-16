@@ -17,6 +17,7 @@ struct AmsgMacApp: App {
             oauthAuthorizer: SystemBrowserOAuthAuthorizer(callbackScheme: "io.alkem.messenger"),
             featureFlags: .mvp
         )
+        store.onConfigCommitted = Self.persistConfig
         self._store = State(initialValue: store)
     }
 
@@ -26,9 +27,6 @@ struct AmsgMacApp: App {
                 .frame(minWidth: 820, minHeight: 540)
                 .task {
                     await store.bootstrap()
-                }
-                .onChange(of: store.connectionConfig) { _, newConfig in
-                    Self.persistConfig(newConfig)
                 }
         }
         .defaultSize(width: 1180, height: 760)

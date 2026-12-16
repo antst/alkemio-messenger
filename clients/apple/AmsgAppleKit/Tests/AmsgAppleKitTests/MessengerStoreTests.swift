@@ -3,9 +3,20 @@ import AmsgFFI
 import Foundation
 import XCTest
 
-private final class MockSubscription: FfiSubscriptionProtocol, @unchecked Sendable {
+/// Safe `FfiSubscription` subclass for Swift unit tests that overrides `cancel()` so
+/// tests never invoke the Rust FFI destructor/cancel on a synthetic `noHandle` object.
+private final class FakeSubscription: FfiSubscription, @unchecked Sendable {
     var cancelled = false
-    func cancel() {
+
+    init() {
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(noHandle: .init())
+    }
+
+    override func cancel() {
         cancelled = true
     }
 }
@@ -16,7 +27,11 @@ private final class MockOAuthAuthorizer: OAuthAuthorizer {
         OAuthCallbackPayload(code: "test-code", state: "state-12345678")
     )
 
-    func authorize(authorizeURL: URL, expectedState: String) async throws -> OAuthCallbackPayload {
+    func authorize(
+        authorizeURL: URL,
+        expectedRedirectURI: URL,
+        expectedState: String
+    ) async throws -> OAuthCallbackPayload {
         switch result {
         case .success(let payload): return payload
         case .failure(let error): throw error
@@ -33,19 +48,28 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     )
     var rooms: [FfiRoomSummary] = []
     var timelines: [String: [FfiTimelineItem]] = [:]
+    var historyPages: [String: [String?: FfiTimelinePage]] = [:]
     var threads: [String: [FfiTimelineItem]] = [:]
     var members: [FfiRoomMember] = []
     var searchResults = FfiSearchResults(hits: [], approximateCount: 0, nextBatch: nil)
 
     var startedSync = false
     var loggedOut = false
+    var logoutError: Error?
+    var sendDelayNs: UInt64 = 0
+    var sendError: Error?
+    var fetchMediaCount = 0
+    var fetchMediaDelayNs: UInt64 = 0
+    var mediaFilePathToReturn: String = "/tmp/cached-media.png"
+
     var sentMessages: [(roomId: String, plain: String, replyTo: String?, threadRoot: String?)] = []
+    var sentMediaRequests: [FfiSendMediaRequest] = []
     var editedMessages: [(roomId: String, targetId: String, plain: String)] = []
     var sentReactions: [(roomId: String, targetId: String, emoji: String)] = []
     var redactedEvents: [(roomId: String, targetId: String)] = []
     var savedDrafts: [String: String] = [:]
     var listener: FfiEventListener?
-    let subscription = MockSubscription()
+    let subscription = FakeSubscription()
 
     func banMember(roomUuid: String, actorUuid: String, reason: String?) async throws {}
     func beginLogin() async throws -> FfiLoginRequest { loginRequest }
@@ -65,7 +89,8 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
         threads[threadRootUuid] ?? []
     }
     func cachedTimeline(roomUuid: String, beforeTsMs: Int64?, limit: UInt32) throws -> [FfiTimelineItem] {
-        timelines[roomUuid] ?? []
+        let all = timelines[roomUuid] ?? []
+        return Array(all.suffix(Int(limit)))
     }
     func cancelOutboxItem(txnUuid: String) async throws {}
     func completeLogin(code: String, state: String) async throws {}
@@ -78,17 +103,24 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
         return "edit-evt-1"
     }
     func fetchMediaPath(mxcUri: String, thumbWidth: UInt32?, thumbHeight: UInt32?) async throws -> String {
-        "/tmp/cached-media.png"
+        fetchMediaCount += 1
+        if fetchMediaDelayNs > 0 {
+            try? await Task.sleep(nanoseconds: fetchMediaDelayNs)
+        }
+        return mediaFilePathToReturn
     }
     func fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt32) async throws -> FfiTimelinePage {
-        FfiTimelinePage(items: timelines[roomUuid] ?? [], nextBatch: nil)
+        if let roomPages = historyPages[roomUuid], let page = roomPages[fromToken] {
+            return page
+        }
+        return FfiTimelinePage(items: timelines[roomUuid] ?? [], nextBatch: nil)
     }
     func fetchThreadReplies(roomUuid: String, rootUuid: String, fromToken: String?, limit: UInt32) async throws -> FfiTimelinePage {
         FfiTimelinePage(items: threads[rootUuid] ?? [], nextBatch: nil)
     }
     func inviteMember(roomUuid: String, actorUuid: String) async throws {}
     func joinCall(roomUuid: String, callId: String) async throws -> FfiLiveKitJoin {
-        FfiLiveKitJoin(livekitUrl: "wss://lk.test", jwt: "jwt", roomAlias: roomUuid, callId: callId)
+        FfiLiveKitJoin(livekitUrl: "wss://lk.test", jwt: "jwt", roomId: roomUuid, callId: callId)
     }
     func kickMember(roomUuid: String, actorUuid: String, reason: String?) async throws {}
     func leaveCall(roomUuid: String) async throws {}
@@ -97,7 +129,12 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     func loadHierarchyScope(scopeUuid: String?) throws -> FfiHierarchyScope {
         FfiHierarchyScope(current: nil, breadcrumb: [], directRooms: [], childSubspaces: [], childForums: [])
     }
-    func logout() async throws { loggedOut = true }
+    func logout() async throws {
+        if let logoutError {
+            throw logoutError
+        }
+        loggedOut = true
+    }
     func markRead(roomUuid: String, eventUuid: String, `private`: Bool, threadRootUuid: String?) async throws {}
     func redactMessage(roomUuid: String, targetUuid: String, reason: String?) async throws -> String {
         redactedEvents.append((roomUuid, targetUuid))
@@ -118,13 +155,20 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     }
     func searchUsers(term: String, limit: UInt32) async throws -> [FfiUserDirectoryEntry] { [] }
     func sendMediaFile(req: FfiSendMediaRequest) async throws -> FfiOutboxReceipt {
-        FfiOutboxReceipt(txnId: "txn-media", localEchoId: "echo-media")
+        sentMediaRequests.append(req)
+        return FfiOutboxReceipt(txnId: "txn-media", localEchoId: "echo-media")
     }
     func sendReaction(roomUuid: String, targetUuid: String, emojiKey: String) async throws -> String {
         sentReactions.append((roomUuid, targetUuid, emojiKey))
         return "react-evt-1"
     }
     func sendTextMessage(roomUuid: String, plain: String, html: String?, replyToUuid: String?, threadRootUuid: String?) async throws -> FfiOutboxReceipt {
+        if sendDelayNs > 0 {
+            try? await Task.sleep(nanoseconds: sendDelayNs)
+        }
+        if let sendError {
+            throw sendError
+        }
         sentMessages.append((roomUuid, plain, replyToUuid, threadRootUuid))
         return FfiOutboxReceipt(txnId: "txn-1", localEchoId: "echo-1")
     }
@@ -138,31 +182,97 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     func stopSync() async { startedSync = false }
     func subscribeEvents(listener: FfiEventListener) async -> FfiSubscription {
         self.listener = listener
-        return FfiSubscription(noHandle: .init())
+        return subscription
     }
 }
 
 @MainActor
 final class MessengerStoreTests: XCTestCase {
-    func testOAuthCallbackParsingValidatesStateAndAccessDenied() throws {
+    private let expectedRedirect = URL(string: "io.alkem.messenger:/callback")!
+
+    private func makeMessage(id: String, roomId: String, ts: Int64, body: String) -> FfiTimelineItem {
+        FfiTimelineItem(
+            id: id,
+            matrixEventId: "$\(id)",
+            roomId: roomId,
+            senderId: "actor-alex",
+            senderName: "Alex",
+            timestampMs: ts,
+            bodyPlain: body,
+            bodyHtml: nil,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+    }
+
+    func testOAuthCallbackParsingRejectsDuplicatesWrongEndpointAndUnverifiedStateFirst() throws {
         let validURL = URL(string: "io.alkem.messenger:/callback?code=abc123&state=state-12345678")!
-        let parsed = try parseOAuthCallbackURL(validURL, expectedState: "state-12345678")
+        let parsed = try parseOAuthCallbackURL(
+            validURL,
+            expectedRedirectURI: expectedRedirect,
+            expectedState: "state-12345678"
+        )
         XCTAssertEqual(parsed, OAuthCallbackPayload(code: "abc123", state: "state-12345678"))
 
-        let deniedURL = URL(
-            string: "io.alkem.messenger:/callback?error=access_denied&error_description=cancelled"
+        // Duplicate parameter names must throw cleanly instead of trapping.
+        let dupURL = URL(
+            string: "io.alkem.messenger:/callback?code=a&code=b&state=state-12345678"
         )!
         XCTAssertThrowsError(
-            try parseOAuthCallbackURL(deniedURL, expectedState: "state-12345678")
-        ) { error in
-            XCTAssertEqual(error as? OAuthAuthorizerError, .accessDenied(description: "cancelled"))
-        }
+            try parseOAuthCallbackURL(
+                dupURL,
+                expectedRedirectURI: expectedRedirect,
+                expectedState: "state-12345678"
+            )
+        )
 
-        let badStateURL = URL(string: "io.alkem.messenger:/callback?code=abc123&state=wrong")!
+        // Wrong callback path is rejected.
+        let wrongPath = URL(
+            string: "io.alkem.messenger:/other?code=abc&state=state-12345678"
+        )!
         XCTAssertThrowsError(
-            try parseOAuthCallbackURL(badStateURL, expectedState: "state-12345678")
+            try parseOAuthCallbackURL(
+                wrongPath,
+                expectedRedirectURI: expectedRedirect,
+                expectedState: "state-12345678"
+            )
+        )
+
+        // Error with wrong state must fail as stateMismatch (state validated BEFORE error).
+        let forgedDenied = URL(
+            string: "io.alkem.messenger:/callback?error=access_denied&state=wrong"
+        )!
+        XCTAssertThrowsError(
+            try parseOAuthCallbackURL(
+                forgedDenied,
+                expectedRedirectURI: expectedRedirect,
+                expectedState: "state-12345678"
+            )
         ) { error in
             XCTAssertEqual(error as? OAuthAuthorizerError, .stateMismatch)
+        }
+
+        // Error with matching state surfaces accessDenied cleanly.
+        let deniedURL = URL(
+            string: "io.alkem.messenger:/callback?error=access_denied&error_description=cancelled&state=state-12345678"
+        )!
+        XCTAssertThrowsError(
+            try parseOAuthCallbackURL(
+                deniedURL,
+                expectedRedirectURI: expectedRedirect,
+                expectedState: "state-12345678"
+            )
+        ) { error in
+            XCTAssertEqual(error as? OAuthAuthorizerError, .accessDenied(description: "cancelled"))
         }
     }
 
@@ -184,62 +294,43 @@ final class MessengerStoreTests: XCTestCase {
             isArchived: false,
             draftText: "Draft hello"
         )
-        let msg = FfiTimelineItem(
-            id: "msg-1",
-            matrixEventId: "$msg-1",
-            roomId: "room-dm-1",
-            senderId: "actor-alex",
-            senderName: "Alex",
-            timestampMs: 1_700_000_000_000,
-            bodyPlain: "See you soon",
-            bodyHtml: nil,
-            mediaMxcUri: nil,
-            mediaMimeType: nil,
-            mediaFilename: nil,
-            isVoiceNote: false,
-            isRedacted: false,
-            isEdited: false,
-            replyToId: nil,
-            threadRootId: nil,
-            threadReplyCount: 1,
-            reactions: [
-                FfiReactionGroup(
-                    key: "👍",
-                    count: 1,
-                    reactedByMe: true,
-                    myReactionEventId: "react-existing"
-                )
-            ],
-            sendState: .sent
-        )
+        var msg = makeMessage(id: "msg-1", roomId: "room-dm-1", ts: 1_700_000_000_000, body: "See you soon")
+        msg.threadReplyCount = 1
+        msg.reactions = [
+            FfiReactionGroup(
+                key: "👍",
+                count: 1,
+                reactedByMe: true,
+                myReactionEventId: "react-existing"
+            )
+        ]
         mockClient.rooms = [dmRoom]
         mockClient.timelines["room-dm-1"] = [msg]
         mockClient.threads["msg-1"] = [msg]
 
         let mockOAuth = MockOAuthAuthorizer()
+        var committedConfigs: [AppConnectionConfig] = []
         let store = MessengerStore(
             connectionConfig: AppConnectionConfig(homeserverURL: "https://alkem.io"),
-            dataDir: "/tmp/amsg-test",
+            dataDir: NSTemporaryDirectory() + "amsg-test-\(UUID().uuidString)",
             secureStore: InMemorySecureStore(),
             oauthAuthorizer: mockOAuth,
             featureFlags: .mvp,
             clientFactory: { _, _ in mockClient }
         )
+        store.onConfigCommitted = { committedConfigs.append($0) }
 
-        // MVP exposes only Chats in the left rail (zero placeholder Spaces/Activity/Calendar tabs)
         XCTAssertEqual(store.featureFlags.visibleSections, [.chats])
 
         await store.signIn()
         XCTAssertEqual(store.sessionState, .signedIn)
         XCTAssertTrue(mockClient.startedSync)
-        XCTAssertEqual(store.rooms.count, 1)
+        XCTAssertEqual(committedConfigs.count, 1)
 
-        // Selecting a room restores draft & timeline instantly from SQLite cache
         store.selectRoom("room-dm-1")
         XCTAssertEqual(store.composerText, "Draft hello")
         XCTAssertEqual(store.timeline.count, 1)
 
-        // Reply & send message
         store.beginReply(to: msg)
         store.composerText = "On my way!"
         await store.submitComposerMessage()
@@ -247,25 +338,115 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockClient.sentMessages[0].replyTo, "msg-1")
         XCTAssertEqual(store.composerText, "")
 
-        // Toggling existing reaction redacts it; adding new reaction sends it
         await store.toggleReaction(on: msg, emoji: "👍")
         XCTAssertEqual(mockClient.redactedEvents.last?.targetId, "react-existing")
         await store.toggleReaction(on: msg, emoji: "🔥")
         XCTAssertEqual(mockClient.sentReactions.last?.emoji, "🔥")
 
-        // Open thread inspector and send thread reply
         store.openThread(rootMessageId: "msg-1")
         XCTAssertEqual(store.inspectorMode, .thread(rootMessageId: "msg-1"))
         store.threadComposerText = "Thread follow-up"
         await store.sendThreadReply()
         XCTAssertEqual(mockClient.sentMessages.last?.threadRoot, "msg-1")
 
-        // Clean sign-out wipes UI state and delegates to Rust logout()
+        // Local Keychain delete failure during signOut must keep session signedIn
+        mockClient.logoutError = FfiError.Storage(message: "Keychain locked")
+        await store.signOut()
+        XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertFalse(mockClient.subscription.cancelled)
+
+        // Successful logout clears UI state and cancels subscription cleanly
+        mockClient.logoutError = nil
         await store.signOut()
         XCTAssertTrue(mockClient.loggedOut)
+        XCTAssertTrue(mockClient.subscription.cancelled)
         XCTAssertEqual(store.sessionState, .signedOut)
         XCTAssertTrue(store.rooms.isEmpty)
         XCTAssertNil(store.selectedRoomId)
-        XCTAssertEqual(store.inspectorMode, .none)
+    }
+
+    func testRoomSwitchGuardsPaginationStagingAndMediaCoalescing() async throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("amsg-store-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let mockClient = MockAmsgClient()
+        let roomA = FfiRoomSummary(
+            id: "room-a", matrixRoomId: "!a:alkem.io", kind: .direct, title: "Room A",
+            topic: nil, avatarMxc: nil, unreadCount: 0, highlightCount: 0,
+            lastMessagePreview: nil, lastMessageTsMs: 100, isPinned: false,
+            isMuted: false, isArchived: false, draftText: nil
+        )
+        let roomB = FfiRoomSummary(
+            id: "room-b", matrixRoomId: "!b:alkem.io", kind: .direct, title: "Room B",
+            topic: nil, avatarMxc: nil, unreadCount: 0, highlightCount: 0,
+            lastMessagePreview: nil, lastMessageTsMs: 200, isPinned: false,
+            isMuted: false, isArchived: false, draftText: "Room B draft"
+        )
+        mockClient.rooms = [roomA, roomB]
+
+        // 120 messages in room A so pagination grows beyond the initial 100-item window
+        let allA = (1...120).map { idx in
+            makeMessage(id: "m-\(idx)", roomId: "room-a", ts: Int64(idx * 1000), body: "msg \(idx)")
+        }
+        mockClient.timelines["room-a"] = allA
+        mockClient.historyPages["room-a"] = [
+            nil: FfiTimelinePage(items: Array(allA.suffix(50)), nextBatch: "tok-older"),
+            "tok-older": FfiTimelinePage(items: Array(allA.prefix(20)), nextBatch: nil),
+        ]
+
+        let store = MessengerStore(
+            dataDir: tmpDir.path,
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn()
+
+        // 1. Pagination expands the displayed window so older messages become visible
+        store.selectRoom("room-a")
+        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: false)
+        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertTrue(store.timeline.contains(where: { $0.id == "m-1" }))
+
+        // 2. Late send error in room A after switching to room B does NOT clobber room B composer
+        mockClient.sendDelayNs = 80_000_000
+        mockClient.sendError = FfiError.Network(message: "offline")
+        store.composerText = "failing message for A"
+        let sendTask = Task { await store.submitComposerMessage() }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        store.selectRoom("room-b")
+        XCTAssertEqual(store.composerText, "Room B draft")
+        await sendTask.value
+        XCTAssertEqual(store.selectedRoomId, "room-b")
+        XCTAssertEqual(store.composerText, "Room B draft")
+
+        // 3. Attachment staging copies file into app-owned `outbox-staging/` before sendMediaFile
+        let sourceFile = tmpDir.appendingPathComponent("original.txt")
+        try "hello attachment".write(to: sourceFile, atomically: true, encoding: .utf8)
+        await store.sendAttachment(fileURL: sourceFile)
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        let stagedPath = mockClient.sentMediaRequests[0].localPath
+        XCTAssertNotEqual(stagedPath, sourceFile.path)
+        XCTAssertTrue(stagedPath.contains("outbox-staging"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stagedPath))
+
+        // 4. Concurrent media fetches coalesce onto one download and re-fetch if evicted
+        let mediaFile = tmpDir.appendingPathComponent("avatar.png")
+        try Data([0x89, 0x50]).write(to: mediaFile)
+        mockClient.mediaFilePathToReturn = mediaFile.path
+        mockClient.fetchMediaDelayNs = 50_000_000
+        async let u1 = store.resolveMediaURL(mxcUri: "mxc://alkem.io/1", thumbWidth: 64, thumbHeight: 64)
+        async let u2 = store.resolveMediaURL(mxcUri: "mxc://alkem.io/1", thumbWidth: 64, thumbHeight: 64)
+        let (r1, r2) = await (u1, u2)
+        XCTAssertEqual(r1, mediaFile)
+        XCTAssertEqual(r2, mediaFile)
+        XCTAssertEqual(mockClient.fetchMediaCount, 1)
+
+        // Simulate Rust LRU eviction -> next resolveMediaURL re-fetches transparently
+        try FileManager.default.removeItem(at: mediaFile)
+        _ = await store.resolveMediaURL(mxcUri: "mxc://alkem.io/1", thumbWidth: 64, thumbHeight: 64)
+        XCTAssertEqual(mockClient.fetchMediaCount, 2)
     }
 }

@@ -45,23 +45,56 @@ public enum OAuthAuthorizerError: LocalizedError, Equatable, Sendable {
 /// fully unit-testable while production uses `ASWebAuthenticationSession` (never WebViews).
 @MainActor
 public protocol OAuthAuthorizer: AnyObject {
-    func authorize(authorizeURL: URL, expectedState: String) async throws -> OAuthCallbackPayload
+    func authorize(
+        authorizeURL: URL,
+        expectedRedirectURI: URL,
+        expectedState: String
+    ) async throws -> OAuthCallbackPayload
 }
 
 /// Parses and validates an OAuth 2.0 callback URL (`io.alkem.messenger:/callback?code=...&state=...`
 /// or `http://127.0.0.1:<port>/callback?code=...&state=...`).
+///
+/// Enforces:
+/// 1. Exact redirect endpoint match (scheme, host, and path against `expectedRedirectURI`).
+/// 2. Rejection of duplicate query parameter names (no `Dictionary(uniqueKeysWithValues:)` trap).
+/// 3. State validation BEFORE accepting either `code` or `error=access_denied`.
 public func parseOAuthCallbackURL(
     _ callbackURL: URL,
+    expectedRedirectURI: URL,
     expectedState: String
 ) throws -> OAuthCallbackPayload {
-    guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
+    guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
+          let expected = URLComponents(url: expectedRedirectURI, resolvingAgainstBaseURL: false)
+    else {
         throw OAuthAuthorizerError.malformedCallback(callbackURL.absoluteString)
     }
-    let params = Dictionary(
-        uniqueKeysWithValues: (components.queryItems ?? []).compactMap { item in
-            item.value.map { (item.name, $0) }
+
+    let schemeMatch = (components.scheme?.lowercased() ?? "") == (expected.scheme?.lowercased() ?? "")
+    let hostMatch = (components.host?.lowercased() ?? "") == (expected.host?.lowercased() ?? "")
+    let pathMatch = components.path == expected.path
+    guard schemeMatch && hostMatch && pathMatch else {
+        throw OAuthAuthorizerError.malformedCallback("unexpected callback redirect endpoint")
+    }
+
+    var params: [String: String] = [:]
+    for item in components.queryItems ?? [] {
+        if params[item.name] != nil {
+            throw OAuthAuthorizerError.malformedCallback("duplicate query parameter '\(item.name)'")
         }
-    )
+        if let value = item.value {
+            params[item.name] = value
+        }
+    }
+
+    // Validate `state` FIRST for both success and error responses so a forged/stray
+    // `?error=access_denied` callback without the matching state cannot abort sign-in.
+    guard let state = params["state"], !state.isEmpty else {
+        throw OAuthAuthorizerError.malformedCallback("missing OAuth state")
+    }
+    guard state == expectedState else {
+        throw OAuthAuthorizerError.stateMismatch
+    }
 
     if let error = params["error"] {
         let desc = params["error_description"] ?? error
@@ -73,12 +106,6 @@ public func parseOAuthCallbackURL(
 
     guard let code = params["code"], !code.isEmpty else {
         throw OAuthAuthorizerError.malformedCallback("missing authorization code")
-    }
-    guard let state = params["state"], !state.isEmpty else {
-        throw OAuthAuthorizerError.malformedCallback("missing OAuth state")
-    }
-    guard state == expectedState else {
-        throw OAuthAuthorizerError.stateMismatch
     }
     return OAuthCallbackPayload(code: code, state: state)
 }
@@ -101,6 +128,7 @@ public final class SystemBrowserOAuthAuthorizer: NSObject, OAuthAuthorizer {
 
     public func authorize(
         authorizeURL: URL,
+        expectedRedirectURI: URL,
         expectedState: String
     ) async throws -> OAuthCallbackPayload {
         #if canImport(AuthenticationServices)
@@ -133,6 +161,7 @@ public final class SystemBrowserOAuthAuthorizer: NSObject, OAuthAuthorizer {
                 do {
                     let payload = try parseOAuthCallbackURL(
                         callbackURL,
+                        expectedRedirectURI: expectedRedirectURI,
                         expectedState: expectedState
                     )
                     continuation.resume(returning: payload)

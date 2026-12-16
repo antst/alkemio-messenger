@@ -158,6 +158,7 @@ public struct TimelineView: View {
                         MessageRowView(
                             item: item,
                             showSenderHeader: showSenderHeader,
+                            isHighlighted: store.scrollToMessageId == item.id,
                             replyTarget: item.replyToId.flatMap { targetId in
                                 store.timeline.first(where: { $0.id == targetId })
                             },
@@ -169,8 +170,15 @@ public struct TimelineView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .onChange(of: store.scrollToMessageId) { _, targetId in
+                if let targetId {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(targetId, anchor: .center)
+                    }
+                }
+            }
             .onChange(of: store.timeline.last?.id) { _, lastId in
-                if let lastId {
+                if store.scrollToMessageId == nil, let lastId {
                     withAnimation(.easeOut(duration: 0.15)) {
                         proxy.scrollTo(lastId, anchor: .bottom)
                     }
@@ -351,6 +359,7 @@ public struct TimelineView: View {
 struct MessageRowView: View {
     let item: FfiTimelineItem
     let showSenderHeader: Bool
+    let isHighlighted: Bool
     let replyTarget: FfiTimelineItem?
     let store: MessengerStore
 
@@ -426,11 +435,11 @@ struct MessageRowView: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                         Button("Retry") {
-                            Task { await store.retryFailedMessage(txnId: item.id) }
+                            Task { await store.retryFailedMessage(itemId: item.id) }
                         }
                         .font(.caption.weight(.medium))
                         Button("Cancel") {
-                            Task { await store.cancelFailedMessage(txnId: item.id) }
+                            Task { await store.cancelFailedMessage(itemId: item.id) }
                         }
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -498,6 +507,11 @@ struct MessageRowView: View {
             Spacer(minLength: 24)
         }
         .padding(.vertical, showSenderHeader ? 4 : 1)
+        .padding(.horizontal, 4)
+        .background(
+            isHighlighted ? Color.accentColor.opacity(0.14) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             if !item.isRedacted {

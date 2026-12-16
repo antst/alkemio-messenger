@@ -91,6 +91,12 @@ public final class KeychainSecureStore: FfiSecureStore, @unchecked Sendable {
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
         ]
+        #if os(macOS)
+        // Required on macOS for `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` to take
+        // effect (otherwise SecItem defaults to the legacy file-based Keychain and ignores
+        // data-protection accessibility attributes).
+        query[kSecUseDataProtectionKeychain as String] = true
+        #endif
         if let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup
         }

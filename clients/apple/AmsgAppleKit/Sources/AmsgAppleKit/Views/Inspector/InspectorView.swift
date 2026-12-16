@@ -294,7 +294,7 @@ public struct InspectorView: View {
                         } else {
                             ForEach(results.hits, id: \.message.id) { hit in
                                 Button {
-                                    store.selectRoom(hit.roomId)
+                                    store.selectSearchHit(hit)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack {

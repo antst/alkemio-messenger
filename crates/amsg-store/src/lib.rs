@@ -1116,18 +1116,20 @@ impl LocalStore {
     }
 
     /// Atomically resets a `failed` outbox item to `pending` and its timeline echo back to
-    /// `SendState::LocalEcho`. Refuses to reset an in-flight `sending` item so callers cannot
-    /// bypass the in-flight cancellation guard.
-    pub fn retry_outbox_with_echo(&self, txn_id: Uuid) -> DomainResult<Option<RoomId>> {
+    /// `SendState::LocalEcho`. Matches either `txn_id` or `local_echo_id` so UI shells can
+    /// retry failed messages directly from `TimelineItem.id` even across app restarts.
+    /// Refuses to reset an in-flight `sending` item so callers cannot bypass the in-flight
+    /// cancellation guard.
+    pub fn retry_outbox_with_echo(&self, id: Uuid) -> DomainResult<Option<RoomId>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let existing = tx
             .query_row(
                 r#"
                 SELECT txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms
-                FROM outbox WHERE txn_id = ?1
+                FROM outbox WHERE txn_id = ?1 OR local_echo_id = ?1
                 "#,
-                params![txn_id.to_string()],
+                params![id.to_string()],
                 decode_outbox_row,
             )
             .optional()
@@ -1148,7 +1150,7 @@ impl LocalStore {
 
         tx.execute(
             "UPDATE outbox SET state = 'pending', last_error = NULL WHERE txn_id = ?1 AND state = 'failed'",
-            params![txn_id.to_string()],
+            params![item.txn_id.to_string()],
         )
         .map_err(sql_err)?;
         update_message_send_state(&tx, item.local_echo_id, SendState::LocalEcho)?;
@@ -1156,18 +1158,18 @@ impl LocalStore {
         Ok(Some(item.room_id))
     }
 
-    /// Atomically cancels an outbox item and deletes its local echo timeline row.
-    /// Refuses to cancel an item that is currently `sending` (already in flight on the wire).
-    pub fn cancel_outbox_with_echo(&self, txn_id: Uuid) -> DomainResult<Option<OutboxItem>> {
+    /// Atomically cancels an outbox item (matched by `txn_id` or `local_echo_id`) and deletes
+    /// its local echo timeline row. Refuses to cancel an item that is currently `sending`.
+    pub fn cancel_outbox_with_echo(&self, id: Uuid) -> DomainResult<Option<OutboxItem>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let existing = tx
             .query_row(
                 r#"
                 SELECT txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms
-                FROM outbox WHERE txn_id = ?1
+                FROM outbox WHERE txn_id = ?1 OR local_echo_id = ?1
                 "#,
-                params![txn_id.to_string()],
+                params![id.to_string()],
                 decode_outbox_row,
             )
             .optional()
@@ -1185,7 +1187,7 @@ impl LocalStore {
 
         tx.execute(
             "DELETE FROM outbox WHERE txn_id = ?1",
-            params![txn_id.to_string()],
+            params![item.txn_id.to_string()],
         )
         .map_err(sql_err)?;
         tx.execute(
@@ -1909,8 +1911,11 @@ mod tests {
         let tl = store.list_timeline(room_id, None, 10).unwrap();
         assert_eq!(tl[0].send_state, SendState::Failed);
 
-        // Retry transitions BOTH back to Pending / LocalEcho.
-        assert_eq!(store.retry_outbox_with_echo(txn_id).unwrap(), Some(room_id));
+        // Retry via `local_echo_id` transitions BOTH back to Pending / LocalEcho.
+        assert_eq!(
+            store.retry_outbox_with_echo(echo_id.0).unwrap(),
+            Some(room_id)
+        );
         let tl = store.list_timeline(room_id, None, 10).unwrap();
         assert_eq!(tl[0].send_state, SendState::LocalEcho);
 
@@ -1939,7 +1944,7 @@ mod tests {
         store
             .enqueue_outbox_with_echo(&item2, &echo2, false)
             .unwrap();
-        assert!(store.cancel_outbox_with_echo(txn2).unwrap().is_some());
+        assert!(store.cancel_outbox_with_echo(echo2_id.0).unwrap().is_some());
         assert!(store.claim_outbox_item(txn2).unwrap().is_none());
         assert_eq!(store.list_timeline(room_id, None, 10).unwrap().len(), 1);
     }

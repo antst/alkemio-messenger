@@ -18,15 +18,17 @@ let package = Package(
         ),
     ],
     targets: [
-        // Binary XCFramework produced by `scripts/build-apple-xcframework.sh`
+        // Binary XCFramework produced by `scripts/build-apple-xcframework.sh`.
+        // Target name MUST match the C module name declared in `amsg_ffiFFI.modulemap`
+        // (`module amsg_ffiFFI`) and imported by `amsg_ffi.swift`.
         .binaryTarget(
-            name: "AmsgFfiFFI",
-            path: "Frameworks/AmsgFfiFFI.xcframework"
+            name: "amsg_ffiFFI",
+            path: "Frameworks/amsg_ffiFFI.xcframework"
         ),
         // UniFFI-generated Swift bindings wrapping the Rust `amsg-ffi` core
         .target(
             name: "AmsgFFI",
-            dependencies: ["AmsgFfiFFI"],
+            dependencies: ["amsg_ffiFFI"],
             path: "AmsgAppleKit/Sources/AmsgFFI"
         ),
         // Shared cross-Apple SwiftUI + state + OS shims (macOS, iOS, iPadOS)
@@ -35,7 +37,8 @@ let package = Package(
             dependencies: ["AmsgFFI"],
             path: "AmsgAppleKit/Sources/AmsgAppleKit"
         ),
-        // Native macOS Desktop application shell
+        // Native macOS Desktop application binary (packaged into `Alkemio Messenger.app`
+        // with `Info.plist` via `scripts/build-macos-app.sh`)
         .executableTarget(
             name: "AmsgMac",
             dependencies: ["AmsgAppleKit", "AmsgFFI"],

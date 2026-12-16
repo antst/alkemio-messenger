@@ -507,6 +507,20 @@ impl MessengerEngine {
         let Some(session) = self.tokens.read_stored_session()? else {
             return Ok(None);
         };
+        if session.homeserver_url != self.config.homeserver_url
+            || session.graphql_url != self.config.graphql_url
+            || session.server_name != self.config.server_name
+        {
+            return Err(DomainError::InvalidConfig(format!(
+                "stored session belongs to homeserver={} graphql={} server_name={}, which does not match configured homeserver={} graphql={} server_name={}",
+                session.homeserver_url,
+                session.graphql_url,
+                session.server_name,
+                self.config.homeserver_url,
+                self.config.graphql_url,
+                self.config.server_name
+            )));
+        }
         let activated = self
             .activate_session_locked(lifecycle_guard, session, false)
             .await?;

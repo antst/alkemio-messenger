@@ -2,7 +2,9 @@
 set -euo pipefail
 
 # Builds `amsg-ffi` static libraries for macOS (and optionally iOS), generates Swift
-# UniFFI bindings, and packages `clients/apple/Frameworks/AmsgFfiFFI.xcframework`.
+# UniFFI bindings, and packages `clients/apple/Frameworks/amsg_ffiFFI.xcframework`
+# (matching the `amsg_ffiFFI` C module declared in `amsg_ffiFFI.modulemap` and imported
+# by `amsg_ffi.swift`).
 #
 # Run on macOS with Xcode command line tools installed:
 #   ./scripts/build-apple-xcframework.sh           # macOS arm64 + x86_64
@@ -12,7 +14,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APPLE_DIR="$ROOT_DIR/clients/apple"
 GEN_DIR="$APPLE_DIR/Generated"
 SWIFT_SRC_DIR="$APPLE_DIR/AmsgAppleKit/Sources/AmsgFFI"
-XCFRAMEWORK_OUT="$APPLE_DIR/Frameworks/AmsgFfiFFI.xcframework"
+XCFRAMEWORK_OUT="$APPLE_DIR/Frameworks/amsg_ffiFFI.xcframework"
 HEADERS_STAGE="$ROOT_DIR/target/apple-headers"
 BUILD_IOS=false
 
@@ -76,4 +78,4 @@ rm -rf "$XCFRAMEWORK_OUT"
 mkdir -p "$(dirname "$XCFRAMEWORK_OUT")"
 xcodebuild -create-xcframework "${XC_ARGS[@]}" -output "$XCFRAMEWORK_OUT"
 
-echo "==> Done! Open clients/apple/Package.swift in Xcode or run: cd clients/apple && swift build"
+echo "==> Done! Next run ./scripts/build-macos-app.sh to package Alkemio Messenger.app"
