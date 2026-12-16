@@ -201,13 +201,14 @@ fn default_data_dir() -> PathBuf {
 }
 
 /// Uses `<home>/.local/share/alkemio` for new installs, while preserving discovery of an
-/// existing legacy `<home>/.local/share/amsg-cli` profile when the new directory does not
-/// yet exist. Explicit `--data-dir` (or `ALKEMIO_DATA_DIR` / `AMSG_DATA_DIR`) always wins.
+/// existing legacy `<home>/.local/share/amsg-cli` profile whenever the new directory has
+/// no `secrets.json` yet (even if it already exists with only lock files). Explicit
+/// `--data-dir` (or `ALKEMIO_DATA_DIR` / `AMSG_DATA_DIR`) always wins.
 fn resolve_default_data_dir(home: &std::path::Path) -> PathBuf {
     let share = home.join(".local").join("share");
     let current = share.join("alkemio");
     let legacy = share.join("amsg-cli");
-    if !current.exists() && legacy.exists() {
+    if !current.join("secrets.json").exists() && legacy.join("secrets.json").exists() {
         legacy
     } else {
         current
@@ -790,9 +791,17 @@ mod tests {
         // Fresh install: uses `.local/share/alkemio`.
         assert_eq!(resolve_default_data_dir(&tmp), share.join("alkemio"));
 
-        // Legacy profile exists while `alkemio` does not: preserves discovery of `amsg-cli`.
+        // Legacy profile with saved secrets exists while `alkemio` does not: discovers `amsg-cli`.
         let legacy = share.join("amsg-cli");
         std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("secrets.json"), "{}").unwrap();
+        assert_eq!(resolve_default_data_dir(&tmp), legacy);
+
+        // Even if `.local/share/alkemio` exists with only a lock file (no `secrets.json`),
+        // legacy profile discovery still finds `amsg-cli`.
+        let current = share.join("alkemio");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join(".amsg-cli.lock"), "").unwrap();
         assert_eq!(resolve_default_data_dir(&tmp), legacy);
 
         // Explicit `--data-dir` remains authoritative.
@@ -806,9 +815,8 @@ mod tests {
         assert_eq!(globals.data_dir, explicit);
         assert_eq!(rest, vec!["rooms"]);
 
-        // Once `.local/share/alkemio` exists, prefer it.
-        let current = share.join("alkemio");
-        std::fs::create_dir_all(&current).unwrap();
+        // Once `.local/share/alkemio/secrets.json` exists, prefer `alkemio`.
+        std::fs::write(current.join("secrets.json"), "{}").unwrap();
         assert_eq!(resolve_default_data_dir(&tmp), current);
 
         let _ = std::fs::remove_dir_all(&tmp);
