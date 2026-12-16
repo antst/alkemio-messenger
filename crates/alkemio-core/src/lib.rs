@@ -21,7 +21,7 @@ use alkemio_domain::{
 };
 use alkemio_graphql::AlkemioGraphqlClient;
 use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
-use alkemio_store::LocalStore;
+use alkemio_store::{LocalStore, ReconcileCommitOutcome};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
@@ -130,6 +130,9 @@ struct ActiveRuntime {
     graphql: AlkemioGraphqlClient,
     store: Arc<LocalStore>,
     actor_id: ActorId,
+    /// Serializes reconciliation passes across the background sync worker and manual
+    /// `reconcile_pending_rooms()` calls so overlapping passes never overwrite newer state.
+    reconcile_lock: Arc<Mutex<()>>,
     /// Signalled (`true`) whenever this runtime is displaced by account switch, `logout()`,
     /// or terminal shutdown so detached non-critical requests (e.g. `actor_avatar_mxc`) abort
     /// immediately and release their engine reference + data-dir lock.
@@ -1528,6 +1531,7 @@ impl MessengerEngine {
                 graphql,
                 store: store.clone(),
                 actor_id: committed_session.actor_id,
+                reconcile_lock: Arc::new(Mutex::new(())),
                 cancel_tx: watch::channel(false).0,
             });
 
@@ -1721,6 +1725,7 @@ impl MessengerEngine {
         let (start_tx, start_rx) = oneshot::channel::<()>();
         let matrix = rt.matrix.clone();
         let store = rt.store.clone();
+        let reconcile_lock = rt.reconcile_lock.clone();
         let events = self.events.clone();
         let shut_down_sync = self.shut_down.clone();
 
@@ -1742,6 +1747,7 @@ impl MessengerEngine {
             let reconcile_notify_bg = reconcile_notify.clone();
             let matrix_rec = matrix.clone();
             let store_rec = store.clone();
+            let reconcile_lock_rec = reconcile_lock.clone();
             let events_rec = events.clone();
             let mut stop_rx_rec = stop_rx.clone();
             let reconciler_handle = tokio::spawn(async move {
@@ -1770,7 +1776,10 @@ impl MessengerEngine {
                         break;
                     }
                     let outcome = tokio::select! {
-                        outcome = reconcile_dirty_rooms(&matrix_rec, &store_rec, &events_rec) => outcome,
+                        outcome = async {
+                            let _guard = reconcile_lock_rec.lock().await;
+                            reconcile_dirty_rooms(&matrix_rec, &store_rec, &events_rec).await
+                        } => outcome,
                         _ = wait_for_shutdown(&mut stop_rx_rec) => {
                             debug!("aborting in-flight room reconciliation on sync shutdown; dirty markers preserved");
                             break;
@@ -1813,6 +1822,11 @@ impl MessengerEngine {
                             // then return immediately so Sliding Sync never stalls behind `/messages`.
                             if let Err(err) = store_inner.sync_rooms(&batch.rooms) {
                                 warn!(error = %err, "failed to reconcile synced rooms");
+                            }
+                            if let Err(err) =
+                                store_inner.clear_redacted_previews(&batch.redacted_events)
+                            {
+                                warn!(error = %err, "failed to clear redacted room previews");
                             }
                             if let Ok(cached) =
                                 store_inner.list_conversations(&ChatFilter::All, false)
@@ -2129,9 +2143,10 @@ impl MessengerEngine {
     }
 
     /// Manually reconciles any rooms marked dirty (exposed for integration tests and
-    /// foreground resume triggers).
+    /// foreground resume triggers). Serialized with the background sync reconciler.
     pub async fn reconcile_pending_rooms(&self) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
+        let _guard = rt.reconcile_lock.lock().await;
         reconcile_dirty_rooms(&rt.matrix, &rt.store, &self.events).await;
         Ok(())
     }
@@ -3833,18 +3848,16 @@ async fn reconcile_single_room(
     events: &broadcast::Sender<CoreEvent>,
     room_id: RoomId,
 ) -> RoomReconcileStatus {
-    // Skip and drop sync state for rooms we are no longer joined to.
-    if store.get_room(room_id).ok().flatten().is_none() {
-        let _ = store.clear_room_sync_state(room_id);
-        return RoomReconcileStatus::Skipped;
-    }
-
-    // Capture the room's `dirty_rev`, `last_synced_event_id`, and pending `(target, dirty_rev)`
-    // set BEFORE issuing any HTTP calls so concurrent sync ticks bumping revisions while this
-    // reconcile is in flight are NEVER lost when we commit.
+    // Capture the room's `membership_gen`, `dirty_rev`, `last_synced_event_id`, and pending
+    // `(target, dirty_rev)` set BEFORE issuing any HTTP calls so concurrent sync ticks bumping
+    // revisions OR leave/rejoin bumping `membership_gen` while this reconcile is in flight
+    // are NEVER lost or clobbered when we commit.
     let snapshot = match store.snapshot_dirty_room(room_id) {
         Ok(Some(s)) => s,
-        Ok(None) => return RoomReconcileStatus::Skipped,
+        Ok(None) => {
+            let _ = store.clear_room_sync_state_if_absent(room_id);
+            return RoomReconcileStatus::Skipped;
+        }
         Err(err) => {
             warn!(room = %room_id.0, error = %err, "failed to snapshot dirty room state");
             return RoomReconcileStatus::Failed;
@@ -3904,7 +3917,7 @@ async fn reconcile_single_room(
     }
 
     if departed {
-        let _ = store.clear_room_sync_state(room_id);
+        let _ = store.clear_room_sync_state_if_gen(room_id, snapshot.membership_gen);
         return RoomReconcileStatus::Skipped;
     }
     if failed {
@@ -4005,10 +4018,19 @@ async fn reconcile_single_room(
         room_id,
         &collected,
         newest_event_id,
+        Some(snapshot.membership_gen),
         Some(snapshot.dirty_rev),
         &snapshot.dirty_targets,
     ) {
-        Ok(updated) => updated,
+        Ok(ReconcileCommitOutcome::Committed { summary_updated }) => summary_updated,
+        Ok(ReconcileCommitOutcome::RejectedStaleGeneration) => {
+            debug!(
+                room = %room_id.0,
+                captured_gen = snapshot.membership_gen,
+                "discarded stale room reconciliation after leave/rejoin"
+            );
+            return RoomReconcileStatus::Skipped;
+        }
         Err(err) => {
             warn!(room = %room_id.0, error = %err, "failed to persist reconciled room timeline");
             return RoomReconcileStatus::Failed;

@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     unread_count INTEGER NOT NULL DEFAULT 0,
     last_message_ts_ms INTEGER,
     summary_json TEXT NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    membership_gen INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX IF NOT EXISTS idx_rooms_sort
@@ -119,13 +120,21 @@ CREATE TABLE IF NOT EXISTS room_relation_targets (
 "#;
 
 /// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests
-/// so concurrent sync ticks bumping `dirty_rev` are never lost when an older reconcile commits.
+/// so concurrent sync ticks bumping `dirty_rev` or leave/rejoin bumping `membership_gen`
+/// are never lost or clobbered when an older reconcile commits.
 #[derive(Debug, Clone)]
 pub struct DirtyRoomSnapshot {
     pub room_id: RoomId,
+    pub membership_gen: i64,
     pub dirty_rev: i64,
     pub last_synced_event_id: Option<MessageId>,
     pub dirty_targets: Vec<(MessageId, i64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileCommitOutcome {
+    RejectedStaleGeneration,
+    Committed { summary_updated: bool },
 }
 
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `alkemio-core`.
@@ -153,6 +162,12 @@ impl LocalStore {
             .map_err(|e| DomainError::Storage(format!("open sqlite: {e}")))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| DomainError::Storage(format!("init sqlite schema: {e}")))?;
+        ensure_column(
+            &conn,
+            "rooms",
+            "membership_gen",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
         ensure_column(
             &conn,
             "room_sync_state",
@@ -318,8 +333,10 @@ impl LocalStore {
 
         let now = now_ms();
         for room in joined_rooms {
+            let room_key = room.id.0.to_string();
             let mut merged = room.clone();
-            if let Some(prev) = existing_rows.get(&room.id.0.to_string()) {
+            let existing = existing_rows.get(&room_key);
+            if let Some(prev) = existing {
                 let incoming_is_same = merged.last_message_id.is_some()
                     && merged.last_message_id == prev.last_message_id;
                 let incoming_is_older = match (merged.last_message_ts_ms, prev.last_message_ts_ms) {
@@ -341,11 +358,16 @@ impl LocalStore {
                         (None, None) => None,
                     };
             }
+            let new_membership_gen = if existing.is_some() {
+                0
+            } else {
+                allocate_membership_gen(&tx)?
+            };
             let json = serde_json::to_string(&merged).map_err(ser_err)?;
             tx.execute(
                 r#"
-                INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                 ON CONFLICT(id) DO UPDATE SET
                     kind = excluded.kind,
                     is_pinned = excluded.is_pinned,
@@ -357,7 +379,7 @@ impl LocalStore {
                     updated_at_ms = excluded.updated_at_ms
                 "#,
                 params![
-                    merged.id.0.to_string(),
+                    room_key,
                     room_kind_key(merged.kind),
                     merged.is_pinned as i64,
                     merged.is_muted as i64,
@@ -366,6 +388,7 @@ impl LocalStore {
                     merged.last_message_ts_ms,
                     json,
                     now,
+                    new_membership_gen,
                 ],
             )
             .map_err(sql_err)?;
@@ -373,6 +396,46 @@ impl LocalStore {
 
         tx.commit().map_err(sql_err)?;
         Ok(removed)
+    }
+
+    /// Immediately clears persisted `last_message_preview` for any room whose `last_message_id`
+    /// matches a known redaction delivered by Sliding Sync so deleted text never stays visible
+    /// while timeline reconciliation is delayed or failing.
+    pub fn clear_redacted_previews(&self, redacted: &[(RoomId, MessageId)]) -> DomainResult<bool> {
+        if redacted.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_ms();
+        let mut changed = false;
+        for (room_id, event_id) in redacted {
+            let room_key = room_id.0.to_string();
+            let raw_room: Option<String> = tx
+                .query_row(
+                    "SELECT summary_json FROM rooms WHERE id = ?1",
+                    params![room_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if let Some(raw) = raw_room
+                && let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw)
+                && room.last_message_id == Some(*event_id)
+                && room.last_message_preview.is_some()
+            {
+                room.last_message_preview = None;
+                let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+                tx.execute(
+                    "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![updated_json, now, room_key],
+                )
+                .map_err(sql_err)?;
+                changed = true;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(changed)
     }
 
     // ---- Sync Reconciliation Cursors ----
@@ -454,23 +517,58 @@ impl LocalStore {
     pub fn clear_room_sync_state(&self, room_id: RoomId) -> DomainResult<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM room_sync_state WHERE room_id = ?1",
-            params![room_id.0.to_string()],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM room_dirty_targets WHERE room_id = ?1",
-            params![room_id.0.to_string()],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM room_relation_targets WHERE room_id = ?1",
-            params![room_id.0.to_string()],
-        )
-        .map_err(sql_err)?;
+        delete_room_sync_state_on(&tx, &room_id.0.to_string())?;
         tx.commit().map_err(sql_err)?;
         Ok(())
+    }
+
+    /// Clears sync reconciliation state ONLY if `room_id` is currently absent from `rooms`,
+    /// preventing a stale check from wiping work queued after a room rejoins.
+    pub fn clear_room_sync_state_if_absent(&self, room_id: RoomId) -> DomainResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let present: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if present.is_some() {
+            return Ok(false);
+        }
+        delete_room_sync_state_on(&tx, &room_key)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(true)
+    }
+
+    /// Clears sync reconciliation state ONLY if `room_id` is either absent from `rooms` or
+    /// still at `expected_membership_gen`, preventing a stale `Forbidden`/`NotFound` from
+    /// an earlier membership from wiping state after the room rejoined.
+    pub fn clear_room_sync_state_if_gen(
+        &self,
+        room_id: RoomId,
+        expected_membership_gen: i64,
+    ) -> DomainResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let current_gen: Option<i64> = tx
+            .query_row(
+                "SELECT membership_gen FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if current_gen.is_some_and(|g| g != expected_membership_gen) {
+            return Ok(false);
+        }
+        delete_room_sync_state_on(&tx, &room_key)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(true)
     }
 
     /// Persists `(room_id, relation_event_id -> target_event_id)` mappings observed prior to
@@ -590,11 +688,23 @@ impl LocalStore {
             .collect()
     }
 
-    /// Atomically captures the room's current `dirty_rev`, `last_synced_event_id`, and all
-    /// pending `(event_id, dirty_rev)` targets before starting HTTP reconciliation requests.
+    /// Atomically captures the room's current `membership_gen`, `dirty_rev`,
+    /// `last_synced_event_id`, and all pending `(event_id, dirty_rev)` targets before starting
+    /// HTTP reconciliation requests. Returns `Ok(None)` if the room is not joined or not dirty.
     pub fn snapshot_dirty_room(&self, room_id: RoomId) -> DomainResult<Option<DirtyRoomSnapshot>> {
         let conn = self.lock()?;
         let room_key = room_id.0.to_string();
+        let Some(membership_gen): Option<i64> = conn
+            .query_row(
+                "SELECT membership_gen FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
         let state_row: Option<(i64, Option<String>, i64)> = conn
             .query_row(
                 "SELECT needs_reconcile, last_synced_event_id, dirty_rev FROM room_sync_state WHERE room_id = ?1",
@@ -637,6 +747,7 @@ impl LocalStore {
             .transpose()?;
         Ok(Some(DirtyRoomSnapshot {
             room_id,
+            membership_gen,
             dirty_rev,
             last_synced_event_id,
             dirty_targets,
@@ -667,18 +778,34 @@ impl LocalStore {
     /// clears `needs_reconcile` only if `room_sync_state.dirty_rev` still matches `expected_room_rev`
     /// (and no newer dirty targets remain), and refreshes the room's cached preview from the
     /// authoritative timeline (reflecting edits and explicitly clearing redacted previews).
-    /// Returns `Ok(true)` if the room's persisted `RoomSummary` changed.
+    /// When `expected_membership_gen` is `Some(gen)`, rejects the entire transaction with
+    /// `ReconcileCommitOutcome::RejectedStaleGeneration` if the room left or rejoined under a
+    /// newer `membership_gen`.
     pub fn complete_room_reconcile(
         &self,
         room_id: RoomId,
         items: &[TimelineItem],
         newest_event_id: Option<MessageId>,
+        expected_membership_gen: Option<i64>,
         expected_room_rev: Option<i64>,
         cleared_targets: &[(MessageId, i64)],
-    ) -> DomainResult<bool> {
+    ) -> DomainResult<ReconcileCommitOutcome> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
+        if let Some(expected_gen) = expected_membership_gen {
+            let current_gen: Option<i64> = tx
+                .query_row(
+                    "SELECT membership_gen FROM rooms WHERE id = ?1",
+                    params![room_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if current_gen != Some(expected_gen) {
+                return Ok(ReconcileCommitOutcome::RejectedStaleGeneration);
+            }
+        }
         for item in items {
             upsert_message_on(&tx, item)?;
         }
@@ -803,16 +930,31 @@ impl LocalStore {
         }
 
         tx.commit().map_err(sql_err)?;
-        Ok(summary_updated)
+        Ok(ReconcileCommitOutcome::Committed { summary_updated })
     }
 
     pub fn upsert_room(&self, room: &RoomSummary) -> DomainResult<()> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room.id.0.to_string();
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let new_membership_gen = if existing.is_some() {
+            0
+        } else {
+            allocate_membership_gen(&tx)?
+        };
         let json = serde_json::to_string(room).map_err(ser_err)?;
-        conn.execute(
+        tx.execute(
             r#"
-            INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 is_pinned = excluded.is_pinned,
@@ -824,7 +966,7 @@ impl LocalStore {
                 updated_at_ms = excluded.updated_at_ms
             "#,
             params![
-                room.id.0.to_string(),
+                room_key,
                 room_kind_key(room.kind),
                 room.is_pinned as i64,
                 room.is_muted as i64,
@@ -833,9 +975,11 @@ impl LocalStore {
                 room.last_message_ts_ms,
                 json,
                 now_ms(),
+                new_membership_gen,
             ],
         )
         .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
@@ -1801,6 +1945,47 @@ fn outbox_state_key(state: OutboxState) -> &'static str {
         OutboxState::Sending => "sending",
         OutboxState::Failed => "failed",
     }
+}
+
+fn allocate_membership_gen(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
+    let current: i64 = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'room_membership_gen_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .unwrap_or(1);
+    let next = current + 1;
+    tx.execute(
+        r#"
+        INSERT INTO kv_meta (key, value) VALUES ('room_membership_gen_seq', ?1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        "#,
+        params![next.to_string()],
+    )
+    .map_err(sql_err)?;
+    Ok(next)
+}
+
+fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> DomainResult<()> {
+    tx.execute(
+        "DELETE FROM room_sync_state WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_dirty_targets WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_relation_targets WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    Ok(())
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, spec: &str) -> DomainResult<()> {

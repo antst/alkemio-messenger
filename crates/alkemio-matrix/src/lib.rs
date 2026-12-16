@@ -44,6 +44,7 @@ pub struct SyncUpdateBatch {
     pub changed_rooms: Vec<RoomId>,
     pub dirty_targets: Vec<(RoomId, MessageId)>,
     pub relation_links: Vec<(RoomId, MessageId, MessageId)>,
+    pub redacted_events: Vec<(RoomId, MessageId)>,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
@@ -81,6 +82,10 @@ pub struct MatrixAdapter {
     /// Collects `(RoomId, relation_event_id, target_event_id)` observed in Sliding Sync
     /// before any future redaction strips the relation event's content to `{}`.
     pending_relation_links: Arc<AsyncMutex<Vec<(RoomId, MessageId, MessageId)>>>,
+    /// Collects `(RoomId, redacted_event_id)` observed in Sliding Sync so persisted room
+    /// previews referencing a redacted message are cleared immediately even if reconciliation
+    /// is stalled or failing.
+    pending_redactions: Arc<AsyncMutex<Vec<(RoomId, MessageId)>>>,
 }
 
 impl MatrixAdapter {
@@ -152,6 +157,7 @@ impl MatrixAdapter {
             latest_preview_by_room: Arc::new(RwLock::new(HashMap::new())),
             pending_target_refreshes: Arc::new(AsyncMutex::new(HashSet::new())),
             pending_relation_links: Arc::new(AsyncMutex::new(Vec::new())),
+            pending_redactions: Arc::new(AsyncMutex::new(Vec::new())),
         }
     }
 
@@ -224,11 +230,13 @@ impl MatrixAdapter {
 
         let target_refreshes = self.pending_target_refreshes.clone();
         let relation_links = self.pending_relation_links.clone();
+        let pending_redactions = self.pending_redactions.clone();
         let latest_previews = self.latest_preview_by_room.clone();
         let codec_targets = self.codec.clone();
         client.add_event_handler(move |raw: Raw<AnySyncTimelineEvent>, room: Room| {
             let target_refreshes = target_refreshes.clone();
             let relation_links = relation_links.clone();
+            let pending_redactions = pending_redactions.clone();
             let latest_previews = latest_previews.clone();
             let codec = codec_targets.clone();
             async move {
@@ -244,13 +252,34 @@ impl MatrixAdapter {
                         .await
                         .push((room_id, rel_id, target_id));
                 }
+                let event_type = val.get("type").and_then(Value::as_str);
+                if event_type == Some("m.room.message")
+                    && (val
+                        .get("unsigned")
+                        .and_then(|u| u.get("redacted_because"))
+                        .is_some()
+                        || val
+                            .get("content")
+                            .and_then(Value::as_object)
+                            .is_some_and(|m| m.is_empty()))
+                    && let Some(ev_id) = val
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| codec.parse_event(s).ok())
+                {
+                    pending_redactions.lock().await.push((room_id, ev_id));
+                    let mut guard = latest_previews.write().await;
+                    if guard.get(&room_id).is_some_and(|cur| cur.id == ev_id) {
+                        guard.remove(&room_id);
+                    }
+                }
                 if let Some(target_id) = events::extract_mutated_target_event(&codec, &val) {
                     target_refreshes.lock().await.insert((room_id, target_id));
                     // Keep in-memory latest preview consistent when the latest message is
                     // edited or redacted so subsequent Sliding Sync ticks cannot re-inject stale
                     // pre-edit or redacted text before/after reconciliation.
-                    let event_type = val.get("type").and_then(Value::as_str);
                     if event_type == Some("m.room.redaction") {
+                        pending_redactions.lock().await.push((room_id, target_id));
                         let mut guard = latest_previews.write().await;
                         if guard.get(&room_id).is_some_and(|cur| cur.id == target_id) {
                             guard.remove(&room_id);
@@ -592,6 +621,13 @@ impl MatrixAdapter {
                                             .filter(|(rid, _, _)| joined_set.contains(rid))
                                             .collect()
                                     };
+                                    let redacted_events: Vec<(RoomId, MessageId)> = {
+                                        let mut guard = self.pending_redactions.lock().await;
+                                        guard
+                                            .drain(..)
+                                            .filter(|(rid, _)| joined_set.contains(rid))
+                                            .collect()
+                                    };
                                     info!(
                                         tick = tick_index,
                                         sync_wait_ms,
@@ -607,6 +643,7 @@ impl MatrixAdapter {
                                         changed_rooms: changed_ids,
                                         dirty_targets,
                                         relation_links,
+                                        redacted_events,
                                     })
                                     .await;
                                     if *shutdown.borrow() {

@@ -28,7 +28,7 @@ use alkemio_domain::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use url::Url;
 use uuid::Uuid;
 
@@ -356,7 +356,11 @@ impl ServerState {
     }
 }
 
-async fn spawn_two_party_homeserver(state: Arc<Mutex<ServerState>>, wake: Arc<Notify>) -> Url {
+async fn spawn_two_party_homeserver(
+    state: Arc<Mutex<ServerState>>,
+    wake: Arc<Notify>,
+    messages_gate: watch::Receiver<bool>,
+) -> Url {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -367,6 +371,7 @@ async fn spawn_two_party_homeserver(state: Arc<Mutex<ServerState>>, wake: Arc<No
             };
             let state = state.clone();
             let wake = wake.clone();
+            let mut messages_gate = messages_gate.clone();
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let mut tmp = [0u8; 8192];
@@ -422,6 +427,7 @@ async fn spawn_two_party_homeserver(state: Arc<Mutex<ServerState>>, wake: Arc<No
                 let (status, resp_ct, resp_body) = handle_request(
                     &state,
                     &wake,
+                    &mut messages_gate,
                     &method,
                     &path_only,
                     &query_str,
@@ -455,6 +461,7 @@ fn percent_decode(s: &str) -> String {
 async fn handle_request(
     state: &Arc<Mutex<ServerState>>,
     wake: &Arc<Notify>,
+    messages_gate: &mut watch::Receiver<bool>,
     method: &str,
     path: &str,
     query: &str,
@@ -637,6 +644,7 @@ async fn handle_request(
 
             // GET /rooms/{room}/messages
             if method == "GET" && action == "messages" {
+                let _ = messages_gate.wait_for(|&open| open).await;
                 let st = state.lock().unwrap();
                 let Some(room) = st.rooms.get(&room_wire) else {
                     return (
@@ -882,7 +890,8 @@ async fn two_messengers_real_time_end_to_end_chat_lifecycle() {
         delivered_event_idx: HashMap::new(),
     }));
     let wake = Arc::new(Notify::new());
-    let base = spawn_two_party_homeserver(state.clone(), wake.clone()).await;
+    let (messages_gate_tx, messages_gate_rx) = watch::channel(false);
+    let base = spawn_two_party_homeserver(state.clone(), wake.clone(), messages_gate_rx).await;
 
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
@@ -943,7 +952,7 @@ async fn two_messengers_real_time_end_to_end_chat_lifecycle() {
 
     // 1. Cold first sync on BOTH engines must finish quickly (< 2s), show ONLY the DM
     //    (excluding `m.space` and `io.alkemio.room_context` content room), and populate
-    //    `last_message_preview` directly from batch 1!
+    //    `last_message_preview` directly from batch-1 Sliding Sync WHILE `/messages` is still gated!
     let sync_started = Instant::now();
     alice_engine.start_sync().await.unwrap();
     bob_engine.start_sync().await.unwrap();
@@ -951,10 +960,18 @@ async fn two_messengers_real_time_end_to_end_chat_lifecycle() {
     wait_until(Duration::from_secs(2), || {
         let a_ok = alice_engine
             .cached_conversations(&ChatFilter::All, false)
-            .is_ok_and(|r| r.len() == 1 && r[0].id == dm_room);
+            .is_ok_and(|r| {
+                r.len() == 1
+                    && r[0].id == dm_room
+                    && r[0].last_message_preview.as_deref() == Some("Initial DM greeting")
+            });
         let b_ok = bob_engine
             .cached_conversations(&ChatFilter::All, false)
-            .is_ok_and(|r| r.len() == 1 && r[0].id == dm_room);
+            .is_ok_and(|r| {
+                r.len() == 1
+                    && r[0].id == dm_room
+                    && r[0].last_message_preview.as_deref() == Some("Initial DM greeting")
+            });
         a_ok && b_ok
     })
     .await;
@@ -963,6 +980,10 @@ async fn two_messengers_real_time_end_to_end_chat_lifecycle() {
         first_sync_ms < 2_000,
         "cold dual-messenger first sync took too long: {first_sync_ms}ms"
     );
+
+    // Release `/messages` now that both engines proved batch-1 Sliding Sync preview works
+    // without waiting for background reconciliation.
+    let _ = messages_gate_tx.send(true);
 
     let bob_rooms = bob_engine
         .cached_conversations(&ChatFilter::All, false)

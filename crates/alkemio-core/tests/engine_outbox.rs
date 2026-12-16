@@ -618,7 +618,7 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
     // Seed a prior synced anchor (`ev1`) so this exercises incremental multi-page catch-up
     // across `page1` (ev3, ev2) -> `page2` (ev1).
     acct_store
-        .complete_room_reconcile(room_id, &[], Some(ev1), None, &[])
+        .complete_room_reconcile(room_id, &[], Some(ev1), None, None, &[])
         .unwrap();
     acct_store.mark_rooms_dirty(&[room_id]).unwrap();
 
@@ -9253,5 +9253,572 @@ async fn reconcile_updates_and_clears_chat_preview_on_edit_and_redaction() {
         "redacted last message preview must not reappear after restart sync_rooms"
     );
 
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_reconcile_cannot_clear_or_overwrite_rejoined_room_membership_generation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let sender = ActorId(Uuid::new_v4());
+    let sender_str = codec.format_user(sender);
+    let old_ev = MessageId(Uuid::now_v7());
+    let new_ev = MessageId(Uuid::now_v7());
+    let old_ev_str = codec.format_event(old_ev);
+    let new_ev_str = codec.format_event(new_ev);
+
+    let entered_first = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let entered_forbidden = Arc::new(Notify::new());
+    let release_forbidden = Arc::new(Notify::new());
+    let call_num = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    let e1 = entered_first.clone();
+    let r1 = release_first.clone();
+    let e2 = entered_forbidden.clone();
+    let r2 = release_forbidden.clone();
+    let cn = call_num.clone();
+    let s_str = sender_str.clone();
+    let old_s = old_ev_str.clone();
+    let new_s = new_ev_str.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let e1 = e1.clone();
+            let r1 = r1.clone();
+            let e2 = e2.clone();
+            let r2 = r2.clone();
+            let cn = cn.clone();
+            let s_str = s_str.clone();
+            let old_s = old_s.clone();
+            let new_s = new_s.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let idx = cn.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = match idx {
+                    0 => {
+                        // First pass (gen 1): pause while room leaves and rejoins under gen 2!
+                        e1.notify_one();
+                        r1.notified().await;
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "chunk": [{
+                                    "type": "m.room.message",
+                                    "event_id": old_s,
+                                    "sender": s_str,
+                                    "origin_server_ts": 1000,
+                                    "content": { "msgtype": "m.text", "body": "stale-gen1" }
+                                }]
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                    1 => {
+                        // Second pass (gen 2): pause and return 403 Forbidden AFTER room leaves & rejoins under gen 3!
+                        e2.notify_one();
+                        r2.notified().await;
+                        (403, b"{\"errcode\":\"M_FORBIDDEN\"}".to_vec())
+                    }
+                    _ => (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "chunk": [{
+                                "type": "m.room.message",
+                                "event_id": new_s,
+                                "sender": s_str,
+                                "origin_server_ts": 2000,
+                                "content": { "msgtype": "m.text", "body": "fresh-gen3" }
+                            }]
+                        }))
+                        .unwrap(),
+                    ),
+                };
+                let status_text = if status == 200 { "OK" } else { "Forbidden" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-rejoin".into()),
+            access_token: "tok-rejoin".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    let room_summary = alkemio_domain::RoomSummary {
+        id: room_id,
+        matrix_room_id: codec.format_room(room_id),
+        kind: alkemio_domain::RoomKind::Group,
+        title: "Rejoin Room".into(),
+        topic: None,
+        avatar_mxc: None,
+        unread_count: 0,
+        highlight_count: 0,
+        last_message_id: None,
+        last_message_preview: None,
+        last_message_ts_ms: None,
+        typing_actors: vec![],
+        is_pinned: false,
+        is_muted: false,
+        is_archived: false,
+        draft_text: None,
+        peer_presence: None,
+        context: None,
+        capabilities: alkemio_domain::RoomCapabilities::default(),
+    };
+    acct_store
+        .sync_rooms(std::slice::from_ref(&room_summary))
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    // Pass 1 (gen 1, dirty_rev 1): pause in flight, leave room, rejoin room (gen 2, dirty_rev 1!).
+    let eng1 = engine.clone();
+    let t1 = tokio::spawn(async move { eng1.reconcile_pending_rooms().await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered_first.notified())
+        .await
+        .expect("pass 1 did not reach /messages");
+    acct_store.sync_rooms(&[]).unwrap(); // leave deletes room_sync_state!
+    acct_store
+        .sync_rooms(std::slice::from_ref(&room_summary))
+        .unwrap(); // rejoin bumps membership_gen!
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap(); // dirty_rev starts at 1 again!
+    release_first.notify_one();
+    t1.await.unwrap();
+
+    // Stale pass 1 MUST NOT clear gen 2's dirty flag, install old_ev cursor, or write old_ev!
+    assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
+    assert_eq!(acct_store.get_last_synced_event_id(room_id).unwrap(), None);
+    assert!(
+        engine
+            .cached_timeline(room_id, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Pass 2 (gen 2): pause in flight, leave & rejoin (gen 3), then return 403 Forbidden from gen 2!
+    let eng2 = engine.clone();
+    let t2 = tokio::spawn(async move { eng2.reconcile_pending_rooms().await.unwrap() });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        entered_forbidden.notified(),
+    )
+    .await
+    .expect("pass 2 did not reach /messages");
+    acct_store.sync_rooms(&[]).unwrap();
+    acct_store
+        .sync_rooms(std::slice::from_ref(&room_summary))
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+    release_forbidden.notify_one();
+    t2.await.unwrap();
+
+    // Stale 403 departure cleanup from gen 2 MUST NOT wipe gen 3's dirty flag!
+    assert_eq!(acct_store.list_dirty_rooms().unwrap(), vec![room_id]);
+
+    // Pass 3 (gen 3): succeeds cleanly and installs fresh_ev!
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert!(acct_store.list_dirty_rooms().unwrap().is_empty());
+    assert_eq!(
+        acct_store.get_last_synced_event_id(room_id).unwrap(),
+        Some(new_ev)
+    );
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl.len(), 1);
+    assert_eq!(tl[0].id, new_ev);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn overlapping_reconcile_pending_rooms_passes_are_serialized() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let sender = ActorId(Uuid::new_v4());
+    let sender_str = codec.format_user(sender);
+    let ev1 = MessageId(Uuid::now_v7());
+    let ev1_str = codec.format_event(ev1);
+
+    let entered_pass1 = Arc::new(Notify::new());
+    let release_pass1 = Arc::new(Notify::new());
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let max_inflight = Arc::new(AtomicUsize::new(0));
+    let call_num = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    let e1 = entered_pass1.clone();
+    let r1 = release_pass1.clone();
+    let inf = inflight.clone();
+    let max_inf = max_inflight.clone();
+    let cn = call_num.clone();
+    let s_str = sender_str.clone();
+    let ev_s = ev1_str.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let e1 = e1.clone();
+            let r1 = r1.clone();
+            let inf = inf.clone();
+            let max_inf = max_inf.clone();
+            let cn = cn.clone();
+            let s_str = s_str.clone();
+            let ev_s = ev_s.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let active = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                max_inf.fetch_max(active, Ordering::SeqCst);
+                let idx = cn.fetch_add(1, Ordering::SeqCst);
+                let body = if idx == 0 {
+                    e1.notify_one();
+                    r1.notified().await;
+                    serde_json::to_vec(&json!({
+                        "chunk": [{
+                            "type": "m.room.message",
+                            "event_id": ev_s,
+                            "sender": s_str,
+                            "origin_server_ts": 1000,
+                            "content": { "msgtype": "m.text", "body": "before-redaction" }
+                        }]
+                    }))
+                    .unwrap()
+                } else {
+                    serde_json::to_vec(&json!({
+                        "chunk": [{
+                            "type": "m.room.message",
+                            "event_id": ev_s,
+                            "sender": s_str,
+                            "origin_server_ts": 1000,
+                            "content": {},
+                            "unsigned": { "redacted_because": { "type": "m.room.redaction" } }
+                        }]
+                    }))
+                    .unwrap()
+                };
+                inf.fetch_sub(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-serial".into()),
+            access_token: "tok-serial".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Group,
+            title: "Serial Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    // Start pass 1, pause it inside /messages, mark room dirty again for redaction, and start pass 2.
+    let eng1 = engine.clone();
+    let t1 = tokio::spawn(async move { eng1.reconcile_pending_rooms().await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered_pass1.notified())
+        .await
+        .expect("pass 1 did not reach /messages");
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+    let eng2 = engine.clone();
+    let t2 = tokio::spawn(async move { eng2.reconcile_pending_rooms().await.unwrap() });
+
+    // Give pass 2 a chance to run if serialization were missing.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        max_inflight.load(Ordering::SeqCst),
+        1,
+        "overlapping reconciliation passes must be serialized per engine"
+    );
+
+    release_pass1.notify_one();
+    t1.await.unwrap();
+    t2.await.unwrap();
+
+    // Final cached state MUST be the newer Redacted response from pass 2 (never overwritten by pass 1).
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl.len(), 1);
+    assert!(matches!(
+        tl[0].content,
+        alkemio_domain::MessageContent::Redacted
+    ));
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sliding_sync_redaction_clears_preview_immediately_while_reconcile_is_stalled() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let room_str = codec.format_room(room_id);
+    let actor = ActorId(Uuid::new_v4());
+    let user_str = codec.format_user(actor);
+    let ev1 = MessageId(Uuid::now_v7());
+    let redact_ev = MessageId(Uuid::now_v7());
+    let ev1_str = codec.format_event(ev1);
+    let redact_ev_str = codec.format_event(redact_ev);
+
+    let sync_step = Arc::new(AtomicUsize::new(0));
+    let sync_step_srv = sync_step.clone();
+    let deliver_redaction = Arc::new(AtomicBool::new(false));
+    let deliver_redaction_srv = deliver_redaction.clone();
+
+    let (base, _) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            let body = serde_json::to_vec(&json!({
+                "versions": ["v1.11"],
+                "unstable_features": { "org.matrix.simplified_msc3575": true }
+            }))
+            .unwrap();
+            (200, body)
+        } else if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            let step = sync_step_srv.fetch_add(1, Ordering::SeqCst);
+            if step == 0 {
+                let body = serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {
+                        room_str.clone(): {
+                            "name": "Stalled Redact Room",
+                            "initial": true,
+                            "required_state": [{
+                                "type": "m.room.create",
+                                "state_key": "",
+                                "sender": user_str,
+                                "origin_server_ts": 1000,
+                                "event_id": "$01960f0c-6c2d-7a2b-8f1e-000000000301",
+                                "content": {}
+                            }],
+                            "timeline": [{
+                                "type": "m.room.message",
+                                "event_id": ev1_str,
+                                "sender": user_str,
+                                "origin_server_ts": 1000,
+                                "content": { "msgtype": "m.text", "body": "sensitive secret" }
+                            }]
+                        }
+                    }
+                }))
+                .unwrap();
+                (200, body)
+            } else if deliver_redaction_srv.swap(false, Ordering::SeqCst) {
+                let body = serde_json::to_vec(&json!({
+                    "pos": format!("{}", step + 1),
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {
+                        room_str.clone(): {
+                            "timeline": [{
+                                "type": "m.room.redaction",
+                                "event_id": redact_ev_str,
+                                "sender": user_str,
+                                "origin_server_ts": 2000,
+                                "redacts": ev1_str,
+                                "content": {}
+                            }]
+                        }
+                    }
+                }))
+                .unwrap();
+                (200, body)
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let body = serde_json::to_vec(&json!({
+                    "pos": format!("{}", step + 1),
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 1 } },
+                    "rooms": {}
+                }))
+                .unwrap();
+                (200, body)
+            }
+        } else if req.method == "GET" && (req.path.contains("/messages?") || req.path.contains("/event/")) {
+            // Reconciliation is permanently failing with 503!
+            (503, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec())
+        } else {
+            (200, b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-stalled-redact".into()),
+            access_token: "tok-stalled-redact".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    engine.start_sync().await.unwrap();
+
+    // First verify initial preview appears on batch 1 while /messages is returning 503.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(rooms) = engine.cached_conversations(&alkemio_domain::ChatFilter::All, false)
+            && let Some(r) = rooms.iter().find(|r| r.id == room_id)
+            && r.last_message_preview.as_deref() == Some("sensitive secret")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Now deliver m.room.redaction via Sliding Sync while /messages & /event STILL return 503:
+    // persisted chat preview MUST clear immediately to None!
+    deliver_redaction.store(true, Ordering::SeqCst);
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(rooms) = engine.cached_conversations(&alkemio_domain::ChatFilter::All, false)
+            && let Some(r) = rooms.iter().find(|r| r.id == room_id)
+            && r.last_message_preview.is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "redacted preview remained visible while /messages reconciliation was returning 503"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    engine.stop_sync().await;
     engine.shutdown().await.unwrap();
 }
