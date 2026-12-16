@@ -1117,9 +1117,10 @@ public final class MessengerStore {
                newest.sendState == .sent,
                newest.id != initialFullyReadEventId
             {
+                let capturedTailId = newest.id
                 let marked = await self.markLatestRead(
                     roomId: roomId,
-                    eventId: newest.id,
+                    eventId: capturedTailId,
                     threadRootId: nil
                 )
                 guard marked,
@@ -1127,7 +1128,18 @@ public final class MessengerStore {
                       self.roomSelectionEpoch == capturedSelection,
                       self.selectedRoomId == roomId
                 else { return }
-                self.onRoomMarkedRead?(roomId)
+                self.refreshCachedRooms()
+                let latestSentId = self.timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
+                let latestUnreadCount = self.selectedRoom?.unreadCount ?? 0
+                if latestSentId == capturedTailId && latestUnreadCount == 0 {
+                    self.onRoomMarkedRead?(roomId)
+                } else if latestUnreadCount > 0 || latestSentId != capturedTailId {
+                    self.unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
+                        unreadCount: max(latestUnreadCount, 1),
+                        fullyReadEventId: capturedTailId,
+                        timeline: self.timeline
+                    )
+                }
             }
         }
     }
@@ -1136,7 +1148,8 @@ public final class MessengerStore {
     /// reaches the bottom of the timeline, receives a new sent message while at the bottom,
     /// or taps the floating scroll-to-bottom button.
     ///
-    /// Preserves the unread divider and delivered notifications if `client.markRead(...)` fails.
+    /// Preserves the unread divider and delivered notifications if `client.markRead(...)` fails
+    /// OR if a newer unread message arrives while `markRead` for an older tail is in flight.
     public func markCurrentRoomReadIfNeeded(force: Bool = false) async {
         guard let roomId = selectedRoomId,
               let newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })
@@ -1150,19 +1163,34 @@ public final class MessengerStore {
             return
         }
 
+        let capturedTailId = newest.id
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
-        let marked = await markLatestRead(roomId: roomId, eventId: newest.id, threadRootId: nil)
+        let marked = await markLatestRead(roomId: roomId, eventId: capturedTailId, threadRootId: nil)
         guard marked,
               sessionEpoch == capturedEpoch,
               roomSelectionEpoch == capturedSelection,
               selectedRoomId == roomId
         else { return }
 
-        unreadDividerBeforeEventId = nil
-        pendingUnreadOpenState = nil
-        onRoomMarkedRead?(roomId)
         refreshCachedRooms()
+        let latestSentId = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
+        let latestUnreadCount = selectedRoom?.unreadCount ?? 0
+        if latestSentId == capturedTailId && latestUnreadCount == 0 {
+            unreadDividerBeforeEventId = nil
+            pendingUnreadOpenState = nil
+            onRoomMarkedRead?(roomId)
+        } else {
+            unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
+                unreadCount: max(latestUnreadCount, 1),
+                fullyReadEventId: capturedTailId,
+                timeline: timeline
+            )
+            pendingUnreadOpenState = (
+                unreadCount: max(latestUnreadCount, 1),
+                fullyReadEventId: capturedTailId
+            )
+        }
     }
 
     /// Scrolls to and briefly highlights a message in the current timeline (e.g. clicking a reply quote).

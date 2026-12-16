@@ -120,6 +120,8 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var sentMessages: [(roomId: String, plain: String, replyTo: String?, threadRoot: String?)] = []
     var markedReadCalls: [(roomId: String, eventId: String, threadRootId: String?)] = []
     var markReadError: Error?
+    var markReadGate: AsyncGate?
+    var preserveUnreadOnMarkReadForOlderTail: Bool = false
     var mutedCalls: [(roomId: String, muted: Bool)] = []
     var urlPreviewsByUrl: [String: FfiUrlPreview] = [:]
     var fetchUrlPreviewError: Error?
@@ -332,13 +334,19 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         loggedOut = true
     }
     func markRead(roomUuid: String, eventUuid: String, `private`: Bool, threadRootUuid: String?) async throws {
+        if let markReadGate {
+            await markReadGate.enterAndWait()
+        }
         if let markReadError {
             throw markReadError
         }
         markedReadCalls.append((roomUuid, eventUuid, threadRootUuid))
         if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
-            rooms[idx].unreadCount = 0
+            let latestSentId = timelines[roomUuid]?.last(where: { $0.sendState == .sent })?.id
             rooms[idx].fullyReadEventId = eventUuid
+            if !preserveUnreadOnMarkReadForOlderTail || latestSentId == nil || latestSentId == eventUuid {
+                rooms[idx].unreadCount = 0
+            }
         }
     }
     func redactMessage(roomUuid: String, targetUuid: String, reason: String?) async throws -> String {
@@ -3447,6 +3455,99 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNil(store.selectedRoomId)
         XCTAssertTrue(store.handleNotificationTap(roomId: "room-fix", accountId: secondAccountId))
         XCTAssertEqual(store.selectedRoomId, "room-fix")
+
+        await store.signOut()
+    }
+
+    func testInFlightMarkReadOfOlderTailPreservesNewerUnreadDividerAndNotification() async {
+        let mockClient = MockAlkemioClient()
+        mockClient.preserveUnreadOnMarkReadForOlderTail = true
+        let gate = AsyncGate()
+        mockClient.markReadGate = gate
+
+        let room = FfiRoomSummary(
+            id: "room-race",
+            matrixRoomId: "!race:alkem.io",
+            kind: .direct,
+            title: "Carol",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 1,
+            highlightCount: 0,
+            lastMessagePreview: "Message 1",
+            lastMessageTsMs: 1_000,
+            typingActorIds: [],
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil,
+            fullyReadEventId: nil,
+            peerReadEventId: nil,
+            peerReadUpToTsMs: nil
+        )
+        let msg1 = FfiTimelineItem(
+            id: "evt-1", matrixEventId: "$1", roomId: "room-race",
+            senderId: "actor-carol", senderName: "Carol", timestampMs: 1_000,
+            bodyPlain: "Message 1", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Message 1")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        let msg2 = FfiTimelineItem(
+            id: "evt-2", matrixEventId: "$2", roomId: "room-race",
+            senderId: "actor-carol", senderName: "Carol", timestampMs: 2_000,
+            bodyPlain: "Message 2", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Message 2")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        mockClient.rooms = [room]
+        mockClient.timelines["room-race"] = [msg1]
+
+        var clearedNotificationsForRooms: [String] = []
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-m2e-race-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        store.onRoomMarkedRead = { clearedNotificationsForRooms.append($0) }
+
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-race")
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-1")
+
+        // 1. Start markRead for msg1 (suspended at gate)
+        let markReadTask = Task { @MainActor in
+            await store.markCurrentRoomReadIfNeeded()
+        }
+        await gate.waitUntilEntered()
+
+        // 2. While markRead(evt-1) is in flight, msg2 arrives with unreadCount = 1
+        mockClient.timelines["room-race"] = [msg1, msg2]
+        mockClient.rooms[0].unreadCount = 1
+        mockClient.rooms[0].lastMessagePreview = "Message 2"
+        mockClient.rooms[0].lastMessageTsMs = 2_000
+        store.refreshCachedTimeline(for: "room-race")
+        store.refreshCachedRooms()
+
+        // 3. Release markRead(evt-1): divider MUST advance to evt-2 (NOT clear) and
+        //    delivered notifications for msg2 MUST NOT be dismissed!
+        await gate.release()
+        await markReadTask.value
+
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-2")
+        XCTAssertTrue(clearedNotificationsForRooms.isEmpty)
+
+        // 4. Subsequent markRead covering evt-2 clears divider & notifications
+        mockClient.markReadGate = nil
+        await store.markCurrentRoomReadIfNeeded()
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+        XCTAssertEqual(clearedNotificationsForRooms, ["room-race"])
 
         await store.signOut()
     }
