@@ -129,16 +129,16 @@ public enum SendKeyBehavior: String, CaseIterable, Identifiable, Codable, Sendab
     }
 
     public var sendButtonTooltip: String {
+        #if os(macOS)
         switch self {
         case .enter:
             return "Send message (Enter · Shift+Enter for new line)"
         case .commandOrControlEnter:
-            #if os(macOS) || os(iOS)
             return "Send message (⌘+Enter · Enter for new line)"
-            #else
-            return "Send message (Ctrl+Enter · Enter for new line)"
-            #endif
         }
+        #else
+        return "Send message"
+        #endif
     }
 }
 

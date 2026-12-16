@@ -110,6 +110,9 @@ public final class MessengerStore {
     private var draftSaveTask: Task<Void, Never>?
     private var typingResetTask: Task<Void, Never>?
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
+    /// Per-(room, threadRoot) in-memory reply drafts so switching threads or rooms can never
+    /// leak or accidentally submit a draft into a different thread.
+    private var threadDrafts: [String: String] = [:]
 
     /// Monotonically increasing session generation counter used to discard stale async
     /// completions from an earlier session or a previously selected room.
@@ -620,6 +623,7 @@ public final class MessengerStore {
         pinnedSearchMessage = nil
         threadItems = []
         threadComposerText = ""
+        threadDrafts.removeAll()
         roomMembers = []
         inspectorMode = .none
         composerText = ""
@@ -705,6 +709,9 @@ public final class MessengerStore {
     public func selectRoom(_ roomId: String) {
         guard selectedRoomId != roomId else { return }
         flushPendingDraftNow()
+        if let prevRoomId = selectedRoomId, case .thread(let prevRoot) = inspectorMode {
+            saveThreadDraft(roomId: prevRoomId, rootId: prevRoot, text: threadComposerText)
+        }
         roomSelectionEpoch &+= 1
         searchRequestEpoch &+= 1
         isSearching = false
@@ -719,6 +726,7 @@ public final class MessengerStore {
         if case .thread = inspectorMode {
             inspectorMode = .none
             threadItems = []
+            threadComposerText = ""
         }
 
         // Restore per-room draft instantly from room summary projection.
@@ -1052,9 +1060,33 @@ public final class MessengerStore {
 
     // MARK: - Threads & Inspector
 
+    private func threadDraftKey(roomId: String, rootId: String) -> String {
+        "\(roomId)|\(rootId)"
+    }
+
+    private func saveThreadDraft(roomId: String, rootId: String, text: String) {
+        let key = threadDraftKey(roomId: roomId, rootId: rootId)
+        if text.isEmpty {
+            threadDrafts.removeValue(forKey: key)
+        } else {
+            threadDrafts[key] = text
+        }
+    }
+
+    public func onThreadComposerTextChanged(_ text: String) {
+        threadComposerText = text
+        if let roomId = selectedRoomId, case .thread(let rootId) = inspectorMode {
+            saveThreadDraft(roomId: roomId, rootId: rootId, text: text)
+        }
+    }
+
     public func openThread(rootMessageId: String) {
         guard let roomId = selectedRoomId else { return }
+        if case .thread(let prevRoot) = inspectorMode, prevRoot != rootMessageId {
+            saveThreadDraft(roomId: roomId, rootId: prevRoot, text: threadComposerText)
+        }
         inspectorMode = .thread(rootMessageId: rootMessageId)
+        threadComposerText = threadDrafts[threadDraftKey(roomId: roomId, rootId: rootMessageId)] ?? ""
         refreshCachedThread(roomId: roomId, rootId: rootMessageId)
         Task {
             await hydrateThreadReplies(roomId: roomId, rootId: rootMessageId)
@@ -1062,10 +1094,19 @@ public final class MessengerStore {
     }
 
     public func toggleInspector(_ mode: InspectorMode) {
+        if let roomId = selectedRoomId, case .thread(let prevRoot) = inspectorMode {
+            saveThreadDraft(roomId: roomId, rootId: prevRoot, text: threadComposerText)
+        }
         if inspectorMode == mode {
             inspectorMode = .none
+            threadComposerText = ""
         } else {
             inspectorMode = mode
+            if case .thread(let rootId) = mode, let roomId = selectedRoomId {
+                threadComposerText = threadDrafts[threadDraftKey(roomId: roomId, rootId: rootId)] ?? ""
+            } else {
+                threadComposerText = ""
+            }
             if mode == .roomInfo, let roomId = selectedRoomId {
                 Task { await loadMembers(for: roomId) }
             }
@@ -1116,6 +1157,7 @@ public final class MessengerStore {
         let text = threadComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         threadComposerText = ""
+        threadDrafts.removeValue(forKey: threadDraftKey(roomId: roomId, rootId: rootId))
 
         do {
             _ = try await client.sendTextMessage(
@@ -1132,12 +1174,14 @@ public final class MessengerStore {
             else { return }
             refreshCachedThread(roomId: roomId, rootId: rootId)
         } catch {
-            if self.sessionEpoch == capturedEpoch,
-               self.selectedRoomId == roomId,
-               case .thread(let activeRoot) = inspectorMode,
-               activeRoot == rootId
-            {
-                threadComposerText = text
+            if self.sessionEpoch == capturedEpoch {
+                saveThreadDraft(roomId: roomId, rootId: rootId, text: text)
+                if self.selectedRoomId == roomId,
+                   case .thread(let activeRoot) = inspectorMode,
+                   activeRoot == rootId
+                {
+                    threadComposerText = text
+                }
             }
             errorBanner = describeError(error)
         }

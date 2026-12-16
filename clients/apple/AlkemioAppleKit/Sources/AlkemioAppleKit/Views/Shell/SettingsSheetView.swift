@@ -29,6 +29,7 @@ public struct SettingsSheetView: View {
                 }
 
                 Section("Conversations") {
+                    #if os(macOS)
                     Picker(
                         "Send messages with",
                         selection: Binding(
@@ -43,6 +44,7 @@ public struct SettingsSheetView: View {
                     Text(sendShortcutHint)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    #endif
                     Toggle("Show archived chats", isOn: $store.showArchivedRooms)
                         .onChange(of: store.showArchivedRooms) { _, _ in
                             store.refreshCachedRooms()
@@ -68,18 +70,16 @@ public struct SettingsSheetView: View {
         .frame(width: 460, height: 430)
     }
 
+    #if os(macOS)
     private var sendShortcutHint: String {
         switch store.sendKeyBehavior {
         case .enter:
             return "Press Enter to send. Shift+Enter always inserts a new line."
         case .commandOrControlEnter:
-            #if os(macOS) || os(iOS)
             return "Press ⌘+Enter to send. Enter and Shift+Enter insert a new line."
-            #else
-            return "Press Ctrl+Enter to send. Enter and Shift+Enter insert a new line."
-            #endif
         }
     }
+    #endif
 
     private var syncStatusLabel: String {
         switch store.syncStatus {

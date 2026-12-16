@@ -239,6 +239,7 @@ public struct TimelineView: View {
                         get: { store.composerText },
                         set: { store.onComposerTextChanged($0) }
                     ),
+                    contextID: store.selectedRoomId ?? "",
                     sendKeyBehavior: store.sendKeyBehavior,
                     maxLines: 6,
                     fontSize: 14

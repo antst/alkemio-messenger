@@ -118,7 +118,11 @@ public struct InspectorView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 ComposerTextInput(
                     placeholder: "Reply in thread…",
-                    text: $store.threadComposerText,
+                    text: Binding(
+                        get: { store.threadComposerText },
+                        set: { store.onThreadComposerTextChanged($0) }
+                    ),
+                    contextID: "\(store.selectedRoomId ?? "")|\(rootId)",
                     sendKeyBehavior: store.sendKeyBehavior,
                     maxLines: 4,
                     fontSize: 13

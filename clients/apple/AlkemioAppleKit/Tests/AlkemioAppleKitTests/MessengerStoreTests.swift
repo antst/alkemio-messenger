@@ -1736,4 +1736,58 @@ final class MessengerStoreTests: XCTestCase {
             )
         }
     }
+
+    func testThreadDraftsAreScopedToRoomAndThreadRoot() async {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            makeRoom(id: "room-a", title: "Room A"),
+            makeRoom(id: "room-b", title: "Room B"),
+        ]
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-thread-drafts-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-a")
+
+        // Type draft in thread A
+        store.openThread(rootMessageId: "root-a")
+        store.onThreadComposerTextChanged("Draft for thread A")
+        XCTAssertEqual(store.threadComposerText, "Draft for thread A")
+
+        // Switch to thread B: composer MUST clear so pressing send never leaks thread A's draft!
+        store.openThread(rootMessageId: "root-b")
+        XCTAssertEqual(store.threadComposerText, "")
+        await store.sendThreadReply()
+        XCTAssertTrue(mockClient.sentMessages.isEmpty)
+
+        // Type draft in thread B and send it to thread B
+        store.onThreadComposerTextChanged("Reply for thread B")
+        await store.sendThreadReply()
+        XCTAssertEqual(mockClient.sentMessages.count, 1)
+        XCTAssertEqual(mockClient.sentMessages[0].roomId, "room-a")
+        XCTAssertEqual(mockClient.sentMessages[0].threadRoot, "root-b")
+        XCTAssertEqual(mockClient.sentMessages[0].plain, "Reply for thread B")
+        XCTAssertEqual(store.threadComposerText, "")
+
+        // Switch back to thread A: draft A is preserved intact!
+        store.openThread(rootMessageId: "root-a")
+        XCTAssertEqual(store.threadComposerText, "Draft for thread A")
+
+        // Switch to room B and open a thread with the same root id: isolated per room!
+        store.selectRoom("room-b")
+        XCTAssertEqual(store.threadComposerText, "")
+        store.openThread(rootMessageId: "root-a")
+        XCTAssertEqual(store.threadComposerText, "")
+
+        // Switch back to room A + thread A: draft A is still intact until sign-out!
+        store.selectRoom("room-a")
+        store.openThread(rootMessageId: "root-a")
+        XCTAssertEqual(store.threadComposerText, "Draft for thread A")
+
+        await store.signOut()
+        XCTAssertEqual(store.threadComposerText, "")
+    }
 }

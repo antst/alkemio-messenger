@@ -98,6 +98,7 @@ public enum ComposerKeyAction: Equatable, Sendable {
 public struct ComposerTextInput: View {
     let placeholder: String
     @Binding var text: String
+    let contextID: String
     let sendKeyBehavior: SendKeyBehavior
     let maxLines: Int
     let fontSize: CGFloat
@@ -107,6 +108,7 @@ public struct ComposerTextInput: View {
     public init(
         placeholder: String,
         text: Binding<String>,
+        contextID: String = "",
         sendKeyBehavior: SendKeyBehavior,
         maxLines: Int = 6,
         fontSize: CGFloat = 14,
@@ -115,6 +117,7 @@ public struct ComposerTextInput: View {
     ) {
         self.placeholder = placeholder
         self._text = text
+        self.contextID = contextID
         self.sendKeyBehavior = sendKeyBehavior
         self.maxLines = max(1, maxLines)
         self.fontSize = fontSize
@@ -134,6 +137,7 @@ public struct ComposerTextInput: View {
             }
             MacComposerTextView(
                 text: $text,
+                contextID: contextID,
                 sendKeyBehavior: sendKeyBehavior,
                 maxLines: maxLines,
                 fontSize: fontSize,
@@ -157,9 +161,7 @@ public struct ComposerTextInput: View {
         .font(.system(size: fontSize))
         .lineLimit(1...maxLines)
         .onSubmit {
-            if sendKeyBehavior == .enter {
-                onSend()
-            }
+            onSend()
         }
         #endif
     }
@@ -222,6 +224,7 @@ private final class AlkemioComposerNSTextView: NSTextView {
 
 private struct MacComposerTextView: NSViewRepresentable {
     @Binding var text: String
+    let contextID: String
     let sendKeyBehavior: SendKeyBehavior
     let maxLines: Int
     let fontSize: CGFloat
@@ -291,16 +294,22 @@ private struct MacComposerTextView: NSViewRepresentable {
         if textView.font != desiredFont {
             textView.font = desiredFont
         }
-        if text != context.coordinator.lastSyncedText {
+        let contextChanged = contextID != context.coordinator.lastContextID
+        if contextChanged || text != context.coordinator.lastSyncedText {
             if textView.hasMarkedText() {
+                textView.inputContext?.discardMarkedText()
                 textView.unmarkText()
+            }
+            if contextChanged {
+                textView.undoManager?.removeAllActions()
             }
             if textView.string != text {
                 textView.string = text
-                let endPos = (text as NSString).length
-                textView.setSelectedRange(NSRange(location: endPos, length: 0))
             }
+            let endPos = (text as NSString).length
+            textView.setSelectedRange(NSRange(location: endPos, length: 0))
             context.coordinator.lastSyncedText = text
+            context.coordinator.lastContextID = contextID
             scrollView.invalidateIntrinsicContentSize()
         }
     }
@@ -344,10 +353,12 @@ private struct MacComposerTextView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MacComposerTextView
         var lastSyncedText: String
+        var lastContextID: String
 
         init(parent: MacComposerTextView) {
             self.parent = parent
             self.lastSyncedText = parent.text
+            self.lastContextID = parent.contextID
         }
 
         func textDidChange(_ notification: Notification) {
