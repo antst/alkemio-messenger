@@ -225,7 +225,11 @@ public final class MessengerStore {
     private var inflightUrlPreviewTasks: [String: Task<FfiUrlPreview?, Never>] = [:]
     /// Snapshot of unread state captured on `selectRoom` so cold history hydration can still place
     /// the `"Unread Messages"` divider accurately and defer `markRead` until the user reaches bottom.
-    private var pendingUnreadOpenState: (unreadCount: UInt32, fullyReadEventId: String?)?
+    private var pendingUnreadOpenState: (
+        unreadCount: UInt32,
+        fullyReadEventId: String?,
+        fullyReadUpToTsMs: Int64?
+    )?
     /// Unfiltered non-archived rooms snapshot used for Dock badge count & notification diffing
     /// so switching sidebar filter pills (e.g. `Groups` or `Unread`) never skews badge totals.
     private var allNonArchivedRooms: [FfiRoomSummary] = []
@@ -374,23 +378,26 @@ public final class MessengerStore {
     /// Computes the event ID directly before which the `"Unread Messages"` divider should appear.
     ///
     /// - Returns `nil` when `unreadCount == 0` or `timeline` is empty.
-    /// - If `fullyReadEventId` is found in `timeline` with at least one newer item after it,
-    ///   places the divider directly after `fullyReadEventId` (i.e. before `timeline[idx + 1]`).
+    /// - If `fullyReadEventId` is found in `timeline`: returns `timeline[idx + 1].id` if a newer
+    ///   item exists, else `nil`.
+    /// - Otherwise, if `fullyReadUpToTsMs` is known (e.g. a redacted or unwindowed marker):
+    ///   returns the first item in `timeline` with `timestampMs > fullyReadUpToTsMs` (or `nil`
+    ///   if the marker is ahead of the cached timeline tail).
     /// - Otherwise falls back to before the last `min(Int(unreadCount), timeline.count)` items.
     public static func computeUnreadDividerEventId(
         unreadCount: UInt32,
         fullyReadEventId: String?,
+        fullyReadUpToTsMs: Int64? = nil,
         timeline: [FfiTimelineItem]
     ) -> String? {
         guard unreadCount > 0, !timeline.isEmpty else { return nil }
         if let fullyReadEventId,
            let idx = timeline.firstIndex(where: { $0.id == fullyReadEventId })
         {
-            guard idx + 1 < timeline.count else {
-                // `fullyReadEventId` already covers the latest item in the timeline.
-                return nil
-            }
-            return timeline[idx + 1].id
+            return idx + 1 < timeline.count ? timeline[idx + 1].id : nil
+        }
+        if let fullyReadUpToTsMs {
+            return timeline.first(where: { $0.timestampMs > fullyReadUpToTsMs })?.id
         }
         let count = min(Int(unreadCount), timeline.count)
         let firstUnreadIndex = timeline.count - count
@@ -1022,8 +1029,14 @@ public final class MessengerStore {
         }
 
         let prevMarker = pendingUnreadOpenState?.fullyReadEventId
+        let prevTsMs = pendingUnreadOpenState?.fullyReadUpToTsMs
         let roomMarker = room?.fullyReadEventId
-        if let roomMarker,
+        let effectiveTsMs = room?.fullyReadUpToTsMs ?? prevTsMs
+
+        // When `fullyReadUpToTsMs` is not yet known (e.g. an unhydrated marker from another device),
+        // avoid falling back to placing the divider before an already-read cached item.
+        if effectiveTsMs == nil,
+           let roomMarker,
            !timeline.contains(where: { $0.id == roomMarker }),
            let anchor = [prevMarker, fallbackFullyReadId]
                .compactMap({ $0 })
@@ -1031,14 +1044,11 @@ public final class MessengerStore {
                    candidate != roomMarker && timeline.contains(where: { $0.id == candidate })
                })
         {
-            // Monotonic `room.fullyReadEventId` has advanced past the currently cached timeline
-            // tail (e.g. read on another device before newer messages hydrated). Never fall back
-            // to placing the divider before an already-read cached item; keep `anchor` until the
-            // newer timeline hydrates.
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = (
                 unreadCount: latestUnreadCount,
-                fullyReadEventId: anchor
+                fullyReadEventId: anchor,
+                fullyReadUpToTsMs: nil
             )
             return
         }
@@ -1047,11 +1057,13 @@ public final class MessengerStore {
         unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
             unreadCount: latestUnreadCount,
             fullyReadEventId: effectiveFullyReadId,
+            fullyReadUpToTsMs: effectiveTsMs,
             timeline: timeline
         )
         pendingUnreadOpenState = (
             unreadCount: latestUnreadCount,
-            fullyReadEventId: effectiveFullyReadId
+            fullyReadEventId: effectiveFullyReadId,
+            fullyReadUpToTsMs: effectiveTsMs
         )
     }
 
@@ -1134,9 +1146,11 @@ public final class MessengerStore {
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
         let initialUnreadCount = initialRoom?.unreadCount ?? 0
         let initialFullyReadEventId = initialRoom?.fullyReadEventId
+        let initialFullyReadUpToTsMs = initialRoom?.fullyReadUpToTsMs
         pendingUnreadOpenState = (
             unreadCount: initialUnreadCount,
-            fullyReadEventId: initialFullyReadEventId
+            fullyReadEventId: initialFullyReadEventId,
+            fullyReadUpToTsMs: initialFullyReadUpToTsMs
         )
 
         // Restore per-room draft instantly from room summary projection.
@@ -1147,6 +1161,7 @@ public final class MessengerStore {
         unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
             unreadCount: initialUnreadCount,
             fullyReadEventId: initialFullyReadEventId,
+            fullyReadUpToTsMs: initialFullyReadUpToTsMs,
             timeline: timeline
         )
 
@@ -1167,6 +1182,7 @@ public final class MessengerStore {
                 self.unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
                     unreadCount: pending.unreadCount,
                     fullyReadEventId: pending.fullyReadEventId,
+                    fullyReadUpToTsMs: pending.fullyReadUpToTsMs,
                     timeline: self.timeline
                 )
             }

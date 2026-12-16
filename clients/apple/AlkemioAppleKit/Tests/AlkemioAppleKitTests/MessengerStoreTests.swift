@@ -3053,6 +3053,7 @@ final class MessengerStoreTests: XCTestCase {
             isArchived: false,
             draftText: nil,
             fullyReadEventId: "evt-1",
+            fullyReadUpToTsMs: 1_000,
             peerReadEventId: "evt-2",
             peerReadUpToTsMs: 2_000
         )
@@ -3341,6 +3342,7 @@ final class MessengerStoreTests: XCTestCase {
             isArchived: false,
             draftText: nil,
             fullyReadEventId: "evt-1",
+            fullyReadUpToTsMs: 1_000,
             peerReadEventId: nil,
             peerReadUpToTsMs: nil
         )
@@ -3494,6 +3496,7 @@ final class MessengerStoreTests: XCTestCase {
             isArchived: false,
             draftText: nil,
             fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil,
             peerReadEventId: nil,
             peerReadUpToTsMs: nil
         )
@@ -3737,6 +3740,39 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(clearedNotificationsForRooms, ["room-race"])
         XCTAssertEqual(mockClient.markedReadCalls.count, markReadCountBefore)
 
+        // 8. Redacted marker boundary via `fullyReadUpToTsMs`: timeline starts at [msg1(1000), msg2(2000)],
+        //    another device reads through redacted `evt-redacted-c` (`fullyReadUpToTsMs = 3000`) while
+        //    `evt-after-redacted-d` (4000) is unread -> before D hydrates divider is nil; once D hydrates
+        //    while redacted C stays absent (`[msg1, msg2, msgAfterRedactedD]`), divider lands on D!
+        mockClient.rooms[0].unreadCount = 1
+        mockClient.rooms[0].fullyReadEventId = "evt-1"
+        mockClient.rooms[0].fullyReadUpToTsMs = 1_000
+        store.refreshCachedRooms()
+        store.selectRoom("room-other-tmp-2")
+        mockClient.timelines["room-race"] = [msg1, msg2]
+        store.selectRoom("room-race")
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-2")
+
+        mockClient.rooms[0].fullyReadEventId = "evt-redacted-c"
+        mockClient.rooms[0].fullyReadUpToTsMs = 3_000
+        mockClient.rooms[0].unreadCount = 1
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+
+        let msgAfterRedactedD = FfiTimelineItem(
+            id: "evt-after-redacted-d", matrixEventId: "$dr", roomId: "room-race",
+            senderId: "actor-carol", senderName: "Carol", timestampMs: 4_000,
+            bodyPlain: "After redacted C", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "After redacted C")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        mockClient.timelines["room-race"] = [msg1, msg2, msgAfterRedactedD]
+        store.handleCoreEvent(.timelineUpdated(roomId: "room-race"))
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-after-redacted-d")
+
         await store.signOut()
     }
 }
@@ -3775,6 +3811,7 @@ private extension FfiRoomSummary {
             isArchived: isArchived,
             draftText: draftText,
             fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil,
             peerReadEventId: nil,
             peerReadUpToTsMs: nil
         )
