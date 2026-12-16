@@ -287,11 +287,24 @@ impl MatrixAdapter {
         client: &Client,
         id: &str,
     ) -> DomainResult<matrix_sdk::SlidingSync> {
-        use matrix_sdk::{SlidingSyncList, SlidingSyncMode};
+        use matrix_sdk::{
+            SlidingSyncList, SlidingSyncMode,
+            ruma::{
+                api::client::sync::sync_events::v5::request::ListFilters,
+                directory::RoomTypeFilter, room::RoomType,
+            },
+        };
+
+        // Exclude `m.space` on the wire (ADR-0009): MVP defaults strictly to Conversations
+        // (DMs & Groups); non-conversation rooms carrying `io.alkemio.room_context` are
+        // additionally filtered out in `snapshot_rooms_from` until user opt-in (`server-go#283`).
+        let mut filters = ListFilters::default();
+        filters.not_room_types = vec![RoomTypeFilter::from(Some(RoomType::Space))];
 
         // Growing mode pages in batches without capping the user's room list at a fixed ceiling.
         let all_rooms = SlidingSyncList::builder("all_conversations")
             .sync_mode(SlidingSyncMode::new_growing(SLIDING_SYNC_BATCH_SIZE))
+            .filters(Some(filters))
             .timeline_limit(1)
             .required_state(vec![
                 (StateEventType::RoomCreate, "".into()),

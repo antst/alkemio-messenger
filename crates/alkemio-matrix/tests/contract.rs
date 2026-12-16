@@ -755,6 +755,197 @@ async fn sliding_sync_renews_bearer_from_token_provider_after_401() {
 }
 
 #[tokio::test]
+async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_context() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let conv_room = RoomId(Uuid::new_v4());
+    let content_room = RoomId(Uuid::new_v4());
+    let owning_space = RoomId(Uuid::new_v4());
+    let conv_wire = codec.format_room(conv_room);
+    let content_wire = codec.format_room(content_room);
+    let space_wire = codec.format_room(owning_space);
+    let actor_wire = codec.format_user(actor);
+
+    let conv_wire_h = conv_wire.clone();
+    let content_wire_h = content_wire.clone();
+    let space_wire_h = space_wire.clone();
+    let actor_wire_h = actor_wire.clone();
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            let body = serde_json::to_vec(&json!({
+                "versions": ["v1.11"],
+                "unstable_features": { "org.matrix.simplified_msc3575": true }
+            }))
+            .unwrap();
+            (200, "application/json", body)
+        } else if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            let body = serde_json::to_vec(&json!({
+                "pos": "1",
+                "lists": {
+                    "all_conversations": {
+                        "count": 2,
+                        "ops": [{
+                            "op": "SYNC",
+                            "range": [0, 1],
+                            "room_ids": [conv_wire_h, content_wire_h]
+                        }]
+                    }
+                },
+                "rooms": {
+                    conv_wire_h.clone(): {
+                        "initial": true,
+                        "name": "Core Team",
+                        "required_state": [
+                            {
+                                "type": "m.room.create",
+                                "state_key": "",
+                                "sender": actor_wire_h,
+                                "event_id": "$01960f0c-0000-7000-8000-000000000001",
+                                "origin_server_ts": 1000,
+                                "content": { "room_version": "11" }
+                            },
+                            {
+                                "type": "m.room.name",
+                                "state_key": "",
+                                "sender": actor_wire_h,
+                                "event_id": "$01960f0c-0000-7000-8000-000000000002",
+                                "origin_server_ts": 1001,
+                                "content": { "name": "Core Team" }
+                            },
+                            {
+                                "type": "m.room.member",
+                                "state_key": actor_wire_h,
+                                "sender": actor_wire_h,
+                                "event_id": "$01960f0c-0000-7000-8000-000000000003",
+                                "origin_server_ts": 1002,
+                                "content": { "membership": "join" }
+                            }
+                        ],
+                        "timeline": []
+                    },
+                    content_wire_h.clone(): {
+                        "initial": true,
+                        "name": "Forum Topic",
+                        "required_state": [
+                            {
+                                "type": "m.room.create",
+                                "state_key": "",
+                                "sender": actor_wire_h,
+                                "event_id": "$01960f0c-0000-7000-8000-000000000011",
+                                "origin_server_ts": 1000,
+                                "content": { "room_version": "11" }
+                            },
+                            {
+                                "type": "m.room.name",
+                                "state_key": "",
+                                "sender": actor_wire_h,
+                                "event_id": "$01960f0c-0000-7000-8000-000000000012",
+                                "origin_server_ts": 1001,
+                                "content": { "name": "Forum Topic" }
+                            },
+                            {
+                                "type": "m.room.member",
+                                "state_key": actor_wire_h,
+                                "sender": actor_wire_h,
+                                "event_id": "$01960f0c-0000-7000-8000-000000000013",
+                                "origin_server_ts": 1002,
+                                "content": { "membership": "join" }
+                            },
+                            {
+                                "type": "io.alkemio.room_context",
+                                "state_key": "",
+                                "sender": actor_wire_h,
+                                "event_id": "$01960f0c-0000-7000-8000-000000000014",
+                                "origin_server_ts": 1003,
+                                "content": { "owning_space_id": space_wire_h }
+                            }
+                        ],
+                        "timeline": []
+                    }
+                }
+            }))
+            .unwrap();
+            (200, "application/json", body)
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: actor,
+        matrix_user_id: actor_wire,
+        device_id: DeviceId("dev-conv-only".into()),
+        access_token: "tok-conv".into(),
+        refresh_token: None,
+        expires_at_unix_secs: None,
+    };
+
+    let adapter = MatrixAdapter::connect(
+        &session,
+        tmp.path(),
+        reqwest::Client::new(),
+        Arc::new(StaticToken("tok-conv".into())),
+    )
+    .await
+    .unwrap();
+
+    let seen_rooms: Arc<Mutex<Vec<RoomId>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_rooms_cb = seen_rooms.clone();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let stop_on_batch = stop_tx.clone();
+    let loop_handle = tokio::spawn(async move {
+        adapter
+            .run_sliding_sync_loop(
+                stop_rx,
+                |_status| {},
+                move |batch| {
+                    let seen_rooms_cb = seen_rooms_cb.clone();
+                    let stop_on_batch = stop_on_batch.clone();
+                    async move {
+                        *seen_rooms_cb.lock().unwrap() = batch.rooms.iter().map(|r| r.id).collect();
+                        let _ = stop_on_batch.send(true);
+                    }
+                },
+            )
+            .await;
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), loop_handle)
+        .await
+        .expect("sliding sync did not deliver initial batch in time")
+        .unwrap();
+
+    // Verify wire request excludes `m.space` via `not_room_types`
+    let reqs = recorded.lock().unwrap();
+    let sync_req = reqs
+        .iter()
+        .find(|r| {
+            r.path
+                .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        })
+        .expect("expected sliding sync request");
+    let sync_body: Value = serde_json::from_str(&sync_req.body).unwrap();
+    assert_eq!(
+        sync_body["lists"]["all_conversations"]["filters"]["not_room_types"],
+        json!(["m.space"])
+    );
+
+    // Verify only the Conversation room survived; the `io.alkemio.room_context` content room
+    // was filtered out!
+    let rooms = seen_rooms.lock().unwrap();
+    assert_eq!(*rooms, vec![conv_room]);
+}
+
+#[tokio::test]
 async fn send_authed_propagates_retryable_refresh_failure_instead_of_unauthenticated() {
     struct UnavailableRefreshToken;
 
