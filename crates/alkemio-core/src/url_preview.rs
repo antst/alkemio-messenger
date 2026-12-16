@@ -1,3 +1,4 @@
+use std::io::Cursor;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -7,6 +8,7 @@ use alkemio_domain::{
     sanitize_external_preview_url,
 };
 use alkemio_store::LocalStore;
+use image::{ImageFormat, ImageReader, Limits};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
 use url::{Host, Url};
 
@@ -314,149 +316,29 @@ fn is_safe_raster_image_content_type(media_type: &str) -> bool {
 }
 
 const MAX_IMAGE_DIMENSION: u32 = 8192;
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Verifies that downloaded thumbnail bytes match a real, complete, non-truncated raster image
-/// matching `media_type` with sane decoded dimensions (`1..=8192` in both axes).
+/// Decodes the complete raster image using the real `image` crate format decoders with strict
+/// dimension (`1..=8192`) and allocation (`32 MiB`) limits, ensuring every cached thumbnail is a
+/// complete, structurally valid, decodable image matching `media_type` (rejecting `IHDR`+`IEND`
+/// without `IDAT`, `VP8X` without image chunk, truncated files, and decompression bombs).
 fn verify_raster_image(media_type: &str, bytes: &[u8]) -> bool {
-    match media_type {
-        "image/png" => verify_png(bytes),
-        "image/jpeg" | "image/jpg" => verify_jpeg(bytes),
-        "image/gif" => verify_gif(bytes),
-        "image/webp" => verify_webp(bytes),
-        _ => false,
-    }
-}
-
-fn valid_dims(w: u32, h: u32) -> bool {
-    (1..=MAX_IMAGE_DIMENSION).contains(&w) && (1..=MAX_IMAGE_DIMENSION).contains(&h)
-}
-
-fn verify_png(bytes: &[u8]) -> bool {
-    if bytes.len() < 33 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-        return false;
-    }
-    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
-        return false;
-    }
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    if !valid_dims(width, height) {
-        return false;
-    }
-    // Walk chunk boundaries to confirm structural completeness through the `IEND` chunk.
-    let mut pos = 8usize;
-    let mut saw_iend = false;
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        let chunk_type = &bytes[pos + 4..pos + 8];
-        let Some(next) = pos.checked_add(12).and_then(|p| p.checked_add(len)) else {
-            return false;
-        };
-        if next > bytes.len() {
-            return false;
-        }
-        if chunk_type == b"IEND" {
-            saw_iend = len == 0 && next == bytes.len();
-            break;
-        }
-        pos = next;
-    }
-    saw_iend
-}
-
-fn verify_jpeg(bytes: &[u8]) -> bool {
-    if bytes.len() < 12 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return false;
-    }
-    // Must end cleanly with JPEG EOI marker (`0xFF 0xD9`).
-    if bytes[bytes.len() - 2] != 0xFF || bytes[bytes.len() - 1] != 0xD9 {
-        return false;
-    }
-    let mut i = 2usize;
-    while i + 1 < bytes.len() {
-        while i < bytes.len() && bytes[i] != 0xFF {
-            i += 1;
-        }
-        while i < bytes.len() && bytes[i] == 0xFF {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let marker = bytes[i];
-        i += 1;
-        // Standalone markers with no length field (RST0..RST7, TEM, SOI, EOI).
-        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD9) {
-            if marker == 0xD9 {
-                break;
-            }
-            continue;
-        }
-        if i + 2 > bytes.len() {
-            return false;
-        }
-        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-        if seg_len < 2 || i + seg_len > bytes.len() {
-            return false;
-        }
-        // Start-of-Frame markers carrying image dimensions (excludes DHT=0xC4, JPG=0xC8, DAC=0xCC).
-        if matches!(
-            marker,
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-        ) {
-            if seg_len < 7 {
-                return false;
-            }
-            let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
-            let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-            return valid_dims(width, height);
-        }
-        // SOS (0xDA) begins entropy-coded scan; SOF must appear before SOS.
-        if marker == 0xDA {
-            return false;
-        }
-        i += seg_len;
-    }
-    false
-}
-
-fn verify_gif(bytes: &[u8]) -> bool {
-    if bytes.len() < 14 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
-        return false;
-    }
-    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
-    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
-    valid_dims(width, height) && *bytes.last().unwrap_or(&0) == 0x3B
-}
-
-fn verify_webp(bytes: &[u8]) -> bool {
-    if bytes.len() < 21 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return false;
-    }
-    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if riff_size.checked_add(8) != Some(bytes.len()) {
-        return false;
-    }
-    match &bytes[12..16] {
-        b"VP8X" if bytes.len() >= 30 => {
-            let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
-            let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
-            valid_dims(w, h)
-        }
-        b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
-            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
-            let w = 1 + (bits & 0x3FFF);
-            let h = 1 + ((bits >> 14) & 0x3FFF);
-            valid_dims(w, h)
-        }
-        b"VP8 " if bytes.len() >= 30 && &bytes[23..26] == b"\x9d\x01\x2a" => {
-            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
-            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
-            valid_dims(w, h)
-        }
-        _ => false,
+    let format = match media_type {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::WebP,
+        _ => return false,
+    };
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    match reader.decode() {
+        Ok(img) => img.width() >= 1 && img.height() >= 1,
+        Err(_) => false,
     }
 }
 
@@ -657,6 +539,22 @@ mod tests {
             .await
             .is_none(),
             "truncated PNG without IEND must be rejected"
+        );
+
+        // Incomplete PNG (`IHDR` immediately followed by `IEND` with NO `IDAT`) and incomplete
+        // WebP (`VP8X` header with NO image chunk) MUST be rejected by full image decoding!
+        let ihdr_iend_only = b"\x89PNG\r\n\x1a\n\
+            \x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\
+            \x00\x00\x00\x00IEND\xaeB`\x82";
+        assert!(
+            !verify_raster_image("image/png", ihdr_iend_only),
+            "PNG missing IDAT must fail full decode"
+        );
+        let vp8x_only =
+            b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        assert!(
+            !verify_raster_image("image/webp", vp8x_only),
+            "WebP VP8X without image chunk must fail full decode"
         );
 
         // Oversized > 2 MiB image must be rejected cleanly via Content-Length or streaming overflow.

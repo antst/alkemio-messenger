@@ -147,7 +147,6 @@ pub fn extract_html_url_preview(
     let mut og_site_name: Option<String> = None;
     let mut og_image: Option<String> = None;
     let mut twitter_image: Option<String> = None;
-    let mut og_url: Option<String> = None;
 
     let mut rest = slice;
     while let Some(lt) = rest.find('<') {
@@ -269,12 +268,8 @@ pub fn extract_html_url_preview(
                 if og_image.is_none() {
                     og_image = resolve_preview_url(&raw_content, base_url.as_ref());
                 }
-            } else if key.eq_ignore_ascii_case("twitter:image") {
-                if twitter_image.is_none() {
-                    twitter_image = resolve_preview_url(&raw_content, base_url.as_ref());
-                }
-            } else if key.eq_ignore_ascii_case("og:url") && og_url.is_none() {
-                og_url = resolve_preview_url(&raw_content, base_url.as_ref());
+            } else if key.eq_ignore_ascii_case("twitter:image") && twitter_image.is_none() {
+                twitter_image = resolve_preview_url(&raw_content, base_url.as_ref());
             }
         }
     }
@@ -293,7 +288,9 @@ pub fn extract_html_url_preview(
             .filter(|h| !h.is_empty())
     });
 
-    let canonical_url = og_url.unwrap_or_else(|| final_url.to_string());
+    // Never override `canonical_url` with page-supplied `og:url` (which could point to a
+    // different origin than the link the user actually saw in the message).
+    let canonical_url = final_url.to_string();
     let image_url = og_image.or(twitter_image);
 
     Some(UrlPreview {
@@ -563,7 +560,7 @@ mod tests {
           <meta property="og:title" content="  Alkemio   Messenger &mdash; Native  " />
           <meta property="og:description" content="Fast Rust + SwiftUI chat." />
           <meta property="og:image" content="/assets/og-card.png" />
-          <meta property="og:url" content="https://alkem.io/messenger#section" />
+          <meta property="og:url" content="https://evil.example/phish" />
         </head>
         <body><meta property="og:title" content="Ignored body meta" /></body>
         </html>

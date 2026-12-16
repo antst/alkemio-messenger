@@ -436,15 +436,13 @@ impl LocalStore {
                 // Local per-room mute is owned by `alkemio-store` until `server-go` supports
                 // per-room push rules; preserve it across Sliding Sync ticks.
                 merged.is_muted = prev.is_muted;
-                // Preserve `m.fully_read` across sync ticks without regressing to an older
-                // event or letting an uncached old marker block a newer cached marker:
+                // Preserve `m.fully_read` across sync ticks without regressing or guessing order
+                // when either anchor's timestamp is uncached:
                 // - `(Some(it), Some(pt))`: adopt `inc_id` iff `it >= pt`.
-                // - `(Some(_), None)`: `prev_id` is an uncached old anchor outside cached history
-                //   while `inc_id` is in cached history -> adopt `inc_id` immediately.
-                // - `(None, Some(_))`: `prev_id` is cached while `inc_id` is uncached -> keep
-                //   `prev_id` for now and defer `inc_id` in `room_pending_receipts` to resolve on
-                //   hydration (prevents stale uncached sync ticks from regressing local `mark_read`).
-                // - `(None, None)`: adopt the server's latest `inc_id`.
+                // - Otherwise: defer `inc_id` in `room_pending_receipts` (`kind = 'fully_read'`)
+                //   AND enqueue any uncached anchor (`prev_id` / `inc_id`) into `room_dirty_targets`
+                //   so reconciliation fetches its exact `origin_server_ts` via `/event/{id}` and
+                //   `resolve_pending_receipts_on` compares both timestamps deterministically!
                 merged.fully_read_event_id = match (
                     merged.fully_read_event_id,
                     prev.fully_read_event_id,
@@ -456,13 +454,30 @@ impl LocalStore {
                         match (inc_ts, prev_ts) {
                             (Some(it), Some(pt)) if it >= pt => Some(inc_id),
                             (Some(_), Some(_)) => Some(prev_id),
-                            (Some(_), None) | (None, None) => Some(inc_id),
-                            (None, Some(_)) => {
+                            _ => {
                                 tx.execute(
                                     "INSERT OR IGNORE INTO room_pending_receipts (room_id, kind, event_id) VALUES (?1, 'fully_read', ?2)",
                                     params![room_key, inc_id.0.to_string()],
                                 )
                                 .map_err(sql_err)?;
+                                if inc_ts.is_none() {
+                                    let rev = allocate_dirty_target_rev_on(&tx)?;
+                                    tx.execute(
+                                        "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
+                                         ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
+                                        params![room_key, inc_id.0.to_string(), rev],
+                                    )
+                                    .map_err(sql_err)?;
+                                }
+                                if prev_ts.is_none() {
+                                    let rev = allocate_dirty_target_rev_on(&tx)?;
+                                    tx.execute(
+                                        "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
+                                         ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
+                                        params![room_key, prev_id.0.to_string(), rev],
+                                    )
+                                    .map_err(sql_err)?;
+                                }
                                 Some(prev_id)
                             }
                         }
@@ -1562,14 +1577,39 @@ impl LocalStore {
         Ok(Some(room))
     }
 
-    /// Persists an optimistic/confirmed local `m.fully_read` update immediately after `mark_read`
-    /// succeeds so chat-open unread dividers and unread badges reflect it without waiting for
-    /// the next Sliding Sync round-trip.
+    /// Persists an optimistic/confirmed local `m.fully_read` update when the authoritative server
+    /// marker could not be re-read. Never overwrites an uncached existing anchor blindly: if
+    /// either anchor's timestamp is unknown, defers comparison in `room_pending_receipts` and
+    /// enqueues any uncached anchor in `room_dirty_targets` so reconciliation resolves exact order.
     pub fn set_room_fully_read(
         &self,
         room_id: RoomId,
         event_id: MessageId,
         clear_unread: bool,
+    ) -> DomainResult<Option<RoomSummary>> {
+        self.set_room_fully_read_inner(room_id, event_id, clear_unread, false)
+    }
+
+    /// Persists the server-authoritative `m.fully_read` marker returned directly by
+    /// `GET /_matrix/client/v3/user/{userId}/rooms/{roomId}/account_data/m.fully_read` after
+    /// `POST /read_markers` (`server-go`'s `matrix_read_marks.sql` guarantees server monotonicity).
+    /// Still verifies that `event_id` covers `last_message_id`/`last_message_ts_ms` before
+    /// clearing `unread_count` and `highlight_count`.
+    pub fn set_room_fully_read_authoritative(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+        clear_unread: bool,
+    ) -> DomainResult<Option<RoomSummary>> {
+        self.set_room_fully_read_inner(room_id, event_id, clear_unread, true)
+    }
+
+    fn set_room_fully_read_inner(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+        clear_unread: bool,
+        authoritative: bool,
     ) -> DomainResult<Option<RoomSummary>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
@@ -1588,39 +1628,57 @@ impl LocalStore {
         let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
         let new_ts = message_timestamp_on(&tx, &room_key, event_id)?;
 
-        // Guard against regressing `fully_read_event_id` when a newer cached event was already
-        // marked read, without letting an uncached old marker block a confirmed newer marker:
-        // - `(Some(nt), Some(pt))`: adopt iff `nt >= pt`.
-        // - `(Some(_), None)` or `(None, None)`: confirmed `mark_read` supersedes an uncached
-        //   anchor immediately.
-        // - `(None, Some(_))`: defer in `room_pending_receipts` until `event_id` hydrates.
-        let adopted = match room.fully_read_event_id {
-            Some(prev_id) if prev_id == event_id => true,
-            Some(prev_id) => {
-                let prev_ts = message_timestamp_on(&tx, &room_key, prev_id)?;
-                match (new_ts, prev_ts) {
-                    (Some(nt), Some(pt)) if nt >= pt => {
-                        room.fully_read_event_id = Some(event_id);
-                        true
-                    }
-                    (Some(_), Some(_)) => false,
-                    (Some(_), None) | (None, None) => {
-                        room.fully_read_event_id = Some(event_id);
-                        true
-                    }
-                    (None, Some(_)) => {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO room_pending_receipts (room_id, kind, event_id) VALUES (?1, 'fully_read', ?2)",
-                            params![room_key, event_id.0.to_string()],
-                        )
-                        .map_err(sql_err)?;
-                        false
+        let adopted = if authoritative {
+            room.fully_read_event_id = Some(event_id);
+            tx.execute(
+                "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = 'fully_read'",
+                params![room_key],
+            )
+            .map_err(sql_err)?;
+            true
+        } else {
+            match room.fully_read_event_id {
+                Some(prev_id) if prev_id == event_id => true,
+                Some(prev_id) => {
+                    let prev_ts = message_timestamp_on(&tx, &room_key, prev_id)?;
+                    match (new_ts, prev_ts) {
+                        (Some(nt), Some(pt)) if nt >= pt => {
+                            room.fully_read_event_id = Some(event_id);
+                            true
+                        }
+                        (Some(_), Some(_)) => false,
+                        _ => {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO room_pending_receipts (room_id, kind, event_id) VALUES (?1, 'fully_read', ?2)",
+                                params![room_key, event_id.0.to_string()],
+                            )
+                            .map_err(sql_err)?;
+                            if new_ts.is_none() {
+                                let rev = allocate_dirty_target_rev_on(&tx)?;
+                                tx.execute(
+                                    "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
+                                     ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
+                                    params![room_key, event_id.0.to_string(), rev],
+                                )
+                                .map_err(sql_err)?;
+                            }
+                            if prev_ts.is_none() {
+                                let rev = allocate_dirty_target_rev_on(&tx)?;
+                                tx.execute(
+                                    "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
+                                     ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
+                                    params![room_key, prev_id.0.to_string(), rev],
+                                )
+                                .map_err(sql_err)?;
+                            }
+                            false
+                        }
                     }
                 }
-            }
-            None => {
-                room.fully_read_event_id = Some(event_id);
-                true
+                None => {
+                    room.fully_read_event_id = Some(event_id);
+                    true
+                }
             }
         };
 
@@ -2740,12 +2798,9 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
                         }
                         true
                     }
-                    // Current anchor is outside cached history while pending `eid` is cached:
-                    // advance immediately instead of staying blocked indefinitely.
-                    None => {
-                        room.fully_read_event_id = Some(eid);
-                        true
-                    }
+                    // Wait until `cur_id` (enqueued in `room_dirty_targets`) is also hydrated
+                    // so ordering is strictly by timestamp and never guesses backward.
+                    None => false,
                 },
             };
             if can_resolve {
@@ -3913,14 +3968,17 @@ mod tests {
             Some(msg3)
         );
 
-        // An uncached ancient `fully_read_event_id` MUST NOT block a confirmed `mark_read` on a
-        // cached message (e.g. room with 500 messages where old marker #10 is outside cache).
+        // Uncached existing marker (`other_device_newer`, ts=9000) MUST NOT be blindly overwritten
+        // by non-authoritative `set_room_fully_read(latest_cached, ts=5000)`: it defers and enqueues
+        // the uncached anchor into `room_dirty_targets` so reconciliation resolves true order!
+        // Meanwhile, authoritative `set_room_fully_read_authoritative` (from `GET .../m.fully_read`)
+        // adopts the server's exact marker immediately.
         let room_ancient_uuid = Uuid::new_v4();
         let room_ancient = RoomId(room_ancient_uuid);
-        let ancient_marker = MessageId(Uuid::new_v4());
+        let uncached_anchor = MessageId(Uuid::new_v4());
         let latest_cached = MessageId(Uuid::new_v4());
         let mut ancient_room = sample_room(room_ancient_uuid, RoomKind::Direct, false, 5000, 3);
-        ancient_room.fully_read_event_id = Some(ancient_marker);
+        ancient_room.fully_read_event_id = Some(uncached_anchor);
         ancient_room.last_message_id = Some(latest_cached);
         store.sync_rooms(&[ancient_room]).unwrap();
         let latest_item = TimelineItem {
@@ -3928,12 +3986,41 @@ mod tests {
             ..sample_echo(room_ancient, latest_cached, "latest cached")
         };
         let (_, _) = store.upsert_messages_batch(&[latest_item]).unwrap();
-        let resolved_ancient = store
+        let deferred = store
             .set_room_fully_read(room_ancient, latest_cached, true)
             .unwrap()
             .unwrap();
-        assert_eq!(resolved_ancient.fully_read_event_id, Some(latest_cached));
-        assert_eq!(resolved_ancient.unread_count, 0);
+        assert_eq!(deferred.fully_read_event_id, Some(uncached_anchor));
+        assert_eq!(deferred.unread_count, 3);
+        assert!(
+            store
+                .list_dirty_targets(room_ancient)
+                .unwrap()
+                .contains(&uncached_anchor),
+            "uncached anchor must be enqueued in room_dirty_targets for timestamp resolution"
+        );
+        // Once the uncached anchor hydrates as OLDER (ts=1000), `latest_cached` (ts=5000) wins!
+        let old_anchor_item = TimelineItem {
+            timestamp_ms: 1000,
+            ..sample_echo(room_ancient, uncached_anchor, "ancient anchor")
+        };
+        let (_, resolved_on_hydrate) = store.upsert_messages_batch(&[old_anchor_item]).unwrap();
+        assert!(resolved_on_hydrate);
+        assert_eq!(
+            store
+                .get_room(room_ancient)
+                .unwrap()
+                .unwrap()
+                .fully_read_event_id,
+            Some(latest_cached)
+        );
+        // Server-authoritative update adopts immediately and clears unread when covering latest.
+        let auth_res = store
+            .set_room_fully_read_authoritative(room_ancient, latest_cached, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(auth_res.fully_read_event_id, Some(latest_cached));
+        assert_eq!(auth_res.unread_count, 0);
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.
         let url = "https://alkem.io/messenger";

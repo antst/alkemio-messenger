@@ -2710,22 +2710,33 @@ impl MessengerEngine {
         rt.matrix
             .mark_read(room_id, event_id, private, thread_root)
             .await?;
-        if thread_root.is_none()
-            && rt
-                .store
-                .set_room_fully_read(room_id, event_id, true)?
-                .is_some()
-        {
-            // Fence room-list broadcast against account replacement (`Arc::ptr_eq`) so a delayed
-            // `mark_read` response from a displaced account can never publish its room list onto
-            // the shared event stream.
-            let active_guard = self.runtime.read().await;
-            if active_guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
-                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
-            {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+        if thread_root.is_none() {
+            // Re-read the server's authoritative `m.fully_read` marker (`GET .../account_data/m.fully_read`)
+            // because `server-go` returns HTTP 200 even when a stale `/read_markers` request leaves
+            // a newer marker in place (`matrix_read_marks.sql:38`). Fall back to monotonic local
+            // update only if the read-back endpoint is unavailable.
+            let updated = match rt.matrix.fetch_fully_read(room_id).await {
+                Ok(Some(authoritative_id)) => rt
+                    .store
+                    .set_room_fully_read_authoritative(room_id, authoritative_id, true)?
+                    .is_some(),
+                _ => rt
+                    .store
+                    .set_room_fully_read(room_id, event_id, true)?
+                    .is_some(),
+            };
+            if updated {
+                // Fence room-list broadcast against account replacement (`Arc::ptr_eq`) so a
+                // delayed `mark_read` response from a displaced account can never publish its
+                // room list onto the shared event stream.
+                let active_guard = self.runtime.read().await;
+                if active_guard
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+                    && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+                {
+                    let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+                }
             }
         }
         Ok(())

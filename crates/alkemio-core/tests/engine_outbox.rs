@@ -12389,14 +12389,22 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
     let me = ActorId(Uuid::new_v4());
     let room_id = RoomId(Uuid::new_v4());
     let read_event_id = MessageId(Uuid::new_v4());
+    let older_event_id = MessageId(Uuid::new_v4());
 
     let read_marker_hits = Arc::new(AtomicUsize::new(0));
     let read_marker_hits_srv = read_marker_hits.clone();
+    let authoritative_wire = codec.format_event(read_event_id);
 
     let (base, _reqs) = spawn_mock(move |req| {
         if req.method == "POST" && req.path.ends_with("/read_markers") {
             read_marker_hits_srv.fetch_add(1, Ordering::SeqCst);
             return (200, b"{}".to_vec());
+        }
+        if req.method == "GET" && req.path.ends_with("/account_data/m.fully_read") {
+            return (
+                200,
+                serde_json::to_vec(&json!({ "event_id": authoritative_wire })).unwrap(),
+            );
         }
         (200, b"{}".to_vec())
     })
@@ -12487,6 +12495,21 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
     assert_eq!(rooms_after_read[0].fully_read_event_id, Some(read_event_id));
     assert_eq!(rooms_after_read[0].unread_count, 0);
     assert_eq!(rooms_after_read[0].highlight_count, 0);
+
+    // 2b. A stale `mark_read(older_event_id)` where `POST /read_markers` returns HTTP 200 but
+    //     server-authoritative `GET .../account_data/m.fully_read` still returns `read_event_id`
+    //     MUST NOT move `fully_read_event_id` backward!
+    engine
+        .mark_read(room_id, older_event_id, false, None)
+        .await
+        .unwrap();
+    let rooms_after_stale = engine
+        .cached_conversations(&alkemio_domain::ChatFilter::All, false)
+        .unwrap();
+    assert_eq!(
+        rooms_after_stale[0].fully_read_event_id,
+        Some(read_event_id)
+    );
 
     // Confirm `RoomsUpdated` events were emitted.
     let mut saw_rooms_updated = false;

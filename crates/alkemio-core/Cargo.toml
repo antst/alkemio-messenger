@@ -12,6 +12,7 @@ alkemio-graphql.workspace = true
 alkemio-matrix.workspace = true
 alkemio-store.workspace = true
 futures-util.workspace = true
+image.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 sha2.workspace = true

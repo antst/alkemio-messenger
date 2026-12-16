@@ -1078,6 +1078,10 @@ impl MatrixAdapter {
         Ok(())
     }
 
+    pub async fn fetch_fully_read(&self, room_id: RoomId) -> DomainResult<Option<MessageId>> {
+        self.messaging().fetch_fully_read(room_id).await
+    }
+
     pub async fn set_presence(
         &self,
         presence: PresenceState,

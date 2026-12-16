@@ -490,6 +490,29 @@ impl<'a> MessagingOps<'a> {
         Ok(())
     }
 
+    /// Reads the server's authoritative `m.fully_read` marker for `room_id` via
+    /// `GET /_matrix/client/v3/user/{userId}/rooms/{roomId}/account_data/m.fully_read`.
+    pub async fn fetch_fully_read(&self, room_id: RoomId) -> DomainResult<Option<MessageId>> {
+        let user = self.codec.format_user(self.my_actor_id);
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/user/{}/rooms/{}/account_data/m.fully_read",
+            encode_seg(&user),
+            encode_seg(&room)
+        );
+        match self.http.get_json::<Value>(&path).await {
+            Ok(val) => {
+                let event_id = val
+                    .get("event_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| self.codec.parse_event(s).ok());
+                Ok(event_id)
+            }
+            Err(alkemio_domain::DomainError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn set_presence(
         &self,
         presence: PresenceState,
