@@ -9,7 +9,41 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
     /// Bound synchronously in `AlkemioMacApp.init()` so even an early quit before any window
     /// `.task` runs still invokes the graceful Keychain-persistence shutdown flow.
     static var sharedStore: MessengerStore?
+    /// Bound by `AlkemioMacApp` so clicking the Dock icon reopens the single `"main"` window
+    /// after the user closes it (`⌘W` / red close button).
+    static var reopenMainWindow: (() -> Void)?
     private var isTerminating: Bool = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Kick off session bootstrap at app lifetime so closing the window early never cancels it.
+        Task { @MainActor in
+            await Self.sharedStore?.bootstrap()
+        }
+    }
+
+    /// Standard macOS behavior: closing the main window keeps Alkemio running in the Dock
+    /// (with Sliding Sync connected) until the user explicitly quits (`⌘Q`).
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    /// Reopens (or un-minimizes) the main window when the user clicks the Dock icon.
+    func applicationShouldHandleReopen(
+        _ sender: NSApplication,
+        hasVisibleWindows flag: Bool
+    ) -> Bool {
+        if !flag {
+            if let minimized = sender.windows.first(where: { $0.isMiniaturized && $0.canBecomeMain }) {
+                minimized.deminiaturize(nil)
+                minimized.makeKeyAndOrderFront(nil)
+            } else {
+                Self.reopenMainWindow?()
+            }
+            sender.activate()
+            return false
+        }
+        return true
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isTerminating {
@@ -54,6 +88,7 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct AlkemioMacApp: App {
     @NSApplicationDelegateAdaptor(AlkemioMacAppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @State private var store: MessengerStore
 
     init() {
@@ -78,20 +113,28 @@ struct AlkemioMacApp: App {
         Window("Alkemio", id: "main") {
             MessengerShellView(store: store)
                 .frame(minWidth: 820, minHeight: 540)
+                .onAppear {
+                    AlkemioMacAppDelegate.reopenMainWindow = {
+                        openWindow(id: "main")
+                    }
+                }
                 .task {
                     await store.bootstrap()
                 }
         }
         .defaultSize(width: 1180, height: 760)
+        .keyboardShortcut("0", modifiers: .command)
         .commands {
             CommandMenu("Alkemio") {
                 Button("Quick Switcher…") {
+                    openWindow(id: "main")
                     store.showQuickSwitcher = true
                 }
                 .keyboardShortcut("k", modifiers: .command)
                 .disabled(store.sessionState != .signedIn)
 
                 Button("New Chat or Group…") {
+                    openWindow(id: "main")
                     store.showNewChatSheet = true
                 }
                 .keyboardShortcut("n", modifiers: .command)
@@ -100,12 +143,14 @@ struct AlkemioMacApp: App {
                 Divider()
 
                 Button("Search in Conversation") {
+                    openWindow(id: "main")
                     store.toggleInspector(.search)
                 }
                 .keyboardShortcut("f", modifiers: .command)
                 .disabled(store.selectedRoomId == nil)
 
                 Button("Toggle Room Info") {
+                    openWindow(id: "main")
                     store.toggleInspector(.roomInfo)
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
