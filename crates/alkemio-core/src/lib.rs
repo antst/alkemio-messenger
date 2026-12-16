@@ -884,7 +884,8 @@ pub struct MessengerEngine {
     /// while `logout()` was waiting on `push_lock`, keyed by `(ActorId, Uuid)`.
     completed_orphan_unsubscribes: Arc<Mutex<HashSet<PushSubKey>>>,
     events: broadcast::Sender<CoreEvent>,
-    /// Exclusive in-process + cross-process lock on `<data_dir>/.alkemio-engine.lock` enforcing
+    /// Exclusive in-process + cross-process lock on `<data_dir>/.amsg-engine.lock` enforcing
+    /// single-writer ownership across both processes and builds sharing the same data directory.
     /// single active `MessengerEngine` ownership per data directory.
     _dir_lock: EngineDirLock,
     #[cfg(test)]
@@ -914,7 +915,9 @@ impl EngineDirLock {
             ))
         })?;
         let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-        let lock_path = canonical.join(".alkemio-engine.lock");
+        // Preserve the original lock filename across the `amsg` -> `alkemio` rename so old and
+        // new builds pointed at the same data directory contend on the exact same OS lock.
+        let lock_path = canonical.join(".amsg-engine.lock");
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1021,7 +1024,7 @@ impl MessengerEngine {
 
     // ---- Authentication & Session Lifecycle ----
 
-    fn is_closing_or_shut_down(&self) -> bool {
+    pub fn is_closing_or_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::Acquire)
             || self.closing_login_waiters.load(Ordering::Acquire) > 0
     }

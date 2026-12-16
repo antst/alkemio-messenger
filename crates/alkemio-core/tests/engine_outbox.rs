@@ -7912,6 +7912,8 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
     let fail_unsub_srv = fail_unsub.clone();
     let unsub_ok = Arc::new(AtomicBool::new(false));
     let unsub_ok_srv = unsub_ok.clone();
+    let late_sub_hits = Arc::new(AtomicUsize::new(0));
+    let late_sub_hits_srv = late_sub_hits.clone();
     let listener5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr5 = listener5.local_addr().unwrap();
     let base5 = Url::parse(&format!("http://{addr5}")).unwrap();
@@ -7924,6 +7926,7 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
             let rel = sub_release_srv.clone();
             let fail_u = fail_unsub_srv.clone();
             let u_ok = unsub_ok_srv.clone();
+            let late_hits = late_sub_hits_srv.clone();
             tokio::spawn(async move {
                 let mut raw_bytes = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -7963,23 +7966,30 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
                     if fail_u.load(Ordering::SeqCst) {
                         (503, r#"{"errors":[{"message":"db down"}]}"#.to_string())
                     } else {
-                        u_ok.store(true, Ordering::SeqCst);
+                        // Record success ONLY when the original orphan subscription UUID is unsubscribed.
+                        if raw.contains(&sub_orphan_id.to_string()) {
+                            u_ok.store(true, Ordering::SeqCst);
+                        }
                         (200, r#"{"data":{"unsubscribePush":true}}"#.to_string())
                     }
                 } else if first.starts_with("POST /graphql") && raw.contains("subscribePush") {
-                    // Gate ONLY the original `ep-orphan-shut` registration so if a late
-                    // `ep-late-shut` ever bypassed the shutdown fence it returns immediately
-                    // and fails the test cleanly instead of hanging!
-                    if raw.contains("ep-orphan-shut") {
+                    // Gate ONLY the original `ep-orphan-shut` registration and return a distinct
+                    // UUID for any other endpoint so a bypassed late call can never spoof
+                    // cleanup of `sub_orphan_id` or hang the test.
+                    let returned_id = if raw.contains("ep-orphan-shut") {
                         hit.notify_one();
                         rel.notified().await;
-                    }
+                        sub_orphan_id
+                    } else {
+                        late_hits.fetch_add(1, Ordering::SeqCst);
+                        Uuid::new_v4()
+                    };
                     (
                         200,
                         json!({
                             "data": {
                                 "subscribePush": {
-                                    "id": sub_orphan_id.to_string(),
+                                    "id": returned_id.to_string(),
                                     "transport": "apns",
                                     "status": "ACTIVE",
                                     "userAgent": null
@@ -8035,27 +8045,30 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
     tokio::time::timeout(std::time::Duration::from_secs(3), sub_hit.notified())
         .await
         .expect("timed out waiting for initial subscribePush");
-    // Start graceful `shutdown()` while `subscribePush` is still in flight; wait
-    // deterministically until the shutdown admission fence is active (bounded timeout)
-    // and assert late registration is rejected immediately!
+    // Start graceful `shutdown()` while `subscribePush` is still in flight; observe the
+    // shutdown admission fence via read-only `is_closing_or_shut_down()` (without mutating
+    // push state!), then verify a single late registration is rejected immediately and never
+    // reaches the server.
     let e6_shut = engine6.clone();
     let shut_task = tokio::spawn(async move { e6_shut.shutdown().await });
-    let mut fence_active = false;
-    for _ in 0..100 {
-        if matches!(
-            engine6
-                .register_push_token(alkemio_domain::PushTransport::Apns, "ep-late-shut", None)
-                .await,
-            Err(DomainError::Unavailable(_))
-        ) {
-            fence_active = true;
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !engine6.is_closing_or_shut_down() {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    })
+    .await
+    .expect("timed out waiting for shutdown admission fence");
+    let late_reg = engine6
+        .register_push_token(alkemio_domain::PushTransport::Apns, "ep-late-shut", None)
+        .await;
     assert!(
-        fence_active,
-        "shutdown fence must reject late register_push_token"
+        matches!(late_reg, Err(DomainError::Unavailable(_))),
+        "shutdown fence must reject late register_push_token, got {late_reg:?}"
+    );
+    assert_eq!(
+        late_sub_hits.load(Ordering::SeqCst),
+        0,
+        "late register_push_token must never reach subscribePush"
     );
     // Synchronize deterministically on `CoreEvent::SessionChanged { authenticated: false }`
     // so local sign-out has definitely cleared credentials before releasing `subscribePush`!

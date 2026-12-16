@@ -61,7 +61,9 @@ public final class KeychainSecureStore: FfiSecureStore, @unchecked Sendable {
                 message: "Failed to create Keychain lock directory: \(error.localizedDescription)"
             )
         }
-        let lockURL = lockDir.appendingPathComponent(".alkemio-keychain.lock")
+        // Preserve the original lock filename across the `amsg` -> `alkemio` rename so old and
+        // new builds sharing Keychain service `io.alkem.messenger` contend on the same OS flock.
+        let lockURL = lockDir.appendingPathComponent(".amsg-keychain.lock")
         let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
             throw FfiError.Storage(

@@ -134,7 +134,9 @@ impl LocalStore {
         fs::create_dir_all(&media_dir)
             .map_err(|e| DomainError::Storage(format!("create media_dir: {e}")))?;
 
-        let db_path = account_dir.join("alkemio-local.sqlite3");
+        // Preserve the original SQLite filename across the `amsg` -> `alkemio` rename so
+        // existing drafts, outbox rows, and staged `outbox-media` attachments remain intact.
+        let db_path = account_dir.join("amsg-local.sqlite3");
         let conn = Connection::open(&db_path)
             .map_err(|e| DomainError::Storage(format!("open sqlite: {e}")))?;
         conn.execute_batch(SCHEMA_SQL)

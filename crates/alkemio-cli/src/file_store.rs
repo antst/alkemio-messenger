@@ -34,7 +34,9 @@ impl ProfileLock {
         fs::create_dir_all(data_dir).map_err(|e| {
             DomainError::Storage(format!("create profile dir {}: {e}", data_dir.display()))
         })?;
-        let lock_path = data_dir.join(".alkemio-cli.lock");
+        // Preserve the original lock filename across the `amsg` -> `alkemio` rename so old
+        // `amsg-cli` and new `alkemio` processes sharing a `--data-dir` contend on the same lock.
+        let lock_path = data_dir.join(".amsg-cli.lock");
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -51,7 +53,7 @@ impl ProfileLock {
                 path: lock_path,
             }),
             Err(fs::TryLockError::WouldBlock) => Err(DomainError::Unavailable(format!(
-                "profile {} is currently locked by another alkemio-cli process; wait for it to finish or use a separate --data-dir",
+                "profile {} is currently locked by another alkemio process; wait for it to finish or use a separate --data-dir",
                 data_dir.display()
             ))),
             Err(fs::TryLockError::Error(err)) => Err(DomainError::Storage(format!(
@@ -107,7 +109,7 @@ impl FileSecureStore {
     pub fn verify_binding(&self, expected: &ProfileBinding) -> DomainResult<()> {
         let Some(record) = read_stored_session_record(self)? else {
             return Err(DomainError::Unauthenticated(
-                "no saved session found — run `alkemio-cli login` first".into(),
+                "no saved session found — run `alkemio login` first".into(),
             ));
         };
         validate_record_binding(self, &record, expected)

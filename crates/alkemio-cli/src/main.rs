@@ -119,15 +119,20 @@ async fn dispatch(globals: CliGlobals, cmd: &str, cmd_args: &[String]) -> Domain
     }
 }
 
-fn parse_globals(args: &[String]) -> DomainResult<(CliGlobals, Vec<String>)> {
-    let mut homeserver_raw = std::env::var("ALKEMIO_HOMESERVER_URL")
-        .unwrap_or_else(|_| "http://localhost:3620".to_string());
-    let mut graphql_raw = std::env::var("ALKEMIO_GRAPHQL_URL").ok();
-    let mut server_name = std::env::var("ALKEMIO_SERVER_NAME").ok();
-    let mut client_id = std::env::var("ALKEMIO_OAUTH_CLIENT_ID")
-        .unwrap_or_else(|_| "alkemio-messenger".to_string());
-    let mut data_dir = std::env::var("ALKEMIO_DATA_DIR")
+fn env_var_with_legacy(primary: &str, legacy: &str) -> Option<String> {
+    std::env::var(primary)
         .ok()
+        .or_else(|| std::env::var(legacy).ok())
+}
+
+fn parse_globals(args: &[String]) -> DomainResult<(CliGlobals, Vec<String>)> {
+    let mut homeserver_raw = env_var_with_legacy("ALKEMIO_HOMESERVER_URL", "AMSG_HOMESERVER_URL")
+        .unwrap_or_else(|| "http://localhost:3620".to_string());
+    let mut graphql_raw = env_var_with_legacy("ALKEMIO_GRAPHQL_URL", "AMSG_GRAPHQL_URL");
+    let mut server_name = env_var_with_legacy("ALKEMIO_SERVER_NAME", "AMSG_SERVER_NAME");
+    let mut client_id = env_var_with_legacy("ALKEMIO_OAUTH_CLIENT_ID", "AMSG_OAUTH_CLIENT_ID")
+        .unwrap_or_else(|| "alkemio-messenger".to_string());
+    let mut data_dir = env_var_with_legacy("ALKEMIO_DATA_DIR", "AMSG_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(default_data_dir);
 
@@ -189,12 +194,24 @@ fn parse_globals(args: &[String]) -> DomainResult<(CliGlobals, Vec<String>)> {
 }
 
 fn default_data_dir() -> PathBuf {
-    std::env::var_os("HOME")
+    let base = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".local")
-        .join("share")
-        .join("alkemio")
+        .unwrap_or_else(std::env::temp_dir);
+    resolve_default_data_dir(&base)
+}
+
+/// Uses `<home>/.local/share/alkemio` for new installs, while preserving discovery of an
+/// existing legacy `<home>/.local/share/amsg-cli` profile when the new directory does not
+/// yet exist. Explicit `--data-dir` (or `ALKEMIO_DATA_DIR` / `AMSG_DATA_DIR`) always wins.
+fn resolve_default_data_dir(home: &std::path::Path) -> PathBuf {
+    let share = home.join(".local").join("share");
+    let current = share.join("alkemio");
+    let legacy = share.join("amsg-cli");
+    if !current.exists() && legacy.exists() {
+        legacy
+    } else {
+        current
+    }
 }
 
 fn require_value(args: &[String], idx: usize, flag: &str) -> DomainResult<String> {
@@ -255,7 +272,7 @@ async fn restore_profile(globals: &CliGlobals) -> DomainResult<(ProfileContext, 
 
     let Some(session) = profile.engine.restore_session().await? else {
         return Err(DomainError::Unauthenticated(
-            "no saved session found — run `alkemio-cli login` first".into(),
+            "no saved session found — run `alkemio login` first".into(),
         ));
     };
 
@@ -409,7 +426,7 @@ async fn cmd_rooms(globals: CliGlobals) -> DomainResult<()> {
     )
     .await?;
     if rooms.is_empty() {
-        println!("No cached rooms. Run `alkemio-cli sync --seconds 5` first.");
+        println!("No cached rooms. Run `alkemio sync --seconds 5` first.");
         return Ok(());
     }
     for r in rooms {
@@ -428,7 +445,7 @@ async fn cmd_rooms(globals: CliGlobals) -> DomainResult<()> {
 
 async fn cmd_timeline(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     let room_raw = args.first().ok_or_else(|| {
-        DomainError::InvalidConfig("usage: alkemio-cli timeline <room-uuid> [--limit N]".into())
+        DomainError::InvalidConfig("usage: alkemio timeline <room-uuid> [--limit N]".into())
     })?;
     let room_id = RoomId(parse_uuid(room_raw, "room_id")?);
     let mut limit: u32 = 30;
@@ -459,7 +476,7 @@ async fn cmd_timeline(globals: CliGlobals, args: &[String]) -> DomainResult<()> 
 async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     if args.len() < 2 {
         return Err(DomainError::InvalidConfig(
-            "usage: alkemio-cli send <room-uuid> <text> [--reply-to <event-uuid>] [--thread-root <event-uuid>]"
+            "usage: alkemio send <room-uuid> <text> [--reply-to <event-uuid>] [--thread-root <event-uuid>]"
                 .into(),
         ));
     }
@@ -572,9 +589,9 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
 }
 
 async fn cmd_create_dm(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
-    let peer_raw = args.first().ok_or_else(|| {
-        DomainError::InvalidConfig("usage: alkemio-cli create-dm <peer-uuid>".into())
-    })?;
+    let peer_raw = args
+        .first()
+        .ok_or_else(|| DomainError::InvalidConfig("usage: alkemio create-dm <peer-uuid>".into()))?;
     let peer = ActorId(parse_uuid(peer_raw, "peer_id")?);
     let (profile, _) = restore_profile(&globals).await?;
     let room_id =
@@ -585,7 +602,7 @@ async fn cmd_create_dm(globals: CliGlobals, args: &[String]) -> DomainResult<()>
 
 async fn cmd_create_group(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     let name = args.first().ok_or_else(|| {
-        DomainError::InvalidConfig("usage: alkemio-cli create-group <name> [member-uuid...]".into())
+        DomainError::InvalidConfig("usage: alkemio create-group <name> [member-uuid...]".into())
     })?;
     let mut members = Vec::new();
     for raw in &args[1..] {
@@ -607,7 +624,7 @@ async fn cmd_create_group(globals: CliGlobals, args: &[String]) -> DomainResult<
 async fn cmd_search(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     let query = args
         .first()
-        .ok_or_else(|| DomainError::InvalidConfig("usage: alkemio-cli search <query>".into()))?;
+        .ok_or_else(|| DomainError::InvalidConfig("usage: alkemio search <query>".into()))?;
     let (profile, _) = restore_profile(&globals).await?;
     let res = finish_with_shutdown(
         &profile.engine,
@@ -636,15 +653,16 @@ async fn cmd_logout(globals: CliGlobals) -> DomainResult<()> {
 }
 
 async fn cmd_e2e_headless(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
-    let mut email = std::env::var("ALKEMIO_LIVE_EMAIL").unwrap_or_else(|_| "admin@alkem.io".into());
-    let mut password = std::env::var("ALKEMIO_LIVE_PASSWORD").ok();
-    let mut test_push = std::env::var("ALKEMIO_LIVE_TEST_PUSH")
-        .ok()
+    let mut email = env_var_with_legacy("ALKEMIO_LIVE_EMAIL", "AMSG_LIVE_EMAIL")
+        .unwrap_or_else(|| "admin@alkem.io".into());
+    let mut password = env_var_with_legacy("ALKEMIO_LIVE_PASSWORD", "AMSG_LIVE_PASSWORD");
+    let mut test_push = env_var_with_legacy("ALKEMIO_LIVE_TEST_PUSH", "AMSG_LIVE_TEST_PUSH")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let mut disposable_push_account_confirmed =
-        std::env::var("ALKEMIO_LIVE_DISPOSABLE_PUSH_ACCOUNT")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut disposable_push_account_confirmed = env_var_with_legacy(
+        "ALKEMIO_LIVE_DISPOSABLE_PUSH_ACCOUNT",
+        "AMSG_LIVE_DISPOSABLE_PUSH_ACCOUNT",
+    )
+    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut timeout_secs: u64 = 30;
 
     let mut i = 0;
@@ -757,4 +775,42 @@ SUBCOMMANDS:
   logout
   e2e-headless --email <email> --password <password> [--test-push --disposable-push-account] [--timeout-secs N]"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_data_dir_preserves_existing_legacy_amsg_cli_profile() {
+        let tmp = std::env::temp_dir().join(format!("alkemio-home-{}", Uuid::new_v4()));
+        let share = tmp.join(".local").join("share");
+        std::fs::create_dir_all(&share).unwrap();
+
+        // Fresh install: uses `.local/share/alkemio`.
+        assert_eq!(resolve_default_data_dir(&tmp), share.join("alkemio"));
+
+        // Legacy profile exists while `alkemio` does not: preserves discovery of `amsg-cli`.
+        let legacy = share.join("amsg-cli");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(resolve_default_data_dir(&tmp), legacy);
+
+        // Explicit `--data-dir` remains authoritative.
+        let explicit = tmp.join("custom-profile");
+        let (globals, rest) = parse_globals(&[
+            "--data-dir".into(),
+            explicit.to_string_lossy().into_owned(),
+            "rooms".into(),
+        ])
+        .unwrap();
+        assert_eq!(globals.data_dir, explicit);
+        assert_eq!(rest, vec!["rooms"]);
+
+        // Once `.local/share/alkemio` exists, prefer it.
+        let current = share.join("alkemio");
+        std::fs::create_dir_all(&current).unwrap();
+        assert_eq!(resolve_default_data_dir(&tmp), current);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
