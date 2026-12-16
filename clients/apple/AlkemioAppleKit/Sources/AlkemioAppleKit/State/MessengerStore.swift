@@ -390,18 +390,20 @@ public final class MessengerStore {
         fullyReadUpToTsMs: Int64? = nil,
         timeline: [FfiTimelineItem]
     ) -> String? {
-        guard unreadCount > 0, !timeline.isEmpty else { return nil }
+        guard unreadCount > 0 else { return nil }
+        let sentTimeline = timeline.filter { $0.sendState == .sent }
+        guard !sentTimeline.isEmpty else { return nil }
         if let fullyReadEventId,
-           let idx = timeline.firstIndex(where: { $0.id == fullyReadEventId })
+           let idx = sentTimeline.firstIndex(where: { $0.id == fullyReadEventId })
         {
-            return idx + 1 < timeline.count ? timeline[idx + 1].id : nil
+            return idx + 1 < sentTimeline.count ? sentTimeline[idx + 1].id : nil
         }
         if let fullyReadUpToTsMs {
-            return timeline.first(where: { $0.timestampMs > fullyReadUpToTsMs })?.id
+            return sentTimeline.first(where: { $0.timestampMs > fullyReadUpToTsMs })?.id
         }
-        let count = min(Int(unreadCount), timeline.count)
-        let firstUnreadIndex = timeline.count - count
-        return timeline[firstUnreadIndex].id
+        let count = min(Int(unreadCount), sentTimeline.count)
+        let firstUnreadIndex = sentTimeline.count - count
+        return sentTimeline[firstUnreadIndex].id
     }
 
     /// Returns `true` when an outgoing sent message has been read by at least one peer in `room`.

@@ -3753,10 +3753,22 @@ final class MessengerStoreTests: XCTestCase {
         store.selectRoom("room-race")
         XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-2")
 
+        let pendingLocalEcho = FfiTimelineItem(
+            id: "echo-pending-3500", matrixEventId: "", roomId: "room-race",
+            senderId: "actor-me", senderName: "Me", timestampMs: 3_500,
+            bodyPlain: "Sending…", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Sending…")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .localEcho
+        )
+        mockClient.timelines["room-race"] = [msg1, msg2, pendingLocalEcho]
         mockClient.rooms[0].fullyReadEventId = "evt-redacted-c"
         mockClient.rooms[0].fullyReadUpToTsMs = 3_000
         mockClient.rooms[0].unreadCount = 1
-        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        store.handleCoreEvent(.timelineUpdated(roomId: "room-race"))
+        // Must NEVER snap the unread divider to an unsent local echo!
         XCTAssertNil(store.unreadDividerBeforeEventId)
 
         let msgAfterRedactedD = FfiTimelineItem(
@@ -3769,7 +3781,7 @@ final class MessengerStoreTests: XCTestCase {
             replyToId: nil, threadRootId: nil, threadReplyCount: 0,
             reactions: [], sendState: .sent
         )
-        mockClient.timelines["room-race"] = [msg1, msg2, msgAfterRedactedD]
+        mockClient.timelines["room-race"] = [msg1, msg2, pendingLocalEcho, msgAfterRedactedD]
         store.handleCoreEvent(.timelineUpdated(roomId: "room-race"))
         XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-after-redacted-d")
 
