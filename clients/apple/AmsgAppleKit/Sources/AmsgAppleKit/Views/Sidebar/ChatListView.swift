@@ -259,7 +259,7 @@ private struct ChatListRowView: View {
         } else {
             Text("No messages yet")
                 .italic()
-                .foregroundStyle(isSelected ? .white.opacity(0.7) : .tertiary)
+                .foregroundStyle(isSelected ? Color.white.opacity(0.7) : Color.secondary.opacity(0.65))
         }
     }
 }

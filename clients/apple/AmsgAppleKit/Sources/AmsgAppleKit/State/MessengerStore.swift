@@ -88,7 +88,18 @@ public final class MessengerStore {
 
     /// Monotonically increasing session generation counter used to discard stale async
     /// completions from an earlier session or a previously selected room.
-    private var sessionEpoch: UInt64 = 0
+    public private(set) var sessionEpoch: UInt64 = 0
+    /// Monotonically increasing room-selection counter (incremented on every `selectRoom` call,
+    /// including A -> B -> A) so older history/member fetches for A can never overwrite the new A cursor.
+    private var roomSelectionEpoch: UInt64 = 0
+    /// Monotonically increasing search request counter so room-scoped or rapid searches never
+    /// publish stale results across rooms or queries.
+    private var searchRequestEpoch: UInt64 = 0
+    /// Guards against `SessionChanged(false)` emitted during `logout()` exposing sign-in while
+    /// remote revocation is still running, and scopes teardown strictly to the initiating session.
+    private var isSigningOut: Bool = false
+    /// Search hit pinned into `timeline` so background refreshes do not erase an older jumped-to hit.
+    private var pinnedSearchMessage: FfiTimelineItem?
     /// Current cached timeline window size for `selectedRoomId`; grows as the user paginates
     /// older history so older fetched pages actually display in the timeline.
     private var timelineWindowLimit: UInt32 = 100
@@ -221,6 +232,11 @@ public final class MessengerStore {
     /// errors: if local credentials could NOT be removed from Keychain, stays `.signedIn` and
     /// surfaces the error so the user cannot switch servers while old credentials remain stored.
     public func signOut() async {
+        guard !isSigningOut else { return }
+        isSigningOut = true
+        defer { isSigningOut = false }
+
+        let logoutEpoch = sessionEpoch
         draftSaveTask?.cancel()
         typingResetTask?.cancel()
         errorBanner = nil
@@ -244,7 +260,13 @@ public final class MessengerStore {
             }
         }
 
+        // Only tear down UI state if a newer sign-in did not supersede this session while
+        // remote revocation was in flight.
+        guard sessionEpoch == logoutEpoch else { return }
+
         sessionEpoch &+= 1
+        roomSelectionEpoch &+= 1
+        searchRequestEpoch &+= 1
         eventSubscription?.cancel()
         eventSubscription = nil
         for task in inflightMediaTasks.values {
@@ -259,6 +281,7 @@ public final class MessengerStore {
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
         scrollToMessageId = nil
+        pinnedSearchMessage = nil
         threadItems = []
         roomMembers = []
         inspectorMode = .none
@@ -275,7 +298,9 @@ public final class MessengerStore {
     public func handleCoreEvent(_ event: FfiCoreEvent) {
         switch event {
         case .sessionChanged(let authenticated):
-            if !authenticated && sessionState == .signedIn {
+            // Ignore the mid-logout `SessionChanged(false)` event while `signOut()` is still
+            // running so sign-in cannot start before teardown finishes.
+            if !authenticated && sessionState == .signedIn && !isSigningOut {
                 sessionState = .signedOut
             }
         case .syncStatusChanged(let status):
@@ -330,11 +355,14 @@ public final class MessengerStore {
     public func selectRoom(_ roomId: String) {
         guard selectedRoomId != roomId else { return }
         flushPendingDraftNow()
+        roomSelectionEpoch &+= 1
+        searchRequestEpoch &+= 1
         selectedRoomId = roomId
         composerMode = .normal
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
         scrollToMessageId = nil
+        pinnedSearchMessage = nil
         isLoadingHistory = false
         roomMembers = []
         if case .thread = inspectorMode {
@@ -348,39 +376,56 @@ public final class MessengerStore {
         // Paint instantly from SQLite (<16ms TDLib pattern), then hydrate history & mark read.
         refreshCachedTimeline(for: roomId)
         let capturedEpoch = sessionEpoch
+        let capturedSelection = roomSelectionEpoch
         Task {
             await hydrateRoomHistory(roomId: roomId, paginateOlder: false)
-            guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else { return }
+            guard self.sessionEpoch == capturedEpoch,
+                  self.roomSelectionEpoch == capturedSelection,
+                  self.selectedRoomId == roomId
+            else { return }
             if self.inspectorMode == .roomInfo {
                 await self.loadMembers(for: roomId)
             }
-            guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else { return }
+            guard self.sessionEpoch == capturedEpoch,
+                  self.roomSelectionEpoch == capturedSelection,
+                  self.selectedRoomId == roomId
+            else { return }
             if let newest = self.timeline.last, newest.roomId == roomId {
                 await self.markLatestRead(roomId: roomId, eventId: newest.id, threadRootId: nil)
             }
         }
     }
 
-    /// Jumps to a search result hit — selects its room if needed and triggers scroll+highlight
-    /// to the matched event even when the hit is in the already-open room.
+    /// Jumps to a search result hit — selects its room if needed, pins the matched event so
+    /// background refreshes do not erase it, and triggers scroll+highlight.
     public func selectSearchHit(_ hit: FfiSearchHit) {
         if selectedRoomId != hit.roomId {
             selectRoom(hit.roomId)
         }
+        pinnedSearchMessage = hit.message
         if !timeline.contains(where: { $0.id == hit.message.id }) {
             timeline = mergeTimelineItems(existing: timeline, incoming: [hit.message])
         }
         scrollToMessageId = hit.message.id
     }
 
+    public func clearHighlightedSearchHit() {
+        scrollToMessageId = nil
+        pinnedSearchMessage = nil
+    }
+
     public func refreshCachedTimeline(for roomId: String) {
         guard let client, selectedRoomId == roomId else { return }
         do {
-            timeline = try client.cachedTimeline(
+            var loaded = try client.cachedTimeline(
                 roomUuid: roomId,
                 beforeTsMs: nil,
                 limit: timelineWindowLimit
             )
+            if let pinned = pinnedSearchMessage, pinned.roomId == roomId {
+                loaded = mergeTimelineItems(existing: loaded, incoming: [pinned])
+            }
+            timeline = loaded
         } catch {
             errorBanner = describeError(error)
         }
@@ -389,13 +434,17 @@ public final class MessengerStore {
     public func hydrateRoomHistory(roomId: String, paginateOlder: Bool) async {
         guard let client, !isLoadingHistory else { return }
         let capturedEpoch = sessionEpoch
+        let capturedSelection = roomSelectionEpoch
         guard selectedRoomId == roomId else { return }
 
         let token = paginateOlder ? historyNextBatch : nil
         if paginateOlder && token == nil { return }
         isLoadingHistory = true
         defer {
-            if self.sessionEpoch == capturedEpoch && self.selectedRoomId == roomId {
+            if self.sessionEpoch == capturedEpoch
+                && self.roomSelectionEpoch == capturedSelection
+                && self.selectedRoomId == roomId
+            {
                 self.isLoadingHistory = false
             }
         }
@@ -406,20 +455,29 @@ public final class MessengerStore {
                 fromToken: token,
                 limit: Self.historyPageSize
             )
-            guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else { return }
+            guard self.sessionEpoch == capturedEpoch,
+                  self.roomSelectionEpoch == capturedSelection,
+                  self.selectedRoomId == roomId
+            else { return }
             historyNextBatch = page.nextBatch
             if paginateOlder {
                 let growth = max(Self.historyPageSize, UInt32(page.items.count))
                 timelineWindowLimit = timelineWindowLimit &+ growth
             }
-            let cached = try client.cachedTimeline(
+            var cached = try client.cachedTimeline(
                 roomUuid: roomId,
                 beforeTsMs: nil,
                 limit: timelineWindowLimit
             )
+            if let pinned = pinnedSearchMessage, pinned.roomId == roomId {
+                cached = mergeTimelineItems(existing: cached, incoming: [pinned])
+            }
             timeline = mergeTimelineItems(existing: cached, incoming: page.items)
         } catch {
-            guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else { return }
+            guard self.sessionEpoch == capturedEpoch,
+                  self.roomSelectionEpoch == capturedSelection,
+                  self.selectedRoomId == roomId
+            else { return }
             errorBanner = describeError(error)
         }
     }
@@ -508,23 +566,32 @@ public final class MessengerStore {
         }
     }
 
-    /// Stages a security-scoped attachment into app-owned `<dataDir>/outbox-staging/` BEFORE
-    /// releasing security-scoped access and calling `sendMediaFile`, so delayed outbox uploads
-    /// and retries still succeed after macOS revokes file access or the original file moves.
-    public func sendAttachment(fileURL: URL, threadRootId: String? = nil) async {
-        guard let client, let roomId = selectedRoomId else { return }
+    /// Sends a local file attachment into `targetRoomId` (defaults to `selectedRoomId`).
+    ///
+    /// Holds security-scoped access across `client.sendMediaFile(...)`, during which Rust
+    /// synchronously copies the bytes into the account-scoped `<account_dir>/outbox-media/<txn_id>`
+    /// directory and reclaims that copy automatically on delivery, cancellation, or restart.
+    /// When `expectedSessionEpoch` is supplied (e.g. from an async drag-and-drop callback),
+    /// aborts if the session changed while the drop item resolved.
+    public func sendAttachment(
+        fileURL: URL,
+        targetRoomId: String? = nil,
+        expectedSessionEpoch: UInt64? = nil,
+        threadRootId: String? = nil
+    ) async {
+        if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
+            return
+        }
+        guard let client, let roomId = targetRoomId ?? selectedRoomId else { return }
         let capturedEpoch = sessionEpoch
         let replyTo: String? = {
-            if case .reply(let target) = composerMode { return target.id }
+            if roomId == selectedRoomId, case .reply(let target) = composerMode { return target.id }
             return nil
         }()
 
-        let stagedURL: URL
-        do {
-            stagedURL = try stageAttachmentFile(from: fileURL)
-        } catch {
-            errorBanner = "Failed to stage attachment: \(error.localizedDescription)"
-            return
+        let didAccess = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { fileURL.stopAccessingSecurityScopedResource() }
         }
 
         let filename = fileURL.lastPathComponent
@@ -534,7 +601,7 @@ public final class MessengerStore {
             _ = try await client.sendMediaFile(
                 req: FfiSendMediaRequest(
                     roomUuid: roomId,
-                    localPath: stagedURL.path,
+                    localPath: fileURL.path,
                     filename: filename,
                     mimeType: mimeType,
                     captionPlain: nil,
@@ -547,7 +614,6 @@ public final class MessengerStore {
             composerMode = .normal
             refreshCachedTimeline(for: roomId)
         } catch {
-            try? FileManager.default.removeItem(at: stagedURL)
             errorBanner = describeError(error)
         }
     }
@@ -736,9 +802,13 @@ public final class MessengerStore {
     public func loadMembers(for roomId: String) async {
         guard let client else { return }
         let capturedEpoch = sessionEpoch
+        let capturedSelection = roomSelectionEpoch
         do {
             let members = try await client.listMembers(roomUuid: roomId)
-            guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else { return }
+            guard self.sessionEpoch == capturedEpoch,
+                  self.roomSelectionEpoch == capturedSelection,
+                  self.selectedRoomId == roomId
+            else { return }
             roomMembers = members
         } catch {
             errorBanner = describeError(error)
@@ -813,8 +883,10 @@ public final class MessengerStore {
 
     public func runMessageSearch(term: String, scopedToCurrentRoom: Bool = false) async {
         searchQuery = term
-        guard let client else { return }
+        searchRequestEpoch &+= 1
+        let capturedSearch = searchRequestEpoch
         let capturedEpoch = sessionEpoch
+        guard let client else { return }
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             searchResults = nil
@@ -822,7 +894,7 @@ public final class MessengerStore {
         }
         isSearching = true
         defer {
-            if self.sessionEpoch == capturedEpoch && self.searchQuery == term {
+            if self.sessionEpoch == capturedEpoch && self.searchRequestEpoch == capturedSearch {
                 self.isSearching = false
             }
         }
@@ -834,9 +906,14 @@ public final class MessengerStore {
                 limit: 30,
                 nextBatch: nil
             )
-            guard self.sessionEpoch == capturedEpoch, self.searchQuery == term else { return }
+            guard self.sessionEpoch == capturedEpoch,
+                  self.searchRequestEpoch == capturedSearch
+            else { return }
             searchResults = results
         } catch {
+            guard self.sessionEpoch == capturedEpoch,
+                  self.searchRequestEpoch == capturedSearch
+            else { return }
             errorBanner = describeError(error)
         }
     }
@@ -918,21 +995,6 @@ public final class MessengerStore {
         } catch {
             errorBanner = describeError(error)
         }
-    }
-
-    private func stageAttachmentFile(from sourceURL: URL) throws -> URL {
-        let didAccess = sourceURL.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess { sourceURL.stopAccessingSecurityScopedResource() }
-        }
-        let fm = FileManager.default
-        let stagingDir = URL(fileURLWithPath: dataDir, isDirectory: true)
-            .appendingPathComponent("outbox-staging", isDirectory: true)
-        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        let safeName = sourceURL.lastPathComponent.isEmpty ? "attachment" : sourceURL.lastPathComponent
-        let destURL = stagingDir.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
-        try fm.copyItem(at: sourceURL, to: destURL)
-        return destURL
     }
 
     private func mergeTimelineItems(

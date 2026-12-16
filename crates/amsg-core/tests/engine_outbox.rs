@@ -579,7 +579,13 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
         .unwrap();
 
     let acct_store = amsg_store::LocalStore::open(
-        &tmp.path().join("accounts").join(actor.0.to_string()),
+        &amsg_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
         1024 * 1024,
     )
     .unwrap();
@@ -835,7 +841,13 @@ async fn sync_to_cache_refreshes_older_edited_message_and_drops_departed_rooms()
         "departed room was not dropped from cached conversations after leave event"
     );
     let acct_store = amsg_store::LocalStore::open(
-        &tmp.path().join("accounts").join(actor.0.to_string()),
+        &amsg_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
         1024 * 1024,
     )
     .unwrap();
@@ -1147,7 +1159,13 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
         .unwrap();
 
     let acct_store = amsg_store::LocalStore::open(
-        &tmp.path().join("accounts").join(actor.0.to_string()),
+        &amsg_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
         1024 * 1024,
     )
     .unwrap();
@@ -1674,7 +1692,13 @@ async fn cancelled_call_rejoin_during_heartbeat_and_cancelled_activation_are_bot
     // Actor1's room remained dirty in actor1's store because the stalled `/messages` was aborted
     // cleanly before `complete_room_reconcile` could clear it!
     let actor1_store = amsg_store::LocalStore::open(
-        &tmp.path().join("accounts").join(actor1.0.to_string()),
+        &amsg_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor1,
+        ),
         1024 * 1024,
     )
     .unwrap();

@@ -38,12 +38,12 @@ let package = Package(
             path: "AmsgAppleKit/Sources/AmsgAppleKit"
         ),
         // Native macOS Desktop application binary (packaged into `Alkemio Messenger.app`
-        // with `Info.plist` via `scripts/build-macos-app.sh`)
+        // with `Info.plist` and entitlements via `scripts/build-macos-app.sh`)
         .executableTarget(
             name: "AmsgMac",
             dependencies: ["AmsgAppleKit", "AmsgFFI"],
             path: "AmsgMac/Sources",
-            exclude: ["Info.plist"]
+            exclude: ["Info.plist", "AmsgMac.entitlements"]
         ),
         // Unit tests for MessengerStore, navigation state, and Keychain/mock adapters
         .testTarget(

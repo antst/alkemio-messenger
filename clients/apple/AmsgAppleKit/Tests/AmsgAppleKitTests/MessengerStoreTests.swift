@@ -120,7 +120,7 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     }
     func inviteMember(roomUuid: String, actorUuid: String) async throws {}
     func joinCall(roomUuid: String, callId: String) async throws -> FfiLiveKitJoin {
-        FfiLiveKitJoin(livekitUrl: "wss://lk.test", jwt: "jwt", roomId: roomUuid, callId: callId)
+        FfiLiveKitJoin(roomId: roomUuid, callId: callId, livekitUrl: "wss://lk.test", jwt: "jwt")
     }
     func kickMember(roomUuid: String, actorUuid: String, reason: String?) async throws {}
     func leaveCall(roomUuid: String) async throws {}
@@ -223,7 +223,7 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertEqual(parsed, OAuthCallbackPayload(code: "abc123", state: "state-12345678"))
 
-        // Duplicate parameter names must throw cleanly instead of trapping.
+        // Duplicate parameter names (including a bare `?code&code=b`) must throw cleanly.
         let dupURL = URL(
             string: "io.alkem.messenger:/callback?code=a&code=b&state=state-12345678"
         )!
@@ -231,6 +231,30 @@ final class MessengerStoreTests: XCTestCase {
             try parseOAuthCallbackURL(
                 dupURL,
                 expectedRedirectURI: expectedRedirect,
+                expectedState: "state-12345678"
+            )
+        )
+
+        let bareDupURL = URL(
+            string: "io.alkem.messenger:/callback?code&code=b&state=state-12345678"
+        )!
+        XCTAssertThrowsError(
+            try parseOAuthCallbackURL(
+                bareDupURL,
+                expectedRedirectURI: expectedRedirect,
+                expectedState: "state-12345678"
+            )
+        )
+
+        // Loopback port mismatch must be rejected.
+        let loopbackExpected = URL(string: "http://127.0.0.1:41234/callback")!
+        let wrongPortURL = URL(
+            string: "http://127.0.0.1:49999/callback?code=abc&state=state-12345678"
+        )!
+        XCTAssertThrowsError(
+            try parseOAuthCallbackURL(
+                wrongPortURL,
+                expectedRedirectURI: loopbackExpected,
                 expectedState: "state-12345678"
             )
         )
@@ -422,15 +446,26 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.selectedRoomId, "room-b")
         XCTAssertEqual(store.composerText, "Room B draft")
 
-        // 3. Attachment staging copies file into app-owned `outbox-staging/` before sendMediaFile
+        // 3. Dropped attachment pinned to targetRoomId + sessionEpoch never goes to wrong room
         let sourceFile = tmpDir.appendingPathComponent("original.txt")
         try "hello attachment".write(to: sourceFile, atomically: true, encoding: .utf8)
-        await store.sendAttachment(fileURL: sourceFile)
+        let epochBeforeDrop = store.sessionEpoch
+        await store.sendAttachment(
+            fileURL: sourceFile,
+            targetRoomId: "room-a",
+            expectedSessionEpoch: epochBeforeDrop
+        )
         XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
-        let stagedPath = mockClient.sentMediaRequests[0].localPath
-        XCTAssertNotEqual(stagedPath, sourceFile.path)
-        XCTAssertTrue(stagedPath.contains("outbox-staging"))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: stagedPath))
+        XCTAssertEqual(mockClient.sentMediaRequests[0].roomUuid, "room-a")
+        XCTAssertEqual(mockClient.sentMediaRequests[0].localPath, sourceFile.path)
+
+        // Stale session epoch on drop is safely discarded
+        await store.sendAttachment(
+            fileURL: sourceFile,
+            targetRoomId: "room-a",
+            expectedSessionEpoch: epochBeforeDrop &+ 99
+        )
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
 
         // 4. Concurrent media fetches coalesce onto one download and re-fetch if evicted
         let mediaFile = tmpDir.appendingPathComponent("avatar.png")

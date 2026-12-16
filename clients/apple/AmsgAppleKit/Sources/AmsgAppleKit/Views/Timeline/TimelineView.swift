@@ -34,7 +34,7 @@ public struct TimelineView: View {
                     }
                 }
                 .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                    handleDroppedFiles(providers)
+                    handleDroppedFiles(providers, targetRoomId: room.id)
                 }
 
                 Divider()
@@ -340,14 +340,22 @@ public struct TimelineView: View {
         return !Calendar.current.isDate(d0, inSameDayAs: d1)
     }
 
-    private func handleDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
+    private func handleDroppedFiles(
+        _ providers: [NSItemProvider],
+        targetRoomId: String
+    ) -> Bool {
         guard let provider = providers.first else { return false }
+        let capturedEpoch = store.sessionEpoch
         provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
             guard let data = item as? Data,
                   let url = URL(dataRepresentation: data, relativeTo: nil)
             else { return }
             Task { @MainActor in
-                await store.sendAttachment(fileURL: url)
+                await store.sendAttachment(
+                    fileURL: url,
+                    targetRoomId: targetRoomId,
+                    expectedSessionEpoch: capturedEpoch
+                )
             }
         }
         return true

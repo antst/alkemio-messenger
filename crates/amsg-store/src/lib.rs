@@ -1199,6 +1199,21 @@ impl LocalStore {
         Ok(Some(item))
     }
 
+    /// Returns all `txn_id` strings currently tracked in the outbox (pending, sending, or failed)
+    /// so `amsg-core` can reclaim orphaned staged attachment files on startup.
+    pub fn list_all_outbox_txn_ids(&self) -> DomainResult<std::collections::HashSet<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT txn_id FROM outbox").map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut ids = std::collections::HashSet::new();
+        for row in rows {
+            ids.insert(row.map_err(sql_err)?);
+        }
+        Ok(ids)
+    }
+
     fn query_outbox_by_state(&self, state: &str) -> DomainResult<Vec<OutboxItem>> {
         let conn = self.lock()?;
         let mut stmt = conn

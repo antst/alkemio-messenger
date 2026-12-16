@@ -23,8 +23,10 @@ Swift Package (`clients/apple/Package.swift`) hosting the shared cross-Apple lib
 # 2. Run Swift unit tests
 cd clients/apple && swift test && cd ../..
 
-# 3. Package and sign the macOS .app bundle (embeds Info.plist with io.alkem.messenger
-#    bundle ID, OAuth URL scheme registration, and Data Protection Keychain support)
+# 3. Package and sign the macOS .app bundle (embeds Info.plist, AmsgMac.entitlements,
+#    and your provisioning profile for OAuth URL registration + Data Protection Keychain)
+CODESIGN_IDENTITY="Apple Development: Your Name (TEAMID)" \
+PROVISIONING_PROFILE="/path/to/Alkemio_Messenger_Mac.provisionprofile" \
 ./scripts/build-macos-app.sh
 open "clients/apple/dist/Alkemio Messenger.app"
 ```

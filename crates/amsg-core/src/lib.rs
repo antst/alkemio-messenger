@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
 
 use amsg_auth::{
     AuthMetadata, AuthorizationRequest, LogoutTokenProvider, OidcClient, OidcConfig, SecureStore,
@@ -85,11 +87,40 @@ impl EngineConfig {
     }
 }
 
+/// Computes the server- and actor-namespaced local storage directory so two deployments
+/// (e.g. staging vs production or a cloned server) that share an `ActorId` UUID never share
+/// SQLite cache, outbox, staged attachments, or Matrix sync state.
+pub fn account_storage_dir(
+    data_dir: &Path,
+    homeserver_url: &Url,
+    graphql_url: &Url,
+    server_name: &str,
+    actor_id: ActorId,
+) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(homeserver_url.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(graphql_url.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(server_name.as_bytes());
+    let digest = hasher.finalize();
+    let mut server_key = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut server_key, "{b:02x}");
+    }
+    data_dir
+        .join("accounts")
+        .join(server_key)
+        .join(actor_id.0.to_string())
+}
+
 struct ActiveRuntime {
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
     store: Arc<LocalStore>,
     actor_id: ActorId,
+    account_dir: PathBuf,
 }
 
 struct WorkerHandle {
@@ -545,11 +576,13 @@ impl MessengerEngine {
         //    session's workers: open account store, tag its owner metadata, run legacy root
         //    migration (which touches only the legacy root DB, never an active account store),
         //    and validate the Matrix SQLite store.
-        let account_dir = self
-            .config
-            .data_dir
-            .join("accounts")
-            .join(session.actor_id.0.to_string());
+        let account_dir = account_storage_dir(
+            &self.config.data_dir,
+            &session.homeserver_url,
+            &session.graphql_url,
+            &session.server_name,
+            session.actor_id,
+        );
         let store = Arc::new(LocalStore::open(
             &account_dir,
             self.config.media_cache_max_bytes,
@@ -623,6 +656,8 @@ impl MessengerEngine {
                 }
             }
 
+            reclaim_orphaned_outbox_media(&account_dir, &store);
+
             let matrix = Arc::new(MatrixAdapter::from_validated(
                 &committed_session,
                 &matrix_dir,
@@ -638,6 +673,7 @@ impl MessengerEngine {
                 graphql,
                 store: store.clone(),
                 actor_id: committed_session.actor_id,
+                account_dir,
             });
 
             // Atomically replace `runtime`, drain any previous session's `active_calls`,
@@ -1018,8 +1054,13 @@ impl MessengerEngine {
         let txn_id = Uuid::new_v4();
         let echo_id = MessageId(Uuid::now_v7());
 
+        // Stage the attachment inside this account's own `outbox-media/<txn_id>` directory
+        // synchronously before returning so security-scoped OS file access (macOS/iOS) can be
+        // released immediately and delayed retries still read the exact bytes.
+        let staged_path = stage_outbox_media(&rt.account_dir, txn_id, &req.local_path)?;
+
         let placeholder_media = MediaAttachment {
-            mxc_uri: format!("local://{}", req.local_path),
+            mxc_uri: format!("local://{staged_path}"),
             filename: Some(req.filename.clone()),
             mime_type: Some(req.mime_type.clone()),
             size_bytes: None,
@@ -1062,7 +1103,7 @@ impl MessengerEngine {
             room_id: req.room_id,
             local_echo_id: echo_id,
             payload: OutboxPayload::Media {
-                local_path: req.local_path,
+                local_path: staged_path.clone(),
                 filename: req.filename,
                 mime_type: req.mime_type,
                 caption: req.caption,
@@ -1078,7 +1119,10 @@ impl MessengerEngine {
             created_at_ms: now,
         };
 
-        rt.store.enqueue_outbox_with_echo(&item, &echo, false)?;
+        if let Err(err) = rt.store.enqueue_outbox_with_echo(&item, &echo, false) {
+            remove_staged_outbox_media(&rt.account_dir, &staged_path);
+            return Err(err);
+        }
         let _ = self.events.send(CoreEvent::TimelineUpdated {
             room_id: req.room_id,
         });
@@ -1102,6 +1146,9 @@ impl MessengerEngine {
     pub async fn cancel_outbox_item(&self, txn_id: Uuid) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
         if let Some(removed) = rt.store.cancel_outbox_with_echo(txn_id)? {
+            if let OutboxPayload::Media { ref local_path, .. } = removed.payload {
+                remove_staged_outbox_media(&rt.account_dir, local_path);
+            }
             let _ = self.events.send(CoreEvent::TimelineUpdated {
                 room_id: removed.room_id,
             });
@@ -2507,18 +2554,28 @@ async fn drain_outbox_once(rt: &ActiveRuntime, events: &broadcast::Sender<CoreEv
                         reactions: Vec::new(),
                         send_state: SendState::Sent,
                     };
-                    if let Err(err) = rt.store.complete_outbox_with_confirmed(
+                    let completed = match rt.store.complete_outbox_with_confirmed(
                         item.txn_id,
                         claim_attempt,
                         item.local_echo_id,
                         &confirmed,
                     ) {
-                        warn!(txn_id = %item.txn_id, error = %err, "failed to commit confirmed outbox promotion");
+                        Ok(done) => done,
+                        Err(err) => {
+                            warn!(txn_id = %item.txn_id, error = %err, "failed to commit confirmed outbox promotion");
+                            false
+                        }
+                    };
+                    if completed && let OutboxPayload::Media { ref local_path, .. } = item.payload {
+                        remove_staged_outbox_media(&rt.account_dir, local_path);
                     }
-                } else {
-                    let _ = rt
-                        .store
-                        .complete_outbox_without_echo(item.txn_id, claim_attempt);
+                } else if rt
+                    .store
+                    .complete_outbox_without_echo(item.txn_id, claim_attempt)
+                    .unwrap_or(false)
+                    && let OutboxPayload::Media { ref local_path, .. } = item.payload
+                {
+                    remove_staged_outbox_media(&rt.account_dir, local_path);
                 }
             }
             Err(err) => {
@@ -3180,6 +3237,52 @@ async fn execute_pending_unconfirmed_push_cleanup(
     Ok(())
 }
 
+fn outbox_media_dir(account_dir: &Path) -> PathBuf {
+    account_dir.join("outbox-media")
+}
+
+fn stage_outbox_media(account_dir: &Path, txn_id: Uuid, source_path: &str) -> DomainResult<String> {
+    let dir = outbox_media_dir(account_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| DomainError::Storage(format!("create outbox media dir: {e}")))?;
+    let dest = dir.join(txn_id.to_string());
+    std::fs::copy(source_path, &dest)
+        .map_err(|e| DomainError::Storage(format!("stage media attachment {source_path}: {e}")))?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+fn remove_staged_outbox_media(account_dir: &Path, local_path: &str) {
+    let staged_root = outbox_media_dir(account_dir);
+    let candidate = Path::new(local_path);
+    if candidate.starts_with(&staged_root) {
+        let _ = std::fs::remove_file(candidate);
+    }
+}
+
+fn reclaim_orphaned_outbox_media(account_dir: &Path, store: &LocalStore) {
+    let dir = outbox_media_dir(account_dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let Ok(active_txns) = store.list_all_outbox_txn_ids() else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        if !active_txns.contains(name_str) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3238,5 +3341,85 @@ mod tests {
                 std::mem::discriminant(&other)
             ),
         }
+    }
+
+    #[test]
+    fn account_storage_dir_namespaces_by_server_and_reclaims_orphan_outbox_media() {
+        let tmp = tempfile::tempdir().unwrap();
+        let actor = ActorId(Uuid::new_v4());
+
+        let prod_hs = Url::parse("https://alkem.io").unwrap();
+        let prod_gql = Url::parse("https://alkem.io/graphql").unwrap();
+        let staging_hs = Url::parse("https://staging.alkem.io").unwrap();
+        let staging_gql = Url::parse("https://staging.alkem.io/graphql").unwrap();
+
+        let dir_prod = account_storage_dir(tmp.path(), &prod_hs, &prod_gql, "alkem.io", actor);
+        let dir_staging = account_storage_dir(
+            tmp.path(),
+            &staging_hs,
+            &staging_gql,
+            "staging.alkem.io",
+            actor,
+        );
+        assert_ne!(dir_prod, dir_staging);
+
+        // Stage two files: one active in SQLite outbox, one orphaned after crash.
+        let src = tmp.path().join("photo.jpg");
+        std::fs::write(&src, b"jpeg-bytes").unwrap();
+        let store = LocalStore::open(&dir_prod, 1024 * 1024).unwrap();
+
+        let active_txn = Uuid::new_v4();
+        let orphan_txn = Uuid::new_v4();
+        let active_staged =
+            stage_outbox_media(&dir_prod, active_txn, src.to_str().unwrap()).unwrap();
+        let orphan_staged =
+            stage_outbox_media(&dir_prod, orphan_txn, src.to_str().unwrap()).unwrap();
+
+        let room_id = RoomId(Uuid::new_v4());
+        let echo_id = MessageId(Uuid::new_v4());
+        let echo = TimelineItem {
+            id: echo_id,
+            matrix_event_id: format!("${}", echo_id.0),
+            room_id,
+            sender_id: actor,
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 1_000,
+            content: MessageContent::Redacted,
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            send_state: SendState::LocalEcho,
+        };
+        let item = OutboxItem {
+            txn_id: active_txn,
+            room_id,
+            local_echo_id: echo_id,
+            payload: OutboxPayload::Media {
+                local_path: active_staged.clone(),
+                filename: "photo.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                caption: None,
+                is_voice_note: false,
+                reply_to: None,
+                thread_root: None,
+                uploaded_mxc: None,
+                uploaded_size: None,
+            },
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            created_at_ms: 1_000,
+        };
+        store.enqueue_outbox_with_echo(&item, &echo, false).unwrap();
+
+        reclaim_orphaned_outbox_media(&dir_prod, &store);
+        assert!(Path::new(&active_staged).exists());
+        assert!(!Path::new(&orphan_staged).exists());
+
+        remove_staged_outbox_media(&dir_prod, &active_staged);
+        assert!(!Path::new(&active_staged).exists());
     }
 }

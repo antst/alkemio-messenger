@@ -72,14 +72,16 @@ public func parseOAuthCallbackURL(
 
     let schemeMatch = (components.scheme?.lowercased() ?? "") == (expected.scheme?.lowercased() ?? "")
     let hostMatch = (components.host?.lowercased() ?? "") == (expected.host?.lowercased() ?? "")
+    let portMatch = components.port == expected.port
     let pathMatch = components.path == expected.path
-    guard schemeMatch && hostMatch && pathMatch else {
+    guard schemeMatch && hostMatch && portMatch && pathMatch else {
         throw OAuthAuthorizerError.malformedCallback("unexpected callback redirect endpoint")
     }
 
+    var seenNames: Set<String> = []
     var params: [String: String] = [:]
     for item in components.queryItems ?? [] {
-        if params[item.name] != nil {
+        if !seenNames.insert(item.name).inserted {
             throw OAuthAuthorizerError.malformedCallback("duplicate query parameter '\(item.name)'")
         }
         if let value = item.value {
