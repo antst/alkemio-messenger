@@ -1128,18 +1128,10 @@ public final class MessengerStore {
                       self.roomSelectionEpoch == capturedSelection,
                       self.selectedRoomId == roomId
                 else { return }
-                self.refreshCachedRooms()
-                let latestSentId = self.timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
-                let latestUnreadCount = self.selectedRoom?.unreadCount ?? 0
-                if latestSentId == capturedTailId && latestUnreadCount == 0 {
-                    self.onRoomMarkedRead?(roomId)
-                } else if latestUnreadCount > 0 || latestSentId != capturedTailId {
-                    self.unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
-                        unreadCount: max(latestUnreadCount, 1),
-                        fullyReadEventId: capturedTailId,
-                        timeline: self.timeline
-                    )
-                }
+                self.reconcileReadStateAfterMarkRead(
+                    roomId: roomId,
+                    ackedEventId: capturedTailId
+                )
             }
         }
     }
@@ -1149,7 +1141,8 @@ public final class MessengerStore {
     /// or taps the floating scroll-to-bottom button.
     ///
     /// Preserves the unread divider and delivered notifications if `client.markRead(...)` fails
-    /// OR if a newer unread message arrives while `markRead` for an older tail is in flight.
+    /// OR if a newer unread message arrives while `markRead` for an older tail is in flight,
+    /// while ensuring a late ack for an older event never resurrects an already-cleared divider.
     public func markCurrentRoomReadIfNeeded(force: Bool = false) async {
         guard let roomId = selectedRoomId,
               let newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })
@@ -1173,22 +1166,29 @@ public final class MessengerStore {
               selectedRoomId == roomId
         else { return }
 
+        reconcileReadStateAfterMarkRead(roomId: roomId, ackedEventId: capturedTailId)
+    }
+
+    private func reconcileReadStateAfterMarkRead(roomId: String, ackedEventId: String) {
         refreshCachedRooms()
+        let refreshedRoom = selectedRoom
         let latestSentId = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
-        let latestUnreadCount = selectedRoom?.unreadCount ?? 0
-        if latestSentId == capturedTailId && latestUnreadCount == 0 {
+        let latestUnreadCount = refreshedRoom?.unreadCount ?? 0
+        let effectiveFullyReadId = refreshedRoom?.fullyReadEventId ?? ackedEventId
+
+        if latestUnreadCount == 0 && (latestSentId == nil || effectiveFullyReadId == latestSentId) {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
             onRoomMarkedRead?(roomId)
-        } else {
+        } else if latestUnreadCount > 0 {
             unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
-                unreadCount: max(latestUnreadCount, 1),
-                fullyReadEventId: capturedTailId,
+                unreadCount: latestUnreadCount,
+                fullyReadEventId: effectiveFullyReadId,
                 timeline: timeline
             )
             pendingUnreadOpenState = (
-                unreadCount: max(latestUnreadCount, 1),
-                fullyReadEventId: capturedTailId
+                unreadCount: latestUnreadCount,
+                fullyReadEventId: effectiveFullyReadId
             )
         }
     }

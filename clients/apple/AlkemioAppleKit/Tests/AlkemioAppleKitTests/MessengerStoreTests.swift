@@ -121,6 +121,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var markedReadCalls: [(roomId: String, eventId: String, threadRootId: String?)] = []
     var markReadError: Error?
     var markReadGate: AsyncGate?
+    var markReadGatesByEventId: [String: AsyncGate] = [:]
     var preserveUnreadOnMarkReadForOlderTail: Bool = false
     var mutedCalls: [(roomId: String, muted: Bool)] = []
     var urlPreviewsByUrl: [String: FfiUrlPreview] = [:]
@@ -334,7 +335,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         loggedOut = true
     }
     func markRead(roomUuid: String, eventUuid: String, `private`: Bool, threadRootUuid: String?) async throws {
-        if let markReadGate {
+        if let eventGate = markReadGatesByEventId[eventUuid] {
+            await eventGate.enterAndWait()
+        } else if let markReadGate {
             await markReadGate.enterAndWait()
         }
         if let markReadError {
@@ -343,7 +346,10 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         markedReadCalls.append((roomUuid, eventUuid, threadRootUuid))
         if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
             let latestSentId = timelines[roomUuid]?.last(where: { $0.sendState == .sent })?.id
-            rooms[idx].fullyReadEventId = eventUuid
+            // Monotonic fullyReadEventId: never regress once latestSentId is already read.
+            if rooms[idx].fullyReadEventId != latestSentId {
+                rooms[idx].fullyReadEventId = eventUuid
+            }
             if !preserveUnreadOnMarkReadForOlderTail || latestSentId == nil || latestSentId == eventUuid {
                 rooms[idx].unreadCount = 0
             }
@@ -3548,6 +3554,55 @@ final class MessengerStoreTests: XCTestCase {
         await store.markCurrentRoomReadIfNeeded()
         XCTAssertNil(store.unreadDividerBeforeEventId)
         XCTAssertEqual(clearedNotificationsForRooms, ["room-race"])
+
+        // 5. Out-of-order late ack: markRead(evt-2) finishes first, then late markRead(evt-1)
+        //    finishes -> unreadDividerBeforeEventId MUST stay nil (never resurrected!)
+        let msg3 = FfiTimelineItem(
+            id: "evt-3", matrixEventId: "$3", roomId: "room-race",
+            senderId: "actor-carol", senderName: "Carol", timestampMs: 3_000,
+            bodyPlain: "Message 3", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Message 3")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        let msg4 = FfiTimelineItem(
+            id: "evt-4", matrixEventId: "$4", roomId: "room-race",
+            senderId: "actor-carol", senderName: "Carol", timestampMs: 4_000,
+            bodyPlain: "Message 4", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Message 4")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        let lateGate = AsyncGate()
+        mockClient.markReadGatesByEventId["evt-3"] = lateGate
+        mockClient.timelines["room-race"] = [msg1, msg2, msg3]
+        mockClient.rooms[0].unreadCount = 1
+        store.refreshCachedTimeline(for: "room-race")
+        store.refreshCachedRooms()
+
+        let olderAckTask = Task { @MainActor in
+            await store.markCurrentRoomReadIfNeeded()
+        }
+        await lateGate.waitUntilEntered()
+
+        // Newer msg4 arrives and its markRead(evt-4) completes FIRST
+        mockClient.timelines["room-race"] = [msg1, msg2, msg3, msg4]
+        mockClient.rooms[0].unreadCount = 1
+        store.refreshCachedTimeline(for: "room-race")
+        store.refreshCachedRooms()
+        await store.markCurrentRoomReadIfNeeded()
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+        XCTAssertEqual(store.selectedRoom?.unreadCount, 0)
+        XCTAssertEqual(store.selectedRoom?.fullyReadEventId, "evt-4")
+
+        // Now late markRead(evt-3) finishes: divider MUST stay nil!
+        await lateGate.release()
+        await olderAckTask.value
+        XCTAssertNil(store.unreadDividerBeforeEventId)
 
         await store.signOut()
     }
