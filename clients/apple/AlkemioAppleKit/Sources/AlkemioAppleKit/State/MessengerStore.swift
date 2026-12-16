@@ -67,6 +67,13 @@ public final class MessengerStore {
     public var showQuickSwitcher: Bool = false
     public var showNewChatSheet: Bool = false
     public var showSettingsSheet: Bool = false
+    public var showActorProfileSheet: Bool = false
+
+    public var myProfile: FfiActorProfile?
+    public var inspectedProfile: FfiActorProfile?
+    public var isLoadingProfile: Bool = false
+    public var isSavingProfile: Bool = false
+    public var profileError: String?
 
     public var userDirectoryQuery: String = ""
     public var userDirectoryResults: [FfiUserDirectoryEntry] = []
@@ -113,6 +120,9 @@ public final class MessengerStore {
     /// Monotonically increasing search request counter so room-scoped or rapid searches never
     /// publish stale results across rooms or queries.
     private var searchRequestEpoch: UInt64 = 0
+    /// Monotonically increasing profile request counter so overlapping profile lookups never
+    /// overwrite a newly opened actor profile or leak across sessions.
+    private var profileRequestEpoch: UInt64 = 0
     /// Search hit pinned into `timeline` so background refreshes do not erase an older jumped-to hit.
     private var pinnedSearchMessage: FfiTimelineItem?
     /// Current cached timeline window size for `selectedRoomId`; grows as the user paginates
@@ -526,6 +536,13 @@ public final class MessengerStore {
         isSearching = false
         activeCallRoomIds = []
         cachedMediaPaths = [:]
+        myProfile = nil
+        inspectedProfile = nil
+        isLoadingProfile = false
+        isSavingProfile = false
+        profileError = nil
+        showActorProfileSheet = false
+        profileRequestEpoch &+= 1
     }
 
     // MARK: - Core Event Handling
@@ -1222,6 +1239,99 @@ public final class MessengerStore {
             }
         }
         return resolved
+    }
+
+    // MARK: - Rich Actor Profiles (ADR-0007)
+
+    public func loadMyProfile() async {
+        guard let client, sessionState == .signedIn else { return }
+        let capturedSession = sessionEpoch
+        do {
+            let profile = try await client.getMyProfile()
+            guard sessionEpoch == capturedSession else { return }
+            myProfile = profile
+        } catch {
+            if sessionEpoch == capturedSession {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    public func openActorProfile(actorId: String) async {
+        guard let client, sessionState == .signedIn else { return }
+        let capturedSession = sessionEpoch
+        profileRequestEpoch &+= 1
+        let capturedProfile = profileRequestEpoch
+        inspectedProfile = myProfile?.id == actorId ? myProfile : nil
+        profileError = nil
+        isLoadingProfile = true
+        showActorProfileSheet = true
+        do {
+            let profile = try await client.getActorProfile(actorUuid: actorId)
+            guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
+                return
+            }
+            inspectedProfile = profile
+            if myProfile?.id == profile.id {
+                myProfile = profile
+            }
+            isLoadingProfile = false
+        } catch {
+            guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
+                return
+            }
+            profileError = describeError(error)
+            isLoadingProfile = false
+        }
+    }
+
+    public func openMyProfile() async {
+        guard let client, sessionState == .signedIn else { return }
+        let capturedSession = sessionEpoch
+        profileRequestEpoch &+= 1
+        let capturedProfile = profileRequestEpoch
+        inspectedProfile = myProfile
+        profileError = nil
+        isLoadingProfile = true
+        showActorProfileSheet = true
+        do {
+            let profile = try await client.getMyProfile()
+            guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
+                return
+            }
+            myProfile = profile
+            inspectedProfile = profile
+            isLoadingProfile = false
+        } catch {
+            guard sessionEpoch == capturedSession, profileRequestEpoch == capturedProfile else {
+                return
+            }
+            profileError = describeError(error)
+            isLoadingProfile = false
+        }
+    }
+
+    @discardableResult
+    public func updateMyProfile(_ input: FfiUpdateActorProfileInput) async -> Bool {
+        guard let client, sessionState == .signedIn else { return false }
+        let capturedSession = sessionEpoch
+        isSavingProfile = true
+        profileError = nil
+        do {
+            let updated = try await client.updateMyProfile(input: input)
+            guard sessionEpoch == capturedSession else { return false }
+            myProfile = updated
+            if inspectedProfile?.id == updated.id || showActorProfileSheet {
+                inspectedProfile = updated
+            }
+            isSavingProfile = false
+            return true
+        } catch {
+            guard sessionEpoch == capturedSession else { return false }
+            profileError = describeError(error)
+            isSavingProfile = false
+            return false
+        }
     }
 
     // MARK: - Spaces Hierarchy Readiness (Post-MVP UI, Day-1 Core Hook)

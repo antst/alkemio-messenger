@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use alkemio_auth::TokenProvider;
-use alkemio_domain::{DomainError, DomainResult, PushTransport, RoomId};
+use alkemio_domain::{
+    ActorId, ActorKind, AgentKind, DomainError, DomainResult, PushTransport, RoomId,
+    UpdateActorProfileInput,
+};
 use alkemio_graphql::AlkemioGraphqlClient;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -259,4 +262,212 @@ async fn graphql_401_retries_once_via_token_provider_refresh_rejected() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].auth.as_deref(), Some("Bearer stale-gql-jwt"));
     assert_eq!(reqs[1].auth.as_deref(), Some("Bearer fresh-gql-jwt"));
+}
+
+#[tokio::test]
+async fn graphql_actor_profile_reads_user_agent_not_found_and_updates_actor() {
+    let user_id = Uuid::new_v4();
+    let agent_id = Uuid::new_v4();
+    let missing_id = Uuid::new_v4();
+    let avatar_id = Uuid::new_v4();
+    let link_id = Uuid::new_v4();
+
+    let (url, recorded) = mock_gql(move |req| {
+        let body_json: Value = serde_json::from_str(&req.body).unwrap_or_default();
+        let query = body_json["query"].as_str().unwrap_or("");
+        let id = body_json["variables"]["id"].as_str().unwrap_or("");
+        if query.contains("AlkemioActorProfile") {
+            if id == user_id.to_string() {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "node": {
+                                "__typename": "User",
+                                "id": user_id,
+                                "actorType": "user",
+                                "handle": "ada",
+                                "about": {
+                                    "displayName": "Ada Lovelace",
+                                    "tagline": "Analytical Engine",
+                                    "description": "Building Alkemio",
+                                    "location": { "city": "London", "country": "UK" },
+                                    "facets": [
+                                        {
+                                            "namespace": "profile",
+                                            "name": "avatar",
+                                            "value": { "file_id": avatar_id }
+                                        }
+                                    ]
+                                },
+                                "can": {
+                                    "read": true,
+                                    "update": true,
+                                    "delete": false,
+                                    "message": true,
+                                    "invite": false
+                                },
+                                "firstName": "Ada",
+                                "lastName": "Lovelace",
+                                "email": "ada@alkem.io",
+                                "phone": null,
+                                "skills": ["Rust", "Swift"],
+                                "keywords": ["Messaging"],
+                                "links": [{
+                                    "id": link_id,
+                                    "role": "website",
+                                    "uri": "https://alkem.io",
+                                    "title": "Alkemio",
+                                    "description": null,
+                                    "sortOrder": 0
+                                }]
+                            }
+                        }
+                    }),
+                )
+            } else if id == agent_id.to_string() {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "node": {
+                                "__typename": "Agent",
+                                "id": agent_id,
+                                "actorType": "agent",
+                                "handle": "helper-vc",
+                                "about": {
+                                    "displayName": "Helper VC",
+                                    "tagline": "Virtual Contributor",
+                                    "description": "Assists in spaces",
+                                    "location": null,
+                                    "facets": []
+                                },
+                                "can": {
+                                    "read": true,
+                                    "update": false,
+                                    "delete": false,
+                                    "message": true,
+                                    "invite": false
+                                },
+                                "kind": "VC",
+                                "knowledgeDescription": "Space docs",
+                                "keywords": ["AI"],
+                                "links": []
+                            }
+                        }
+                    }),
+                )
+            } else {
+                (200, json!({ "data": { "node": null } }))
+            }
+        } else if query.contains("AlkemioUpdateActor") {
+            let vars = &body_json["variables"];
+            assert_eq!(vars["id"].as_str(), Some(user_id.to_string().as_str()));
+            assert_eq!(vars["about"]["displayName"].as_str(), Some("Ada L."));
+            assert_eq!(vars["about"]["location"]["city"].as_str(), Some("Utrecht"));
+            assert_eq!(vars["fields"]["firstName"].as_str(), Some("Ada"));
+            assert!(vars["fields"].get("phone").is_none());
+            assert!(vars["handle"].is_null());
+            (
+                200,
+                json!({
+                    "data": {
+                        "updateActor": {
+                            "__typename": "User",
+                            "id": user_id,
+                            "actorType": "user",
+                            "handle": "ada",
+                            "about": {
+                                "displayName": "Ada L.",
+                                "tagline": "Updated",
+                                "description": "Building Alkemio",
+                                "location": { "city": "Utrecht", "country": "NL" },
+                                "facets": []
+                            },
+                            "can": {
+                                "read": true,
+                                "update": true,
+                                "delete": false,
+                                "message": true,
+                                "invite": false
+                            },
+                            "firstName": "Ada",
+                            "lastName": "Lovelace",
+                            "email": "ada@alkem.io",
+                            "phone": null,
+                            "skills": [],
+                            "keywords": [],
+                            "links": []
+                        }
+                    }
+                }),
+            )
+        } else {
+            (404, json!({}))
+        }
+    })
+    .await;
+
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        url,
+        Arc::new(StaticToken("gql-jwt-profile".into())),
+    );
+
+    let user = client.actor_profile(ActorId(user_id)).await.unwrap();
+    assert_eq!(user.kind, ActorKind::User);
+    assert_eq!(user.handle.as_deref(), Some("ada"));
+    assert_eq!(user.display_name.as_deref(), Some("Ada Lovelace"));
+    assert_eq!(user.avatar_file_id, Some(avatar_id));
+    assert_eq!(
+        user.location.as_ref().and_then(|l| l.display_string()),
+        Some("London, UK".to_string())
+    );
+    assert_eq!(user.email.as_deref(), Some("ada@alkem.io"));
+    assert!(user.phone.is_none());
+    assert!(user.can.update);
+    assert_eq!(user.links.len(), 1);
+    assert_eq!(user.skills, vec!["Rust", "Swift"]);
+
+    let agent = client.actor_profile(ActorId(agent_id)).await.unwrap();
+    assert_eq!(agent.kind, ActorKind::Agent);
+    assert_eq!(agent.agent_kind, Some(AgentKind::Vc));
+    assert_eq!(agent.knowledge_description.as_deref(), Some("Space docs"));
+    assert!(!agent.can.update);
+
+    let missing = client.actor_profile(ActorId(missing_id)).await.unwrap_err();
+    assert!(matches!(missing, DomainError::NotFound(_)));
+
+    let empty_err = client
+        .update_actor_profile(ActorId(user_id), &UpdateActorProfileInput::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_err, DomainError::InvalidConfig(_)));
+
+    let updated = client
+        .update_actor_profile(
+            ActorId(user_id),
+            &UpdateActorProfileInput {
+                display_name: Some("Ada L.".into()),
+                tagline: Some("Updated".into()),
+                city: Some("Utrecht".into()),
+                country: Some("NL".into()),
+                first_name: Some("Ada".into()),
+                ..UpdateActorProfileInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.display_name.as_deref(), Some("Ada L."));
+    assert_eq!(
+        updated.location.as_ref().and_then(|l| l.display_string()),
+        Some("Utrecht, NL".to_string())
+    );
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert!(
+        reqs.iter()
+            .all(|r| r.auth.as_deref() == Some("Bearer gql-jwt-profile"))
+    );
 }

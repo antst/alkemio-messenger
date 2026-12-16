@@ -12,12 +12,12 @@ use alkemio_auth::{
     TokenProvider,
 };
 use alkemio_domain::{
-    ActorId, AuthSession, ChatFilter, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
-    HierarchyScope, LiveKitJoinCredentials, MatrixIdCodec, MediaAttachment, MediaVariant,
-    MessageBody, MessageContent, MessageId, OutboxItem, OutboxPayload, OutboxState, PresenceState,
-    PushSubscriptionInfo, PushTransport, RoomId, RoomMember, RoomMemberRole, RoomSummary,
-    SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage, UserDirectoryEntry,
-    ViewerProfile,
+    ActorId, ActorProfile, AuthSession, ChatFilter, DeviceId, DomainError, DomainResult, Draft,
+    HierarchyNode, HierarchyScope, LiveKitJoinCredentials, MatrixIdCodec, MediaAttachment,
+    MediaVariant, MessageBody, MessageContent, MessageId, OutboxItem, OutboxPayload, OutboxState,
+    PresenceState, PushSubscriptionInfo, PushTransport, RoomId, RoomMember, RoomMemberRole,
+    RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
+    UpdateActorProfileInput, UserDirectoryEntry, ViewerProfile, format_message_markdown,
 };
 use alkemio_graphql::AlkemioGraphqlClient;
 use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
@@ -2127,11 +2127,14 @@ impl MessengerEngine {
     pub async fn enqueue_text_message(
         &self,
         room_id: RoomId,
-        body: MessageBody,
+        mut body: MessageBody,
         reply_to: Option<MessageId>,
         thread_root: Option<MessageId>,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
+        if body.html.is_none() {
+            body.html = format_message_markdown(&body.plain);
+        }
         let now = now_ms();
         let txn_id = Uuid::new_v4();
         let echo_id = MessageId(Uuid::now_v7());
@@ -2306,9 +2309,12 @@ impl MessengerEngine {
         &self,
         room_id: RoomId,
         target: MessageId,
-        new_body: MessageBody,
+        mut new_body: MessageBody,
     ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
+        if new_body.html.is_none() {
+            new_body.html = format_message_markdown(&new_body.plain);
+        }
         let edit_id = rt
             .matrix
             .edit_text_with_txn(room_id, Uuid::new_v4(), target, &new_body)
@@ -2756,6 +2762,38 @@ impl MessengerEngine {
     pub async fn viewer(&self) -> DomainResult<ViewerProfile> {
         let rt = self.require_runtime().await?;
         rt.graphql.viewer().await
+    }
+
+    // ---- Rich Actor Profiles & Own-Profile Editing (ADR-0007) ----
+
+    fn enrich_profile_avatar(&self, mut profile: ActorProfile) -> ActorProfile {
+        if profile.avatar_mxc_uri.is_none()
+            && let Some(file_id) = profile.avatar_file_id
+        {
+            profile.avatar_mxc_uri = Some(format!("mxc://{}/{file_id}", self.config.server_name));
+        }
+        profile
+    }
+
+    pub async fn actor_profile(&self, actor_id: ActorId) -> DomainResult<ActorProfile> {
+        let rt = self.require_runtime().await?;
+        let profile = rt.graphql.actor_profile(actor_id).await?;
+        Ok(self.enrich_profile_avatar(profile))
+    }
+
+    pub async fn my_profile(&self) -> DomainResult<ActorProfile> {
+        let rt = self.require_runtime().await?;
+        let profile = rt.graphql.actor_profile(rt.actor_id).await?;
+        Ok(self.enrich_profile_avatar(profile))
+    }
+
+    pub async fn update_my_profile(
+        &self,
+        input: UpdateActorProfileInput,
+    ) -> DomainResult<ActorProfile> {
+        let rt = self.require_runtime().await?;
+        let profile = rt.graphql.update_actor_profile(rt.actor_id, &input).await?;
+        Ok(self.enrich_profile_avatar(profile))
     }
 
     pub async fn register_push_token(

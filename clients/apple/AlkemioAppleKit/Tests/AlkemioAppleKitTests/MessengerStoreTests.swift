@@ -200,6 +200,77 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func fetchThreadReplies(roomUuid: String, rootUuid: String, fromToken: String?, limit: UInt32) async throws -> FfiTimelinePage {
         FfiTimelinePage(items: threads[rootUuid] ?? [], nextBatch: nil)
     }
+    var profilesById: [String: FfiActorProfile] = [:]
+    var myProfileResult: FfiActorProfile?
+    var updatedProfileInputs: [FfiUpdateActorProfileInput] = []
+    var profileFetchDelayNs: UInt64 = 0
+
+    func getActorProfile(actorUuid: String) async throws -> FfiActorProfile {
+        if profileFetchDelayNs > 0 {
+            try? await Task.sleep(nanoseconds: profileFetchDelayNs)
+        }
+        if let found = profilesById[actorUuid] {
+            return found
+        }
+        throw FfiError.NotFound(message: "actor \(actorUuid)")
+    }
+    func getMyProfile() async throws -> FfiActorProfile {
+        if profileFetchDelayNs > 0 {
+            try? await Task.sleep(nanoseconds: profileFetchDelayNs)
+        }
+        if let found = myProfileResult {
+            return found
+        }
+        throw FfiError.NotFound(message: "viewer profile")
+    }
+    func updateMyProfile(input: FfiUpdateActorProfileInput) async throws -> FfiActorProfile {
+        updatedProfileInputs.append(input)
+        var current = myProfileResult ?? FfiActorProfile(
+            id: "actor-me",
+            actorType: "user",
+            kind: .user,
+            handle: "me",
+            displayName: "Me",
+            tagline: nil,
+            description: nil,
+            avatarFileId: nil,
+            avatarMxcUri: nil,
+            locationCity: nil,
+            locationCountry: nil,
+            locationDisplay: nil,
+            firstName: nil,
+            lastName: nil,
+            email: nil,
+            phone: nil,
+            skills: [],
+            keywords: [],
+            agentKind: nil,
+            knowledgeDescription: nil,
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: false)
+        )
+        if let displayName = input.displayName { current.displayName = displayName }
+        if let tagline = input.tagline { current.tagline = tagline }
+        if let description = input.description { current.description = description }
+        if let city = input.city { current.locationCity = city }
+        if let country = input.country { current.locationCountry = country }
+        if input.city != nil || input.country != nil {
+            let parts = [current.locationCity, current.locationCountry]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+            current.locationDisplay = parts.isEmpty ? nil : parts.joined(separator: ", ")
+        }
+        if let firstName = input.firstName { current.firstName = firstName }
+        if let lastName = input.lastName { current.lastName = lastName }
+        if let phone = input.phone { current.phone = phone }
+        myProfileResult = current
+        profilesById[current.id] = current
+        return current
+    }
     func inviteMember(roomUuid: String, actorUuid: String) async throws {}
     func joinCall(roomUuid: String, callId: String) async throws -> FfiLiveKitJoin {
         FfiLiveKitJoin(roomId: roomUuid, callId: callId, livekitUrl: "wss://lk.test", jwt: "jwt")
@@ -305,7 +376,13 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
 final class MessengerStoreTests: XCTestCase {
     private let expectedRedirect = URL(string: "io.alkem.messenger:/callback")!
 
-    private func makeMessage(id: String, roomId: String, ts: Int64, body: String) -> FfiTimelineItem {
+    private func makeMessage(
+        id: String,
+        roomId: String,
+        ts: Int64,
+        body: String,
+        richBlocks: [FfiRichBlock] = []
+    ) -> FfiTimelineItem {
         FfiTimelineItem(
             id: id,
             matrixEventId: "$\(id)",
@@ -315,6 +392,7 @@ final class MessengerStoreTests: XCTestCase {
             timestampMs: ts,
             bodyPlain: body,
             bodyHtml: nil,
+            richBlocks: richBlocks,
             mediaMxcUri: nil,
             mediaMimeType: nil,
             mediaFilename: nil,
@@ -934,5 +1012,132 @@ final class MessengerStoreTests: XCTestCase {
         await store.signIn(with: altConfig)
         XCTAssertEqual(store.sessionState, .signedIn)
         XCTAssertEqual(factoryCalls, 2)
+    }
+
+    func testActorProfileViewingEditingAndRichCodeBlocks() async throws {
+        let mockClient = MockAlkemioClient()
+        let myProfile = FfiActorProfile(
+            id: "actor-me",
+            actorType: "user",
+            kind: .user,
+            handle: "ada",
+            displayName: "Ada Lovelace",
+            tagline: "Analytical Engine",
+            description: "Building Alkemio",
+            avatarFileId: "00000000-0000-0000-0000-000000000001",
+            avatarMxcUri: "mxc://alkem.io/00000000-0000-0000-0000-000000000001",
+            locationCity: "London",
+            locationCountry: "UK",
+            locationDisplay: "London, UK",
+            firstName: "Ada",
+            lastName: "Lovelace",
+            email: "ada@alkem.io",
+            phone: nil,
+            skills: ["Rust", "Swift"],
+            keywords: ["Messaging"],
+            agentKind: nil,
+            knowledgeDescription: nil,
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: false)
+        )
+        let agentProfile = FfiActorProfile(
+            id: "actor-vc",
+            actorType: "agent",
+            kind: .agent,
+            handle: "helper-vc",
+            displayName: "Helper VC",
+            tagline: "Virtual Contributor",
+            description: "Helps in spaces",
+            avatarFileId: nil,
+            avatarMxcUri: nil,
+            locationCity: nil,
+            locationCountry: nil,
+            locationDisplay: nil,
+            firstName: nil,
+            lastName: nil,
+            email: nil,
+            phone: nil,
+            skills: [],
+            keywords: ["AI"],
+            agentKind: .vc,
+            knowledgeDescription: "Space handbook",
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [],
+            can: FfiActorCapabilities(read: true, update: false, delete: false, message: true, invite: false)
+        )
+        mockClient.myProfileResult = myProfile
+        mockClient.profilesById[myProfile.id] = myProfile
+        mockClient.profilesById[agentProfile.id] = agentProfile
+
+        let codeItem = makeMessage(
+            id: "msg-code",
+            roomId: "room-1",
+            ts: 100,
+            body: "Run `make ci`:\n```rust\nfn main() {}\n```",
+            richBlocks: [
+                .paragraph(spans: [.text(text: "Run "), .code(code: "make ci"), .text(text: ":")]),
+                .codeBlock(language: "rust", code: "fn main() {}"),
+            ]
+        )
+        mockClient.timelines["room-1"] = [codeItem]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-profile-test-\(UUID().uuidString)",
+            secureStore: InMemoryFfiSecureStore(),
+            oauthAuthorizer: StubOAuthAuthorizer(
+                result: .success(OAuthCallbackPayload(code: "code-1", state: "state-12345678"))
+            ),
+            clientFactory: { _, _ in mockClient }
+        )
+
+        await store.signIn(with: AppConnectionConfig())
+        XCTAssertEqual(store.sessionState, .signedIn)
+
+        // Open peer Agent profile
+        await store.openActorProfile(actorId: "actor-vc")
+        XCTAssertTrue(store.showActorProfileSheet)
+        XCTAssertEqual(store.inspectedProfile?.id, "actor-vc")
+        XCTAssertEqual(store.inspectedProfile?.agentKind, .vc)
+        XCTAssertEqual(store.inspectedProfile?.can.update, false)
+
+        // Open own profile and update displayName + location via GraphQL
+        await store.openMyProfile()
+        XCTAssertEqual(store.myProfile?.id, "actor-me")
+        XCTAssertEqual(store.inspectedProfile?.displayName, "Ada Lovelace")
+
+        let saved = await store.updateMyProfile(
+            FfiUpdateActorProfileInput(
+                displayName: "Ada L.",
+                tagline: "Shipping Alkemio",
+                description: nil,
+                city: "Utrecht",
+                country: "NL",
+                handle: nil,
+                firstName: nil,
+                lastName: nil,
+                phone: nil
+            )
+        )
+        XCTAssertTrue(saved)
+        XCTAssertEqual(store.myProfile?.displayName, "Ada L.")
+        XCTAssertEqual(store.inspectedProfile?.locationDisplay, "Utrecht, NL")
+        XCTAssertEqual(mockClient.updatedProfileInputs.count, 1)
+
+        // Verify richBlocks survive timeline selection
+        store.selectRoom("room-1")
+        XCTAssertEqual(store.timeline.first?.richBlocks.count, 2)
+
+        // Sign out clears all profile state cleanly
+        await store.signOut()
+        XCTAssertNil(store.myProfile)
+        XCTAssertNil(store.inspectedProfile)
+        XCTAssertFalse(store.showActorProfileSheet)
     }
 }

@@ -73,9 +73,11 @@ public struct InspectorView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(root.senderName ?? "Thread Root")
                                 .font(.caption.weight(.semibold))
-                            Text(root.bodyPlain)
-                                .font(.system(size: 13))
-                                .textSelection(.enabled)
+                            RichMessageView(
+                                blocks: root.richBlocks,
+                                fallbackPlain: root.bodyPlain,
+                                fontSize: 13
+                            )
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -93,9 +95,17 @@ public struct InspectorView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
-                            Text(reply.isRedacted ? "Message deleted" : reply.bodyPlain)
-                                .font(.system(size: 13))
-                                .foregroundStyle(reply.isRedacted ? .secondary : .primary)
+                            if reply.isRedacted {
+                                Text("Message deleted")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                RichMessageView(
+                                    blocks: reply.richBlocks,
+                                    fallbackPlain: reply.bodyPlain,
+                                    fontSize: 13
+                                )
+                            }
                         }
                         .padding(.vertical, 4)
                     }
@@ -163,32 +173,41 @@ public struct InspectorView: View {
                             .foregroundStyle(.secondary)
 
                         ForEach(store.roomMembers, id: \.actorId) { member in
-                            HStack(spacing: 8) {
-                                ZStack(alignment: .bottomTrailing) {
-                                    AvatarView(
-                                        title: member.displayName ?? member.matrixUserId,
-                                        seed: member.actorId,
-                                        avatarMxc: member.avatarMxc,
-                                        size: 30,
-                                        store: store
-                                    )
-                                    if member.presence == .online {
-                                        Circle()
-                                            .fill(Color.green)
-                                            .frame(width: 9, height: 9)
-                                            .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                            Button {
+                                Task { await store.openActorProfile(actorId: member.actorId) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    ZStack(alignment: .bottomTrailing) {
+                                        AvatarView(
+                                            title: member.displayName ?? member.matrixUserId,
+                                            seed: member.actorId,
+                                            avatarMxc: member.avatarMxc,
+                                            size: 30,
+                                            store: store
+                                        )
+                                        if member.presence == .online {
+                                            Circle()
+                                                .fill(Color.green)
+                                                .frame(width: 9, height: 9)
+                                                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                        }
                                     }
-                                }
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(member.displayName ?? member.actorId)
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                    Text(roleLabel(member.role))
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(member.displayName ?? member.actorId)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                        Text(roleLabel(member.role))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
                                         .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(.tertiary)
                                 }
-                                Spacer()
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
                         }
                     }
 

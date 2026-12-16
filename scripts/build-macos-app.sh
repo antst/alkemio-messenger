@@ -13,6 +13,10 @@ set -euo pipefail
 #   CODESIGN_IDENTITY="Apple Development: Your Name (TEAMID)" \
 #   PROVISIONING_PROFILE="/path/to/Alkemio_Mac.provisionprofile" \
 #   ./scripts/build-macos-app.sh
+#
+# Optional: set BUNDLE_ID (defaults to `io.alkem.messenger`) to sign with a personal
+# Apple Developer team provisioning profile without claiming `io.alkem.messenger` globally.
+# The custom OAuth URL scheme (`io.alkem.messenger:/callback`) stays unchanged.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APPLE_DIR="$ROOT_DIR/clients/apple"
@@ -20,6 +24,12 @@ APP_BUNDLE="$APPLE_DIR/dist/Alkemio.app"
 ENTITLEMENTS_TEMPLATE="$APPLE_DIR/AlkemioMac/Sources/AlkemioMac.entitlements"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 PROFILE_PATH="${PROVISIONING_PROFILE:-}"
+BUNDLE_ID="${BUNDLE_ID:-io.alkem.messenger}"
+
+if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
+  echo "error: invalid BUNDLE_ID '$BUNDLE_ID' (expected reverse-DNS identifier like io.alkem.messenger)" >&2
+  exit 1
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: build-macos-app.sh requires macOS (Darwin)." >&2
@@ -53,9 +63,12 @@ fi
 if [[ "$APP_ID_PREFIX" != *. ]]; then
   APP_ID_PREFIX="${APP_ID_PREFIX}."
 fi
-EXPECTED_ACCESS_GROUP="${APP_ID_PREFIX}io.alkem.messenger"
+EXPECTED_ACCESS_GROUP="${APP_ID_PREFIX}${BUNDLE_ID}"
 
-sed "s|\$(AppIdentifierPrefix)|${APP_ID_PREFIX}|g" "$ENTITLEMENTS_TEMPLATE" > "$RESOLVED_ENTITLEMENTS"
+sed \
+  -e "s|\$(AppIdentifierPrefix)|${APP_ID_PREFIX}|g" \
+  -e "s|io\.alkem\.messenger|${BUNDLE_ID}|g" \
+  "$ENTITLEMENTS_TEMPLATE" > "$RESOLVED_ENTITLEMENTS"
 if grep -q '\$(' "$RESOLVED_ENTITLEMENTS"; then
   echo "error: unexpanded placeholder remains in resolved entitlements: $RESOLVED_ENTITLEMENTS" >&2
   exit 1
@@ -77,6 +90,8 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/AlkemioMac"
 cp "$APPLE_DIR/AlkemioMac/Sources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP_BUNDLE/Contents/Info.plist"
+plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 cp "$PROFILE_PATH" "$APP_BUNDLE/Contents/embedded.provisionprofile"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 

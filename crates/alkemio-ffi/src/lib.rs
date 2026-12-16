@@ -5,11 +5,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alkemio_auth::{OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
 use alkemio_domain::{
-    ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
-    HierarchyNode, HierarchyScope, LiveKitJoinCredentials, MediaVariant, Mentions, MessageBody,
-    MessageContent, MessageId, OutboxItem, PresenceState, PushTransport, ReactionGroup, RoomId,
+    ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile, AgentKind, BreadcrumbItem,
+    ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode, HierarchyScope,
+    InlineSpan, LiveKitJoinCredentials, MediaVariant, Mentions, MessageBody, MessageContent,
+    MessageId, OutboxItem, PresenceState, PushTransport, ReactionGroup, RichBlock, RoomId,
     RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchHit, SendState, SyncStatus,
-    TimelineItem, UserDirectoryEntry,
+    TimelineItem, UpdateActorProfileInput, UserDirectoryEntry, parse_message_blocks,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -330,6 +331,222 @@ impl From<ReactionGroup> for FfiReactionGroup {
     }
 }
 
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiInlineSpan {
+    Text { text: String },
+    Code { code: String },
+}
+
+impl From<InlineSpan> for FfiInlineSpan {
+    fn from(s: InlineSpan) -> Self {
+        match s {
+            InlineSpan::Text(text) => Self::Text { text },
+            InlineSpan::Code(code) => Self::Code { code },
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiRichBlock {
+    Paragraph {
+        spans: Vec<FfiInlineSpan>,
+    },
+    CodeBlock {
+        language: Option<String>,
+        code: String,
+    },
+}
+
+impl From<RichBlock> for FfiRichBlock {
+    fn from(b: RichBlock) -> Self {
+        match b {
+            RichBlock::Paragraph { spans } => Self::Paragraph {
+                spans: spans.into_iter().map(Into::into).collect(),
+            },
+            RichBlock::CodeBlock { language, code } => Self::CodeBlock { language, code },
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiActorKind {
+    User,
+    Agent,
+    Organization,
+    Generic { actor_type: String },
+}
+
+impl From<ActorKind> for FfiActorKind {
+    fn from(k: ActorKind) -> Self {
+        match k {
+            ActorKind::User => Self::User,
+            ActorKind::Agent => Self::Agent,
+            ActorKind::Organization => Self::Organization,
+            ActorKind::Generic(actor_type) => Self::Generic { actor_type },
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiAgentKind {
+    Vc,
+    Assistant,
+    Service,
+    Bot,
+}
+
+impl From<AgentKind> for FfiAgentKind {
+    fn from(k: AgentKind) -> Self {
+        match k {
+            AgentKind::Vc => Self::Vc,
+            AgentKind::Assistant => Self::Assistant,
+            AgentKind::Service => Self::Service,
+            AgentKind::Bot => Self::Bot,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiActorLink {
+    pub id: String,
+    pub role: String,
+    pub uri: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub sort_order: i32,
+}
+
+impl From<ActorLink> for FfiActorLink {
+    fn from(l: ActorLink) -> Self {
+        Self {
+            id: l.id.to_string(),
+            role: l.role,
+            uri: l.uri,
+            title: l.title,
+            description: l.description,
+            sort_order: l.sort_order,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiActorCapabilities {
+    pub read: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub message: bool,
+    pub invite: bool,
+}
+
+impl From<ActorCapabilities> for FfiActorCapabilities {
+    fn from(c: ActorCapabilities) -> Self {
+        Self {
+            read: c.read,
+            update: c.update,
+            delete: c.delete,
+            message: c.message,
+            invite: c.invite,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiActorProfile {
+    pub id: String,
+    pub actor_type: String,
+    pub kind: FfiActorKind,
+    pub handle: Option<String>,
+    pub display_name: Option<String>,
+    pub tagline: Option<String>,
+    pub description: Option<String>,
+    pub avatar_file_id: Option<String>,
+    pub avatar_mxc_uri: Option<String>,
+    pub location_city: Option<String>,
+    pub location_country: Option<String>,
+    pub location_display: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub skills: Vec<String>,
+    pub keywords: Vec<String>,
+    pub agent_kind: Option<FfiAgentKind>,
+    pub knowledge_description: Option<String>,
+    pub legal_name: Option<String>,
+    pub domain: Option<String>,
+    pub website: Option<String>,
+    pub contact_email: Option<String>,
+    pub links: Vec<FfiActorLink>,
+    pub can: FfiActorCapabilities,
+}
+
+impl From<ActorProfile> for FfiActorProfile {
+    fn from(p: ActorProfile) -> Self {
+        let location_display = p.location.as_ref().and_then(|l| l.display_string());
+        let (location_city, location_country) = match p.location {
+            Some(l) => (l.city, l.country),
+            None => (None, None),
+        };
+        Self {
+            id: p.id.0.to_string(),
+            actor_type: p.actor_type,
+            kind: p.kind.into(),
+            handle: p.handle,
+            display_name: p.display_name,
+            tagline: p.tagline,
+            description: p.description,
+            avatar_file_id: p.avatar_file_id.map(|id| id.to_string()),
+            avatar_mxc_uri: p.avatar_mxc_uri,
+            location_city,
+            location_country,
+            location_display,
+            first_name: p.first_name,
+            last_name: p.last_name,
+            email: p.email,
+            phone: p.phone,
+            skills: p.skills,
+            keywords: p.keywords,
+            agent_kind: p.agent_kind.map(Into::into),
+            knowledge_description: p.knowledge_description,
+            legal_name: p.legal_name,
+            domain: p.domain,
+            website: p.website,
+            contact_email: p.contact_email,
+            links: p.links.into_iter().map(Into::into).collect(),
+            can: p.can.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiUpdateActorProfileInput {
+    pub display_name: Option<String>,
+    pub tagline: Option<String>,
+    pub description: Option<String>,
+    pub city: Option<String>,
+    pub country: Option<String>,
+    pub handle: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub phone: Option<String>,
+}
+
+impl From<FfiUpdateActorProfileInput> for UpdateActorProfileInput {
+    fn from(i: FfiUpdateActorProfileInput) -> Self {
+        Self {
+            display_name: i.display_name,
+            tagline: i.tagline,
+            description: i.description,
+            city: i.city,
+            country: i.country,
+            handle: i.handle,
+            first_name: i.first_name,
+            last_name: i.last_name,
+            phone: i.phone,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiTimelineItem {
     pub id: String,
@@ -340,6 +557,7 @@ pub struct FfiTimelineItem {
     pub timestamp_ms: i64,
     pub body_plain: String,
     pub body_html: Option<String>,
+    pub rich_blocks: Vec<FfiRichBlock>,
     pub media_mxc_uri: Option<String>,
     pub media_mime_type: Option<String>,
     pub media_filename: Option<String>,
@@ -358,53 +576,94 @@ impl From<TimelineItem> for FfiTimelineItem {
         let (
             body_plain,
             body_html,
+            rich_blocks,
             media_mxc_uri,
             media_mime_type,
             media_filename,
             is_voice_note,
             is_redacted,
         ) = match t.content {
-            MessageContent::Text(b) => (b.plain, b.html, None, None, None, false, false),
+            MessageContent::Text(b) => {
+                let blocks = parse_message_blocks(&b)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                (b.plain, b.html, blocks, None, None, None, false, false)
+            }
             MessageContent::Image { caption, media }
             | MessageContent::File { caption, media }
-            | MessageContent::Video { caption, media } => (
-                caption
+            | MessageContent::Video { caption, media } => {
+                let blocks = caption
                     .as_ref()
-                    .map(|c| c.plain.clone())
-                    .unwrap_or_default(),
-                caption.and_then(|c| c.html),
-                Some(media.mxc_uri),
-                media.mime_type,
-                media.filename,
-                false,
-                false,
-            ),
+                    .map(|c| {
+                        parse_message_blocks(c)
+                            .into_iter()
+                            .map(Into::into)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (
+                    caption
+                        .as_ref()
+                        .map(|c| c.plain.clone())
+                        .unwrap_or_default(),
+                    caption.and_then(|c| c.html),
+                    blocks,
+                    Some(media.mxc_uri),
+                    media.mime_type,
+                    media.filename,
+                    false,
+                    false,
+                )
+            }
             MessageContent::Audio {
                 caption,
                 media,
                 is_voice_note,
-            } => (
-                caption
+            } => {
+                let blocks = caption
                     .as_ref()
-                    .map(|c| c.plain.clone())
-                    .unwrap_or_default(),
-                caption.and_then(|c| c.html),
-                Some(media.mxc_uri),
-                media.mime_type,
-                media.filename,
-                is_voice_note,
-                false,
-            ),
+                    .map(|c| {
+                        parse_message_blocks(c)
+                            .into_iter()
+                            .map(Into::into)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (
+                    caption
+                        .as_ref()
+                        .map(|c| c.plain.clone())
+                        .unwrap_or_default(),
+                    caption.and_then(|c| c.html),
+                    blocks,
+                    Some(media.mxc_uri),
+                    media.mime_type,
+                    media.filename,
+                    is_voice_note,
+                    false,
+                )
+            }
             MessageContent::Call(c) => (
                 format!("Call {}", c.call_id),
                 None,
+                Vec::new(),
                 None,
                 None,
                 None,
                 false,
                 false,
             ),
-            MessageContent::Redacted => (String::new(), None, None, None, None, false, true),
+            MessageContent::Redacted => (
+                String::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                false,
+                true,
+            ),
         };
 
         Self {
@@ -416,6 +675,7 @@ impl From<TimelineItem> for FfiTimelineItem {
             timestamp_ms: t.timestamp_ms,
             body_plain,
             body_html,
+            rich_blocks,
             media_mxc_uri,
             media_mime_type,
             media_filename,
@@ -1282,6 +1542,27 @@ impl AlkemioClient {
             .reset_virtual_contributor_conversation(room_id)
             .await?;
         Ok(())
+    }
+
+    // ---- Rich Actor Profiles (ADR-0007) ----
+
+    pub async fn get_actor_profile(&self, actor_uuid: String) -> Result<FfiActorProfile, FfiError> {
+        let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
+        let profile = self.engine.actor_profile(actor_id).await?;
+        Ok(profile.into())
+    }
+
+    pub async fn get_my_profile(&self) -> Result<FfiActorProfile, FfiError> {
+        let profile = self.engine.my_profile().await?;
+        Ok(profile.into())
+    }
+
+    pub async fn update_my_profile(
+        &self,
+        input: FfiUpdateActorProfileInput,
+    ) -> Result<FfiActorProfile, FfiError> {
+        let profile = self.engine.update_my_profile(input.into()).await?;
+        Ok(profile.into())
     }
 
     // ---- Calls & Push ----

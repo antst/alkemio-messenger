@@ -1,12 +1,15 @@
 pub mod error;
+pub mod formatting;
 pub mod hierarchy;
 pub mod ids;
 pub mod message;
 pub mod ops;
+pub mod profile;
 pub mod room;
 pub mod session;
 
 pub use error::{DomainError, DomainResult};
+pub use formatting::{InlineSpan, RichBlock, format_message_markdown, parse_message_blocks};
 pub use hierarchy::{
     BreadcrumbItem, ChatFilter, ContainerKind, HierarchyNode, NavSection, RoomContext,
 };
@@ -18,6 +21,10 @@ pub use message::{
 pub use ops::{
     CallParticipant, Draft, HierarchyScope, LiveKitJoinCredentials, MediaVariant, OutboxItem,
     OutboxPayload, OutboxState, RoomMember, RoomMemberRole, SyncStatus, UserDirectoryEntry,
+};
+pub use profile::{
+    ActorCapabilities, ActorKind, ActorLink, ActorLocation, ActorProfile, AgentKind,
+    UpdateActorProfileInput,
 };
 pub use room::{PresenceState, RoomCapabilities, RoomKind, RoomSummary};
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};

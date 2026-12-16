@@ -36,6 +36,10 @@ public struct SettingsSheetView: View {
                 }
 
                 Section("Account") {
+                    Button("View & Edit Profile…") {
+                        dismiss()
+                        Task { await store.openMyProfile() }
+                    }
                     Button("Sign Out", role: .destructive) {
                         Task {
                             await store.signOut()

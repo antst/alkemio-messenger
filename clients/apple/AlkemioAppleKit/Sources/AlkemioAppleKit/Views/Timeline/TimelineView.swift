@@ -390,12 +390,17 @@ struct MessageRowView: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             if showSenderHeader {
-                AvatarView(
-                    title: item.senderName ?? item.senderId,
-                    seed: item.senderId,
-                    size: 32,
-                    store: store
-                )
+                Button {
+                    Task { await store.openActorProfile(actorId: item.senderId) }
+                } label: {
+                    AvatarView(
+                        title: item.senderName ?? item.senderId,
+                        seed: item.senderId,
+                        size: 32,
+                        store: store
+                    )
+                }
+                .buttonStyle(.plain)
             } else {
                 Spacer().frame(width: 32)
             }
@@ -403,8 +408,13 @@ struct MessageRowView: View {
             VStack(alignment: .leading, spacing: 4) {
                 if showSenderHeader {
                     HStack(spacing: 6) {
-                        Text(item.senderName ?? String(item.senderId.prefix(8)))
-                            .font(.system(size: 13, weight: .semibold))
+                        Button {
+                            Task { await store.openActorProfile(actorId: item.senderId) }
+                        } label: {
+                            Text(item.senderName ?? String(item.senderId.prefix(8)))
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
                         Text(formatMessageTime(item.timestampMs))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -444,10 +454,12 @@ struct MessageRowView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     mediaAttachmentView
-                    if !item.bodyPlain.isEmpty {
-                        Text(item.bodyPlain)
-                            .font(.system(size: 13.5))
-                            .textSelection(.enabled)
+                    if !item.bodyPlain.isEmpty || !item.richBlocks.isEmpty {
+                        RichMessageView(
+                            blocks: item.richBlocks,
+                            fallbackPlain: item.bodyPlain,
+                            fontSize: 13.5
+                        )
                     }
                 }
 

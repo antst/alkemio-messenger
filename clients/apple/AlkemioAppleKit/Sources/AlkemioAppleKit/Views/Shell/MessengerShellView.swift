@@ -34,6 +34,9 @@ public struct MessengerShellView: View {
         .sheet(isPresented: $store.showSettingsSheet) {
             SettingsSheetView(store: store)
         }
+        .sheet(isPresented: $store.showActorProfileSheet) {
+            ActorProfileSheet(store: store)
+        }
     }
 
     private var workspaceLayout: some View {

@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{
-    ActorId, DomainError, DomainResult, PushSubscriptionInfo, PushTransport, RoomCapabilities,
-    RoomId, ViewerProfile,
+    ActorCapabilities, ActorId, ActorKind, ActorLink, ActorLocation, ActorProfile, AgentKind,
+    DomainError, DomainResult, PushSubscriptionInfo, PushTransport, RoomCapabilities, RoomId,
+    UpdateActorProfileInput, ViewerProfile,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -363,6 +364,196 @@ impl AlkemioGraphqlClient {
         })
     }
 
+    /// Loads a rich Alkemio actor profile (`User`, `Agent`, `Organization`, or `GenericActor`)
+    /// via `Query.node(id: UUID!)` (ADR-0007).
+    pub async fn actor_profile(&self, actor_id: ActorId) -> DomainResult<ActorProfile> {
+        const QUERY: &str = r#"
+            query AlkemioActorProfile($id: UUID!) {
+                node(id: $id) {
+                    __typename
+                    ... on Actor {
+                        id
+                        actorType
+                        about {
+                            displayName
+                            tagline
+                            description
+                            location
+                            facets(namespace: "profile", names: ["avatar"]) {
+                                namespace
+                                name
+                                value
+                            }
+                        }
+                        can { read update delete message invite }
+                    }
+                    ... on User {
+                        handle
+                        firstName
+                        lastName
+                        email
+                        phone
+                        skills
+                        keywords
+                        links { id role uri title description sortOrder }
+                    }
+                    ... on Agent {
+                        handle
+                        kind
+                        knowledgeDescription
+                        keywords
+                        links { id role uri title description sortOrder }
+                    }
+                    ... on Organization {
+                        handle
+                        legalName
+                        domain
+                        website
+                        contactEmail
+                        links { id role uri title description sortOrder }
+                    }
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        struct Data {
+            node: Option<WireActorNode>,
+        }
+
+        let data: Data = self
+            .execute(QUERY, json!({ "id": actor_id.0.to_string() }))
+            .await?;
+
+        let node = data
+            .node
+            .ok_or_else(|| DomainError::NotFound(format!("actor {}", actor_id.0)))?;
+        node.into_domain(actor_id)
+    }
+
+    /// Updates an actor profile via `Mutation.updateActor` (ADR-0007) and returns the
+    /// refreshed [`ActorProfile`]. Only non-`None` fields in `input` are transmitted.
+    pub async fn update_actor_profile(
+        &self,
+        actor_id: ActorId,
+        input: &UpdateActorProfileInput,
+    ) -> DomainResult<ActorProfile> {
+        if input.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "update_actor_profile requires at least one field".into(),
+            ));
+        }
+
+        const MUTATION: &str = r#"
+            mutation AlkemioUpdateActor($id: UUID!, $about: UpdateAboutInput, $handle: String, $fields: JSON) {
+                updateActor(id: $id, about: $about, handle: $handle, fields: $fields) {
+                    __typename
+                    id
+                    actorType
+                    about {
+                        displayName
+                        tagline
+                        description
+                        location
+                        facets(namespace: "profile", names: ["avatar"]) {
+                            namespace
+                            name
+                            value
+                        }
+                    }
+                    can { read update delete message invite }
+                    ... on User {
+                        handle
+                        firstName
+                        lastName
+                        email
+                        phone
+                        skills
+                        keywords
+                        links { id role uri title description sortOrder }
+                    }
+                    ... on Agent {
+                        handle
+                        kind
+                        knowledgeDescription
+                        keywords
+                        links { id role uri title description sortOrder }
+                    }
+                    ... on Organization {
+                        handle
+                        legalName
+                        domain
+                        website
+                        contactEmail
+                        links { id role uri title description sortOrder }
+                    }
+                }
+            }
+        "#;
+
+        let mut about_map = serde_json::Map::new();
+        if let Some(ref v) = input.display_name {
+            about_map.insert("displayName".into(), json!(v));
+        }
+        if let Some(ref v) = input.tagline {
+            about_map.insert("tagline".into(), json!(v));
+        }
+        if let Some(ref v) = input.description {
+            about_map.insert("description".into(), json!(v));
+        }
+        if input.city.is_some() || input.country.is_some() {
+            let mut loc = serde_json::Map::new();
+            if let Some(ref city) = input.city {
+                loc.insert("city".into(), json!(city));
+            }
+            if let Some(ref country) = input.country {
+                loc.insert("country".into(), json!(country));
+            }
+            about_map.insert("location".into(), serde_json::Value::Object(loc));
+        }
+        let about_val = if about_map.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(about_map)
+        };
+
+        let mut fields_map = serde_json::Map::new();
+        if let Some(ref v) = input.first_name {
+            fields_map.insert("firstName".into(), json!(v));
+        }
+        if let Some(ref v) = input.last_name {
+            fields_map.insert("lastName".into(), json!(v));
+        }
+        if let Some(ref v) = input.phone {
+            fields_map.insert("phone".into(), json!(v));
+        }
+        let fields_val = if fields_map.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(fields_map)
+        };
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            update_actor: WireActorNode,
+        }
+
+        let data: Data = self
+            .execute(
+                MUTATION,
+                json!({
+                    "id": actor_id.0.to_string(),
+                    "about": about_val,
+                    "handle": input.handle,
+                    "fields": fields_val,
+                }),
+            )
+            .await?;
+
+        data.update_actor.into_domain(actor_id)
+    }
+
     async fn execute<T: for<'de> Deserialize<'de>>(
         &self,
         query: &str,
@@ -487,4 +678,233 @@ impl AlkemioGraphqlClient {
             Some(token),
         ))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireActorNode {
+    #[serde(rename = "__typename")]
+    typename: Option<String>,
+    id: Option<Uuid>,
+    actor_type: Option<String>,
+    handle: Option<String>,
+    about: Option<WireAbout>,
+    can: Option<WireActorCan>,
+    first_name: Option<String>,
+    last_name: Option<String>,
+    email: Option<String>,
+    phone: Option<String>,
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    keywords: Vec<String>,
+    kind: Option<String>,
+    knowledge_description: Option<String>,
+    legal_name: Option<String>,
+    domain: Option<String>,
+    website: Option<String>,
+    contact_email: Option<String>,
+    #[serde(default)]
+    links: Vec<WireActorLink>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireAbout {
+    display_name: Option<String>,
+    tagline: Option<String>,
+    description: Option<String>,
+    location: Option<serde_json::Value>,
+    #[serde(default)]
+    facets: Vec<WireAboutFacet>,
+}
+
+#[derive(Deserialize)]
+struct WireAboutFacet {
+    namespace: String,
+    name: String,
+    value: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct WireActorCan {
+    read: bool,
+    update: bool,
+    delete: bool,
+    message: bool,
+    invite: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireActorLink {
+    id: Uuid,
+    role: String,
+    uri: String,
+    title: Option<String>,
+    description: Option<String>,
+    sort_order: i32,
+}
+
+impl WireActorNode {
+    fn into_domain(self, requested_id: ActorId) -> DomainResult<ActorProfile> {
+        let Some(id) = self.id else {
+            return Err(DomainError::NotFound(format!("actor {}", requested_id.0)));
+        };
+        let actor_type = self.actor_type.unwrap_or_else(|| {
+            self.typename
+                .as_deref()
+                .unwrap_or("actor")
+                .to_ascii_lowercase()
+        });
+        let kind = match self.typename.as_deref() {
+            Some("User") => ActorKind::User,
+            Some("Agent") => ActorKind::Agent,
+            Some("Organization") => ActorKind::Organization,
+            _ => match actor_type.as_str() {
+                "user" => ActorKind::User,
+                "agent" => ActorKind::Agent,
+                "organization" => ActorKind::Organization,
+                other => ActorKind::Generic(other.to_string()),
+            },
+        };
+        let agent_kind = self.kind.as_deref().and_then(|k| match k {
+            "VC" => Some(AgentKind::Vc),
+            "ASSISTANT" => Some(AgentKind::Assistant),
+            "SERVICE" => Some(AgentKind::Service),
+            "BOT" => Some(AgentKind::Bot),
+            _ => None,
+        });
+
+        let (display_name, tagline, description, location, avatar_file_id) = match self.about {
+            Some(about) => {
+                let location = about.location.and_then(parse_actor_location);
+                let avatar_file_id = extract_avatar_file_id(&about.facets);
+                (
+                    about.display_name,
+                    about.tagline,
+                    about.description,
+                    location,
+                    avatar_file_id,
+                )
+            }
+            None => (None, None, None, None, None),
+        };
+
+        let can = self
+            .can
+            .map(|c| ActorCapabilities {
+                read: c.read,
+                update: c.update,
+                delete: c.delete,
+                message: c.message,
+                invite: c.invite,
+            })
+            .unwrap_or_default();
+
+        let links = self
+            .links
+            .into_iter()
+            .map(|l| ActorLink {
+                id: l.id,
+                role: l.role,
+                uri: l.uri,
+                title: l.title,
+                description: l.description,
+                sort_order: l.sort_order,
+            })
+            .collect();
+
+        Ok(ActorProfile {
+            id: ActorId(id),
+            actor_type,
+            kind,
+            handle: self.handle,
+            display_name,
+            tagline,
+            description,
+            avatar_file_id,
+            avatar_mxc_uri: None,
+            location,
+            first_name: self.first_name,
+            last_name: self.last_name,
+            email: self.email,
+            phone: self.phone,
+            skills: self.skills,
+            keywords: self.keywords,
+            agent_kind,
+            knowledge_description: self.knowledge_description,
+            legal_name: self.legal_name,
+            domain: self.domain,
+            website: self.website,
+            contact_email: self.contact_email,
+            links,
+            can,
+        })
+    }
+}
+
+fn parse_actor_location(val: serde_json::Value) -> Option<ActorLocation> {
+    match val {
+        serde_json::Value::Object(map) => {
+            let city = map
+                .get("city")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let country = map
+                .get("country")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let raw_text = map
+                .get("label")
+                .or_else(|| map.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if city.is_none() && country.is_none() && raw_text.is_none() {
+                None
+            } else {
+                Some(ActorLocation {
+                    city,
+                    country,
+                    raw_text,
+                })
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(ActorLocation {
+                    city: None,
+                    country: None,
+                    raw_text: Some(trimmed.to_string()),
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_avatar_file_id(facets: &[WireAboutFacet]) -> Option<Uuid> {
+    let facet = facets
+        .iter()
+        .find(|f| f.namespace == "profile" && f.name == "avatar")?;
+    let value = facet.value.as_ref()?;
+    if let Some(s) = value.as_str() {
+        return Uuid::parse_str(s).ok();
+    }
+    let obj = value.as_object()?;
+    let raw = obj
+        .get("file_id")
+        .or_else(|| obj.get("fileId"))
+        .or_else(|| obj.get("id"))
+        .and_then(|v| v.as_str())?;
+    Uuid::parse_str(raw).ok()
 }

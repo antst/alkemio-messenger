@@ -8110,3 +8110,280 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
         .unwrap();
     assert!(unsub_ok.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn markdown_code_blocks_format_on_send_and_edit_and_actor_profile_derives_avatar_mxc() {
+    let actor_id = Uuid::new_v4();
+    let room_id = Uuid::new_v4();
+    let avatar_file_id = Uuid::new_v4();
+    let sent_event_id = Uuid::new_v4();
+    let edit_event_id = Uuid::new_v4();
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+
+    let recorded_matrix: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_srv = recorded_matrix.clone();
+    let send_done = Arc::new(tokio::sync::Notify::new());
+    let send_done_srv = send_done.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let recorded_srv = recorded_srv.clone();
+            let send_done_srv = send_done_srv.clone();
+            tokio::spawn(async move {
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw_bytes.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(raw_bytes.len());
+                let head = String::from_utf8_lossy(&raw_bytes[..end]);
+                let first = head.lines().next().unwrap_or("");
+                let body_str = String::from_utf8_lossy(&raw_bytes[end..]);
+
+                let (status, body) = if first.starts_with("PUT /_matrix/client/v3/rooms/") {
+                    let val: serde_json::Value =
+                        serde_json::from_str(&body_str).unwrap_or_default();
+                    let is_edit = val.get("m.new_content").is_some();
+                    recorded_srv.lock().unwrap().push(val);
+                    if !is_edit {
+                        send_done_srv.notify_one();
+                    }
+                    let ev = if is_edit {
+                        edit_event_id
+                    } else {
+                        sent_event_id
+                    };
+                    (200, json!({ "event_id": format!("${ev}") }).to_string())
+                } else if first.starts_with("POST /graphql")
+                    && body_str.contains("AlkemioActorProfile")
+                {
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "node": {
+                                    "__typename": "User",
+                                    "id": actor_id,
+                                    "actorType": "user",
+                                    "handle": "grace",
+                                    "about": {
+                                        "displayName": "Grace Hopper",
+                                        "tagline": "Compiler pioneer",
+                                        "description": "Ship reliable code",
+                                        "location": { "city": "Arlington", "country": "US" },
+                                        "facets": [{
+                                            "namespace": "profile",
+                                            "name": "avatar",
+                                            "value": { "file_id": avatar_file_id }
+                                        }]
+                                    },
+                                    "can": {
+                                        "read": true,
+                                        "update": true,
+                                        "delete": false,
+                                        "message": true,
+                                        "invite": false
+                                    },
+                                    "firstName": "Grace",
+                                    "lastName": "Hopper",
+                                    "email": "grace@alkem.io",
+                                    "phone": null,
+                                    "skills": ["Compilers"],
+                                    "keywords": ["Rust"],
+                                    "links": []
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if first.starts_with("POST /graphql")
+                    && body_str.contains("AlkemioUpdateActor")
+                {
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "updateActor": {
+                                    "__typename": "User",
+                                    "id": actor_id,
+                                    "actorType": "user",
+                                    "handle": "grace",
+                                    "about": {
+                                        "displayName": "Grace H.",
+                                        "tagline": "Updated tagline",
+                                        "description": "Ship reliable code",
+                                        "location": { "city": "Arlington", "country": "US" },
+                                        "facets": [{
+                                            "namespace": "profile",
+                                            "name": "avatar",
+                                            "value": { "file_id": avatar_file_id }
+                                        }]
+                                    },
+                                    "can": {
+                                        "read": true,
+                                        "update": true,
+                                        "delete": false,
+                                        "message": true,
+                                        "invite": false
+                                    },
+                                    "firstName": "Grace",
+                                    "lastName": "Hopper",
+                                    "email": "grace@alkem.io",
+                                    "phone": null,
+                                    "skills": [],
+                                    "keywords": [],
+                                    "links": []
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (200, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: ActorId(actor_id),
+            matrix_user_id: codec.format_user(ActorId(actor_id)),
+            device_id: DeviceId("dev-code-profile".into()),
+            access_token: "at-code-profile".into(),
+            refresh_token: Some("rt-code-profile".into()),
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    // 1. Send Markdown code block -> local echo + Matrix wire payload carry org.matrix.custom.html
+    let md = "Try `make ci`:\n```rust\nlet x = 1 < 2;\n```";
+    engine
+        .enqueue_text_message(
+            RoomId(room_id),
+            MessageBody {
+                plain: md.into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), send_done.notified())
+        .await
+        .expect("timed out waiting for outbox worker to send formatted message");
+
+    // 2. Edit with inline code -> m.new_content carries org.matrix.custom.html
+    engine
+        .edit_message(
+            RoomId(room_id),
+            MessageId(sent_event_id),
+            MessageBody {
+                plain: "Updated `cargo test`".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let sent_payloads = recorded_matrix.lock().unwrap().clone();
+    assert_eq!(sent_payloads.len(), 2);
+    assert_eq!(sent_payloads[0]["format"], "org.matrix.custom.html");
+    let formatted0 = sent_payloads[0]["formatted_body"].as_str().unwrap();
+    assert!(formatted0.contains("<code>make ci</code>"));
+    assert!(
+        formatted0.contains("<pre><code class=\"language-rust\">let x = 1 &lt; 2;</code></pre>")
+    );
+
+    assert_eq!(
+        sent_payloads[1]["m.new_content"]["format"],
+        "org.matrix.custom.html"
+    );
+    assert!(
+        sent_payloads[1]["m.new_content"]["formatted_body"]
+            .as_str()
+            .unwrap()
+            .contains("<code>cargo test</code>")
+    );
+
+    // 3. Rich Actor Profile & update_my_profile derive `mxc://<server_name>/<avatar_file_id>`
+    let mine = engine.my_profile().await.unwrap();
+    assert_eq!(mine.display_name.as_deref(), Some("Grace Hopper"));
+    assert_eq!(
+        mine.avatar_mxc_uri.as_deref(),
+        Some(format!("mxc://alkem.io/{avatar_file_id}").as_str())
+    );
+
+    let updated = engine
+        .update_my_profile(alkemio_domain::UpdateActorProfileInput {
+            display_name: Some("Grace H.".into()),
+            tagline: Some("Updated tagline".into()),
+            ..alkemio_domain::UpdateActorProfileInput::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.display_name.as_deref(), Some("Grace H."));
+    assert_eq!(
+        updated.avatar_mxc_uri.as_deref(),
+        Some(format!("mxc://alkem.io/{avatar_file_id}").as_str())
+    );
+
+    engine.shutdown().await.unwrap();
+}
