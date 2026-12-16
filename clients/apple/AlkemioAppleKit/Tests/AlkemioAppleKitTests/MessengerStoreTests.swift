@@ -1869,6 +1869,7 @@ final class MessengerStoreTests: XCTestCase {
         mockClient.rooms = [room]
         let rootItem = FfiTimelineItem(
             id: "root-1",
+            matrixEventId: "$root-1",
             roomId: "room-hist",
             senderId: "actor-1",
             senderName: "Alice",
@@ -1876,20 +1877,21 @@ final class MessengerStoreTests: XCTestCase {
             bodyPlain: "Root message",
             bodyHtml: nil,
             richBlocks: [],
-            isEdited: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
             isRedacted: false,
+            isEdited: false,
             replyToId: nil,
             threadRootId: nil,
             threadReplyCount: 1,
             reactions: [],
-            mediaMxcUri: nil,
-            mediaFilename: nil,
-            mediaMimeType: nil,
-            isVoiceNote: false,
             sendState: .sent
         )
         let threadReplyItem = FfiTimelineItem(
             id: "reply-1",
+            matrixEventId: "$reply-1",
             roomId: "room-hist",
             senderId: "actor-1",
             senderName: "Alice",
@@ -1897,16 +1899,16 @@ final class MessengerStoreTests: XCTestCase {
             bodyPlain: "",
             bodyHtml: nil,
             richBlocks: [],
-            isEdited: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
             isRedacted: true,
+            isEdited: false,
             replyToId: nil,
             threadRootId: "root-1",
             threadReplyCount: 0,
             reactions: [],
-            mediaMxcUri: nil,
-            mediaFilename: nil,
-            mediaMimeType: nil,
-            isVoiceNote: false,
             sendState: .sent
         )
         mockClient.timelines["room-hist"] = [rootItem]

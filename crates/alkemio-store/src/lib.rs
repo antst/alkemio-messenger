@@ -1988,12 +1988,14 @@ fn upsert_message_on(
     // `server-go` strips `m.relates_to` from redacted events (`content: {}`) and filters
     // redacted replies out of `/relations`. For wire-redacted server events with no
     // `thread_root_id`, preserve any existing cached row's `thread_root_id` — and if the
-    // event was NEVER cached before redaction, its thread placement is unresolved (it may
-    // be a redacted thread reply or redacted edit), so keep the tombstone & cleared preview
-    // without inserting it into the main timeline.
+    // event was NEVER cached before redaction AND has no `thread_summary` confirming it is
+    // a main-timeline thread root, its thread placement is unresolved (it may be a redacted
+    // thread reply or redacted edit), so keep the tombstone & cleared preview without
+    // inserting it into the main timeline.
     if wire_redacted
         && effective_item.send_state == SendState::Sent
         && effective_item.thread_root_id.is_none()
+        && effective_item.thread_summary.is_none()
     {
         let existing_root: Option<Option<String>> = conn
             .query_row(

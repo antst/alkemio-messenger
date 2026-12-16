@@ -10539,18 +10539,43 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
     let root_ev = MessageId(Uuid::now_v7());
     let reply_ev = MessageId(Uuid::now_v7());
     let cold_unresolved_ev = MessageId(Uuid::now_v7());
+    let cold_redacted_thread_root = MessageId(Uuid::now_v7());
+    let surviving_reply = MessageId(Uuid::now_v7());
     let root_str = codec.format_event(root_ev);
     let reply_str = codec.format_event(reply_ev);
     let cold_unresolved_str = codec.format_event(cold_unresolved_ev);
+    let cold_root_str = codec.format_event(cold_redacted_thread_root);
+    let surviving_reply_str = codec.format_event(surviving_reply);
 
     let (base, _) = spawn_mock(move |req| {
         if req.method == "GET" && req.path.contains("/messages?") {
             // Room history returns:
-            // 1. cold_unresolved_ev: wire-redacted reply never seen before (no m.relates_to),
-            // 2. reply_ev: previously cached thread reply now redacted (server-go strips m.relates_to),
-            // 3. root_ev: previously cached root message now redacted.
+            // 1. cold_redacted_thread_root: cold redacted root WITH thread summary (must stay in main timeline!),
+            // 2. cold_unresolved_ev: cold wire-redacted event with NO thread summary (must stay out!),
+            // 3. reply_ev: previously cached thread reply now redacted (server-go strips m.relates_to),
+            // 4. root_ev: previously cached root message now redacted.
             let body = serde_json::to_vec(&json!({
                 "chunk": [
+                    {
+                        "type": "m.room.message",
+                        "event_id": cold_root_str,
+                        "sender": user_str,
+                        "origin_server_ts": 4000,
+                        "content": {},
+                        "unsigned": {
+                            "redacted_because": { "type": "m.room.redaction" },
+                            "m.relations": {
+                                "m.thread": {
+                                    "count": 1,
+                                    "current_user_participated": true,
+                                    "latest_event": {
+                                        "event_id": surviving_reply_str,
+                                        "origin_server_ts": 4500
+                                    }
+                                }
+                            }
+                        }
+                    },
                     {
                         "type": "m.room.message",
                         "event_id": cold_unresolved_str,
@@ -10696,17 +10721,27 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
 
     let mut events = engine.subscribe();
 
-    // 1. History-first fetch via `/messages` discovers all three redacted events.
+    // 1. History-first fetch via `/messages` discovers all four redacted events.
     let hist = engine.fetch_room_history(room_id, None, 10).await.unwrap();
-    // Returned page MUST contain ONLY the main-timeline root (`root_ev`):
+    // Returned page MUST contain ONLY the main-timeline roots (`root_ev` + `cold_redacted_thread_root`):
     // - `reply_ev` (cached thread reply) is excluded from main history page,
-    // - `cold_unresolved_ev` (cold redacted event with unresolved thread placement) is excluded!
-    assert_eq!(hist.items.len(), 1);
+    // - `cold_unresolved_ev` (cold redacted event with NO thread summary) is excluded,
+    // - `cold_redacted_thread_root` (cold redacted root WITH thread summary) is KEPT so replies remain reachable!
+    assert_eq!(hist.items.len(), 2);
     assert_eq!(hist.items[0].id, root_ev);
     assert!(matches!(
         hist.items[0].content,
         alkemio_domain::MessageContent::Redacted
     ));
+    assert_eq!(hist.items[1].id, cold_redacted_thread_root);
+    assert!(matches!(
+        hist.items[1].content,
+        alkemio_domain::MessageContent::Redacted
+    ));
+    assert_eq!(
+        hist.items[1].thread_summary.as_ref().map(|s| s.reply_count),
+        Some(1)
+    );
 
     // Preview matching cold redacted event MUST STILL be cleared & RoomsUpdated emitted!
     assert_eq!(
@@ -10732,10 +10767,12 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
         "fetch_room_history must emit RoomsUpdated when a history-first redaction clears a preview"
     );
 
-    // 2. Main cached timeline has ONLY `root_ev` (neither `reply_ev` nor `cold_unresolved_ev`)!
+    // 2. Main cached timeline has ONLY `root_ev` + `cold_redacted_thread_root`
+    //    (neither `reply_ev` nor `cold_unresolved_ev`)!
     let main_tl = engine.cached_timeline(room_id, None, 10).unwrap();
-    assert_eq!(main_tl.len(), 1);
+    assert_eq!(main_tl.len(), 2);
     assert_eq!(main_tl[0].id, root_ev);
+    assert_eq!(main_tl[1].id, cold_redacted_thread_root);
     let thread_tl = engine.cached_thread(room_id, root_ev, 20).unwrap();
     assert!(thread_tl.iter().any(|m| m.id == reply_ev
         && m.thread_root_id == Some(root_ev)
