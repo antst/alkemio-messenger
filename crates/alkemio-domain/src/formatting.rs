@@ -545,15 +545,18 @@ fn flush_prose_lines(
     }
 }
 
-/// Strict O(N) inline parser:
-/// 1. Extracts inline backtick code spans and `||spoiler||` spans in a single left-to-right
-///    O(N) pass so neither backticks inside a spoiler (`||secret `code`||`) nor pipes inside
-///    inline code (`` `a || b || c` ``) can break or expose the outer construct.
-/// 2. Parses `**bold**`, `~~strike~~`, `<u>underline</u>`, `*italic*`, `[label](url)` links,
+/// Strict O(N) inline parser following CommonMark Section 6.1 precedence (ADR-0010):
+/// 1. Tokenizes matched backtick inline code spans first (`split_inline_code`), so backtick
+///    code spans take strict precedence over all other inline delimiters (including `||`).
+/// 2. Pairs `||spoiler||` delimiters strictly outside code spans across the token stream
+///    (`pair_spoilers_across_tokens`), preserving and masking any code spans enclosed inside a
+///    spoiler (`||secret `code`||`, `` ||prefix `a || b` suffix|| ``).
+/// 3. Parses `**bold**`, `~~strike~~`, `<u>underline</u>`, `*italic*`, `[label](url)` links,
 ///    and bare `http://` / `https://` auto-links in remaining segments using pre-indexed
 ///    delimiter positions and monotonic cursors (guaranteed O(N)).
 fn parse_inline_markdown(text: &str) -> (Vec<InlineSpan>, bool) {
-    let primary_split = split_inline_code_and_spoilers(text);
+    let tokens = split_inline_code(text);
+    let primary_split = pair_spoilers_across_tokens(&tokens);
     let mut out = Vec::new();
     let mut has_explicit = false;
 
@@ -585,18 +588,23 @@ fn parse_inline_markdown(text: &str) -> (Vec<InlineSpan>, bool) {
     (out, has_explicit)
 }
 
-fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
-    if !text.contains('`') && !text.contains("||") {
-        return if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![InlineSpan::Text(text.to_string())]
-        };
+enum InlineToken<'a> {
+    Text(&'a str),
+    Code { raw: &'a str, code: String },
+}
+
+/// Stage 1 (CommonMark Section 6.1): split `text` into literal text slices and matched
+/// backtick code spans in strict O(N) time.
+fn split_inline_code(text: &str) -> Vec<InlineToken<'_>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if !text.contains('`') {
+        return vec![InlineToken::Text(text)];
     }
 
     let bytes = text.as_bytes();
     let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-    let mut all_double_pipes: Vec<usize> = Vec::new();
     let mut k = 0;
     while k < bytes.len() {
         if bytes[k] == b'`' {
@@ -605,92 +613,14 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
                 k += 1;
             }
             runs_by_len.entry(k - start).or_default().push((start, k));
-        } else if k + 1 < bytes.len() && bytes[k] == b'|' && bytes[k + 1] == b'|' {
-            all_double_pipes.push(k);
-            k += 2;
         } else {
             k += 1;
         }
     }
 
-    // Collect `||` spoiler delimiter positions outside valid matched backtick code spans,
-    // record which backtick run length `L` skipped any quoted `||`, and record the (at most
-    // one) unmatched backtick run per length `L` in the same O(N) pass:
-    // - A valid multi-backtick code span containing literal single backticks AND `||`
-    //   (e.g. `` ||prefix ``a ` || b`` suffix|| ``) or an unrelated literal double-backtick
-    //   alongside a single-backtick code span (`` ||prefix ``literal and `a || b` suffix|| ``)
-    //   has ZERO unmatched runs of the skipped span's length `L`, so `suffix||` is accepted!
-    // - A literal backtick of length `L` inside a spoiler that steals the opener of a later
-    //   length-`L` code span (e.g. `` ||first `literal|| then `public` and ||second|| ``)
-    //   shifts length-`L` parity and leaves an unmatched length-`L` run before the stolen
-    //   `||second`, so we detect it in O(1) and fall back to the real inner `literal||`!
-    let mut unquoted_double_pipes: Vec<usize> = Vec::new();
-    let mut skipped_pipes: Vec<(usize, usize)> = Vec::new(); // (pipe_pos, enclosing_tick_len)
-    let mut unmatched_by_len: HashMap<usize, usize> = HashMap::new();
-    let mut pipe_scan_cursors: HashMap<usize, usize> = HashMap::new();
-    let mut all_pipe_scan_idx: usize = 0;
-    let mut s = 0;
-    while s < bytes.len() {
-        if bytes[s] == b'`' {
-            let start = s;
-            while s < bytes.len() && bytes[s] == b'`' {
-                s += 1;
-            }
-            let tick_count = s - start;
-            let found = runs_by_len.get(&tick_count).and_then(|runs| {
-                let cursor = pipe_scan_cursors.entry(tick_count).or_insert(0);
-                while *cursor < runs.len() && runs[*cursor].0 < s {
-                    *cursor += 1;
-                }
-                runs.get(*cursor).copied()
-            });
-            if let Some((close_start, close_end)) = found {
-                let raw_code = &text[s..close_start];
-                if !raw_code.is_empty() {
-                    while all_pipe_scan_idx < all_double_pipes.len()
-                        && all_double_pipes[all_pipe_scan_idx] < s
-                    {
-                        all_pipe_scan_idx += 1;
-                    }
-                    while all_pipe_scan_idx < all_double_pipes.len()
-                        && all_double_pipes[all_pipe_scan_idx] < close_start
-                    {
-                        skipped_pipes.push((all_double_pipes[all_pipe_scan_idx], tick_count));
-                        all_pipe_scan_idx += 1;
-                    }
-                    s = close_end;
-                    continue;
-                }
-            }
-            unmatched_by_len.insert(tick_count, start);
-        } else if s + 1 < bytes.len() && bytes[s] == b'|' && bytes[s + 1] == b'|' {
-            unquoted_double_pipes.push(s);
-            s += 2;
-        } else {
-            s += 1;
-        }
-    }
-
-    // Pre-filter skipped pipes to `(pipe_pos, unmatched_pos)` pairs where the enclosing
-    // backtick length `L` has an unmatched run AFTER `pipe_pos`, enabling O(1) lookup.
-    let corrupted_skipped_pipes: Vec<(usize, usize)> = skipped_pipes
-        .into_iter()
-        .filter_map(|(pipe_pos, tick_len)| {
-            unmatched_by_len
-                .get(&tick_len)
-                .copied()
-                .filter(|&u_pos| u_pos > pipe_pos)
-                .map(|u_pos| (pipe_pos, u_pos))
-        })
-        .collect();
-
     let mut run_cursors: HashMap<usize, usize> = HashMap::new();
-    let mut unquoted_pipe_cursor: usize = 0;
-    let mut all_pipe_cursor: usize = 0;
-    let mut corrupted_pipe_cursor: usize = 0;
-
-    let mut spans: Vec<InlineSpan> = Vec::new();
-    let mut text_buf = String::new();
+    let mut tokens: Vec<InlineToken<'_>> = Vec::new();
+    let mut text_start = 0;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -721,69 +651,147 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
                     raw_code
                 };
                 if !code.is_empty() {
-                    if !text_buf.is_empty() {
-                        push_text_span(&mut spans, std::mem::take(&mut text_buf));
+                    if start > text_start {
+                        tokens.push(InlineToken::Text(&text[text_start..start]));
                     }
-                    spans.push(InlineSpan::Code(code.to_string()));
+                    tokens.push(InlineToken::Code {
+                        raw: &text[start..close_end],
+                        code: code.to_string(),
+                    });
                     i = close_end;
-                    continue;
+                    text_start = close_end;
                 }
             }
-
-            text_buf.push_str(&text[start..i]);
-        } else if i + 1 < bytes.len() && bytes[i] == b'|' && bytes[i + 1] == b'|' {
-            let content_start = i + 2;
-            while unquoted_pipe_cursor < unquoted_double_pipes.len()
-                && unquoted_double_pipes[unquoted_pipe_cursor] < content_start
-            {
-                unquoted_pipe_cursor += 1;
-            }
-            while all_pipe_cursor < all_double_pipes.len()
-                && all_double_pipes[all_pipe_cursor] < content_start
-            {
-                all_pipe_cursor += 1;
-            }
-            let close_pos = unquoted_double_pipes
-                .get(unquoted_pipe_cursor)
-                .copied()
-                .filter(|&unquoted_close| {
-                    while corrupted_pipe_cursor < corrupted_skipped_pipes.len()
-                        && corrupted_skipped_pipes[corrupted_pipe_cursor].0 < content_start
-                    {
-                        corrupted_pipe_cursor += 1;
-                    }
-                    // O(1) check: reject `unquoted_close` only if BOTH:
-                    // 1. a skipped `||` inside `[content_start..unquoted_close]` had an unmatched
-                    //    run of the SAME backtick length also falling before `unquoted_close`, AND
-                    // 2. accepting `unquoted_close` would leave an ODD number of remaining unquoted
-                    //    `||` delimiters after it (indicating `unquoted_close` is the opener of a
-                    //    subsequent `||...||` spoiler rather than this spoiler's real closer).
-                    let is_corrupted = corrupted_skipped_pipes
-                        .get(corrupted_pipe_cursor)
-                        .is_some_and(|&(p, u)| p < unquoted_close && u < unquoted_close);
-                    let remaining_unquoted = unquoted_double_pipes
-                        .len()
-                        .saturating_sub(unquoted_pipe_cursor + 1);
-                    !(is_corrupted && remaining_unquoted % 2 == 1)
-                })
-                .or_else(|| all_double_pipes.get(all_pipe_cursor).copied());
-            if let Some(close) = close_pos {
-                let inner = &text[content_start..close];
-                if !inner.is_empty() {
-                    if !text_buf.is_empty() {
-                        push_text_span(&mut spans, std::mem::take(&mut text_buf));
-                    }
-                    spans.push(InlineSpan::Spoiler(inner.to_string()));
-                    i = close + 2;
-                    continue;
-                }
-            }
-            text_buf.push_str("||");
-            i += 2;
         } else {
-            let ch = text[i..].chars().next().unwrap();
-            text_buf.push(ch);
-            i += ch.len_utf8();
+            i += 1;
+        }
+    }
+
+    if text_start < text.len() {
+        tokens.push(InlineToken::Text(&text[text_start..]));
+    }
+    tokens
+}
+
+/// Stage 2 (ADR-0010): pair `||...||` spoiler delimiters strictly across `InlineToken::Text`
+/// tokens in O(N) time, masking any enclosed `InlineToken::Code` spans inside the spoiler.
+fn pair_spoilers_across_tokens(tokens: &[InlineToken<'_>]) -> Vec<InlineSpan> {
+    let mut text_pipes: Vec<(usize, usize)> = Vec::new();
+    for (tok_idx, tok) in tokens.iter().enumerate() {
+        if let InlineToken::Text(s) = tok {
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'|' && bytes[i + 1] == b'|' {
+                    text_pipes.push((tok_idx, i));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    if text_pipes.len() < 2 {
+        return tokens
+            .iter()
+            .map(|tok| match tok {
+                InlineToken::Text(s) => InlineSpan::Text((*s).to_string()),
+                InlineToken::Code { code, .. } => InlineSpan::Code(code.clone()),
+            })
+            .collect();
+    }
+
+    let mut spans: Vec<InlineSpan> = Vec::new();
+    let mut text_buf = String::new();
+    let mut pipe_cursor = 0;
+    let mut tok_idx = 0;
+    let mut byte_pos = 0;
+
+    while tok_idx < tokens.len() {
+        match &tokens[tok_idx] {
+            InlineToken::Code { code, .. } => {
+                if !text_buf.is_empty() {
+                    push_text_span(&mut spans, std::mem::take(&mut text_buf));
+                }
+                spans.push(InlineSpan::Code(code.clone()));
+                tok_idx += 1;
+                byte_pos = 0;
+            }
+            InlineToken::Text(s) => {
+                while pipe_cursor < text_pipes.len()
+                    && text_pipes[pipe_cursor] < (tok_idx, byte_pos)
+                {
+                    pipe_cursor += 1;
+                }
+                let Some(&(pipe_tok, open_off)) = text_pipes.get(pipe_cursor) else {
+                    text_buf.push_str(&s[byte_pos..]);
+                    tok_idx += 1;
+                    byte_pos = 0;
+                    continue;
+                };
+                if pipe_tok != tok_idx {
+                    text_buf.push_str(&s[byte_pos..]);
+                    tok_idx += 1;
+                    byte_pos = 0;
+                    continue;
+                }
+
+                text_buf.push_str(&s[byte_pos..open_off]);
+
+                let Some(&(close_tok, close_off)) = text_pipes.get(pipe_cursor + 1) else {
+                    // Unmatched trailing `||`: emit rest of this text token literally.
+                    text_buf.push_str(&s[open_off..]);
+                    tok_idx += 1;
+                    byte_pos = 0;
+                    pipe_cursor += 1;
+                    continue;
+                };
+
+                if close_tok == tok_idx && close_off == open_off + 2 {
+                    // Empty `||||`: consume both delimiters literally so it never skews the
+                    // parity of subsequent `||...||` spoilers in the same paragraph.
+                    text_buf.push_str("||||");
+                    byte_pos = close_off + 2;
+                    pipe_cursor += 2;
+                    if byte_pos >= s.len() {
+                        tok_idx += 1;
+                        byte_pos = 0;
+                    }
+                    continue;
+                }
+
+                let mut spoiler_buf = String::new();
+                if close_tok == tok_idx {
+                    spoiler_buf.push_str(&s[open_off + 2..close_off]);
+                } else {
+                    spoiler_buf.push_str(&s[open_off + 2..]);
+                    for mid_tok in &tokens[(tok_idx + 1)..close_tok] {
+                        match mid_tok {
+                            InlineToken::Text(mid_s) => spoiler_buf.push_str(mid_s),
+                            InlineToken::Code { raw, .. } => spoiler_buf.push_str(raw),
+                        }
+                    }
+                    if let InlineToken::Text(close_s) = tokens[close_tok] {
+                        spoiler_buf.push_str(&close_s[..close_off]);
+                    }
+                }
+
+                if !text_buf.is_empty() {
+                    push_text_span(&mut spans, std::mem::take(&mut text_buf));
+                }
+                spans.push(InlineSpan::Spoiler(spoiler_buf));
+
+                tok_idx = close_tok;
+                byte_pos = close_off + 2;
+                pipe_cursor += 2;
+                if let InlineToken::Text(close_s) = tokens[tok_idx]
+                    && byte_pos >= close_s.len()
+                {
+                    tok_idx += 1;
+                    byte_pos = 0;
+                }
+            }
         }
     }
 
@@ -2307,50 +2315,44 @@ mod tests {
             Some("Look: ████ done")
         );
 
-        // Literal backtick inside a spoiler followed by a later code span MUST still close
-        // and mask the spoiler instead of pairing the backtick across the spoiler boundary!
-        let md_literal_tick_in_spoiler = MessageBody {
+        // ADR-0010 (CommonMark Section 6.1): matched backtick code spans always take precedence
+        // over `||` spoiler delimiters (consistent with `**`, `*`, `~~`, and Discord/Element).
+        let md_commonmark_code_precedence = MessageBody {
             plain: "||secret `literal|| then `public`".into(),
             html: None,
             mentions: Mentions::default(),
         };
         assert_eq!(
-            parse_message_blocks(&md_literal_tick_in_spoiler),
+            parse_message_blocks(&md_commonmark_code_precedence),
             vec![RichBlock::Paragraph {
                 spans: vec![
-                    InlineSpan::Spoiler("secret `literal".into()),
-                    InlineSpan::Text(" then ".into()),
-                    InlineSpan::Code("public".into()),
+                    InlineSpan::Text("||secret ".into()),
+                    InlineSpan::Code("literal|| then ".into()),
+                    InlineSpan::Text("public`".into()),
                 ],
             }]
         );
-        assert_eq!(
-            format_preview_text(&md_literal_tick_in_spoiler.plain, None).as_deref(),
-            Some("████ then public")
-        );
 
-        // Literal backtick inside first spoiler followed by code AND a second spoiler MUST
-        // close the first spoiler at its real `||` so the second spoiler stays masked too!
-        let md_two_spoilers_with_tick = MessageBody {
-            plain: "||first `literal|| then `public` and ||second||".into(),
+        // Empty `||||` stays literal without skewing later spoilers; adjacent spoilers
+        // `||x||||y||` both parse; unmatched trailing `||` preserves following inline code.
+        let md_empty_and_adjacent_spoilers = MessageBody {
+            plain: "a |||| b ||secret|| ||x||||y|| ||open `code`".into(),
             html: None,
             mentions: Mentions::default(),
         };
         assert_eq!(
-            parse_message_blocks(&md_two_spoilers_with_tick),
+            parse_message_blocks(&md_empty_and_adjacent_spoilers),
             vec![RichBlock::Paragraph {
                 spans: vec![
-                    InlineSpan::Spoiler("first `literal".into()),
-                    InlineSpan::Text(" then ".into()),
-                    InlineSpan::Code("public".into()),
-                    InlineSpan::Text(" and ".into()),
-                    InlineSpan::Spoiler("second".into()),
+                    InlineSpan::Text("a |||| b ".into()),
+                    InlineSpan::Spoiler("secret".into()),
+                    InlineSpan::Text(" ".into()),
+                    InlineSpan::Spoiler("x".into()),
+                    InlineSpan::Spoiler("y".into()),
+                    InlineSpan::Text(" ||open ".into()),
+                    InlineSpan::Code("code".into()),
                 ],
             }]
-        );
-        assert_eq!(
-            format_preview_text(&md_two_spoilers_with_tick.plain, None).as_deref(),
-            Some("████ then public and ████")
         );
 
         // Double-backtick inline code span containing BOTH a literal single backtick AND `||`
