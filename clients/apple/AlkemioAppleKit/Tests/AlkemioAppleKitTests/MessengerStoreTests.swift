@@ -109,6 +109,8 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var sendDelayNs: UInt64 = 0
     var sendGate: AsyncGate?
     var sendError: Error?
+    var sendMediaGate: AsyncGate?
+    var sendMediaError: Error?
     var fetchMediaCount = 0
     var fetchMediaDelayNs: UInt64 = 0
     var mediaFetchGate: AsyncGate?
@@ -119,6 +121,8 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var sentMediaRequests: [FfiSendMediaRequest] = []
     var editedMessages: [(roomId: String, targetId: String, plain: String)] = []
     var sentReactions: [(roomId: String, targetId: String, emoji: String)] = []
+    var toggledReactions: [(roomId: String, targetId: String, emoji: String)] = []
+    var toggleReactionResult: Bool = true
     var redactedEvents: [(roomId: String, targetId: String)] = []
     var savedDrafts: [String: String] = [:]
     var listener: FfiEventListener?
@@ -341,12 +345,22 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func searchUsers(term: String, limit: UInt32) async throws -> [FfiUserDirectoryEntry] { [] }
     func sendMediaFile(req: FfiSendMediaRequest) async throws -> FfiOutboxReceipt {
+        if let sendMediaGate {
+            await sendMediaGate.enterAndWait()
+        }
+        if let sendMediaError {
+            throw sendMediaError
+        }
         sentMediaRequests.append(req)
         return FfiOutboxReceipt(txnId: "txn-media", localEchoId: "echo-media")
     }
     func sendReaction(roomUuid: String, targetUuid: String, emojiKey: String) async throws -> String {
         sentReactions.append((roomUuid, targetUuid, emojiKey))
         return "react-evt-1"
+    }
+    func toggleReaction(roomUuid: String, targetUuid: String, emojiKey: String) async throws -> Bool {
+        toggledReactions.append((roomUuid, targetUuid, emojiKey))
+        return toggleReactionResult
     }
     func sendTextMessage(roomUuid: String, plain: String, html: String?, replyToUuid: String?, threadRootUuid: String?) async throws -> FfiOutboxReceipt {
         if let sendGate {
@@ -2147,6 +2161,150 @@ final class MessengerStoreTests: XCTestCase {
             FileManager.default.fileExists(atPath: clipImg.path),
             "temporary clipboard PNG must be cleaned up after Rust stages it"
         )
+        await store.signOut()
+    }
+
+    func testExplicitPastedOwnershipAtomicSaveAsThreadStagingSpoilerPreviewReactionToggleAndCrossRoomCaptionPreservation() async throws {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            makeRoom(id: "room-a", title: "Room A"),
+            makeRoom(id: "room-b", title: "Room B"),
+        ]
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-review-fixes-\(UUID().uuidString)", isDirectory: true)
+        // Deliberately name a user folder `alkemio-clipboard` to prove Finding #1 no longer uses path heuristics!
+        let userDirNamedClipboard = tempRoot.appendingPathComponent("alkemio-clipboard", isDirectory: true)
+        try FileManager.default.createDirectory(at: userDirNamedClipboard, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let userOwnedFile = userDirNamedClipboard.appendingPathComponent("precious.png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x01]).write(to: userOwnedFile)
+
+        let pickedFile = tempRoot.appendingPathComponent("report.pdf")
+        try Data("%PDF-1.7".utf8).write(to: pickedFile)
+
+        let threadClipFile = tempRoot.appendingPathComponent("thread-shot.png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x02]).write(to: threadClipFile)
+
+        // Finding #2: Atomic Save As preserves existing destination if source is missing, and atomically replaces when source exists.
+        let existingDest = tempRoot.appendingPathComponent("existing.png")
+        try Data("ORIGINAL-CONTENT".utf8).write(to: existingDest)
+        let missingSource = tempRoot.appendingPathComponent("evicted-from-lru.png")
+        XCTAssertThrowsError(try MediaLightboxView.saveImageAtomically(from: missingSource, to: existingDest))
+        XCTAssertEqual(
+            try Data(contentsOf: existingDest),
+            Data("ORIGINAL-CONTENT".utf8),
+            "failed Save As must NEVER delete an existing destination file"
+        )
+        try MediaLightboxView.saveImageAtomically(from: userOwnedFile, to: existingDest)
+        XCTAssertEqual(try Data(contentsOf: existingDest), Data([0x89, 0x50, 0x4E, 0x47, 0x01]))
+
+        // Finding #4: Swift reply/search preview helper masks `.spoiler` spans.
+        let spoilerItem = FfiTimelineItem(
+            id: "msg-spoiler",
+            matrixEventId: "$msg-spoiler:alkem.io",
+            roomId: "room-a",
+            senderId: "actor-1",
+            senderName: "Alice",
+            timestampMs: 1000,
+            bodyPlain: "Heads up: secret ending!",
+            bodyHtml: "<p>Heads up: <span data-mx-spoiler>secret ending</span>!</p>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Heads up: "),
+                    .spoiler(text: "secret ending"),
+                    .text(text: "!"),
+                ])
+            ],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [
+                FfiReactionGroup(key: "👍", count: 1, reactedByMe: false, myReactionEventId: nil)
+            ],
+            sendState: .sent
+        )
+        XCTAssertEqual(spoilerItem.maskedPreviewText, "Heads up: ████!")
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-review-store-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-a")
+
+        // Finding #1: Finder file inside `/alkemio-clipboard/` staged with `isTemporary: false` is NEVER deleted!
+        store.stagePastedAttachments([PastedAttachment(url: userOwnedFile, isTemporary: false)])
+        await store.submitComposerMessage()
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: userOwnedFile.path),
+            "user Finder file inside a folder named alkemio-clipboard must NEVER be deleted"
+        )
+
+        // Finding #3: File picker stages a clean copy with original filename and sends with caption!
+        store.stagePickedFile(url: pickedFile, targetRoomId: "room-a", expectedSessionEpoch: store.sessionEpoch)
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+        XCTAssertEqual(store.currentStagedAttachments[0].filename, "report.pdf")
+        store.onComposerTextChanged("Quarterly report attached")
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.last?.filename, "report.pdf")
+        XCTAssertEqual(mockClient.sentMediaRequests.last?.captionPlain, "Quarterly report attached")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pickedFile.path))
+
+        // Finding #3: Thread composer stages pasted attachments and sends with caption + threadRootUuid!
+        store.openThread(rootMessageId: "root-1")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: threadClipFile, isTemporary: true)],
+            targetRoomId: "room-a",
+            threadRootId: "root-1"
+        )
+        XCTAssertEqual(store.currentThreadStagedAttachments(rootId: "root-1").count, 1)
+        XCTAssertTrue(store.canSubmitThreadComposer(rootId: "root-1"))
+        store.onThreadComposerTextChanged("Thread screenshot caption")
+        await store.sendThreadReply()
+        XCTAssertEqual(mockClient.sentMediaRequests.last?.threadRootUuid, "root-1")
+        XCTAssertEqual(mockClient.sentMediaRequests.last?.captionPlain, "Thread screenshot caption")
+        XCTAssertTrue(store.currentThreadStagedAttachments(rootId: "root-1").isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: threadClipFile.path))
+
+        // Finding #6: `toggleReaction` delegates authoritatively to `client.toggleReaction` even when
+        // `reactedByMe == false` and `myReactionEventId == nil` (server-go aggregate shape).
+        await store.toggleReaction(on: spoilerItem, emoji: "👍")
+        XCTAssertEqual(mockClient.toggledReactions.count, 1)
+        XCTAssertEqual(mockClient.toggledReactions[0].roomId, "room-a")
+        XCTAssertEqual(mockClient.toggledReactions[0].targetId, "msg-spoiler")
+        XCTAssertEqual(mockClient.toggledReactions[0].emoji, "👍")
+
+        // Finding #7: Failed first attachment send preserves caption across room switch!
+        let gate = AsyncGate()
+        mockClient.sendMediaGate = gate
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.stagePastedAttachments([PastedAttachment(url: userOwnedFile, isTemporary: false)])
+        store.onComposerTextChanged("Do not lose this caption!")
+        let sendTask = Task { await store.submitComposerMessage() }
+        await gate.waitUntilEntered()
+        // Switch away to room-b while the attachment send is still in flight!
+        store.selectRoom("room-b")
+        XCTAssertEqual(store.composerText, "")
+        await gate.release()
+        await sendTask.value
+
+        // Room B stays untouched, while Room A durably preserved BOTH staged attachment AND caption!
+        XCTAssertEqual(store.composerText, "")
+        XCTAssertEqual(mockClient.savedDrafts["room-a"], "Do not lose this caption!")
+        store.selectRoom("room-a")
+        XCTAssertEqual(store.composerText, "Do not lose this caption!")
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+
         await store.signOut()
     }
 }

@@ -221,3 +221,42 @@ private struct CodeBlockCardView: View {
         #endif
     }
 }
+
+public extension FfiTimelineItem {
+    /// Single-line preview string with all `.spoiler` spans masked as `"████"` so reply quotes
+    /// and search snippets never reveal spoiler content prematurely.
+    var maskedPreviewText: String {
+        guard !richBlocks.isEmpty else { return bodyPlain }
+        var parts: [String] = []
+        for block in richBlocks {
+            switch block {
+            case .paragraph(let spans), .quote(let spans):
+                parts.append(Self.renderMaskedSpans(spans))
+            case .bulletList(let items), .orderedList(_, let items):
+                parts.append(items.map(Self.renderMaskedSpans).joined(separator: " · "))
+            case .codeBlock(_, let code):
+                let firstLine = code
+                    .split(separator: "\n")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .first(where: { !$0.isEmpty }) ?? "Code"
+                parts.append(firstLine)
+            }
+        }
+        let joined = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? bodyPlain : joined
+    }
+
+    private static func renderMaskedSpans(_ spans: [FfiInlineSpan]) -> String {
+        spans.map { span in
+            switch span {
+            case .text(let t), .bold(let t), .italic(let t), .underline(let t),
+                 .strikethrough(let t), .code(let t):
+                return t
+            case .spoiler:
+                return "████"
+            case .link(let label, _):
+                return label
+            }
+        }.joined()
+    }
+}

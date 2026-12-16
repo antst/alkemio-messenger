@@ -154,6 +154,26 @@ public struct MediaLightboxView: View {
         }
     }
 
+    /// Atomically saves `sourceURL` to `destinationURL` by copying to a sibling temp file first
+    /// and swapping via `replaceItemAt`, so an existing file at `destinationURL` is NEVER deleted
+    /// if `sourceURL` was evicted from cache or the copy fails.
+    public static func saveImageAtomically(from sourceURL: URL, to destinationURL: URL) throws {
+        let fm = FileManager.default
+        let parentDir = destinationURL.deletingLastPathComponent()
+        let tempURL = parentDir.appendingPathComponent(".alkemio-save-\(UUID().uuidString).tmp")
+        do {
+            try fm.copyItem(at: sourceURL, to: tempURL)
+            if fm.fileExists(atPath: destinationURL.path) {
+                _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: destinationURL)
+            }
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+    }
+
     #if os(macOS)
     private func copyImageToClipboard() {
         guard let localURL, let nsImage = NSImage(contentsOf: localURL) else { return }
@@ -174,10 +194,7 @@ public struct MediaLightboxView: View {
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dest = panel.url else { return }
         do {
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
-            try FileManager.default.copyItem(at: localURL, to: dest)
+            try Self.saveImageAtomically(from: localURL, to: dest)
             saveError = nil
         } catch {
             saveError = "Save failed: \(error.localizedDescription)"

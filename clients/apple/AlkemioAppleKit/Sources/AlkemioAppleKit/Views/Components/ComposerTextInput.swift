@@ -287,6 +287,18 @@ public struct ComposerInsertionRequest: Equatable, Sendable {
     }
 }
 
+/// A clipboard attachment produced by `ComposerTextInput` with explicit temporary-file ownership
+/// so cleanup NEVER relies on path substring heuristics (which could delete user files).
+public struct PastedAttachment: Equatable, Sendable {
+    public let url: URL
+    public let isTemporary: Bool
+
+    public init(url: URL, isTemporary: Bool) {
+        self.url = url
+        self.isTemporary = isTemporary
+    }
+}
+
 /// Multiline chat/thread message composer supporting `Shift+Enter` newlines,
 /// configurable `Enter` vs `⌘+Enter` sending, Telegram-style right-click **Transformations**,
 /// formatting shortcuts, clipboard image/file paste, caret emoji insertion, and IME safety.
@@ -299,7 +311,7 @@ public struct ComposerTextInput: View {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onTextChanged: ((String) -> Void)?
-    let onPasteAttachments: (([URL]) -> Void)?
+    let onPasteAttachments: (([PastedAttachment]) -> Void)?
     let onSend: () -> Void
 
     public init(
@@ -311,7 +323,7 @@ public struct ComposerTextInput: View {
         fontSize: CGFloat = 14,
         insertionRequest: ComposerInsertionRequest? = nil,
         onTextChanged: ((String) -> Void)? = nil,
-        onPasteAttachments: (([URL]) -> Void)? = nil,
+        onPasteAttachments: (([PastedAttachment]) -> Void)? = nil,
         onSend: @escaping () -> Void
     ) {
         self.placeholder = placeholder
@@ -375,7 +387,7 @@ public struct ComposerTextInput: View {
 private final class AlkemioComposerNSTextView: NSTextView {
     var sendKeyBehavior: SendKeyBehavior = .enter
     var onSend: (() -> Void)?
-    var onPasteAttachments: (([URL]) -> Void)?
+    var onPasteAttachments: (([PastedAttachment]) -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // Only handle composer shortcuts when THIS composer actually has focus.
@@ -467,8 +479,8 @@ private final class AlkemioComposerNSTextView: NSTextView {
 
     override func paste(_ sender: Any?) {
         let pasteboard = NSPasteboard.general
-        if let onPasteAttachments, let pastedURLs = extractClipboardAttachments(from: pasteboard), !pastedURLs.isEmpty {
-            onPasteAttachments(pastedURLs)
+        if let onPasteAttachments, let pasted = extractClipboardAttachments(from: pasteboard), !pasted.isEmpty {
+            onPasteAttachments(pasted)
             return
         }
         // Always paste plain text so rich HTML/RTF styling from browsers never pollutes composer fonts.
@@ -611,10 +623,11 @@ private final class AlkemioComposerNSTextView: NSTextView {
         applyTransform(.link(url: normalized))
     }
 
-    /// Extracts pasted file URLs or clipboard images (PNG/TIFF/NSImage) into temporary PNG files
-    /// ready for staging/upload. Returns `nil` for plain text clipboards.
-    private func extractClipboardAttachments(from pasteboard: NSPasteboard) -> [URL]? {
+    /// Extracts pasted file URLs or clipboard images (PNG/TIFF/NSImage) with explicit temporary-file
+    /// ownership ready for staging/upload. Returns `nil` for plain text clipboards.
+    private func extractClipboardAttachments(from pasteboard: NSPasteboard) -> [PastedAttachment]? {
         // 1. Check copied Finder files first (excluding directories).
+        //    Finder files are ALWAYS owned by the user (`isTemporary: false`) regardless of path!
         if let urls = pasteboard.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
@@ -624,7 +637,7 @@ private final class AlkemioComposerNSTextView: NSTextView {
                 return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
             }
             if !fileURLs.isEmpty {
-                return fileURLs
+                return fileURLs.map { PastedAttachment(url: $0, isTemporary: false) }
             }
         }
 
@@ -638,14 +651,14 @@ private final class AlkemioComposerNSTextView: NSTextView {
             if let pngData = pasteboard.data(forType: .png),
                let tempURL = writeClipboardPNG(pngData)
             {
-                return [tempURL]
+                return [PastedAttachment(url: tempURL, isTemporary: true)]
             }
             if let tiffData = pasteboard.data(forType: .tiff),
                let rep = NSBitmapImageRep(data: tiffData),
                let pngData = rep.representation(using: .png, properties: [:]),
                let tempURL = writeClipboardPNG(pngData)
             {
-                return [tempURL]
+                return [PastedAttachment(url: tempURL, isTemporary: true)]
             }
         }
         return nil
@@ -676,7 +689,7 @@ private struct MacComposerTextView: NSViewRepresentable {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onTextChanged: ((String) -> Void)?
-    let onPasteAttachments: (([URL]) -> Void)?
+    let onPasteAttachments: (([PastedAttachment]) -> Void)?
     let onSend: () -> Void
 
     func makeCoordinator() -> Coordinator {

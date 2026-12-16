@@ -1331,6 +1331,23 @@ impl AlkemioClient {
         Ok(id.0.to_string())
     }
 
+    /// Authoritatively toggles `emoji_key` reaction for the current user on `target_uuid`.
+    /// Returns `true` if added, `false` if removed.
+    pub async fn toggle_reaction(
+        &self,
+        room_uuid: String,
+        target_uuid: String,
+        emoji_key: String,
+    ) -> Result<bool, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let target = MessageId(parse_uuid(&target_uuid, "target_uuid")?);
+        let added = self
+            .engine
+            .toggle_reaction(room_id, target, &emoji_key)
+            .await?;
+        Ok(added)
+    }
+
     pub async fn redact_message(
         &self,
         room_uuid: String,

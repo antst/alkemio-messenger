@@ -10780,3 +10780,251 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
 
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn toggle_reaction_works_against_server_go_key_count_aggregates_and_cross_client_reactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let target_id = MessageId(Uuid::new_v4());
+    let web_rxn_id = MessageId(Uuid::new_v4());
+    let app_rxn_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+
+    // Live server-side reaction rows for `target_id`: starts with a reaction placed from
+    // `client-web` (so local SQLite `room_my_reactions` knows nothing about it yet!).
+    let live_reactions: Arc<Mutex<Vec<(String, MessageId)>>> =
+        Arc::new(Mutex::new(vec![("👍".to_string(), web_rxn_id)]));
+    let live_reactions_srv = live_reactions.clone();
+    let codec_srv = codec.clone();
+
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_target: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(target_id).as_bytes()).collect();
+    let relations_path = format!(
+        "/_matrix/client/v1/rooms/{encoded_room}/relations/{encoded_target}/m.annotation/m.reaction?dir=f&limit=100"
+    );
+    let event_path = format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_target}");
+    let send_rxn_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/send/m.reaction/");
+    let redact_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/redact/");
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": {
+                        "direct_messages": { "count": 0 },
+                        "group_conversations": { "count": 0 }
+                    },
+                    "rooms": {}
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == relations_path {
+            let chunk: Vec<serde_json::Value> = live_reactions_srv
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, id)| {
+                    json!({
+                        "type": "m.reaction",
+                        "event_id": codec_srv.format_event(*id),
+                        "sender": codec_srv.format_user(actor),
+                        "origin_server_ts": 2000,
+                        "content": {
+                            "m.relates_to": {
+                                "rel_type": "m.annotation",
+                                "event_id": codec_srv.format_event(target_id),
+                                "key": k
+                            }
+                        }
+                    })
+                })
+                .collect();
+            return (200, serde_json::to_vec(&json!({ "chunk": chunk })).unwrap());
+        }
+        if req.method == "PUT" && req.path.starts_with(&send_rxn_prefix) {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            let key = body["m.relates_to"]["key"].as_str().unwrap().to_string();
+            live_reactions_srv.lock().unwrap().push((key, app_rxn_id));
+            return (
+                200,
+                serde_json::to_vec(&json!({ "event_id": codec_srv.format_event(app_rxn_id) }))
+                    .unwrap(),
+            );
+        }
+        if req.method == "PUT" && req.path.starts_with(&redact_prefix) {
+            let rest = &req.path[redact_prefix.len()..];
+            let encoded_id = rest.split('/').next().unwrap_or("");
+            let decoded_id = url::form_urlencoded::parse(format!("x={encoded_id}").as_bytes())
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            if let Ok(parsed) = codec_srv.parse_event(&decoded_id) {
+                live_reactions_srv
+                    .lock()
+                    .unwrap()
+                    .retain(|(_, id)| *id != parsed);
+            }
+            return (
+                200,
+                serde_json::to_vec(
+                    &json!({ "event_id": codec_srv.format_event(MessageId(Uuid::new_v4())) }),
+                )
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == event_path {
+            // Exact `alkem-io/server-go` aggregate shape: ONLY `{type, key, count}` — NO `sender`, NO `event_id`!
+            let mut counts: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for (k, _) in live_reactions_srv.lock().unwrap().iter() {
+                *counts.entry(k.clone()).or_default() += 1;
+            }
+            let agg: Vec<serde_json::Value> = counts
+                .into_iter()
+                .map(|(k, c)| json!({ "type": "m.reaction", "key": k, "count": c }))
+                .collect();
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(target_id),
+                    "sender": codec_srv.format_user(actor),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "react to me" },
+                    "unsigned": {
+                        "m.relations": {
+                            "m.annotation": { "chunk": agg }
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-rxn-toggle".into()),
+            access_token: "tok-rxn-toggle".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    // Seed cached message with the server-go aggregate (`reacted_by_me: false`, `my_reaction_event_id: None`).
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: target_id,
+            matrix_event_id: codec.format_event(target_id),
+            room_id,
+            sender_id: actor,
+            sender_name: Some("Alice".into()),
+            sender_avatar_mxc: None,
+            timestamp_ms: 1000,
+            content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+                plain: "react to me".into(),
+                html: None,
+                mentions: alkemio_domain::Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![alkemio_domain::ReactionGroup {
+                key: "👍".into(),
+                count: 1,
+                reacted_by_me: false,
+                my_reaction_event_id: None,
+            }],
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
+
+    // 1. Toggle `👍` placed on `client-web`: MUST detect & redact `web_rxn_id` (returns `false`), never duplicate!
+    let added = engine
+        .toggle_reaction(room_id, target_id, "👍")
+        .await
+        .unwrap();
+    assert!(
+        !added,
+        "cross-client 👍 reaction must be removed, not duplicated"
+    );
+    let tl1 = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert!(tl1[0].reactions.is_empty());
+
+    // 2. Toggle `🔥` on: sends reaction, refreshes `/event` with `{key, count}` only, AND hydrates `reacted_by_me = true`!
+    let added2 = engine
+        .toggle_reaction(room_id, target_id, "🔥")
+        .await
+        .unwrap();
+    assert!(added2, "new 🔥 reaction must be added");
+    let tl2 = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl2[0].reactions.len(), 1);
+    assert_eq!(tl2[0].reactions[0].key, "🔥");
+    assert_eq!(tl2[0].reactions[0].count, 1);
+    assert!(tl2[0].reactions[0].reacted_by_me);
+    assert_eq!(tl2[0].reactions[0].my_reaction_event_id, Some(app_rxn_id));
+
+    // 3. Toggle `🔥` off: redacts `app_rxn_id` and returns `false`.
+    let added3 = engine
+        .toggle_reaction(room_id, target_id, "🔥")
+        .await
+        .unwrap();
+    assert!(
+        !added3,
+        "existing 🔥 reaction must be removed on second toggle"
+    );
+    let tl3 = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert!(tl3[0].reactions.is_empty());
+
+    engine.shutdown().await.unwrap();
+}

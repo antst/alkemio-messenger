@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alkemio_domain::{
     BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode,
     HierarchyScope, MediaVariant, MessageContent, MessageId, OutboxItem, OutboxPayload,
-    OutboxState, RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
+    OutboxState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -123,6 +123,17 @@ CREATE TABLE IF NOT EXISTS room_redacted_events (
     event_id TEXT NOT NULL,
     PRIMARY KEY (room_id, event_id)
 );
+
+CREATE TABLE IF NOT EXISTS room_my_reactions (
+    room_id TEXT NOT NULL,
+    target_event_id TEXT NOT NULL,
+    emoji_key TEXT NOT NULL,
+    reaction_event_id TEXT NOT NULL,
+    PRIMARY KEY (room_id, reaction_event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_room_my_reactions_target
+    ON room_my_reactions (room_id, target_event_id);
 "#;
 
 /// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests
@@ -333,6 +344,11 @@ impl LocalStore {
                     params![id],
                 )
                 .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM room_my_reactions WHERE room_id = ?1",
+                    params![id],
+                )
+                .map_err(sql_err)?;
                 removed += 1;
             }
         }
@@ -428,6 +444,11 @@ impl LocalStore {
             let event_key = event_id.0.to_string();
             tx.execute(
                 "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
+                params![room_key, event_key],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM room_my_reactions WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
                 params![room_key, event_key],
             )
             .map_err(sql_err)?;
@@ -665,6 +686,162 @@ impl LocalStore {
             .map_err(sql_err)?;
         }
         tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Records a reaction authored by the current user on `target_id` so `reacted_by_me` and
+    /// `my_reaction_event_id` survive refreshes against `server-go`'s `{key, count}` aggregates.
+    pub fn record_my_reaction(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+        emoji_key: &str,
+        reaction_event_id: MessageId,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let target_key = target_id.0.to_string();
+        let rxn_key = reaction_event_id.0.to_string();
+        tx.execute(
+            r#"
+            INSERT INTO room_my_reactions (room_id, target_event_id, emoji_key, reaction_event_id)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(room_id, reaction_event_id) DO UPDATE SET
+                target_event_id = excluded.target_event_id,
+                emoji_key = excluded.emoji_key
+            "#,
+            params![room_key, target_key, emoji_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            r#"
+            INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
+                target_event_id = excluded.target_event_id
+            "#,
+            params![room_key, rxn_key, target_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Replaces the cached set of the current user's live reactions on `target_id` with
+    /// authoritative server state from `/relations/{event}/m.annotation/m.reaction`.
+    pub fn set_my_reactions_for_target(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+        reactions: &[(String, MessageId)],
+    ) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let target_key = target_id.0.to_string();
+        tx.execute(
+            "DELETE FROM room_my_reactions WHERE room_id = ?1 AND target_event_id = ?2",
+            params![room_key, target_key],
+        )
+        .map_err(sql_err)?;
+        for (emoji_key, rxn_id) in reactions {
+            let rxn_key = rxn_id.0.to_string();
+            tx.execute(
+                r#"
+                INSERT INTO room_my_reactions (room_id, target_event_id, emoji_key, reaction_event_id)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(room_id, reaction_event_id) DO UPDATE SET
+                    target_event_id = excluded.target_event_id,
+                    emoji_key = excluded.emoji_key
+                "#,
+                params![room_key, target_key, emoji_key, rxn_key],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                r#"
+                INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
+                    target_event_id = excluded.target_event_id
+                "#,
+                params![room_key, rxn_key, target_key],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Removes a specific reaction event owned by the current user from `room_my_reactions`.
+    pub fn remove_my_reaction_by_event_id(
+        &self,
+        room_id: RoomId,
+        reaction_event_id: MessageId,
+    ) -> DomainResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
+            params![room_id.0.to_string(), reaction_event_id.0.to_string()],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Applies an immediate local reaction delta to the cached message row (used as a
+    /// fallback when `/event/{id}` refresh fails transiently after a successful toggle).
+    pub fn apply_my_reaction_delta(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+        emoji_key: &str,
+        added: Option<MessageId>,
+    ) -> DomainResult<()> {
+        let conn = self.lock()?;
+        let room_key = room_id.0.to_string();
+        let target_key = target_id.0.to_string();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT item_json FROM messages WHERE id = ?1 AND room_id = ?2",
+                params![target_key, room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some(raw) = existing else {
+            return Ok(());
+        };
+        let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
+        if let Some(rxn_id) = added {
+            if let Some(group) = item.reactions.iter_mut().find(|g| g.key == emoji_key) {
+                if !group.reacted_by_me {
+                    group.count = group.count.saturating_add(1);
+                }
+                group.reacted_by_me = true;
+                group.my_reaction_event_id = Some(rxn_id);
+            } else {
+                item.reactions.push(ReactionGroup {
+                    key: emoji_key.to_string(),
+                    count: 1,
+                    reacted_by_me: true,
+                    my_reaction_event_id: Some(rxn_id),
+                });
+            }
+        } else if let Some(idx) = item.reactions.iter().position(|g| g.key == emoji_key) {
+            if item.reactions[idx].count <= 1 {
+                item.reactions.remove(idx);
+            } else {
+                item.reactions[idx].count -= 1;
+                item.reactions[idx].reacted_by_me = false;
+                item.reactions[idx].my_reaction_event_id = None;
+            }
+        }
+        let updated = serde_json::to_string(&item).map_err(ser_err)?;
+        conn.execute(
+            "UPDATE messages SET item_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![updated, target_key, room_key],
+        )
+        .map_err(sql_err)?;
         Ok(())
     }
 
@@ -2015,6 +2192,45 @@ fn upsert_message_on(
             None => return Ok((None, preview_cleared)),
         }
     }
+    if !effective_item.reactions.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT m.emoji_key, m.reaction_event_id
+                FROM room_my_reactions m
+                LEFT JOIN room_redacted_events r
+                    ON r.room_id = m.room_id AND r.event_id = m.reaction_event_id
+                WHERE m.room_id = ?1 AND m.target_event_id = ?2 AND r.event_id IS NULL
+                "#,
+            )
+            .map_err(sql_err)?;
+        let my_map: HashMap<String, MessageId> = stmt
+            .query_map(params![room_key, event_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sql_err)?
+            .filter_map(Result::ok)
+            .filter_map(|(k, id_str)| Uuid::parse_str(&id_str).ok().map(|u| (k, MessageId(u))))
+            .collect();
+        for rxn in &mut effective_item.reactions {
+            if let Some(rxn_event_id) = rxn.my_reaction_event_id {
+                conn.execute(
+                    r#"
+                    INSERT INTO room_my_reactions (room_id, target_event_id, emoji_key, reaction_event_id)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(room_id, reaction_event_id) DO UPDATE SET
+                        target_event_id = excluded.target_event_id,
+                        emoji_key = excluded.emoji_key
+                    "#,
+                    params![room_key, event_key, rxn.key, rxn_event_id.0.to_string()],
+                )
+                .map_err(sql_err)?;
+            } else if let Some(&my_rxn_id) = my_map.get(&rxn.key) {
+                rxn.reacted_by_me = true;
+                rxn.my_reaction_event_id = Some(my_rxn_id);
+            }
+        }
+    }
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
     conn.execute(
         r#"
@@ -2205,6 +2421,11 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
         params![room_key],
     )
     .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_my_reactions WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
     Ok(())
 }
 
@@ -2229,16 +2450,13 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, spec: &str) -> Do
 
 fn preview_for_timeline_item(item: &TimelineItem) -> Option<String> {
     match &item.content {
-        MessageContent::Text(body) => body
-            .plain
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(str::to_string),
+        MessageContent::Text(body) => {
+            alkemio_domain::format_preview_text(&body.plain, body.html.as_deref())
+        }
         MessageContent::Image { caption, .. } => {
             let cap = caption
                 .as_ref()
-                .and_then(|b| b.plain.lines().map(str::trim).find(|l| !l.is_empty()));
+                .and_then(|b| alkemio_domain::format_preview_text(&b.plain, b.html.as_deref()));
             Some(match cap {
                 Some(text) => format!("Photo: {text}"),
                 None => "Photo".to_string(),
@@ -2253,13 +2471,14 @@ fn preview_for_timeline_item(item: &TimelineItem) -> Option<String> {
         MessageContent::File { caption, media } => {
             let label = caption
                 .as_ref()
-                .and_then(|b| b.plain.lines().map(str::trim).find(|l| !l.is_empty()))
+                .and_then(|b| alkemio_domain::format_preview_text(&b.plain, b.html.as_deref()))
                 .or_else(|| {
                     media
                         .filename
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
+                        .map(str::to_string)
                 });
             Some(match label {
                 Some(name) => format!("File: {name}"),

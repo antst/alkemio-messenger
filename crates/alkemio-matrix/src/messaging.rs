@@ -354,6 +354,75 @@ impl<'a> MessagingOps<'a> {
         })
     }
 
+    /// Queries `GET /_matrix/client/v1/rooms/{room}/relations/{event}/m.annotation/m.reaction`
+    /// to obtain the authoritative list of `(emoji_key, reaction_event_id)` reactions authored
+    /// by the current user on `target_id`.
+    ///
+    /// Required because `alkem-io/server-go` (following MSC2677) aggregates `m.annotation`
+    /// chunks as `{type, key, count}` without per-sender `event_id`s.
+    pub async fn fetch_my_reaction_events(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+    ) -> DomainResult<Vec<(String, MessageId)>> {
+        let room = self.codec.format_room(room_id);
+        let target = self.codec.format_event(target_id);
+        let mut results: Vec<(String, MessageId)> = Vec::new();
+        let mut from: Option<String> = None;
+        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        loop {
+            let mut path = format!(
+                "/_matrix/client/v1/rooms/{}/relations/{}/m.annotation/m.reaction?dir=f&limit=100",
+                encode_seg(&room),
+                encode_seg(&target)
+            );
+            if let Some(ref token) = from {
+                path.push_str("&from=");
+                path.push_str(&encode_seg(token));
+            }
+            let resp: ThreadsResp = self.http.get_json(&path).await?;
+            for ev in &resp.chunk {
+                if ev.get("type").and_then(Value::as_str) != Some("m.reaction")
+                    || is_redacted_reaction_event(ev)
+                {
+                    continue;
+                }
+                let Some(sender_raw) = ev.get("sender").and_then(Value::as_str) else {
+                    continue;
+                };
+                if self.codec.parse_user(sender_raw).ok() != Some(self.my_actor_id) {
+                    continue;
+                }
+                let Some(event_id_raw) = ev.get("event_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(rxn_id) = self.codec.parse_event(event_id_raw) else {
+                    continue;
+                };
+                let Some(key) = ev
+                    .get("content")
+                    .and_then(|c| c.get("m.relates_to"))
+                    .and_then(|r| r.get("key"))
+                    .and_then(Value::as_str)
+                    .filter(|k| !k.is_empty())
+                else {
+                    continue;
+                };
+                results.push((key.to_string(), rxn_id));
+            }
+
+            match resp.next_batch {
+                Some(next) if !next.is_empty() && seen_tokens.insert(next.clone()) => {
+                    from = Some(next);
+                }
+                _ => break,
+            }
+        }
+
+        Ok(results)
+    }
+
     pub async fn set_typing(
         &self,
         room_id: RoomId,

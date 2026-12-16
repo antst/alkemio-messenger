@@ -2459,10 +2459,79 @@ impl MessengerEngine {
             .matrix
             .send_reaction_with_txn(room_id, Uuid::new_v4(), target, key)
             .await?;
+        let _ = rt.store.record_my_reaction(room_id, target, key, rxn_id);
+        Ok(rxn_id)
+    }
+
+    /// Authoritatively toggles `key` reaction for the current user on `target`.
+    ///
+    /// Queries `/_matrix/client/v1/rooms/{room}/relations/{target}/m.annotation/m.reaction`
+    /// so reactions placed from other clients (e.g. `client-web`) are detected and redacted
+    /// cleanly even though `alkem-io/server-go`'s aggregate chunks only carry `{key, count}`.
+    /// Returns `Ok(true)` if the reaction was added, or `Ok(false)` if removed.
+    pub async fn toggle_reaction(
+        &self,
+        room_id: RoomId,
+        target: MessageId,
+        key: &str,
+    ) -> DomainResult<bool> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "reaction emoji key cannot be empty".into(),
+            ));
+        }
+        let rt = self.require_runtime().await?;
+        let my_reactions = rt.matrix.fetch_my_reaction_events(room_id, target).await?;
         let _ = rt
             .store
-            .record_relation_targets(&[(room_id, rxn_id, target)]);
-        Ok(rxn_id)
+            .set_my_reactions_for_target(room_id, target, &my_reactions);
+
+        let matching_ids: Vec<MessageId> = my_reactions
+            .iter()
+            .filter(|(k, _)| k == trimmed)
+            .map(|(_, id)| *id)
+            .collect();
+
+        let added_id = if !matching_ids.is_empty() {
+            for rxn_id in &matching_ids {
+                rt.matrix
+                    .redact_with_txn(room_id, Uuid::new_v4(), *rxn_id, None)
+                    .await?;
+                let _ = rt.store.remove_my_reaction_by_event_id(room_id, *rxn_id);
+                let _ = rt.store.record_redactions(&[(room_id, *rxn_id)]);
+            }
+            None
+        } else {
+            let rxn_id = rt
+                .matrix
+                .send_reaction_with_txn(room_id, Uuid::new_v4(), target, trimmed)
+                .await?;
+            let _ = rt
+                .store
+                .record_my_reaction(room_id, target, trimmed, rxn_id);
+            Some(rxn_id)
+        };
+
+        match rt.matrix.fetch_event_info(room_id, target).await {
+            Ok(info) => {
+                if let Some(item) = info.item {
+                    let _ = rt.store.upsert_message(&item);
+                } else {
+                    let _ = rt
+                        .store
+                        .apply_my_reaction_delta(room_id, target, trimmed, added_id);
+                }
+            }
+            Err(_) => {
+                let _ = rt
+                    .store
+                    .apply_my_reaction_delta(room_id, target, trimmed, added_id);
+                let _ = rt.store.mark_dirty_targets(&[(room_id, target)]);
+            }
+        }
+        let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+        Ok(added_id.is_some())
     }
 
     pub async fn redact_message(
@@ -2472,9 +2541,12 @@ impl MessengerEngine {
         reason: Option<&str>,
     ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
-        rt.matrix
+        let redaction_id = rt
+            .matrix
             .redact_with_txn(room_id, Uuid::new_v4(), target, reason)
-            .await
+            .await?;
+        let _ = rt.store.remove_my_reaction_by_event_id(room_id, target);
+        Ok(redaction_id)
     }
 
     // ---- Timeline, Threads, Ephemeral State & Search ----

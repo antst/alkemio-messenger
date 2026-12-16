@@ -933,6 +933,16 @@ impl MatrixAdapter {
             .await
     }
 
+    pub async fn fetch_my_reaction_events(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+    ) -> DomainResult<Vec<(String, MessageId)>> {
+        self.messaging()
+            .fetch_my_reaction_events(room_id, target_id)
+            .await
+    }
+
     pub async fn set_typing(&self, room_id: RoomId, typing: bool) -> DomainResult<()> {
         self.messaging().set_typing(room_id, typing, 15_000).await
     }
@@ -1142,29 +1152,23 @@ fn extract_preview_from_content(content: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
+    let formatted_body = (content.get("format").and_then(Value::as_str)
+        == Some("org.matrix.custom.html"))
+    .then(|| content.get("formatted_body").and_then(Value::as_str))
+    .flatten();
+    let preview_body = alkemio_domain::format_preview_text(body, formatted_body);
     match msgtype {
-        "m.image" => Some(if body.is_empty() {
-            "Photo".to_string()
-        } else {
-            format!("Photo: {body}")
+        "m.image" => Some(match preview_body {
+            Some(text) => format!("Photo: {text}"),
+            None => "Photo".to_string(),
         }),
         "m.video" => Some("Video".to_string()),
         "m.audio" => Some("Audio".to_string()),
-        "m.file" => Some(if body.is_empty() {
-            "File".to_string()
-        } else {
-            format!("File: {body}")
+        "m.file" => Some(match preview_body {
+            Some(text) => format!("File: {text}"),
+            None => "File".to_string(),
         }),
-        _ => {
-            if body.is_empty() {
-                None
-            } else {
-                body.lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .map(str::to_string)
-            }
-        }
+        _ => preview_body,
     }
 }
 

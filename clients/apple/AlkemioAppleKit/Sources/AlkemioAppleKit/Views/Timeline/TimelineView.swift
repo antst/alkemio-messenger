@@ -58,13 +58,11 @@ public struct TimelineView: View {
                       case .success(let urls) = result,
                       let url = urls.first
                 else { return }
-                Task {
-                    await store.sendAttachment(
-                        fileURL: url,
-                        targetRoomId: target.roomId,
-                        expectedSessionEpoch: target.sessionEpoch
-                    )
-                }
+                store.stagePickedFile(
+                    url: url,
+                    targetRoomId: target.roomId,
+                    expectedSessionEpoch: target.sessionEpoch
+                )
             }
         } else {
             emptyState
@@ -231,7 +229,7 @@ public struct TimelineView: View {
                 composerContextStrip(
                     icon: "arrowshape.turn.up.left.fill",
                     title: "Replying to \(target.senderName ?? "Message")",
-                    snippet: target.bodyPlain
+                    snippet: target.maskedPreviewText
                 )
             case .edit(let target):
                 composerContextStrip(
@@ -316,9 +314,8 @@ public struct TimelineView: View {
                     maxLines: 6,
                     fontSize: 14,
                     insertionRequest: composerInsertion,
-                    onPasteAttachments: { urls in
-                        let isClipboardTemp = urls.allSatisfy { $0.path.contains("/alkemio-clipboard/") }
-                        store.stageAttachments(urls: urls, isClipboardTemp: isClipboardTemp)
+                    onPasteAttachments: { pasted in
+                        store.stagePastedAttachments(pasted)
                     }
                 ) {
                     Task { await store.submitComposerMessage() }
@@ -456,7 +453,7 @@ public struct TimelineView: View {
     }
 }
 
-private struct StagedAttachmentChipView: View {
+struct StagedAttachmentChipView: View {
     let attachment: StagedAttachment
     let onRemove: () -> Void
 
@@ -563,7 +560,7 @@ struct MessageRowView: View {
                             Text(replyTarget.senderName ?? "Reply")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(Color.accentColor)
-                            Text(replyTarget.bodyPlain)
+                            Text(replyTarget.maskedPreviewText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)

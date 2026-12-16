@@ -146,6 +146,10 @@ public final class MessengerStore {
     /// Per-(room, threadRoot) revision counter incremented on every draft write/clear so a
     /// failed in-flight thread send never overwrites a newer draft typed afterward.
     private var threadDraftRevisions: [String: UInt64] = [:]
+    /// Per-room revision counter incremented on every main draft write/clear so a failed
+    /// in-flight attachment/text send can restore its caption even across a room switch
+    /// without ever clobbering newer typing in that room.
+    private var roomDraftRevisions: [String: UInt64] = [:]
 
     /// Monotonically increasing session generation counter used to discard stale async
     /// completions from an earlier session or a previously selected room.
@@ -658,6 +662,7 @@ public final class MessengerStore {
         threadComposerText = ""
         threadDrafts.removeAll()
         threadDraftRevisions.removeAll()
+        roomDraftRevisions.removeAll()
         roomMembers = []
         inspectorMode = .none
         composerText = ""
@@ -898,12 +903,14 @@ public final class MessengerStore {
     public func onComposerTextChanged(_ newText: String) {
         composerText = newText
         guard let roomId = selectedRoomId else { return }
+        roomDraftRevisions[roomId, default: 0] &+= 1
+        let capturedMode = composerMode
 
         draftSaveTask?.cancel()
         draftSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            self?.persistDraft(roomId: roomId, text: newText)
+            self?.persistDraft(roomId: roomId, text: newText, mode: capturedMode)
         }
 
         if !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -927,9 +934,25 @@ public final class MessengerStore {
         composerMode = .normal
     }
 
+    private func stagingScopeKey(roomId: String, threadRootId: String? = nil) -> String {
+        if let threadRootId {
+            return threadDraftKey(roomId: roomId, rootId: threadRootId)
+        }
+        return roomId
+    }
+
+    public func stagedAttachments(roomId: String, threadRootId: String? = nil) -> [StagedAttachment] {
+        stagedAttachmentsByRoom[stagingScopeKey(roomId: roomId, threadRootId: threadRootId)] ?? []
+    }
+
     public var currentStagedAttachments: [StagedAttachment] {
         guard let roomId = selectedRoomId else { return [] }
-        return stagedAttachmentsByRoom[roomId] ?? []
+        return stagedAttachments(roomId: roomId, threadRootId: nil)
+    }
+
+    public func currentThreadStagedAttachments(rootId: String) -> [StagedAttachment] {
+        guard let roomId = selectedRoomId else { return [] }
+        return stagedAttachments(roomId: roomId, threadRootId: rootId)
     }
 
     public var canSubmitComposer: Bool {
@@ -937,37 +960,104 @@ public final class MessengerStore {
             || !currentStagedAttachments.isEmpty
     }
 
+    public func canSubmitThreadComposer(rootId: String) -> Bool {
+        !threadComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !currentThreadStagedAttachments(rootId: rootId).isEmpty
+    }
+
+    /// Stages clipboard-pasted attachments using explicit per-item temporary-file ownership
+    /// (`PastedAttachment.isTemporary`), never inspecting path substrings.
+    public func stagePastedAttachments(
+        _ pasted: [PastedAttachment],
+        targetRoomId: String? = nil,
+        threadRootId: String? = nil
+    ) {
+        guard let roomId = targetRoomId ?? selectedRoomId, !pasted.isEmpty else { return }
+        let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: threadRootId)
+        var existing = stagedAttachmentsByRoom[scopeKey] ?? []
+        for item in pasted {
+            let mime = guessMimeType(for: item.url)
+            existing.append(
+                StagedAttachment(
+                    fileURL: item.url,
+                    filename: item.url.lastPathComponent,
+                    mimeType: mime,
+                    isTemporaryClipboardFile: item.isTemporary
+                )
+            )
+        }
+        stagedAttachmentsByRoom[scopeKey] = existing
+    }
+
     public func stageAttachments(
         urls: [URL],
         targetRoomId: String? = nil,
+        threadRootId: String? = nil,
         isClipboardTemp: Bool = false
     ) {
-        guard let roomId = targetRoomId ?? selectedRoomId, !urls.isEmpty else { return }
-        var existing = stagedAttachmentsByRoom[roomId] ?? []
-        for url in urls {
-            let mime = guessMimeType(for: url)
-            let att = StagedAttachment(
-                fileURL: url,
-                filename: url.lastPathComponent,
-                mimeType: mime,
-                isTemporaryClipboardFile: isClipboardTemp
-            )
-            existing.append(att)
-        }
-        stagedAttachmentsByRoom[roomId] = existing
+        let pasted = urls.map { PastedAttachment(url: $0, isTemporary: isClipboardTemp) }
+        stagePastedAttachments(pasted, targetRoomId: targetRoomId, threadRootId: threadRootId)
     }
 
-    public func removeStagedAttachment(id: UUID, targetRoomId: String? = nil) {
+    /// Stages a file chosen via `.fileImporter` by copying it into a dedicated temp staging
+    /// file while holding security-scoped access, so the user can review the thumbnail & type
+    /// a caption and send cleanly even after the security-scoped grant expires.
+    public func stagePickedFile(
+        url: URL,
+        targetRoomId: String? = nil,
+        expectedSessionEpoch: UInt64? = nil,
+        threadRootId: String? = nil
+    ) {
+        if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
+            return
+        }
         guard let roomId = targetRoomId ?? selectedRoomId else { return }
-        guard var list = stagedAttachmentsByRoom[roomId] else { return }
+
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { url.stopAccessingSecurityScopedResource() }
+        }
+
+        let originalName = url.lastPathComponent
+        let mime = guessMimeType(for: url)
+        let stagingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-staged", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            let stagedURL = stagingDir.appendingPathComponent("\(UUID().uuidString)-\(originalName)")
+            try FileManager.default.copyItem(at: url, to: stagedURL)
+            let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: threadRootId)
+            var existing = stagedAttachmentsByRoom[scopeKey] ?? []
+            existing.append(
+                StagedAttachment(
+                    fileURL: stagedURL,
+                    filename: originalName,
+                    mimeType: mime,
+                    isTemporaryClipboardFile: true
+                )
+            )
+            stagedAttachmentsByRoom[scopeKey] = existing
+        } catch {
+            errorBanner = "Could not stage attachment: \(error.localizedDescription)"
+        }
+    }
+
+    public func removeStagedAttachment(
+        id: UUID,
+        targetRoomId: String? = nil,
+        threadRootId: String? = nil
+    ) {
+        guard let roomId = targetRoomId ?? selectedRoomId else { return }
+        let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: threadRootId)
+        guard var list = stagedAttachmentsByRoom[scopeKey] else { return }
         if let idx = list.firstIndex(where: { $0.id == id }) {
             let removed = list.remove(at: idx)
             cleanupTempAttachmentIfNeeded(removed)
         }
         if list.isEmpty {
-            stagedAttachmentsByRoom.removeValue(forKey: roomId)
+            stagedAttachmentsByRoom.removeValue(forKey: scopeKey)
         } else {
-            stagedAttachmentsByRoom[roomId] = list
+            stagedAttachmentsByRoom[scopeKey] = list
         }
     }
 
@@ -989,13 +1079,18 @@ public final class MessengerStore {
         guard let client, let roomId = selectedRoomId else { return }
         let capturedEpoch = sessionEpoch
         let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let staged = stagedAttachmentsByRoom.removeValue(forKey: roomId) ?? []
+        let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
+        let staged = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
         guard !text.isEmpty || !staged.isEmpty else { return }
 
         let currentMode = composerMode
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
         composerText = ""
         composerMode = .normal
-        persistDraft(roomId: roomId, text: "")
+        persistDraft(roomId: roomId, text: "", mode: .normal)
+        roomDraftRevisions[roomId, default: 0] &+= 1
+        let postClearRevision = roomDraftRevisions[roomId] ?? 0
         notifyTyping(roomId: roomId, typing: false)
 
         if !staged.isEmpty {
@@ -1016,7 +1111,8 @@ public final class MessengerStore {
                     expectedSessionEpoch: capturedEpoch,
                     threadRootId: threadRoot,
                     replyToOverride: index == 0 ? replyTo : nil,
-                    captionPlain: caption
+                    captionPlain: caption,
+                    filenameOverride: att.filename
                 )
                 if ok {
                     remaining.removeFirst()
@@ -1024,15 +1120,18 @@ public final class MessengerStore {
                 } else {
                     if self.sessionEpoch == capturedEpoch {
                         var merged = remaining
-                        if let newer = stagedAttachmentsByRoom[roomId] {
+                        if let newer = stagedAttachmentsByRoom[scopeKey] {
                             merged.append(contentsOf: newer)
                         }
-                        stagedAttachmentsByRoom[roomId] = merged
-                        if self.selectedRoomId == roomId && index == 0 && !text.isEmpty
-                            && composerText.isEmpty
+                        stagedAttachmentsByRoom[scopeKey] = merged
+                        if index == 0 && !text.isEmpty
+                            && (roomDraftRevisions[roomId] ?? 0) == postClearRevision
                         {
-                            composerText = text
-                            composerMode = currentMode
+                            persistDraft(roomId: roomId, text: text, mode: currentMode)
+                            if self.selectedRoomId == roomId && composerText.isEmpty {
+                                composerText = text
+                                composerMode = currentMode
+                            }
                         }
                     }
                     break
@@ -1070,10 +1169,14 @@ public final class MessengerStore {
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else { return }
             refreshCachedTimeline(for: roomId)
         } catch {
-            // Only restore composer state if the user is STILL in the same session and room.
-            if self.sessionEpoch == capturedEpoch && self.selectedRoomId == roomId {
-                composerText = text
-                composerMode = currentMode
+            if self.sessionEpoch == capturedEpoch,
+               (roomDraftRevisions[roomId] ?? 0) == postClearRevision
+            {
+                persistDraft(roomId: roomId, text: text, mode: currentMode)
+                if self.selectedRoomId == roomId {
+                    composerText = text
+                    composerMode = currentMode
+                }
             }
             errorBanner = describeError(error)
         }
@@ -1093,7 +1196,8 @@ public final class MessengerStore {
         expectedSessionEpoch: UInt64? = nil,
         threadRootId: String? = nil,
         replyToOverride: String? = nil,
-        captionPlain: String? = nil
+        captionPlain: String? = nil,
+        filenameOverride: String? = nil
     ) async -> Bool {
         if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
             return false
@@ -1110,7 +1214,7 @@ public final class MessengerStore {
             if didAccess { fileURL.stopAccessingSecurityScopedResource() }
         }
 
-        let filename = fileURL.lastPathComponent
+        let filename = filenameOverride ?? fileURL.lastPathComponent
         let mimeType = guessMimeType(for: fileURL)
 
         do {
@@ -1145,25 +1249,18 @@ public final class MessengerStore {
         guard let client else { return }
         let capturedEpoch = sessionEpoch
         do {
-            if let existing = item.reactions.first(where: { $0.key == emoji && $0.reactedByMe }),
-               let reactionEventId = existing.myReactionEventId
-            {
-                _ = try await client.redactMessage(
-                    roomUuid: item.roomId,
-                    targetUuid: reactionEventId,
-                    reason: nil
-                )
-            } else {
-                _ = try await client.sendReaction(
-                    roomUuid: item.roomId,
-                    targetUuid: item.id,
-                    emojiKey: emoji
-                )
-            }
+            _ = try await client.toggleReaction(
+                roomUuid: item.roomId,
+                targetUuid: item.id,
+                emojiKey: emoji
+            )
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == item.roomId else {
                 return
             }
             refreshCachedTimeline(for: item.roomId)
+            if case .thread(let rootId) = inspectorMode {
+                refreshCachedThread(roomId: item.roomId, rootId: rootId)
+            }
         } catch {
             errorBanner = describeError(error)
         }
@@ -1307,11 +1404,55 @@ public final class MessengerStore {
         let capturedEpoch = sessionEpoch
 
         let text = threadComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
         let draftKey = threadDraftKey(roomId: roomId, rootId: rootId)
+        let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: rootId)
+        let staged = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
+        guard !text.isEmpty || !staged.isEmpty else { return }
+
         threadComposerText = ""
         saveThreadDraft(roomId: roomId, rootId: rootId, text: "")
         let postClearRevision = threadDraftRevisions[draftKey] ?? 0
+
+        if !staged.isEmpty {
+            var remaining = staged
+            for (index, att) in staged.enumerated() {
+                let caption = (index == 0 && !text.isEmpty) ? text : nil
+                let ok = await sendAttachment(
+                    fileURL: att.fileURL,
+                    targetRoomId: roomId,
+                    expectedSessionEpoch: capturedEpoch,
+                    threadRootId: rootId,
+                    replyToOverride: nil,
+                    captionPlain: caption,
+                    filenameOverride: att.filename
+                )
+                if ok {
+                    remaining.removeFirst()
+                    cleanupTempAttachmentIfNeeded(att)
+                } else {
+                    if self.sessionEpoch == capturedEpoch {
+                        var merged = remaining
+                        if let newer = stagedAttachmentsByRoom[scopeKey] {
+                            merged.append(contentsOf: newer)
+                        }
+                        stagedAttachmentsByRoom[scopeKey] = merged
+                        if index == 0 && !text.isEmpty
+                            && (threadDraftRevisions[draftKey] ?? 0) == postClearRevision
+                        {
+                            saveThreadDraft(roomId: roomId, rootId: rootId, text: text)
+                            if self.selectedRoomId == roomId,
+                               case .thread(let activeRoot) = inspectorMode,
+                               activeRoot == rootId
+                            {
+                                threadComposerText = text
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+            return
+        }
 
         do {
             _ = try await client.sendTextMessage(
@@ -1973,11 +2114,15 @@ public final class MessengerStore {
         }
     }
 
-    private func persistDraft(roomId: String, text: String) {
+    private func persistDraft(roomId: String, text: String, mode: ComposerMode? = nil) {
+        if let idx = rooms.firstIndex(where: { $0.id == roomId }) {
+            rooms[idx].draftText = text.isEmpty ? nil : text
+        }
         guard let client else { return }
+        let effectiveMode = mode ?? composerMode
         let replyId: String?
         let editingId: String?
-        switch composerMode {
+        switch effectiveMode {
         case .normal:
             replyId = nil
             editingId = nil
@@ -2001,7 +2146,7 @@ public final class MessengerStore {
         draftSaveTask?.cancel()
         draftSaveTask = nil
         if let roomId = selectedRoomId {
-            persistDraft(roomId: roomId, text: composerText)
+            persistDraft(roomId: roomId, text: composerText, mode: composerMode)
         }
     }
 

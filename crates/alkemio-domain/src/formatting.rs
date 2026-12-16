@@ -147,6 +147,64 @@ fn render_spans_html(out: &mut String, spans: &[InlineSpan]) {
     }
 }
 
+/// Produces a single-line plain-text chat-list preview from a message's plain/HTML bodies,
+/// masking any spoiler spans (`||secret||` or `<span data-mx-spoiler>`) so spoilers are
+/// never revealed in the chat sidebar before the user clicks to reveal them.
+pub fn format_preview_text(plain: &str, html: Option<&str>) -> Option<String> {
+    let body = MessageBody {
+        plain: plain.to_string(),
+        html: html.map(str::to_string),
+        mentions: crate::Mentions::default(),
+    };
+    let blocks = parse_message_blocks(&body);
+    let mut rendered = String::new();
+    for block in blocks {
+        if !rendered.is_empty() {
+            rendered.push(' ');
+        }
+        match block {
+            RichBlock::Paragraph { spans } | RichBlock::Quote { spans } => {
+                append_preview_spans(&mut rendered, &spans);
+            }
+            RichBlock::BulletList { items } | RichBlock::OrderedList { items, .. } => {
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        rendered.push_str(" · ");
+                    }
+                    append_preview_spans(&mut rendered, item);
+                }
+            }
+            RichBlock::CodeBlock { code, .. } => {
+                if let Some(first_line) = code.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    rendered.push_str(first_line);
+                } else {
+                    rendered.push_str("Code");
+                }
+            }
+        }
+    }
+    rendered
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+}
+
+fn append_preview_spans(out: &mut String, spans: &[InlineSpan]) {
+    for span in spans {
+        match span {
+            InlineSpan::Text(t)
+            | InlineSpan::Bold(t)
+            | InlineSpan::Italic(t)
+            | InlineSpan::Underline(t)
+            | InlineSpan::Strikethrough(t)
+            | InlineSpan::Code(t) => out.push_str(t),
+            InlineSpan::Spoiler(_) => out.push_str("████"),
+            InlineSpan::Link { label, .. } => out.push_str(label),
+        }
+    }
+}
+
 /// Parses a [`MessageBody`] into safe [`RichBlock`]s for native UI rendering.
 ///
 /// - When `body.html` is present and parses cleanly into rich Matrix HTML blocks, extracts
@@ -611,6 +669,8 @@ struct DelimiterIndex {
     close_u: Vec<usize>,
     close_bracket_open_paren: Vec<usize>,
     close_paren: Vec<usize>,
+    newlines: Vec<usize>,
+    open_brackets: Vec<usize>,
     c_double_star: usize,
     c_single_star: usize,
     c_double_tilde: usize,
@@ -618,6 +678,9 @@ struct DelimiterIndex {
     c_close_u: usize,
     c_bracket_paren: usize,
     c_close_paren: usize,
+    c_newlines_italic: usize,
+    c_newlines_link: usize,
+    c_open_brackets: usize,
 }
 
 impl DelimiterIndex {
@@ -631,6 +694,8 @@ impl DelimiterIndex {
             close_u: Vec::new(),
             close_bracket_open_paren: Vec::new(),
             close_paren: Vec::new(),
+            newlines: Vec::new(),
+            open_brackets: Vec::new(),
             c_double_star: 0,
             c_single_star: 0,
             c_double_tilde: 0,
@@ -638,10 +703,19 @@ impl DelimiterIndex {
             c_close_u: 0,
             c_bracket_paren: 0,
             c_close_paren: 0,
+            c_newlines_italic: 0,
+            c_newlines_link: 0,
+            c_open_brackets: 0,
         };
         let mut i = 0;
         while i < bytes.len() {
             match bytes[i] {
+                b'\n' => {
+                    idx.newlines.push(i);
+                }
+                b'[' => {
+                    idx.open_brackets.push(i);
+                }
                 b'*' => {
                     if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
                         idx.double_star.push(i);
@@ -684,6 +758,11 @@ impl DelimiterIndex {
             *cursor += 1;
         }
         positions.get(*cursor).copied()
+    }
+
+    /// Returns true in amortized O(1) if any pre-indexed position falls in `[start, end)`.
+    fn any_in_range(positions: &[usize], cursor: &mut usize, start: usize, end: usize) -> bool {
+        Self::next_pos(positions, cursor, start).is_some_and(|p| p < end)
     }
 }
 
@@ -797,11 +876,14 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
                 &mut index.c_single_star,
                 content_start,
             ) {
+                let has_nl = DelimiterIndex::any_in_range(
+                    &index.newlines,
+                    &mut index.c_newlines_italic,
+                    content_start,
+                    close,
+                );
                 let inner = &text[content_start..close];
-                if !inner.is_empty()
-                    && !inner.starts_with(' ')
-                    && !inner.ends_with(' ')
-                    && !inner.contains('\n')
+                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') && !has_nl
                 {
                     flush_buf(&mut spans, &mut text_buf);
                     spans.push(InlineSpan::Italic(inner.to_string()));
@@ -815,7 +897,7 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
             continue;
         }
 
-        // 6. Markdown link: `[label](https://...)`
+        // 6. Markdown link: `[label](https://...)` (amortized O(1) range checks via DelimiterIndex)
         if bytes[i] == b'[' {
             let label_start = i + 1;
             if let Some(bracket_pos) = DelimiterIndex::next_pos(
@@ -823,8 +905,20 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
                 &mut index.c_bracket_paren,
                 label_start,
             ) {
+                let has_nl = DelimiterIndex::any_in_range(
+                    &index.newlines,
+                    &mut index.c_newlines_link,
+                    label_start,
+                    bracket_pos,
+                );
+                let has_nested_open = DelimiterIndex::any_in_range(
+                    &index.open_brackets,
+                    &mut index.c_open_brackets,
+                    label_start,
+                    bracket_pos,
+                );
                 let label = &text[label_start..bracket_pos];
-                if !label.is_empty() && !label.contains('\n') && !label.contains('[') {
+                if !label.is_empty() && !has_nl && !has_nested_open {
                     let url_start = bracket_pos + 2;
                     if let Some(paren_pos) = DelimiterIndex::next_pos(
                         &index.close_paren,
@@ -862,20 +956,29 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
     (spans, has_explicit)
 }
 
-/// Auto-links bare `https://...` and `http://...` URLs in plain text spans in O(N).
+/// Auto-links bare `https://...` and `http://...` URLs in plain text spans in strict O(N)
+/// using a single-pass `"://"` search (never scanning the suffix twice per URL).
 fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
     let mut rest = text;
     while !rest.is_empty() {
-        let next_http = rest.find("http://");
-        let next_https = rest.find("https://");
-        let Some(pos) = (match (next_http, next_https) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }) else {
+        let Some(sep_pos) = rest.find("://") else {
             push_text_span(spans, rest.to_string());
             break;
+        };
+
+        let scheme_start = if sep_pos >= 5 && &rest.as_bytes()[sep_pos - 5..sep_pos] == b"https" {
+            Some(sep_pos - 5)
+        } else if sep_pos >= 4 && &rest.as_bytes()[sep_pos - 4..sep_pos] == b"http" {
+            Some(sep_pos - 4)
+        } else {
+            None
+        };
+
+        let Some(pos) = scheme_start else {
+            let advance = sep_pos + 3;
+            push_text_span(spans, rest[..advance].to_string());
+            rest = &rest[advance..];
+            continue;
         };
 
         // Ensure URL is not glued to an alphanumeric prefix (e.g. `foohttps://...`).
@@ -886,7 +989,7 @@ fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
                 .is_some_and(|c| c.is_ascii_alphanumeric());
 
         if !valid_boundary {
-            let advance = pos + 4;
+            let advance = sep_pos + 3;
             push_text_span(spans, rest[..advance].to_string());
             rest = &rest[advance..];
             continue;
@@ -901,11 +1004,7 @@ fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
             .unwrap_or(after.len());
         let raw_url = &after[..raw_end];
         let trimmed_url = trim_trailing_url_punctuation(raw_url);
-        let scheme_len = if trimmed_url.starts_with("https://") {
-            8
-        } else {
-            7
-        };
+        let scheme_len = sep_pos - pos + 3;
         if trimmed_url.len() > scheme_len && is_safe_link_url(trimmed_url) {
             spans.push(InlineSpan::Link {
                 label: trimmed_url.to_string(),
@@ -919,21 +1018,34 @@ fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
     }
 }
 
+/// Trims trailing sentence punctuation and unbalanced closing parens/brackets in strict O(L).
 fn trim_trailing_url_punctuation(raw: &str) -> &str {
+    let mut open_paren = 0usize;
+    let mut close_paren = 0usize;
+    let mut open_bracket = 0usize;
+    let mut close_bracket = 0usize;
+    for &b in raw.as_bytes() {
+        match b {
+            b'(' => open_paren += 1,
+            b')' => close_paren += 1,
+            b'[' => open_bracket += 1,
+            b']' => close_bracket += 1,
+            _ => {}
+        }
+    }
+
     let mut end = raw.len();
     while end > 0 {
         let ch = raw[..end].chars().next_back().unwrap();
         let strip = match ch {
             '.' | ',' | '!' | '?' | ';' | ':' => true,
-            ')' => {
-                let open = raw[..end].bytes().filter(|&b| b == b'(').count();
-                let close = raw[..end].bytes().filter(|&b| b == b')').count();
-                close > open
+            ')' if close_paren > open_paren => {
+                close_paren -= 1;
+                true
             }
-            ']' => {
-                let open = raw[..end].bytes().filter(|&b| b == b'[').count();
-                let close = raw[..end].bytes().filter(|&b| b == b']').count();
-                close > open
+            ']' if close_bracket > open_bracket => {
+                close_bracket -= 1;
+                true
             }
             _ => false,
         };
@@ -978,7 +1090,6 @@ enum ActiveStyle {
     Italic,
     Underline,
     Strikethrough,
-    Spoiler,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -996,6 +1107,12 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
     let mut active_list: Option<(ActiveListKind, Vec<Vec<InlineSpan>>)> = None;
     let mut in_list_item = false;
     let mut active_style: Option<(ActiveStyle, String)> = None;
+    // Track `<span data-mx-spoiler>` depth independently of `active_style` so nested
+    // formatting (`<strong>`, `<em>`, `<code>`, `<a>`, nested `<span>`) never exposes
+    // spoiler text before the user clicks to reveal it.
+    let mut spoiler_depth: usize = 0;
+    let mut spoiler_buf = String::new();
+    let mut span_is_spoiler_stack: Vec<bool> = Vec::new();
     let mut pre_lang: Option<String> = None;
     let mut pre_buf = String::new();
     let mut inline_code_buf = String::new();
@@ -1055,8 +1172,13 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 ActiveStyle::Italic => cur_spans.push(InlineSpan::Italic(text)),
                 ActiveStyle::Underline => cur_spans.push(InlineSpan::Underline(text)),
                 ActiveStyle::Strikethrough => cur_spans.push(InlineSpan::Strikethrough(text)),
-                ActiveStyle::Spoiler => cur_spans.push(InlineSpan::Spoiler(text)),
             }
+        }
+    };
+
+    let flush_spoiler = |cur_spans: &mut Vec<InlineSpan>, spoiler_buf: &mut String| {
+        if !spoiler_buf.is_empty() {
+            cur_spans.push(InlineSpan::Spoiler(std::mem::take(spoiler_buf)));
         }
     };
 
@@ -1067,6 +1189,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 let decoded = decode_html_entities(&rest[..lt_pos]);
                 if in_pre {
                     pre_buf.push_str(&decoded);
+                } else if spoiler_depth > 0 {
+                    spoiler_buf.push_str(&decoded);
                 } else if in_inline_code {
                     if let Some((_, ref mut label)) = active_link {
                         label.push_str(&decoded);
@@ -1095,6 +1219,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     let decoded = decode_html_entities(&rest[lt_pos..]);
                     if in_pre {
                         pre_buf.push_str(&decoded);
+                    } else if spoiler_depth > 0 {
+                        spoiler_buf.push_str(&decoded);
                     } else if in_inline_code {
                         inline_code_buf.push_str(&decoded);
                     } else {
@@ -1130,6 +1256,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
             match tag_name.as_str() {
                 "pre" => {
                     if !is_closing {
+                        flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                         flush_style(&mut cur_spans, &mut active_style);
                         flush_current(
                             &mut blocks,
@@ -1158,6 +1285,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         if !is_closing && pre_lang.is_none() {
                             pre_lang = extract_language_class(tag_body);
                         }
+                    } else if spoiler_depth > 0 {
+                        // Keep nested code text inside the enclosing spoiler span.
                     } else if !is_closing {
                         flush_style(&mut cur_spans, &mut active_style);
                         in_inline_code = true;
@@ -1174,7 +1303,12 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         in_inline_code = false;
                     }
                 }
-                "strong" | "b" if !in_pre && !in_inline_code && active_link.is_none() => {
+                "strong" | "b"
+                    if !in_pre
+                        && spoiler_depth == 0
+                        && !in_inline_code
+                        && active_link.is_none() =>
+                {
                     if !is_closing {
                         flush_style(&mut cur_spans, &mut active_style);
                         active_style = Some((ActiveStyle::Bold, String::new()));
@@ -1182,7 +1316,12 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         flush_style(&mut cur_spans, &mut active_style);
                     }
                 }
-                "em" | "i" if !in_pre && !in_inline_code && active_link.is_none() => {
+                "em" | "i"
+                    if !in_pre
+                        && spoiler_depth == 0
+                        && !in_inline_code
+                        && active_link.is_none() =>
+                {
                     if !is_closing {
                         flush_style(&mut cur_spans, &mut active_style);
                         active_style = Some((ActiveStyle::Italic, String::new()));
@@ -1190,7 +1329,11 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         flush_style(&mut cur_spans, &mut active_style);
                     }
                 }
-                "u" if !in_pre && !in_inline_code && active_link.is_none() => {
+                "u" if !in_pre
+                    && spoiler_depth == 0
+                    && !in_inline_code
+                    && active_link.is_none() =>
+                {
                     if !is_closing {
                         flush_style(&mut cur_spans, &mut active_style);
                         active_style = Some((ActiveStyle::Underline, String::new()));
@@ -1198,7 +1341,12 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         flush_style(&mut cur_spans, &mut active_style);
                     }
                 }
-                "del" | "s" | "strike" if !in_pre && !in_inline_code && active_link.is_none() => {
+                "del" | "s" | "strike"
+                    if !in_pre
+                        && spoiler_depth == 0
+                        && !in_inline_code
+                        && active_link.is_none() =>
+                {
                     if !is_closing {
                         flush_style(&mut cur_spans, &mut active_style);
                         active_style = Some((ActiveStyle::Strikethrough, String::new()));
@@ -1208,17 +1356,30 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 }
                 "span" if !in_pre && !in_inline_code && active_link.is_none() => {
                     if !is_closing {
-                        if tag_body.to_ascii_lowercase().contains("data-mx-spoiler") {
-                            flush_style(&mut cur_spans, &mut active_style);
-                            active_style = Some((ActiveStyle::Spoiler, String::new()));
+                        let is_spoiler = tag_body.to_ascii_lowercase().contains("data-mx-spoiler");
+                        if !raw_tag.ends_with('/') {
+                            span_is_spoiler_stack.push(is_spoiler);
+                            if is_spoiler {
+                                if spoiler_depth == 0 {
+                                    flush_style(&mut cur_spans, &mut active_style);
+                                }
+                                spoiler_depth += 1;
+                            }
                         }
-                    } else if matches!(active_style, Some((ActiveStyle::Spoiler, _))) {
-                        flush_style(&mut cur_spans, &mut active_style);
+                    } else if let Some(was_spoiler) = span_is_spoiler_stack.pop()
+                        && was_spoiler
+                    {
+                        spoiler_depth = spoiler_depth.saturating_sub(1);
+                        if spoiler_depth == 0 {
+                            flush_spoiler(&mut cur_spans, &mut spoiler_buf);
+                        }
                     }
                 }
                 "br" => {
                     if in_pre {
                         pre_buf.push('\n');
+                    } else if spoiler_depth > 0 {
+                        spoiler_buf.push('\n');
                     } else if in_inline_code {
                         inline_code_buf.push('\n');
                     } else if let Some((_, ref mut buf)) = active_style {
@@ -1228,7 +1389,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     }
                 }
                 "a" => {
-                    if !in_pre {
+                    if !in_pre && spoiler_depth == 0 {
                         if !is_closing {
                             flush_style(&mut cur_spans, &mut active_style);
                             match parse_anchor_href(tag_body) {
@@ -1249,6 +1410,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     }
                 }
                 "blockquote" if !in_pre => {
+                    flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                     flush_style(&mut cur_spans, &mut active_style);
                     flush_current(
                         &mut blocks,
@@ -1260,6 +1422,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     in_blockquote = !is_closing;
                 }
                 "ul" if !in_pre => {
+                    flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                     flush_style(&mut cur_spans, &mut active_style);
                     flush_current(
                         &mut blocks,
@@ -1277,6 +1440,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     }
                 }
                 "ol" if !in_pre => {
+                    flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                     flush_style(&mut cur_spans, &mut active_style);
                     flush_current(
                         &mut blocks,
@@ -1295,6 +1459,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     }
                 }
                 "li" if !in_pre => {
+                    flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                     flush_style(&mut cur_spans, &mut active_style);
                     if !is_closing {
                         if in_list_item {
@@ -1323,6 +1488,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 }
                 "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     if !in_pre && active_link.is_none() {
+                        flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                         flush_style(&mut cur_spans, &mut active_style);
                         flush_current(
                             &mut blocks,
@@ -1340,6 +1506,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 let decoded = decode_html_entities(rest);
                 if in_pre {
                     pre_buf.push_str(&decoded);
+                } else if spoiler_depth > 0 {
+                    spoiler_buf.push_str(&decoded);
                 } else if in_inline_code {
                     inline_code_buf.push_str(&decoded);
                 } else if let Some((_, ref mut label)) = active_link {
@@ -1354,6 +1522,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
         }
     }
 
+    flush_spoiler(&mut cur_spans, &mut spoiler_buf);
     flush_style(&mut cur_spans, &mut active_style);
     if let Some((href, label)) = active_link.take() {
         cur_spans.push(InlineSpan::Link {
@@ -1839,6 +2008,97 @@ mod tests {
             entity_blocks,
             vec![RichBlock::Paragraph {
                 spans: vec![InlineSpan::Code(pathological)],
+            }]
+        );
+    }
+
+    #[test]
+    fn nested_html_spoilers_stay_hidden_and_previews_mask_spoilers() {
+        let body = MessageBody {
+            plain: "Reveal: hello bold code link inner done".into(),
+            html: Some(
+                "<p>Reveal: <span data-mx-spoiler>hello <strong>bold</strong> <code>code</code> <a href=\"https://alkem.io\">link</a> <span>inner</span></span> done</p>"
+                    .into(),
+            ),
+            mentions: Mentions::default(),
+        };
+        let blocks = parse_message_blocks(&body);
+        assert_eq!(
+            blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("Reveal: ".into()),
+                    InlineSpan::Spoiler("hello bold code link inner".into()),
+                    InlineSpan::Text(" done".into()),
+                ],
+            }]
+        );
+
+        assert_eq!(
+            format_preview_text(&body.plain, body.html.as_deref()).as_deref(),
+            Some("Reveal: ████ done")
+        );
+        assert_eq!(
+            format_preview_text("Watch out: ||Darth Vader is Luke's father||!", None).as_deref(),
+            Some("Watch out: ████!")
+        );
+    }
+
+    #[test]
+    fn autolink_brackets_and_trailing_parens_stay_linear() {
+        // 1. 10,000 `https://` URLs with zero `http://` occurrences
+        let many_https = "https://alkem.io/x ".repeat(10_000);
+        let t1 = std::time::Instant::now();
+        let blocks1 = parse_message_blocks(&MessageBody {
+            plain: many_https,
+            html: None,
+            mentions: Mentions::default(),
+        });
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(1),
+            "10k https:// URLs took too long: {:?}",
+            t1.elapsed()
+        );
+        assert!(!blocks1.is_empty());
+
+        // 2. 10,000 `[` followed by `](https://a)`
+        let many_brackets = format!("{}a](https://alkem.io)", "[".repeat(10_000));
+        let t2 = std::time::Instant::now();
+        let blocks2 = parse_message_blocks(&MessageBody {
+            plain: many_brackets,
+            html: None,
+            mentions: Mentions::default(),
+        });
+        assert!(
+            t2.elapsed() < std::time::Duration::from_secs(1),
+            "10k open brackets took too long: {:?}",
+            t2.elapsed()
+        );
+        assert!(!blocks2.is_empty());
+
+        // 3. URL with 10,000 trailing `)`
+        let many_parens = format!("https://alkem.io/page{}", ")".repeat(10_000));
+        let t3 = std::time::Instant::now();
+        let blocks3 = parse_message_blocks(&MessageBody {
+            plain: many_parens,
+            html: None,
+            mentions: Mentions::default(),
+        });
+        assert!(
+            t3.elapsed() < std::time::Duration::from_secs(1),
+            "10k trailing parens took too long: {:?}",
+            t3.elapsed()
+        );
+        assert_eq!(
+            blocks3,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Link {
+                        label: "https://alkem.io/page".into(),
+                        url: "https://alkem.io/page".into(),
+                    },
+                    InlineSpan::Text(")".repeat(10_000)),
+                ],
             }]
         );
     }

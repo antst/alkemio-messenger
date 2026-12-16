@@ -1026,3 +1026,120 @@ async fn send_authed_propagates_retryable_refresh_failure_instead_of_unauthentic
         "expected Unavailable refresh error to propagate, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn fetch_my_reaction_events_paginates_filters_sender_and_skips_redacted() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let other = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let target_id = MessageId(Uuid::new_v4());
+    let my_rxn_1 = MessageId(Uuid::new_v4());
+    let my_rxn_redacted = MessageId(Uuid::new_v4());
+    let other_rxn = MessageId(Uuid::new_v4());
+    let my_rxn_2 = MessageId(Uuid::new_v4());
+
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_target: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(target_id).as_bytes()).collect();
+    let page1_path = format!(
+        "/_matrix/client/v1/rooms/{encoded_room}/relations/{encoded_target}/m.annotation/m.reaction?dir=f&limit=100"
+    );
+    let page2_path = format!("{page1_path}&from=tok-page-2");
+    let page1_path_c = page1_path.clone();
+    let page2_path_c = page2_path.clone();
+    let codec_c = codec.clone();
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.auth.as_deref() != Some("Bearer tok-rxn") {
+            return (401, "application/json", b"{}".to_vec());
+        }
+        if req.method == "GET" && req.path == page1_path_c {
+            let body = serde_json::to_vec(&json!({
+                "chunk": [
+                    {
+                        "type": "m.reaction",
+                        "event_id": codec_c.format_event(my_rxn_1),
+                        "sender": codec_c.format_user(me),
+                        "content": {
+                            "m.relates_to": {
+                                "rel_type": "m.annotation",
+                                "event_id": codec_c.format_event(target_id),
+                                "key": "👍"
+                            }
+                        }
+                    },
+                    {
+                        "type": "m.reaction",
+                        "event_id": codec_c.format_event(my_rxn_redacted),
+                        "sender": codec_c.format_user(me),
+                        "content": {},
+                        "unsigned": { "redacted_because": { "type": "m.room.redaction" } }
+                    },
+                    {
+                        "type": "m.reaction",
+                        "event_id": codec_c.format_event(other_rxn),
+                        "sender": codec_c.format_user(other),
+                        "content": {
+                            "m.relates_to": {
+                                "rel_type": "m.annotation",
+                                "event_id": codec_c.format_event(target_id),
+                                "key": "👍"
+                            }
+                        }
+                    }
+                ],
+                "next_batch": "tok-page-2"
+            }))
+            .unwrap();
+            (200, "application/json", body)
+        } else if req.method == "GET" && req.path == page2_path_c {
+            let body = serde_json::to_vec(&json!({
+                "chunk": [
+                    {
+                        "type": "m.reaction",
+                        "event_id": codec_c.format_event(my_rxn_2),
+                        "sender": codec_c.format_user(me),
+                        "content": {
+                            "m.relates_to": {
+                                "rel_type": "m.annotation",
+                                "event_id": codec_c.format_event(target_id),
+                                "key": "🔥"
+                            }
+                        }
+                    }
+                ]
+            }))
+            .unwrap();
+            (200, "application/json", body)
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-rxn".into())),
+    );
+    let ops = MessagingOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: me,
+    };
+    let mine = ops
+        .fetch_my_reaction_events(room_id, target_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        mine,
+        vec![("👍".to_string(), my_rxn_1), ("🔥".to_string(), my_rxn_2)]
+    );
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].path, page1_path);
+    assert_eq!(reqs[1].path, page2_path);
+}

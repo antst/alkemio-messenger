@@ -1,5 +1,6 @@
 import AlkemioFFI
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Collapsible 320px Right Inspector per `docs/UI-CONCEPT.md` (closed by default).
 /// Hosts Threads, Room Info & Members, Shared Media, and Server-Side Message Search.
@@ -7,6 +8,8 @@ public struct InspectorView: View {
     @Bindable var store: MessengerStore
     @State private var showThreadEmojiPicker: Bool = false
     @State private var threadInsertion: ComposerInsertionRequest?
+    @State private var showThreadFileImporter: Bool = false
+    @State private var pendingThreadPickerTarget: (roomId: String, rootId: String, sessionEpoch: UInt64)?
 
     public init(store: MessengerStore) {
         self.store = store
@@ -117,6 +120,26 @@ public struct InspectorView: View {
 
             Divider()
 
+            let threadStaged = store.currentThreadStagedAttachments(rootId: rootId)
+            if !threadStaged.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(threadStaged) { attachment in
+                            StagedAttachmentChipView(attachment: attachment) {
+                                store.removeStagedAttachment(
+                                    id: attachment.id,
+                                    threadRootId: rootId
+                                )
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                }
+                .background(Color.primary.opacity(0.03))
+                Divider()
+            }
+
             if let shortcode = EmojiCatalog.trailingShortcodeQuery(in: store.threadComposerText) {
                 EmojiShortcodeBarView(
                     suggestions: EmojiCatalog.shared.search(query: shortcode.query, limit: 8)
@@ -132,12 +155,30 @@ public struct InspectorView: View {
 
             HStack(alignment: .bottom, spacing: 6) {
                 Button {
+                    if let roomId = store.selectedRoomId {
+                        pendingThreadPickerTarget = (
+                            roomId: roomId,
+                            rootId: rootId,
+                            sessionEpoch: store.sessionEpoch
+                        )
+                        showThreadFileImporter = true
+                    }
+                } label: {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 26)
+                }
+                .buttonStyle(.plain)
+                .help("Attach file or image to thread")
+
+                Button {
                     showThreadEmojiPicker.toggle()
                 } label: {
                     Image(systemName: "face.smiling")
                         .font(.system(size: 16))
                         .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 24, height: 26)
                 }
                 .buttonStyle(.plain)
                 .help("Insert emoji")
@@ -149,7 +190,7 @@ public struct InspectorView: View {
                 }
 
                 ComposerTextInput(
-                    placeholder: "Reply in thread…",
+                    placeholder: threadStaged.isEmpty ? "Reply in thread…" : "Add a caption…",
                     text: Binding(
                         get: { store.threadComposerText },
                         set: { store.onThreadComposerTextChanged($0) }
@@ -159,22 +200,13 @@ public struct InspectorView: View {
                     maxLines: 4,
                     fontSize: 13,
                     insertionRequest: threadInsertion,
-                    onPasteAttachments: { urls in
+                    onPasteAttachments: { pasted in
                         guard let roomId = store.selectedRoomId else { return }
-                        let epoch = store.sessionEpoch
-                        Task {
-                            for url in urls {
-                                _ = await store.sendAttachment(
-                                    fileURL: url,
-                                    targetRoomId: roomId,
-                                    expectedSessionEpoch: epoch,
-                                    threadRootId: rootId
-                                )
-                                if url.path.contains("/alkemio-clipboard/") {
-                                    try? FileManager.default.removeItem(at: url)
-                                }
-                            }
-                        }
+                        store.stagePastedAttachments(
+                            pasted,
+                            targetRoomId: roomId,
+                            threadRootId: rootId
+                        )
                     }
                 ) {
                     Task { await store.sendThreadReply() }
@@ -189,12 +221,28 @@ public struct InspectorView: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
-                .disabled(
-                    store.threadComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
+                .disabled(!store.canSubmitThreadComposer(rootId: rootId))
                 .help(store.sendKeyBehavior.sendButtonTooltip)
             }
             .padding(12)
+            .fileImporter(
+                isPresented: $showThreadFileImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: false
+            ) { result in
+                let target = pendingThreadPickerTarget
+                pendingThreadPickerTarget = nil
+                guard let target,
+                      case .success(let urls) = result,
+                      let url = urls.first
+                else { return }
+                store.stagePickedFile(
+                    url: url,
+                    targetRoomId: target.roomId,
+                    expectedSessionEpoch: target.sessionEpoch,
+                    threadRootId: target.rootId
+                )
+            }
         }
     }
 
@@ -390,7 +438,7 @@ public struct InspectorView: View {
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Text(hit.message.bodyPlain)
+                                        Text(hit.message.maskedPreviewText)
                                             .font(.caption)
                                             .foregroundStyle(.primary)
                                             .lineLimit(3)

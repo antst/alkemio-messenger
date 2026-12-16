@@ -9,7 +9,9 @@ pub mod room;
 pub mod session;
 
 pub use error::{DomainError, DomainResult};
-pub use formatting::{InlineSpan, RichBlock, format_message_markdown, parse_message_blocks};
+pub use formatting::{
+    InlineSpan, RichBlock, format_message_markdown, format_preview_text, parse_message_blocks,
+};
 pub use hierarchy::{
     BreadcrumbItem, ChatFilter, ContainerKind, HierarchyNode, NavSection, RoomContext,
 };
