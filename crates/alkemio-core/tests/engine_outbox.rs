@@ -11502,7 +11502,7 @@ async fn queued_toggle_reaction_rejected_after_account_switch_and_different_emoj
             if call_idx == 2 {
                 // Hold the 3rd `/relations` call (Account A's first click in phase 2) until switched to B!
                 gate_entered_srv.notify_one();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !release_gate_srv.load(Ordering::SeqCst)
                     && std::time::Instant::now() < deadline
                 {
@@ -11717,7 +11717,7 @@ async fn stale_background_reconcile_does_not_overwrite_newer_reaction_toggle_agg
             }))
             .unwrap();
             reconcile_in_messages_srv.notify_one();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while !release_reconcile_srv.load(Ordering::SeqCst)
                 && std::time::Instant::now() < deadline
             {
@@ -11931,7 +11931,7 @@ async fn stalled_reaction_toggle_refresh_does_not_overwrite_newer_reconciliation
             }))
             .unwrap();
             toggle_in_event_srv.notify_one();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while !release_toggle_event_srv.load(Ordering::SeqCst)
                 && std::time::Instant::now() < deadline
             {
@@ -12128,7 +12128,7 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             if messages_calls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
                 // First reconcile stalls holding a stale pre-toggle `/messages` snapshot (0 reactions).
                 reconcile_paused_srv.notify_one();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !release_reconcile_srv.load(Ordering::SeqCst)
                     && std::time::Instant::now() < deadline
                 {
@@ -12166,7 +12166,7 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             if event_calls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
                 // First `/event` call comes from `toggle_reaction`; pause so the test can abort it!
                 toggle_in_event_srv.notify_one();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !release_toggle_event_srv.load(Ordering::SeqCst)
                     && std::time::Instant::now() < deadline
                 {

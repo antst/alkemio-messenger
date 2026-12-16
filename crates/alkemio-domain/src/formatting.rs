@@ -752,12 +752,19 @@ fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
                     {
                         corrupted_pipe_cursor += 1;
                     }
-                    // O(1) check: reject `unquoted_close` if a skipped `||` inside
-                    // `[content_start..unquoted_close]` had an unmatched run of the SAME
-                    // backtick length also falling before `unquoted_close`.
-                    corrupted_skipped_pipes
+                    // O(1) check: reject `unquoted_close` only if BOTH:
+                    // 1. a skipped `||` inside `[content_start..unquoted_close]` had an unmatched
+                    //    run of the SAME backtick length also falling before `unquoted_close`, AND
+                    // 2. accepting `unquoted_close` would leave an ODD number of remaining unquoted
+                    //    `||` delimiters after it (indicating `unquoted_close` is the opener of a
+                    //    subsequent `||...||` spoiler rather than this spoiler's real closer).
+                    let is_corrupted = corrupted_skipped_pipes
                         .get(corrupted_pipe_cursor)
-                        .is_none_or(|&(p, u)| p >= unquoted_close || u >= unquoted_close)
+                        .is_some_and(|&(p, u)| p < unquoted_close && u < unquoted_close);
+                    let remaining_unquoted = unquoted_double_pipes
+                        .len()
+                        .saturating_sub(unquoted_pipe_cursor + 1);
+                    !(is_corrupted && remaining_unquoted % 2 == 1)
                 })
                 .or_else(|| all_double_pipes.get(all_pipe_cursor).copied());
             if let Some(close) = close_pos {
@@ -2385,6 +2392,26 @@ mod tests {
         );
         assert_eq!(
             format_preview_text(&md_unrelated_unmatched_tick_len.plain, None).as_deref(),
+            Some("████")
+        );
+
+        // Valid single-backtick code span containing `||` followed by a later literal single
+        // backtick inside the same spoiler MUST keep the entire spoiler masked!
+        let md_valid_code_then_literal_tick = MessageBody {
+            plain: "||prefix `a || b` then `literal suffix||".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&md_valid_code_then_literal_tick),
+            vec![RichBlock::Paragraph {
+                spans: vec![InlineSpan::Spoiler(
+                    "prefix `a || b` then `literal suffix".into()
+                )],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(&md_valid_code_then_literal_tick.plain, None).as_deref(),
             Some("████")
         );
 

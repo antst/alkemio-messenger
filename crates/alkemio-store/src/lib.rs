@@ -551,14 +551,15 @@ impl LocalStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         for (rid, eid) in targets {
+            let target_dirty_rev = allocate_dirty_target_rev_on(&tx)?;
             tx.execute(
                 r#"
                 INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev)
-                VALUES (?1, ?2, 1)
+                VALUES (?1, ?2, ?3)
                 ON CONFLICT(room_id, event_id) DO UPDATE SET
-                    dirty_rev = room_dirty_targets.dirty_rev + 1
+                    dirty_rev = excluded.dirty_rev
                 "#,
-                params![rid.0.to_string(), eid.0.to_string()],
+                params![rid.0.to_string(), eid.0.to_string(), target_dirty_rev],
             )
             .map_err(sql_err)?;
             tx.execute(
@@ -854,23 +855,17 @@ impl LocalStore {
         let room_key = room_id.0.to_string();
         let event_key = event_id.0.to_string();
         let write_rev = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
+        let target_dirty_rev = allocate_dirty_target_rev_on(&tx)?;
         tx.execute(
             r#"
             INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev)
-            VALUES (?1, ?2, 1)
+            VALUES (?1, ?2, ?3)
             ON CONFLICT(room_id, event_id) DO UPDATE SET
-                dirty_rev = room_dirty_targets.dirty_rev + 1
+                dirty_rev = excluded.dirty_rev
             "#,
-            params![room_key, event_key],
+            params![room_key, event_key, target_dirty_rev],
         )
         .map_err(sql_err)?;
-        let target_dirty_rev: i64 = tx
-            .query_row(
-                "SELECT dirty_rev FROM room_dirty_targets WHERE room_id = ?1 AND event_id = ?2",
-                params![room_key, event_key],
-                |r| r.get(0),
-            )
-            .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(EventMutationReservation {
             write_rev,
@@ -2606,6 +2601,37 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
     Ok(())
 }
 
+fn allocate_dirty_target_rev_on(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
+    let current: i64 = match tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'dirty_target_rev_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+    {
+        Some(v) => v,
+        None => tx
+            .query_row(
+                "SELECT COALESCE(MAX(dirty_rev), 0) FROM room_dirty_targets",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?,
+    };
+    let next = current + 1;
+    tx.execute(
+        r#"
+        INSERT INTO kv_meta (key, value) VALUES ('dirty_target_rev_seq', ?1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        "#,
+        params![next.to_string()],
+    )
+    .map_err(sql_err)?;
+    Ok(next)
+}
+
 fn current_event_write_seq(conn: &Connection) -> DomainResult<i64> {
     Ok(conn
         .query_row(
@@ -3183,5 +3209,59 @@ mod tests {
             .expect("room must remain dirty for pending room-wide history");
         assert!(snap.dirty_targets.is_empty());
         assert_eq!(store.list_dirty_rooms().unwrap(), vec![room_id]);
+
+        // ABA regression: a stale reconcile capturing reservation #1 (rev 1) MUST NOT delete a
+        // subsequent reservation #2 (rev > 1) re-inserted after reservation #1 was committed & deleted!
+        let res1 = store.reserve_event_mutation(room_id, event_id).unwrap();
+        let stale_snap = store.snapshot_dirty_room(room_id).unwrap().unwrap();
+        assert_eq!(
+            stale_snap.dirty_targets,
+            vec![(event_id, res1.target_dirty_rev)]
+        );
+        // First reaction refresh commits and deletes row with `res1.target_dirty_rev`.
+        assert!(
+            store
+                .upsert_message_from_direct_mutation(
+                    &TimelineItem {
+                        id: event_id,
+                        matrix_event_id: format!("${}", event_id.0),
+                        room_id,
+                        sender_id: actor_id,
+                        sender_name: Some("Alice".into()),
+                        sender_avatar_mxc: None,
+                        timestamp_ms: 1000,
+                        content: MessageContent::Text(alkemio_domain::MessageBody {
+                            plain: "reacted 1".into(),
+                            html: None,
+                            mentions: alkemio_domain::Mentions::default(),
+                        }),
+                        is_edited: false,
+                        reply_to: None,
+                        thread_root_id: None,
+                        thread_summary: None,
+                        reactions: vec![],
+                        send_state: SendState::Sent,
+                    },
+                    res1,
+                )
+                .unwrap()
+        );
+        // Second reaction reserves again (simulating a cancelled second refresh); its rev MUST exceed `res1.target_dirty_rev`!
+        let res2 = store.reserve_event_mutation(room_id, event_id).unwrap();
+        assert!(res2.target_dirty_rev > res1.target_dirty_rev);
+        // Stale reconcile commits with `stale_snap` (holding `res1.target_dirty_rev`) -> MUST NOT delete `res2`!
+        let _ = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id,
+                items: &[],
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((stale_snap.membership_gen, stale_snap.dirty_rev)),
+                max_event_write_seq: Some(stale_snap.event_write_seq),
+                cleared_targets: &stale_snap.dirty_targets,
+            })
+            .unwrap();
+        assert_eq!(store.list_dirty_targets(room_id).unwrap(), vec![event_id]);
     }
 }
