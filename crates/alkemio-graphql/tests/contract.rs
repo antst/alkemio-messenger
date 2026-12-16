@@ -364,7 +364,7 @@ async fn graphql_actor_profile_reads_user_agent_not_found_and_updates_actor() {
             let vars = &body_json["variables"];
             assert_eq!(vars["id"].as_str(), Some(user_id.to_string().as_str()));
             assert_eq!(vars["about"]["displayName"].as_str(), Some("Ada L."));
-            assert_eq!(vars["about"]["location"]["city"].as_str(), Some("Utrecht"));
+            assert!(vars["about"].get("location").is_none());
             assert_eq!(vars["fields"]["firstName"].as_str(), Some("Ada"));
             assert!(vars["fields"].get("phone").is_none());
             assert!(vars["handle"].is_null());
@@ -450,8 +450,6 @@ async fn graphql_actor_profile_reads_user_agent_not_found_and_updates_actor() {
             &UpdateActorProfileInput {
                 display_name: Some("Ada L.".into()),
                 tagline: Some("Updated".into()),
-                city: Some("Utrecht".into()),
-                country: Some("NL".into()),
                 first_name: Some("Ada".into()),
                 ..UpdateActorProfileInput::default()
             },
@@ -459,10 +457,7 @@ async fn graphql_actor_profile_reads_user_agent_not_found_and_updates_actor() {
         .await
         .unwrap();
     assert_eq!(updated.display_name.as_deref(), Some("Ada L."));
-    assert_eq!(
-        updated.location.as_ref().and_then(|l| l.display_string()),
-        Some("Utrecht, NL".to_string())
-    );
+    assert_eq!(updated.tagline.as_deref(), Some("Updated"));
 
     let reqs = recorded.lock().unwrap();
     assert_eq!(reqs.len(), 4);

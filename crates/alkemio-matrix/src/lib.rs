@@ -781,6 +781,13 @@ impl MatrixAdapter {
         self.rooms().search_user_directory(term, limit).await
     }
 
+    pub async fn get_profile(
+        &self,
+        actor_id: ActorId,
+    ) -> DomainResult<(Option<String>, Option<String>)> {
+        self.rooms().get_profile(actor_id).await
+    }
+
     pub async fn create_direct(&self, peer: ActorId) -> DomainResult<RoomId> {
         self.rooms().create_direct(peer).await
     }

@@ -501,16 +501,6 @@ impl AlkemioGraphqlClient {
         if let Some(ref v) = input.description {
             about_map.insert("description".into(), json!(v));
         }
-        if input.city.is_some() || input.country.is_some() {
-            let mut loc = serde_json::Map::new();
-            if let Some(ref city) = input.city {
-                loc.insert("city".into(), json!(city));
-            }
-            if let Some(ref country) = input.country {
-                loc.insert("country".into(), json!(country));
-            }
-            about_map.insert("location".into(), serde_json::Value::Object(loc));
-        }
         let about_val = if about_map.is_empty() {
             serde_json::Value::Null
         } else {
@@ -817,6 +807,7 @@ impl WireActorNode {
 
         Ok(ActorProfile {
             id: ActorId(id),
+            is_self: false,
             actor_type,
             kind,
             handle: self.handle,

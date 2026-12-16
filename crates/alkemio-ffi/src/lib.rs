@@ -453,6 +453,7 @@ impl From<ActorCapabilities> for FfiActorCapabilities {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiActorProfile {
     pub id: String,
+    pub is_self: bool,
     pub actor_type: String,
     pub kind: FfiActorKind,
     pub handle: Option<String>,
@@ -489,6 +490,7 @@ impl From<ActorProfile> for FfiActorProfile {
         };
         Self {
             id: p.id.0.to_string(),
+            is_self: p.is_self,
             actor_type: p.actor_type,
             kind: p.kind.into(),
             handle: p.handle,
@@ -523,8 +525,6 @@ pub struct FfiUpdateActorProfileInput {
     pub display_name: Option<String>,
     pub tagline: Option<String>,
     pub description: Option<String>,
-    pub city: Option<String>,
-    pub country: Option<String>,
     pub handle: Option<String>,
     pub first_name: Option<String>,
     pub last_name: Option<String>,
@@ -537,8 +537,6 @@ impl From<FfiUpdateActorProfileInput> for UpdateActorProfileInput {
             display_name: i.display_name,
             tagline: i.tagline,
             description: i.description,
-            city: i.city,
-            country: i.country,
             handle: i.handle,
             first_name: i.first_name,
             last_name: i.last_name,

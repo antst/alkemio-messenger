@@ -204,6 +204,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var myProfileResult: FfiActorProfile?
     var updatedProfileInputs: [FfiUpdateActorProfileInput] = []
     var profileFetchDelayNs: UInt64 = 0
+    var profileUpdateGate: AsyncGate?
 
     func getActorProfile(actorUuid: String) async throws -> FfiActorProfile {
         if profileFetchDelayNs > 0 {
@@ -225,8 +226,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func updateMyProfile(input: FfiUpdateActorProfileInput) async throws -> FfiActorProfile {
         updatedProfileInputs.append(input)
+        if let profileUpdateGate {
+            await profileUpdateGate.enterAndWait()
+        }
         var current = myProfileResult ?? FfiActorProfile(
             id: "actor-me",
+            isSelf: true,
             actorType: "user",
             kind: .user,
             handle: "me",
@@ -256,14 +261,6 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         if let displayName = input.displayName { current.displayName = displayName }
         if let tagline = input.tagline { current.tagline = tagline }
         if let description = input.description { current.description = description }
-        if let city = input.city { current.locationCity = city }
-        if let country = input.country { current.locationCountry = country }
-        if input.city != nil || input.country != nil {
-            let parts = [current.locationCity, current.locationCountry]
-                .compactMap { $0 }
-                .filter { !$0.isEmpty }
-            current.locationDisplay = parts.isEmpty ? nil : parts.joined(separator: ", ")
-        }
         if let firstName = input.firstName { current.firstName = firstName }
         if let lastName = input.lastName { current.lastName = lastName }
         if let phone = input.phone { current.phone = phone }
@@ -1018,6 +1015,7 @@ final class MessengerStoreTests: XCTestCase {
         let mockClient = MockAlkemioClient()
         let myProfile = FfiActorProfile(
             id: "actor-me",
+            isSelf: true,
             actorType: "user",
             kind: .user,
             handle: "ada",
@@ -1025,7 +1023,7 @@ final class MessengerStoreTests: XCTestCase {
             tagline: "Analytical Engine",
             description: "Building Alkemio",
             avatarFileId: "00000000-0000-0000-0000-000000000001",
-            avatarMxcUri: "mxc://alkem.io/00000000-0000-0000-0000-000000000001",
+            avatarMxcUri: "mxc://alkem.io/00000000-0000-0000-0000-000000000099",
             locationCity: "London",
             locationCountry: "UK",
             locationDisplay: "London, UK",
@@ -1044,8 +1042,9 @@ final class MessengerStoreTests: XCTestCase {
             links: [],
             can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: false)
         )
-        let agentProfile = FfiActorProfile(
+        let managedAgentProfile = FfiActorProfile(
             id: "actor-vc",
+            isSelf: false,
             actorType: "agent",
             kind: .agent,
             handle: "helper-vc",
@@ -1070,11 +1069,12 @@ final class MessengerStoreTests: XCTestCase {
             website: nil,
             contactEmail: nil,
             links: [],
-            can: FfiActorCapabilities(read: true, update: false, delete: false, message: true, invite: false)
+            // Managed actor has `can.update == true`, yet `isSelf == false` MUST prevent saving to self!
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: false)
         )
         mockClient.myProfileResult = myProfile
         mockClient.profilesById[myProfile.id] = myProfile
-        mockClient.profilesById[agentProfile.id] = agentProfile
+        mockClient.profilesById[managedAgentProfile.id] = managedAgentProfile
 
         let codeItem = makeMessage(
             id: "msg-code",
@@ -1090,45 +1090,97 @@ final class MessengerStoreTests: XCTestCase {
 
         let store = MessengerStore(
             dataDir: NSTemporaryDirectory() + "alkemio-profile-test-\(UUID().uuidString)",
-            secureStore: InMemoryFfiSecureStore(),
-            oauthAuthorizer: StubOAuthAuthorizer(
-                result: .success(OAuthCallbackPayload(code: "code-1", state: "state-12345678"))
-            ),
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
             clientFactory: { _, _ in mockClient }
         )
 
         await store.signIn(with: AppConnectionConfig())
         XCTAssertEqual(store.sessionState, .signedIn)
 
-        // Open peer Agent profile
+        // Open managed peer Agent profile (`can.update == true`, `isSelf == false`):
+        // attempting to save via `updateMyProfile(expectedActorId: "actor-vc")` MUST be refused!
         await store.openActorProfile(actorId: "actor-vc")
         XCTAssertTrue(store.showActorProfileSheet)
-        XCTAssertEqual(store.inspectedProfile?.id, "actor-vc")
-        XCTAssertEqual(store.inspectedProfile?.agentKind, .vc)
-        XCTAssertEqual(store.inspectedProfile?.can.update, false)
+        let inspectedAgent = try XCTUnwrap(store.inspectedProfile)
+        XCTAssertEqual(inspectedAgent.id, "actor-vc")
+        XCTAssertEqual(inspectedAgent.agentKind, .vc)
+        XCTAssertFalse(inspectedAgent.isSelf)
+        XCTAssertTrue(inspectedAgent.can.update)
 
-        // Open own profile and update displayName + location via GraphQL
+        let refusedManagedSave = await store.updateMyProfile(
+            FfiUpdateActorProfileInput(
+                displayName: "Wrong Target",
+                tagline: nil,
+                description: nil,
+                handle: nil,
+                firstName: nil,
+                lastName: nil,
+                phone: nil
+            ),
+            expectedActorId: "actor-vc"
+        )
+        XCTAssertFalse(refusedManagedSave)
+        XCTAssertEqual(mockClient.updatedProfileInputs.count, 0)
+
+        // Open own profile and update displayName + tagline via GraphQL
         await store.openMyProfile()
-        XCTAssertEqual(store.myProfile?.id, "actor-me")
-        XCTAssertEqual(store.inspectedProfile?.displayName, "Ada Lovelace")
+        let loadedSelf = try XCTUnwrap(store.myProfile)
+        XCTAssertEqual(loadedSelf.id, "actor-me")
+        XCTAssertTrue(loadedSelf.isSelf)
+        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).displayName, "Ada Lovelace")
 
         let saved = await store.updateMyProfile(
             FfiUpdateActorProfileInput(
                 displayName: "Ada L.",
                 tagline: "Shipping Alkemio",
                 description: nil,
-                city: "Utrecht",
-                country: "NL",
                 handle: nil,
                 firstName: nil,
                 lastName: nil,
                 phone: nil
-            )
+            ),
+            expectedActorId: "actor-me"
         )
         XCTAssertTrue(saved)
-        XCTAssertEqual(store.myProfile?.displayName, "Ada L.")
-        XCTAssertEqual(store.inspectedProfile?.locationDisplay, "Utrecht, NL")
+        XCTAssertEqual(try XCTUnwrap(store.myProfile).displayName, "Ada L.")
+        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).tagline, "Shipping Alkemio")
         XCTAssertEqual(mockClient.updatedProfileInputs.count, 1)
+
+        // Late save completion after switching sheet to another actor MUST NOT overwrite the
+        // newly opened actor profile in the sheet!
+        let saveGate = AsyncGate()
+        mockClient.profileUpdateGate = saveGate
+        let lateSaveTask = Task { @MainActor in
+            await store.updateMyProfile(
+                FfiUpdateActorProfileInput(
+                    displayName: "Ada Late",
+                    tagline: nil,
+                    description: nil,
+                    handle: nil,
+                    firstName: nil,
+                    lastName: nil,
+                    phone: nil
+                ),
+                expectedActorId: "actor-me"
+            )
+        }
+        let enteredSave = expectation(description: "late save entered gate")
+        Task { @MainActor in
+            await saveGate.waitUntilEntered()
+            enteredSave.fulfill()
+        }
+        await fulfillment(of: [enteredSave], timeout: 1.0)
+
+        // Switch sheet to another actor while own-profile save is still in flight
+        await store.openActorProfile(actorId: "actor-vc")
+        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-vc")
+        await saveGate.release()
+        let lateResult = await lateSaveTask.value
+        XCTAssertFalse(lateResult)
+        XCTAssertEqual(try XCTUnwrap(store.myProfile).displayName, "Ada Late")
+        XCTAssertEqual(try XCTUnwrap(store.inspectedProfile).id, "actor-vc")
+        mockClient.profileUpdateGate = nil
 
         // Verify richBlocks survive timeline selection
         store.selectRoom("room-1")

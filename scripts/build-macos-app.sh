@@ -65,6 +65,44 @@ if [[ "$APP_ID_PREFIX" != *. ]]; then
 fi
 EXPECTED_ACCESS_GROUP="${APP_ID_PREFIX}${BUNDLE_ID}"
 
+matches_profile_entitlement() {
+  local expected="$1"
+  local pattern="$2"
+  if [[ "$pattern" == *\* ]]; then
+    local prefix="${pattern%\*}"
+    [[ "$expected" == "${prefix}"* ]]
+  else
+    [[ "$expected" == "$pattern" ]]
+  fi
+}
+
+# Pre-flight validate that the provisioning profile actually authorizes `BUNDLE_ID`
+# (exact match or Apple wildcard prefix like `${APP_ID_PREFIX}*` / `${APP_ID_PREFIX}io.alkem.*`)
+# for both Application Identifier and Keychain Access Groups before running `swift build`.
+PROFILE_APP_ID="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.application-identifier" "$PROFILE_PLIST" 2>/dev/null || true)"
+if [[ -n "$PROFILE_APP_ID" ]] && ! matches_profile_entitlement "$EXPECTED_ACCESS_GROUP" "$PROFILE_APP_ID"; then
+  echo "error: provisioning profile com.apple.application-identifier ('$PROFILE_APP_ID') does not authorize BUNDLE_ID='$BUNDLE_ID' (expected '$EXPECTED_ACCESS_GROUP')." >&2
+  exit 1
+fi
+PROFILE_KEYCHAIN_GROUPS="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:keychain-access-groups" "$PROFILE_PLIST" 2>/dev/null || true)"
+if [[ -n "$PROFILE_KEYCHAIN_GROUPS" ]]; then
+  KC_AUTHORIZED=false
+  while IFS= read -r line; do
+    entry="$(echo "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [[ -z "$entry" || "$entry" == "Array {" || "$entry" == "}" ]]; then
+      continue
+    fi
+    if matches_profile_entitlement "$EXPECTED_ACCESS_GROUP" "$entry"; then
+      KC_AUTHORIZED=true
+      break
+    fi
+  done <<<"$PROFILE_KEYCHAIN_GROUPS"
+  if [[ "$KC_AUTHORIZED" != "true" ]]; then
+    echo "error: provisioning profile keychain-access-groups does not authorize '$EXPECTED_ACCESS_GROUP'." >&2
+    exit 1
+  fi
+fi
+
 sed \
   -e "s|\$(AppIdentifierPrefix)|${APP_ID_PREFIX}|g" \
   -e "s|io\.alkem\.messenger|${BUNDLE_ID}|g" \

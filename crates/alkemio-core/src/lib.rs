@@ -2766,11 +2766,13 @@ impl MessengerEngine {
 
     // ---- Rich Actor Profiles & Own-Profile Editing (ADR-0007) ----
 
-    fn enrich_profile_avatar(&self, mut profile: ActorProfile) -> ActorProfile {
-        if profile.avatar_mxc_uri.is_none()
-            && let Some(file_id) = profile.avatar_file_id
-        {
-            profile.avatar_mxc_uri = Some(format!("mxc://{}/{file_id}", self.config.server_name));
+    async fn enrich_actor_profile(rt: &ActiveRuntime, mut profile: ActorProfile) -> ActorProfile {
+        profile.is_self = profile.id == rt.actor_id;
+        // Resolve the server-issued Matrix `avatar_url` (which uses `server-go`'s Matrix media
+        // locator ID rather than GraphQL's `avatar_file_id`). Ignore profile lookup errors so
+        // actors without Matrix visibility still return their GraphQL profile cleanly.
+        if let Ok((_, Some(avatar_url))) = rt.matrix.get_profile(profile.id).await {
+            profile.avatar_mxc_uri = Some(avatar_url);
         }
         profile
     }
@@ -2778,13 +2780,13 @@ impl MessengerEngine {
     pub async fn actor_profile(&self, actor_id: ActorId) -> DomainResult<ActorProfile> {
         let rt = self.require_runtime().await?;
         let profile = rt.graphql.actor_profile(actor_id).await?;
-        Ok(self.enrich_profile_avatar(profile))
+        Ok(Self::enrich_actor_profile(&rt, profile).await)
     }
 
     pub async fn my_profile(&self) -> DomainResult<ActorProfile> {
         let rt = self.require_runtime().await?;
         let profile = rt.graphql.actor_profile(rt.actor_id).await?;
-        Ok(self.enrich_profile_avatar(profile))
+        Ok(Self::enrich_actor_profile(&rt, profile).await)
     }
 
     pub async fn update_my_profile(
@@ -2793,7 +2795,7 @@ impl MessengerEngine {
     ) -> DomainResult<ActorProfile> {
         let rt = self.require_runtime().await?;
         let profile = rt.graphql.update_actor_profile(rt.actor_id, &input).await?;
-        Ok(self.enrich_profile_avatar(profile))
+        Ok(Self::enrich_actor_profile(&rt, profile).await)
     }
 
     pub async fn register_push_token(

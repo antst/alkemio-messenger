@@ -316,6 +316,24 @@ impl<'a> RoomOps<'a> {
         Ok(())
     }
 
+    /// Reads the server-issued Matrix profile (`GET /_matrix/client/v3/profile/{userId}`),
+    /// returning `(displayname, avatar_url)` where `avatar_url` carries `server-go`'s exact
+    /// Matrix media locator ID (`mxc://<server_name>/<avatar_locator_id>`).
+    pub async fn get_profile(
+        &self,
+        actor_id: ActorId,
+    ) -> DomainResult<(Option<String>, Option<String>)> {
+        let user = self.codec.format_user(actor_id);
+        let path = format!("/_matrix/client/v3/profile/{}", encode_seg(&user));
+        #[derive(Deserialize)]
+        struct Resp {
+            displayname: Option<String>,
+            avatar_url: Option<String>,
+        }
+        let resp: Resp = self.http.get_json(&path).await?;
+        Ok((resp.displayname, resp.avatar_url))
+    }
+
     async fn moderate(
         &self,
         room_id: RoomId,

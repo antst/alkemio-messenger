@@ -71,19 +71,27 @@ pub fn format_message_markdown(plain: &str) -> Option<String> {
 
 /// Parses a [`MessageBody`] into safe [`RichBlock`]s for native UI rendering.
 ///
-/// - When `body.html` is present (Matrix `org.matrix.custom.html` from Alkemio, Element, or
-///   `client-web`), extracts `<pre><code class="language-...">` blocks and inline `<code>` spans
-///   while safely stripping unsupported/unsafe HTML tags and decoding HTML entities.
-/// - When `body.html` is absent, falls back to parsing Markdown fences/backticks in `body.plain`
-///   so plain-text clients sending ```` ``` ```` blocks still render with crisp code blocks.
+/// - When `body.html` is present AND contains at least one code span (`<code>`) or fenced
+///   code block (`<pre>`), extracts `<pre><code class="language-...">` blocks and inline
+///   `<code>` spans while safely stripping unsupported/unsafe HTML tags and decoding entities.
+/// - When `body.html` is absent OR contains no code markup (e.g. an HTML `<a href="...">`
+///   link whose full URL only appears in `body.plain`), falls back to parsing Markdown
+///   fences/backticks in `body.plain` so non-code formatted content is never discarded.
 pub fn parse_message_blocks(body: &MessageBody) -> Vec<RichBlock> {
     if let Some(html) = body.html.as_deref().filter(|s| !s.trim().is_empty()) {
         let blocks = parse_matrix_html_blocks(html);
-        if !blocks.is_empty() {
+        if has_code_markup(&blocks) {
             return blocks;
         }
     }
     parse_markdown_blocks(&body.plain)
+}
+
+fn has_code_markup(blocks: &[RichBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        RichBlock::CodeBlock { .. } => true,
+        RichBlock::Paragraph { spans } => spans.iter().any(|s| matches!(s, InlineSpan::Code(_))),
+    })
 }
 
 fn sanitize_language_tag(raw: &str) -> Option<String> {
@@ -483,7 +491,10 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';').filter(|&p| p > 0 && p <= 12) {
+        // Bound the semicolon search window BEFORE scanning so pathological input with many
+        // `&` characters and no nearby `;` remains strictly O(N) instead of O(N^2).
+        let window = &after.as_bytes()[..after.len().min(13)];
+        if let Some(semi) = window.iter().position(|&b| b == b';').filter(|&p| p > 0) {
             let entity = &after[..semi];
             let decoded = match entity {
                 "lt" => Some('<'),
@@ -610,6 +621,48 @@ mod tests {
                     code: "fmt.Println(42)".into(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn non_code_html_preserves_plain_body_links_instead_of_dropping_urls() {
+        let body = MessageBody {
+            plain: "Visit Alkemio (https://alkem.io) today".into(),
+            html: Some("<p>Visit <a href=\"https://alkem.io\">Alkemio</a> today</p>".into()),
+            mentions: Mentions::default(),
+        };
+        let blocks = parse_message_blocks(&body);
+        assert_eq!(
+            blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![InlineSpan::Text(
+                    "Visit Alkemio (https://alkem.io) today".into()
+                )],
+            }]
+        );
+    }
+
+    #[test]
+    fn entity_decoding_stays_linear_on_repeated_ampersands_without_semicolons() {
+        let pathological = "&".repeat(50_000);
+        let html = format!("<p><code>{pathological}</code></p>");
+        let body = MessageBody {
+            plain: pathological.clone(),
+            html: Some(html),
+            mentions: Mentions::default(),
+        };
+        let started = std::time::Instant::now();
+        let blocks = parse_message_blocks(&body);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "entity decoding took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![InlineSpan::Code(pathological)],
+            }]
         );
     }
 }

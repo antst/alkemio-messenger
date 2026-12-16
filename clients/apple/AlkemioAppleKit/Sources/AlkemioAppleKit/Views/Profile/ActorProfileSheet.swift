@@ -17,8 +17,6 @@ public struct ActorProfileSheet: View {
     @State private var firstName: String = ""
     @State private var lastName: String = ""
     @State private var phone: String = ""
-    @State private var city: String = ""
-    @State private var country: String = ""
 
     public init(store: MessengerStore) {
         self.store = store
@@ -30,7 +28,7 @@ public struct ActorProfileSheet: View {
                 Text(isEditing ? "Edit Profile" : "Profile")
                     .font(.headline)
                 Spacer()
-                if let profile = store.inspectedProfile, profile.can.update, !isEditing {
+                if let profile = store.inspectedProfile, profile.isSelf, profile.can.update, !isEditing {
                     Button("Edit") {
                         seedEditor(from: profile)
                         isEditing = true
@@ -212,11 +210,6 @@ public struct ActorProfileSheet: View {
                         TextField("Phone", text: $phone)
                     }
                 }
-
-                Section("Location") {
-                    TextField("City", text: $city)
-                    TextField("Country", text: $country)
-                }
             }
             .formStyle(.grouped)
 
@@ -225,7 +218,7 @@ public struct ActorProfileSheet: View {
                 Button {
                     Task {
                         let input = buildPatch(from: profile)
-                        let saved = await store.updateMyProfile(input)
+                        let saved = await store.updateMyProfile(input, expectedActorId: profile.id)
                         if saved {
                             isEditing = false
                         }
@@ -238,7 +231,12 @@ public struct ActorProfileSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(store.isSavingProfile || !hasChanges(comparedTo: profile))
+                .disabled(
+                    store.isSavingProfile
+                        || !profile.isSelf
+                        || !profile.can.update
+                        || !hasChanges(comparedTo: profile)
+                )
             }
         }
     }
@@ -250,8 +248,6 @@ public struct ActorProfileSheet: View {
         firstName = profile.firstName ?? ""
         lastName = profile.lastName ?? ""
         phone = profile.phone ?? ""
-        city = profile.locationCity ?? ""
-        country = profile.locationCountry ?? ""
     }
 
     private func buildPatch(from profile: FfiActorProfile) -> FfiUpdateActorProfileInput {
@@ -261,19 +257,11 @@ public struct ActorProfileSheet: View {
         let newFirst = firstName.trimmingCharacters(in: .whitespacesAndNewlines)
         let newLast = lastName.trimmingCharacters(in: .whitespacesAndNewlines)
         let newPhone = phone.trimmingCharacters(in: .whitespacesAndNewlines)
-        let newCity = city.trimmingCharacters(in: .whitespacesAndNewlines)
-        let newCountry = country.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let locationChanged =
-            newCity != (profile.locationCity ?? "")
-            || newCountry != (profile.locationCountry ?? "")
 
         return FfiUpdateActorProfileInput(
             displayName: newDisplay != (profile.displayName ?? "") ? newDisplay : nil,
             tagline: newTagline != (profile.tagline ?? "") ? newTagline : nil,
             description: newDesc != (profile.description ?? "") ? newDesc : nil,
-            city: locationChanged ? newCity : nil,
-            country: locationChanged ? newCountry : nil,
             handle: nil,
             firstName: profile.kind == .user && newFirst != (profile.firstName ?? "") ? newFirst : nil,
             lastName: profile.kind == .user && newLast != (profile.lastName ?? "") ? newLast : nil,
@@ -284,8 +272,7 @@ public struct ActorProfileSheet: View {
     private func hasChanges(comparedTo profile: FfiActorProfile) -> Bool {
         let p = buildPatch(from: profile)
         return p.displayName != nil || p.tagline != nil || p.description != nil
-            || p.city != nil || p.country != nil || p.handle != nil
-            || p.firstName != nil || p.lastName != nil || p.phone != nil
+            || p.handle != nil || p.firstName != nil || p.lastName != nil || p.phone != nil
     }
 
     @ViewBuilder

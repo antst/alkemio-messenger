@@ -73,6 +73,8 @@ pub struct ActorCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorProfile {
     pub id: ActorId,
+    /// `true` when this profile belongs to the currently signed-in actor.
+    pub is_self: bool,
     pub actor_type: String,
     pub kind: ActorKind,
     pub handle: Option<String>,
@@ -80,8 +82,9 @@ pub struct ActorProfile {
     pub tagline: Option<String>,
     pub description: Option<String>,
     pub avatar_file_id: Option<Uuid>,
-    /// Derived `mxc://<server_name>/<avatar_file_id>` so native shells can load the avatar
-    /// through the existing authenticated Matrix media download + LRU cache pipeline.
+    /// Server-issued Matrix `avatar_url` (`mxc://<server_name>/<avatar_locator_id>`) fetched
+    /// from `/_matrix/client/v3/profile/{userId}` so native shells download avatars by the exact
+    /// media locator ID `server-go` resolves (which may differ from GraphQL `avatar_file_id`).
     pub avatar_mxc_uri: Option<String>,
     pub location: Option<ActorLocation>,
     // User fields (`email` and `phone` are PII-gated by server-go `READ_USER_PII`)
@@ -106,14 +109,14 @@ pub struct ActorProfile {
 /// Patch input for `Mutation.updateActor` (ADR-0007).
 ///
 /// Only `Some(...)` fields are sent on the wire; `None` fields are omitted so untouched
-/// attributes remain unchanged.
+/// attributes remain unchanged. Location editing is intentionally omitted because `server-go`
+/// currently replaces the entire `location` JSON column (`COALESCE($5, location)`), which
+/// would clobber extra fields such as address, postal code, or coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UpdateActorProfileInput {
     pub display_name: Option<String>,
     pub tagline: Option<String>,
     pub description: Option<String>,
-    pub city: Option<String>,
-    pub country: Option<String>,
     pub handle: Option<String>,
     pub first_name: Option<String>,
     pub last_name: Option<String>,
@@ -125,8 +128,6 @@ impl UpdateActorProfileInput {
         self.display_name.is_none()
             && self.tagline.is_none()
             && self.description.is_none()
-            && self.city.is_none()
-            && self.country.is_none()
             && self.handle.is_none()
             && self.first_name.is_none()
             && self.last_name.is_none()

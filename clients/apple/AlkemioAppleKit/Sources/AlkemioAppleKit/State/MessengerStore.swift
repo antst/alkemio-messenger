@@ -123,6 +123,9 @@ public final class MessengerStore {
     /// Monotonically increasing profile request counter so overlapping profile lookups never
     /// overwrite a newly opened actor profile or leak across sessions.
     private var profileRequestEpoch: UInt64 = 0
+    /// Monotonically increasing profile save counter so late save completions never clobber
+    /// a newly opened actor sheet or clear a newer save's loading state.
+    private var profileSaveEpoch: UInt64 = 0
     /// Search hit pinned into `timeline` so background refreshes do not erase an older jumped-to hit.
     private var pinnedSearchMessage: FfiTimelineItem?
     /// Current cached timeline window size for `selectedRoomId`; grows as the user paginates
@@ -543,6 +546,7 @@ public final class MessengerStore {
         profileError = nil
         showActorProfileSheet = false
         profileRequestEpoch &+= 1
+        profileSaveEpoch &+= 1
     }
 
     // MARK: - Core Event Handling
@@ -1265,6 +1269,7 @@ public final class MessengerStore {
         inspectedProfile = myProfile?.id == actorId ? myProfile : nil
         profileError = nil
         isLoadingProfile = true
+        isSavingProfile = false
         showActorProfileSheet = true
         do {
             let profile = try await client.getActorProfile(actorUuid: actorId)
@@ -1293,6 +1298,7 @@ public final class MessengerStore {
         inspectedProfile = myProfile
         profileError = nil
         isLoadingProfile = true
+        isSavingProfile = false
         showActorProfileSheet = true
         do {
             let profile = try await client.getMyProfile()
@@ -1312,24 +1318,54 @@ public final class MessengerStore {
     }
 
     @discardableResult
-    public func updateMyProfile(_ input: FfiUpdateActorProfileInput) async -> Bool {
+    public func updateMyProfile(
+        _ input: FfiUpdateActorProfileInput,
+        expectedActorId: String? = nil
+    ) async -> Bool {
         guard let client, sessionState == .signedIn else { return false }
+        // Require BOTH ownership (`isSelf`) and `can.update` before saving so a managed
+        // Organization or Agent with `can.update == true` can never accidentally overwrite
+        // the signed-in user's own profile.
+        if let expectedActorId {
+            guard let target = inspectedProfile,
+                  target.id == expectedActorId,
+                  target.isSelf,
+                  target.can.update
+            else {
+                return false
+            }
+        } else if let currentSelf = myProfile, !currentSelf.can.update {
+            return false
+        }
+
         let capturedSession = sessionEpoch
+        let capturedProfile = profileRequestEpoch
+        profileSaveEpoch &+= 1
+        let capturedSave = profileSaveEpoch
         isSavingProfile = true
         profileError = nil
         do {
             let updated = try await client.updateMyProfile(input: input)
             guard sessionEpoch == capturedSession else { return false }
             myProfile = updated
-            if inspectedProfile?.id == updated.id || showActorProfileSheet {
+            let stillSameSheet =
+                profileRequestEpoch == capturedProfile
+                && inspectedProfile?.id == updated.id
+            if stillSameSheet {
                 inspectedProfile = updated
             }
-            isSavingProfile = false
-            return true
+            if profileSaveEpoch == capturedSave && profileRequestEpoch == capturedProfile {
+                isSavingProfile = false
+            }
+            return stillSameSheet
         } catch {
             guard sessionEpoch == capturedSession else { return false }
-            profileError = describeError(error)
-            isSavingProfile = false
+            if profileRequestEpoch == capturedProfile {
+                profileError = describeError(error)
+                if profileSaveEpoch == capturedSave {
+                    isSavingProfile = false
+                }
+            }
             return false
         }
     }

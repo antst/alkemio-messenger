@@ -8114,8 +8114,11 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
 #[tokio::test]
 async fn markdown_code_blocks_format_on_send_and_edit_and_actor_profile_derives_avatar_mxc() {
     let actor_id = Uuid::new_v4();
+    let other_actor_id = Uuid::new_v4();
     let room_id = Uuid::new_v4();
     let avatar_file_id = Uuid::new_v4();
+    let avatar_locator_id = Uuid::new_v4();
+    assert_ne!(avatar_file_id, avatar_locator_id);
     let sent_event_id = Uuid::new_v4();
     let edit_event_id = Uuid::new_v4();
     let codec = MatrixIdCodec::new("alkem.io").unwrap();
@@ -8187,20 +8190,31 @@ async fn markdown_code_blocks_format_on_send_and_edit_and_actor_profile_derives_
                         sent_event_id
                     };
                     (200, json!({ "event_id": format!("${ev}") }).to_string())
+                } else if first.starts_with("GET /_matrix/client/v3/profile/") {
+                    (
+                        200,
+                        json!({
+                            "displayname": "Grace Hopper",
+                            "avatar_url": format!("mxc://alkem.io/{avatar_locator_id}")
+                        })
+                        .to_string(),
+                    )
                 } else if first.starts_with("POST /graphql")
                     && body_str.contains("AlkemioActorProfile")
                 {
+                    let is_other = body_str.contains(&other_actor_id.to_string());
+                    let target_id = if is_other { other_actor_id } else { actor_id };
                     (
                         200,
                         json!({
                             "data": {
                                 "node": {
                                     "__typename": "User",
-                                    "id": actor_id,
+                                    "id": target_id,
                                     "actorType": "user",
-                                    "handle": "grace",
+                                    "handle": if is_other { "org-admin" } else { "grace" },
                                     "about": {
-                                        "displayName": "Grace Hopper",
+                                        "displayName": if is_other { "Managed Actor" } else { "Grace Hopper" },
                                         "tagline": "Compiler pioneer",
                                         "description": "Ship reliable code",
                                         "location": { "city": "Arlington", "country": "US" },
@@ -8363,13 +8377,20 @@ async fn markdown_code_blocks_format_on_send_and_edit_and_actor_profile_derives_
             .contains("<code>cargo test</code>")
     );
 
-    // 3. Rich Actor Profile & update_my_profile derive `mxc://<server_name>/<avatar_file_id>`
+    // 3. Rich Actor Profile & update_my_profile use server-issued Matrix `avatar_url`
+    //    (locator ID != GraphQL `avatar_file_id`) and accurately flag `is_self`.
     let mine = engine.my_profile().await.unwrap();
+    assert!(mine.is_self);
     assert_eq!(mine.display_name.as_deref(), Some("Grace Hopper"));
+    assert_eq!(mine.avatar_file_id, Some(avatar_file_id));
     assert_eq!(
         mine.avatar_mxc_uri.as_deref(),
-        Some(format!("mxc://alkem.io/{avatar_file_id}").as_str())
+        Some(format!("mxc://alkem.io/{avatar_locator_id}").as_str())
     );
+
+    let other = engine.actor_profile(ActorId(other_actor_id)).await.unwrap();
+    assert!(!other.is_self);
+    assert!(other.can.update);
 
     let updated = engine
         .update_my_profile(alkemio_domain::UpdateActorProfileInput {
@@ -8379,10 +8400,11 @@ async fn markdown_code_blocks_format_on_send_and_edit_and_actor_profile_derives_
         })
         .await
         .unwrap();
+    assert!(updated.is_self);
     assert_eq!(updated.display_name.as_deref(), Some("Grace H."));
     assert_eq!(
         updated.avatar_mxc_uri.as_deref(),
-        Some(format!("mxc://alkem.io/{avatar_file_id}").as_str())
+        Some(format!("mxc://alkem.io/{avatar_locator_id}").as_str())
     );
 
     engine.shutdown().await.unwrap();
