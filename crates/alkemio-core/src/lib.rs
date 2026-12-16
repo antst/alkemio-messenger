@@ -2490,7 +2490,12 @@ impl MessengerEngine {
         // Persist fetched history pages without touching `room_sync_state` or
         // `room_dirty_targets` so manual pagination never drops pending sync work,
         // and return the tombstone-sanitized items matching the local cache.
-        page.items = rt.store.upsert_messages_batch(&page.items)?;
+        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch(&page.items)?;
+        page.items = sanitized;
+        if preview_cleared && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+        }
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         Ok(page)
     }
@@ -2519,7 +2524,12 @@ impl MessengerEngine {
             .matrix
             .fetch_thread_replies(room_id, root_id, from_token, limit)
             .await?;
-        page.items = rt.store.upsert_messages_batch(&page.items)?;
+        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch(&page.items)?;
+        page.items = sanitized;
+        if preview_cleared && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+        }
         Ok(page)
     }
 

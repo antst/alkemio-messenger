@@ -337,7 +337,15 @@ impl<'a> MessagingOps<'a> {
         let items = resp
             .chunk
             .iter()
-            .filter_map(|ev| decode_timeline_event(self.codec, room_id, self.my_actor_id, ev))
+            .filter_map(|ev| {
+                let mut item = decode_timeline_event(self.codec, room_id, self.my_actor_id, ev)?;
+                // `server-go` strips `m.relates_to` from redacted thread replies; restore
+                // the requested thread root so redacted replies stay inside their thread.
+                if item.id != root_id && item.thread_root_id.is_none() {
+                    item.thread_root_id = Some(root_id);
+                }
+                Some(item)
+            })
             .collect();
 
         Ok(TimelinePage {

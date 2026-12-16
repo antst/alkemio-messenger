@@ -10529,3 +10529,207 @@ async fn redaction_tombstones_govern_upsert_room_history_apis_and_timeline_event
 
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_id = RoomId(Uuid::new_v4());
+    let actor = ActorId(Uuid::new_v4());
+    let user_str = codec.format_user(actor);
+    let root_ev = MessageId(Uuid::now_v7());
+    let reply_ev = MessageId(Uuid::now_v7());
+    let cold_reply_ev = MessageId(Uuid::now_v7());
+    let root_str = codec.format_event(root_ev);
+    let reply_str = codec.format_event(reply_ev);
+    let cold_reply_str = codec.format_event(cold_reply_ev);
+
+    let (base, _) = spawn_mock(move |req| {
+        if req.method == "GET" && req.path.contains("/messages?") {
+            // History-first redacted root AND redacted cached reply (server-go strips m.relates_to).
+            let body = serde_json::to_vec(&json!({
+                "chunk": [
+                    {
+                        "type": "m.room.message",
+                        "event_id": reply_str,
+                        "sender": user_str,
+                        "origin_server_ts": 2000,
+                        "content": {},
+                        "unsigned": { "redacted_because": { "type": "m.room.redaction" } }
+                    },
+                    {
+                        "type": "m.room.message",
+                        "event_id": root_str,
+                        "sender": user_str,
+                        "origin_server_ts": 1000,
+                        "content": {},
+                        "unsigned": { "redacted_because": { "type": "m.room.redaction" } }
+                    }
+                ]
+            }))
+            .unwrap();
+            (200, body)
+        } else if req.method == "GET" && req.path.contains("/relations/") {
+            // Cold-fetched redacted thread reply (no m.relates_to in server-go response).
+            let body = serde_json::to_vec(&json!({
+                "chunk": [
+                    {
+                        "type": "m.room.message",
+                        "event_id": cold_reply_str,
+                        "sender": user_str,
+                        "origin_server_ts": 3000,
+                        "content": {},
+                        "unsigned": { "redacted_because": { "type": "m.room.redaction" } }
+                    }
+                ]
+            }))
+            .unwrap();
+            (200, body)
+        } else {
+            (200, b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-hist-red".into()),
+            access_token: "tok-hist-red".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Group,
+            title: "Thread Redact Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: Some(root_ev),
+            last_message_preview: Some("stale root preview".into()),
+            last_message_ts_ms: Some(1000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+
+    // Seed cached thread reply with thread_root_id = Some(root_ev) BEFORE redaction.
+    acct_store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: reply_ev,
+            matrix_event_id: codec.format_event(reply_ev),
+            room_id,
+            sender_id: actor,
+            sender_name: None,
+            sender_avatar_mxc: None,
+            timestamp_ms: 2000,
+            content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+                plain: "thread reply".into(),
+                html: None,
+                mentions: alkemio_domain::Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: Some(root_ev),
+            thread_summary: None,
+            reactions: Vec::new(),
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
+
+    let mut events = engine.subscribe();
+
+    // 1. History-first fetch discovers redacted root & redacted reply before Sliding Sync.
+    let hist = engine.fetch_room_history(room_id, None, 10).await.unwrap();
+    assert_eq!(hist.items.len(), 2);
+    // Preview matching redacted root MUST be cleared immediately & RoomsUpdated emitted!
+    assert_eq!(
+        acct_store
+            .get_room(room_id)
+            .unwrap()
+            .unwrap()
+            .last_message_preview,
+        None
+    );
+    let mut saw_rooms_updated = false;
+    while let Ok(ev) = events.try_recv() {
+        if let alkemio_core::CoreEvent::RoomsUpdated(rooms) = ev
+            && rooms
+                .iter()
+                .any(|r| r.id == room_id && r.last_message_preview.is_none())
+        {
+            saw_rooms_updated = true;
+        }
+    }
+    assert!(
+        saw_rooms_updated,
+        "fetch_room_history must emit RoomsUpdated when a history-first redaction clears a preview"
+    );
+
+    // 2. Cached redacted thread reply MUST keep its thread_root_id and NOT move to main timeline!
+    let main_tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(main_tl.len(), 1);
+    assert_eq!(main_tl[0].id, root_ev);
+    let thread_tl = engine.cached_thread(room_id, root_ev, 20).unwrap();
+    assert!(thread_tl.iter().any(|m| m.id == reply_ev
+        && m.thread_root_id == Some(root_ev)
+        && matches!(m.content, alkemio_domain::MessageContent::Redacted)));
+
+    // 3. Cold-fetched redacted thread reply via /relations/{root}/m.thread MUST get thread_root_id = Some(root_ev)!
+    let cold_page = engine
+        .fetch_thread_replies(room_id, root_ev, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(cold_page.items.len(), 1);
+    assert_eq!(cold_page.items[0].id, cold_reply_ev);
+    assert_eq!(cold_page.items[0].thread_root_id, Some(root_ev));
+    assert_eq!(
+        engine.cached_timeline(room_id, None, 10).unwrap().len(),
+        1,
+        "redacted thread reply must never leak into the main timeline"
+    );
+    let thread_after = engine.cached_thread(room_id, root_ev, 20).unwrap();
+    assert!(thread_after.iter().any(|m| m.id == cold_reply_ev));
+
+    engine.shutdown().await.unwrap();
+}

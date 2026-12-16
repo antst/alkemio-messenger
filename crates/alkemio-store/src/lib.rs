@@ -456,27 +456,7 @@ impl LocalStore {
                 }
             }
 
-            let raw_room: Option<String> = tx
-                .query_row(
-                    "SELECT summary_json FROM rooms WHERE id = ?1",
-                    params![room_key],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sql_err)?;
-            if let Some(raw) = raw_room
-                && let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw)
-                && room.last_message_id == Some(*event_id)
-                && room.last_message_preview.is_some()
-            {
-                room.last_message_preview = None;
-                let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
-                tx.execute(
-                    "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![updated_json, now, room_key],
-                )
-                .map_err(sql_err)?;
-            }
+            let _ = clear_room_preview_if_matching_on(&tx, &room_key, *event_id, now)?;
         }
         tx.commit().map_err(sql_err)?;
         Ok(mutated_timeline_rooms)
@@ -907,8 +887,10 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         }
+        let mut preview_cleared = false;
         for item in items {
-            upsert_message_on(&tx, item)?;
+            let (_, cleared) = upsert_message_on(&tx, item)?;
+            preview_cleared |= cleared;
         }
         for (target_id, captured_rev) in cleared_targets {
             tx.execute(
@@ -1029,6 +1011,7 @@ impl LocalStore {
                 summary_updated = true;
             }
         }
+        summary_updated |= preview_cleared;
 
         tx.commit().map_err(sql_err)?;
         Ok(ReconcileCommitOutcome::Committed { summary_updated })
@@ -1163,21 +1146,28 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Upserts a batch of timeline items and returns the tombstone-sanitized items actually
-    /// persisted so callers (e.g. `fetch_room_history`, `fetch_thread_replies`) never return
-    /// pre-redaction bodies that contradict the local cache.
-    pub fn upsert_messages_batch(&self, items: &[TimelineItem]) -> DomainResult<Vec<TimelineItem>> {
+    /// Upserts a batch of timeline items and returns `(sanitized_items, room_preview_cleared)`
+    /// so callers (e.g. `fetch_room_history`, `fetch_thread_replies`) never return
+    /// pre-redaction bodies and immediately emit `RoomsUpdated` when a history-first
+    /// redaction cleared a room's cached preview.
+    pub fn upsert_messages_batch(
+        &self,
+        items: &[TimelineItem],
+    ) -> DomainResult<(Vec<TimelineItem>, bool)> {
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let mut sanitized = Vec::with_capacity(items.len());
+        let mut preview_cleared = false;
         for item in items {
-            sanitized.push(upsert_message_on(&tx, item)?);
+            let (clean, cleared) = upsert_message_on(&tx, item)?;
+            sanitized.push(clean);
+            preview_cleared |= cleared;
         }
         tx.commit().map_err(sql_err)?;
-        Ok(sanitized)
+        Ok((sanitized, preview_cleared))
     }
 
     /// Applies persisted event-level redaction tombstones to a slice of timeline items
@@ -1938,20 +1928,74 @@ fn is_event_redacted_on(conn: &Connection, room_key: &str, event_key: &str) -> D
     Ok(found.is_some())
 }
 
-fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<TimelineItem> {
+fn clear_room_preview_if_matching_on(
+    conn: &Connection,
+    room_key: &str,
+    event_id: MessageId,
+    now: i64,
+) -> DomainResult<bool> {
+    let raw_room: Option<String> = conn
+        .query_row(
+            "SELECT summary_json FROM rooms WHERE id = ?1",
+            params![room_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if let Some(raw) = raw_room
+        && let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw)
+        && room.last_message_id == Some(event_id)
+        && room.last_message_preview.is_some()
+    {
+        room.last_message_preview = None;
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        conn.execute(
+            "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![updated_json, now, room_key],
+        )
+        .map_err(sql_err)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<(TimelineItem, bool)> {
     let room_key = item.room_id.0.to_string();
     let event_key = item.id.0.to_string();
     let mut effective_item = item.clone();
+    let mut preview_cleared = false;
     if effective_item.content == MessageContent::Redacted {
         conn.execute(
             "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
             params![room_key, event_key],
         )
         .map_err(sql_err)?;
+        preview_cleared =
+            clear_room_preview_if_matching_on(conn, &room_key, effective_item.id, now_ms())?;
     } else if is_event_redacted_on(conn, &room_key, &event_key)? {
         // Honor persisted redaction tombstones so an in-flight pre-redaction `/messages` or
         // `/event` response can never resurrect deleted message text or previews.
         effective_item.content = MessageContent::Redacted;
+        preview_cleared =
+            clear_room_preview_if_matching_on(conn, &room_key, effective_item.id, now_ms())?;
+    }
+    // `server-go` strips `m.relates_to` from redacted events; preserve any cached
+    // `thread_root_id` so redacting a thread reply never moves it into the main timeline.
+    if effective_item.content == MessageContent::Redacted && effective_item.thread_root_id.is_none()
+    {
+        let existing_root: Option<Option<String>> = conn
+            .query_row(
+                "SELECT thread_root_id FROM messages WHERE id = ?1",
+                params![event_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some(root_str) = existing_root.flatten()
+            && let Ok(root_uuid) = Uuid::parse_str(&root_str)
+        {
+            effective_item.thread_root_id = Some(MessageId(root_uuid));
+        }
     }
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
     conn.execute(
@@ -1959,7 +2003,7 @@ fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<Tim
         INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
         ON CONFLICT(id) DO UPDATE SET
-            thread_root_id = excluded.thread_root_id,
+            thread_root_id = COALESCE(excluded.thread_root_id, messages.thread_root_id),
             timestamp_ms = excluded.timestamp_ms,
             send_state = excluded.send_state,
             item_json = excluded.item_json
@@ -1988,7 +2032,7 @@ fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<Tim
             .map_err(sql_err)?;
         }
     }
-    Ok(effective_item)
+    Ok((effective_item, preview_cleared))
 }
 
 fn update_message_send_state(
