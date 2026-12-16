@@ -118,6 +118,10 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var mediaFilePathToReturn: String = "/tmp/cached-media.png"
 
     var sentMessages: [(roomId: String, plain: String, replyTo: String?, threadRoot: String?)] = []
+    var markedReadCalls: [(roomId: String, eventId: String, threadRootId: String?)] = []
+    var mutedCalls: [(roomId: String, muted: Bool)] = []
+    var urlPreviewsByUrl: [String: FfiUrlPreview] = [:]
+    var fetchedPreviewUrls: [String] = []
     var sentMediaRequests: [FfiSendMediaRequest] = []
     var editedMessages: [(roomId: String, targetId: String, plain: String)] = []
     var sentReactions: [(roomId: String, targetId: String, emoji: String)] = []
@@ -325,7 +329,13 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         }
         loggedOut = true
     }
-    func markRead(roomUuid: String, eventUuid: String, `private`: Bool, threadRootUuid: String?) async throws {}
+    func markRead(roomUuid: String, eventUuid: String, `private`: Bool, threadRootUuid: String?) async throws {
+        markedReadCalls.append((roomUuid, eventUuid, threadRootUuid))
+        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+            rooms[idx].unreadCount = 0
+            rooms[idx].fullyReadEventId = eventUuid
+        }
+    }
     func redactMessage(roomUuid: String, targetUuid: String, reason: String?) async throws -> String {
         redactedEvents.append((roomUuid, targetUuid))
         return "redact-1"
@@ -378,8 +388,18 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func setMemberRole(roomUuid: String, actorUuid: String, role: FfiMemberRole) async throws {}
     func setPresence(presence: FfiPresenceState, statusMsg: String?) async throws {}
     func setRoomArchived(roomUuid: String, archived: Bool) async throws {}
+    func setRoomMuted(roomUuid: String, muted: Bool) async throws {
+        mutedCalls.append((roomUuid, muted))
+        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+            rooms[idx].isMuted = muted
+        }
+    }
     func setRoomName(roomUuid: String, name: String) async throws {}
     func setRoomPinned(roomUuid: String, pinned: Bool) async throws {}
+    func fetchUrlPreview(url: String) async throws -> FfiUrlPreview? {
+        fetchedPreviewUrls.append(url)
+        return urlPreviewsByUrl[url]
+    }
     func setTyping(roomUuid: String, typing: Bool) async throws {}
     func startSync() async throws { startedSync = true }
     func stopSync() async { startedSync = false }
@@ -2984,5 +3004,333 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.composerText, "Existing message to edit")
 
         await store.signOut()
+    }
+
+    func testWPM2eUnreadDividerNonEagerMarkReadAndReadReceipts() async {
+        let mockClient = MockAlkemioClient()
+        let roomUnread = FfiRoomSummary(
+            id: "room-unread",
+            matrixRoomId: "!unread:alkem.io",
+            kind: .direct,
+            title: "Alice",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 2,
+            highlightCount: 0,
+            lastMessagePreview: "Third message",
+            lastMessageTsMs: 3_000,
+            typingActorIds: ["actor-alice", "actor-me"],
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil,
+            fullyReadEventId: "evt-1",
+            peerReadEventId: "evt-2",
+            peerReadUpToTsMs: 2_000
+        )
+        let msg1 = FfiTimelineItem(
+            id: "evt-1", matrixEventId: "$1", roomId: "room-unread",
+            senderId: "actor-me", senderName: "Me", timestampMs: 1_000,
+            bodyPlain: "First", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "First")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        let msg2 = FfiTimelineItem(
+            id: "evt-2", matrixEventId: "$2", roomId: "room-unread",
+            senderId: "actor-me", senderName: "Me", timestampMs: 2_000,
+            bodyPlain: "Second", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Second")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        let msg3 = FfiTimelineItem(
+            id: "evt-3", matrixEventId: "$3", roomId: "room-unread",
+            senderId: "actor-me", senderName: "Me", timestampMs: 3_000,
+            bodyPlain: "Third", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Third")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        let peerMsg = FfiTimelineItem(
+            id: "evt-4", matrixEventId: "$4", roomId: "room-unread",
+            senderId: "actor-alice", senderName: "Alice", timestampMs: 1_500,
+            bodyPlain: "Hi", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Hi")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        mockClient.rooms = [roomUnread]
+        mockClient.timelines["room-unread"] = [msg1, msg2, msg3]
+
+        // Pure divider placement tests
+        XCTAssertEqual(
+            MessengerStore.computeUnreadDividerEventId(
+                unreadCount: 2, fullyReadEventId: "evt-1", timeline: [msg1, msg2, msg3]
+            ),
+            "evt-2"
+        )
+        // Fallback when fullyReadEventId is missing from timeline
+        XCTAssertEqual(
+            MessengerStore.computeUnreadDividerEventId(
+                unreadCount: 2, fullyReadEventId: "evt-missing", timeline: [msg1, msg2, msg3]
+            ),
+            "evt-2"
+        )
+        // Zero unread => no divider
+        XCTAssertNil(
+            MessengerStore.computeUnreadDividerEventId(
+                unreadCount: 0, fullyReadEventId: "evt-1", timeline: [msg1, msg2, msg3]
+            )
+        )
+
+        // Read checkmark tests
+        XCTAssertTrue(MessengerStore.isOutgoingMessageRead(item: msg1, room: roomUnread, myActorId: "actor-me"))
+        XCTAssertTrue(MessengerStore.isOutgoingMessageRead(item: msg2, room: roomUnread, myActorId: "actor-me"))
+        XCTAssertFalse(MessengerStore.isOutgoingMessageRead(item: msg3, room: roomUnread, myActorId: "actor-me"))
+        XCTAssertFalse(MessengerStore.isOutgoingMessageRead(item: peerMsg, room: roomUnread, myActorId: "actor-me"))
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-m2e-unread-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+
+        // Opening room with unread messages places divider and does NOT eagerly call markRead
+        store.selectRoom("room-unread")
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-2")
+        XCTAssertTrue(mockClient.markedReadCalls.isEmpty)
+
+        // Reaching bottom / tapping scroll-to-bottom marks read & clears divider
+        await store.markCurrentRoomReadIfNeeded()
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+        XCTAssertEqual(mockClient.markedReadCalls.count, 1)
+        XCTAssertEqual(mockClient.markedReadCalls.first?.eventId, "evt-3")
+
+        // Typing indicator excludes self
+        XCTAssertEqual(store.typingIndicatorText(for: roomUnread), "typing…")
+
+        await store.signOut()
+    }
+
+    func testWPM2eMuteDockBadgeUrlPreviewSpoilerExclusionAndShortcuts() async {
+        let mockClient = MockAlkemioClient()
+        let unmutedRoom = FfiRoomSummary(
+            id: "r1", matrixRoomId: "!r1:alkem.io", kind: .direct, title: "Alice",
+            topic: nil, avatarMxc: nil, unreadCount: 3, highlightCount: 0,
+            lastMessagePreview: "Hello", lastMessageTsMs: 1_000,
+            isPinned: false, isMuted: false, isArchived: false, draftText: nil
+        )
+        let mutedRoom = FfiRoomSummary(
+            id: "r2", matrixRoomId: "!r2:alkem.io", kind: .group, title: "Loud Group",
+            topic: nil, avatarMxc: nil, unreadCount: 15, highlightCount: 0,
+            lastMessagePreview: "Spam", lastMessageTsMs: 2_000,
+            isPinned: false, isMuted: true, isArchived: false, draftText: nil
+        )
+        mockClient.rooms = [unmutedRoom, mutedRoom]
+        mockClient.urlPreviewsByUrl["https://alkem.io"] = FfiUrlPreview(
+            url: "https://alkem.io",
+            canonicalUrl: "https://alkem.io/",
+            siteName: "Alkemio",
+            title: "Alkemio Platform",
+            description: "Collaborative workspace",
+            imageLocalPath: nil
+        )
+
+        var publishedBadges: [String?] = []
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-m2e-mute-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            linkPreviewsEnabled: true,
+            clientFactory: { _, _ in mockClient }
+        )
+        store.onUnreadBadgeChanged = { publishedBadges.append($0) }
+        await store.signIn(with: AppConnectionConfig())
+
+        // Dock badge excludes muted rooms
+        XCTAssertEqual(store.totalUnmutedUnreadCount, 3)
+        XCTAssertEqual(store.dockBadgeLabel, "3")
+        XCTAssertEqual(publishedBadges.last ?? nil, "3")
+
+        // Muting r1 drops Dock badge to nil
+        await store.setMuted(roomId: "r1", muted: true)
+        XCTAssertEqual(mockClient.mutedCalls.count, 1)
+        XCTAssertEqual(mockClient.mutedCalls[0].roomId, "r1")
+        XCTAssertEqual(mockClient.mutedCalls[0].muted, true)
+        XCTAssertEqual(store.totalUnmutedUnreadCount, 0)
+        XCTAssertNil(store.dockBadgeLabel)
+        XCTAssertEqual(MessengerStore.formatDockBadgeLabel(unreadCount: 120), "99+")
+
+        // Spoiler URL extraction MUST NOT unfurl URLs inside .spoiler, .code, or redacted items
+        let spoilerItem = FfiTimelineItem(
+            id: "m-spoiler", matrixEventId: "$s", roomId: "r1",
+            senderId: "actor-1", senderName: "Alice", timestampMs: 100,
+            bodyPlain: "||https://secret.example||", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.spoiler(text: "https://secret.example")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        XCTAssertNil(spoilerItem.firstPreviewableURL)
+
+        let normalLinkItem = FfiTimelineItem(
+            id: "m-link", matrixEventId: "$l", roomId: "r1",
+            senderId: "actor-1", senderName: "Alice", timestampMs: 200,
+            bodyPlain: "Check https://alkem.io", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [
+                .spoiler(text: "https://secret.example"),
+                .text(text: " Check "),
+                .link(label: "Alkemio", url: "https://alkem.io")
+            ])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        XCTAssertEqual(normalLinkItem.firstPreviewableURL, "https://alkem.io")
+
+        // Link preview toggle respected
+        store.setLinkPreviewsEnabled(false)
+        let disabledPreview = await store.urlPreview(for: "https://alkem.io")
+        XCTAssertNil(disabledPreview)
+        XCTAssertTrue(mockClient.fetchedPreviewUrls.isEmpty)
+
+        store.setLinkPreviewsEnabled(true)
+        let enabledPreview = await store.urlPreview(for: "https://alkem.io")
+        XCTAssertEqual(enabledPreview?.title, "Alkemio Platform")
+        XCTAssertEqual(mockClient.fetchedPreviewUrls, ["https://alkem.io"])
+
+        // Up-arrow edit last own message & Esc cancel shortcuts
+        XCTAssertEqual(
+            ComposerShortcutAction.resolve(keyCode: 126, modifiers: [], hasMarkedText: false, isTextEmpty: true),
+            .editLastMessage
+        )
+        XCTAssertEqual(
+            ComposerShortcutAction.resolve(keyCode: 126, modifiers: [], hasMarkedText: false, isTextEmpty: false),
+            .none
+        )
+        XCTAssertEqual(
+            ComposerShortcutAction.resolve(keyCode: 53, modifiers: [], hasMarkedText: false, isTextEmpty: false),
+            .cancelMode
+        )
+
+        mockClient.myProfileResult = FfiActorProfile(
+            id: "actor-me",
+            isSelf: true,
+            actorType: "user",
+            kind: .user,
+            handle: "me",
+            displayName: "Me",
+            tagline: nil,
+            description: nil,
+            avatarFileId: nil,
+            avatarMxcUri: nil,
+            locationCity: nil,
+            locationCountry: nil,
+            locationDisplay: nil,
+            firstName: nil,
+            lastName: nil,
+            email: nil,
+            phone: nil,
+            skills: [],
+            keywords: [],
+            agentKind: nil,
+            knowledgeDescription: nil,
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: false)
+        )
+        await store.loadMyProfile()
+        XCTAssertEqual(store.myActorId, "actor-me")
+        let ownSent = FfiTimelineItem(
+            id: "m-own", matrixEventId: "$o", roomId: "r1",
+            senderId: "actor-me", senderName: "Me", timestampMs: 300,
+            bodyPlain: "My last message", bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "My last message")])],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: false, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        let ownRedacted = FfiTimelineItem(
+            id: "m-redacted", matrixEventId: "$r", roomId: "r1",
+            senderId: "actor-me", senderName: "Me", timestampMs: 400,
+            bodyPlain: "", bodyHtml: nil, richBlocks: [],
+            mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+            isVoiceNote: false, isRedacted: true, isEdited: false,
+            replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+            reactions: [], sendState: .sent
+        )
+        mockClient.timelines["r1"] = [ownSent, ownRedacted]
+        store.selectRoom("r1")
+
+        XCTAssertTrue(store.beginEditLastOwnMessage())
+        XCTAssertEqual(store.composerMode, .edit(target: ownSent))
+        XCTAssertEqual(store.composerText, "My last message")
+
+        XCTAssertTrue(store.handleEscapeKey())
+        XCTAssertEqual(store.composerMode, .normal)
+        XCTAssertEqual(store.composerText, "")
+        XCTAssertFalse(store.handleEscapeKey())
+
+        await store.signOut()
+        XCTAssertEqual(store.totalUnmutedUnreadCount, 0)
+        XCTAssertNil(store.dockBadgeLabel)
+    }
+}
+
+private extension FfiRoomSummary {
+    init(
+        id: String,
+        matrixRoomId: String,
+        kind: FfiRoomKind,
+        title: String,
+        topic: String?,
+        avatarMxc: String?,
+        unreadCount: UInt32,
+        highlightCount: UInt32,
+        lastMessagePreview: String?,
+        lastMessageTsMs: Int64?,
+        isPinned: Bool,
+        isMuted: Bool,
+        isArchived: Bool,
+        draftText: String?
+    ) {
+        self.init(
+            id: id,
+            matrixRoomId: matrixRoomId,
+            kind: kind,
+            title: title,
+            topic: topic,
+            avatarMxc: avatarMxc,
+            unreadCount: unreadCount,
+            highlightCount: highlightCount,
+            lastMessagePreview: lastMessagePreview,
+            lastMessageTsMs: lastMessageTsMs,
+            typingActorIds: [],
+            isPinned: isPinned,
+            isMuted: isMuted,
+            isArchived: isArchived,
+            draftText: draftText,
+            fullyReadEventId: nil,
+            peerReadEventId: nil,
+            peerReadUpToTsMs: nil
+        )
     }
 }

@@ -33,6 +33,32 @@ public struct ComposerKeyModifiers: OptionSet, Equatable, Sendable {
     #endif
 }
 
+/// Pure, unit-testable Telegram composer navigation/cancel shortcuts (`↑` in empty composer, `Esc`).
+public enum ComposerShortcutAction: Equatable, Sendable {
+    case editLastMessage
+    case cancelMode
+    case none
+
+    public static func resolve(
+        keyCode: UInt16,
+        modifiers: ComposerKeyModifiers,
+        hasMarkedText: Bool,
+        isTextEmpty: Bool
+    ) -> ComposerShortcutAction {
+        guard !hasMarkedText, modifiers.isEmpty else {
+            return .none
+        }
+        // macOS virtual key codes: 126 = kVK_UpArrow, 53 = kVK_Escape
+        if keyCode == 126 && isTextEmpty {
+            return .editLastMessage
+        }
+        if keyCode == 53 {
+            return .cancelMode
+        }
+        return .none
+    }
+}
+
 /// Pure, unit-testable key action decision for multiline chat & thread composers.
 public enum ComposerKeyAction: Equatable, Sendable {
     case send
@@ -312,6 +338,8 @@ public struct ComposerTextInput: View {
     let insertionRequest: ComposerInsertionRequest?
     let onTextChanged: ((String) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
+    let onUpArrowInEmptyComposer: (() -> Bool)?
+    let onEscape: (() -> Bool)?
     let onSend: () -> Void
 
     public init(
@@ -324,6 +352,8 @@ public struct ComposerTextInput: View {
         insertionRequest: ComposerInsertionRequest? = nil,
         onTextChanged: ((String) -> Void)? = nil,
         onPasteAttachments: (([PastedAttachment]) -> Void)? = nil,
+        onUpArrowInEmptyComposer: (() -> Bool)? = nil,
+        onEscape: (() -> Bool)? = nil,
         onSend: @escaping () -> Void
     ) {
         self.placeholder = placeholder
@@ -335,6 +365,8 @@ public struct ComposerTextInput: View {
         self.insertionRequest = insertionRequest
         self.onTextChanged = onTextChanged
         self.onPasteAttachments = onPasteAttachments
+        self.onUpArrowInEmptyComposer = onUpArrowInEmptyComposer
+        self.onEscape = onEscape
         self.onSend = onSend
     }
 
@@ -357,6 +389,8 @@ public struct ComposerTextInput: View {
                 insertionRequest: insertionRequest,
                 onTextChanged: onTextChanged,
                 onPasteAttachments: onPasteAttachments,
+                onUpArrowInEmptyComposer: onUpArrowInEmptyComposer,
+                onEscape: onEscape,
                 onSend: onSend
             )
         }
@@ -388,6 +422,8 @@ private final class AlkemioComposerNSTextView: NSTextView {
     var sendKeyBehavior: SendKeyBehavior = .enter
     var onSend: (() -> Void)?
     var onPasteAttachments: (([PastedAttachment]) -> Void)?
+    var onUpArrowInEmptyComposer: (() -> Bool)?
+    var onEscape: (() -> Bool)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // Only handle composer shortcuts when THIS composer actually has focus.
@@ -435,12 +471,32 @@ private final class AlkemioComposerNSTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        let modifiers = ComposerKeyModifiers(nsEventFlags: event.modifierFlags)
+        let shortcut = ComposerShortcutAction.resolve(
+            keyCode: event.keyCode,
+            modifiers: modifiers,
+            hasMarkedText: hasMarkedText(),
+            isTextEmpty: string.isEmpty
+        )
+        switch shortcut {
+        case .editLastMessage:
+            if !event.isARepeat, onUpArrowInEmptyComposer?() == true {
+                return
+            }
+        case .cancelMode:
+            if !event.isARepeat, onEscape?() == true {
+                return
+            }
+        case .none:
+            break
+        }
+
         let action = ComposerKeyAction.resolve(
             isReturnOrEnterKey: ComposerKeyAction.isReturnOrEnterKey(
                 keyCode: event.keyCode,
                 charactersIgnoringModifiers: event.charactersIgnoringModifiers
             ),
-            modifiers: ComposerKeyModifiers(nsEventFlags: event.modifierFlags),
+            modifiers: modifiers,
             hasMarkedText: hasMarkedText(),
             behavior: sendKeyBehavior,
             useCommandModifier: true
@@ -455,6 +511,13 @@ private final class AlkemioComposerNSTextView: NSTextView {
         case .passThrough:
             super.keyDown(with: event)
         }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if !hasMarkedText(), onEscape?() == true {
+            return
+        }
+        super.cancelOperation(sender)
     }
 
     override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
@@ -690,6 +753,8 @@ private struct MacComposerTextView: NSViewRepresentable {
     let insertionRequest: ComposerInsertionRequest?
     let onTextChanged: ((String) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
+    let onUpArrowInEmptyComposer: (() -> Bool)?
+    let onEscape: (() -> Bool)?
     let onSend: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -739,6 +804,8 @@ private struct MacComposerTextView: NSViewRepresentable {
         textView.sendKeyBehavior = sendKeyBehavior
         textView.onSend = onSend
         textView.onPasteAttachments = onPasteAttachments
+        textView.onUpArrowInEmptyComposer = onUpArrowInEmptyComposer
+        textView.onEscape = onEscape
         textView.string = text
 
         scrollView.documentView = textView
@@ -753,6 +820,8 @@ private struct MacComposerTextView: NSViewRepresentable {
         textView.sendKeyBehavior = sendKeyBehavior
         textView.onSend = onSend
         textView.onPasteAttachments = onPasteAttachments
+        textView.onUpArrowInEmptyComposer = onUpArrowInEmptyComposer
+        textView.onEscape = onEscape
         let desiredFont = NSFont.systemFont(ofSize: fontSize)
         if textView.font != desiredFont {
             textView.font = desiredFont

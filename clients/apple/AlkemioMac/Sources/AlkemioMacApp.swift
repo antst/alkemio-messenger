@@ -15,9 +15,33 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
     private var isTerminating: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        MacNotificationCoordinator.shared.configureIfSupported()
         // Kick off session bootstrap at app lifetime so closing the window early never cancels it.
         Task { @MainActor in
             await Self.sharedStore?.bootstrap()
+        }
+    }
+
+    static func bringMainWindowToFront() {
+        let app = NSApplication.shared
+        if let minimized = app.windows.first(where: { $0.isMiniaturized && !($0 is NSPanel) }) {
+            minimized.deminiaturize(nil)
+            minimized.makeKeyAndOrderFront(nil)
+        } else if let existing = app.windows.first(where: { $0.isVisible && !($0 is NSPanel) }) {
+            existing.makeKeyAndOrderFront(nil)
+        } else {
+            reopenMainWindow?()
+        }
+        app.activate(ignoringOtherApps: true)
+    }
+
+    static func isMainWindowActivelyShowing(roomId: String) -> Bool {
+        let app = NSApplication.shared
+        guard app.isActive, sharedStore?.selectedRoomId == roomId else {
+            return false
+        }
+        return app.windows.contains { window in
+            !(window is NSPanel) && window.isVisible && !window.isMiniaturized
         }
     }
 
@@ -99,16 +123,35 @@ struct AlkemioMacApp: App {
         let dataDir = Self.resolveAppDataDir()
         let savedConfig = Self.loadSavedConfig()
         let savedSendKeyBehavior = Self.loadSavedSendKeyBehavior()
+        let savedLinkPreviewsEnabled = Self.loadSavedLinkPreviewsEnabled()
         let store = MessengerStore(
             connectionConfig: savedConfig,
             dataDir: dataDir,
             secureStore: KeychainSecureStore(service: "io.alkem.messenger"),
             oauthAuthorizer: SystemBrowserOAuthAuthorizer(callbackScheme: "io.alkem.messenger"),
             featureFlags: .mvp,
-            sendKeyBehavior: savedSendKeyBehavior
+            sendKeyBehavior: savedSendKeyBehavior,
+            linkPreviewsEnabled: savedLinkPreviewsEnabled
         )
         store.onConfigCommitted = Self.persistConfig
         store.onSendKeyBehaviorChanged = Self.persistSendKeyBehavior
+        store.onLinkPreviewsEnabledChanged = Self.persistLinkPreviewsEnabled
+        store.onUnreadBadgeChanged = { label in
+            MacNotificationCoordinator.shared.updateDockBadge(label)
+        }
+        store.onIncomingUnreadNotification = { notification in
+            MacNotificationCoordinator.shared.postIncomingMessage(notification)
+        }
+        store.onRoomMarkedRead = { roomId in
+            MacNotificationCoordinator.shared.clearDeliveredNotifications(for: roomId)
+        }
+        MacNotificationCoordinator.shared.isRoomActivelyVisible = { roomId in
+            AlkemioMacAppDelegate.isMainWindowActivelyShowing(roomId: roomId)
+        }
+        MacNotificationCoordinator.shared.onSelectRoom = { [weak store] roomId in
+            AlkemioMacAppDelegate.bringMainWindowToFront()
+            store?.selectRoom(roomId)
+        }
         AlkemioMacAppDelegate.sharedStore = store
         self._store = State(initialValue: store)
     }
@@ -171,6 +214,7 @@ struct AlkemioMacApp: App {
 
     private static let configDefaultsKey = "io.alkem.messenger.connectionConfig"
     private static let sendKeyBehaviorDefaultsKey = "io.alkem.messenger.sendKeyBehavior"
+    private static let linkPreviewsEnabledDefaultsKey = "io.alkem.messenger.linkPreviewsEnabled"
 
     private static func loadSavedConfig() -> AppConnectionConfig {
         guard let data = UserDefaults.standard.data(forKey: configDefaultsKey),
@@ -198,5 +242,16 @@ struct AlkemioMacApp: App {
 
     private static func persistSendKeyBehavior(_ behavior: SendKeyBehavior) {
         UserDefaults.standard.set(behavior.rawValue, forKey: sendKeyBehaviorDefaultsKey)
+    }
+
+    private static func loadSavedLinkPreviewsEnabled() -> Bool {
+        guard let value = UserDefaults.standard.object(forKey: linkPreviewsEnabledDefaultsKey) as? Bool else {
+            return true
+        }
+        return value
+    }
+
+    private static func persistLinkPreviewsEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: linkPreviewsEnabledDefaultsKey)
     }
 }

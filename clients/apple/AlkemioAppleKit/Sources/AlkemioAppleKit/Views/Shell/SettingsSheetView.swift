@@ -45,6 +45,13 @@ public struct SettingsSheetView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     #endif
+                    Toggle(
+                        "Show URL link previews",
+                        isOn: Binding(
+                            get: { store.linkPreviewsEnabled },
+                            set: { store.setLinkPreviewsEnabled($0) }
+                        )
+                    )
                     Toggle("Show archived chats", isOn: $store.showArchivedRooms)
                         .onChange(of: store.showArchivedRooms) { _, _ in
                             store.refreshCachedRooms()
@@ -67,7 +74,7 @@ public struct SettingsSheetView: View {
             .formStyle(.grouped)
         }
         .padding(20)
-        .frame(width: 460, height: 430)
+        .frame(width: 460, height: 460)
     }
 
     #if os(macOS)

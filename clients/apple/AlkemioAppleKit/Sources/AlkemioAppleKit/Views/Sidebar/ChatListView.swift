@@ -120,6 +120,11 @@ public struct ChatListView: View {
                                 store.selectRoom(room.id)
                             }
                             .contextMenu {
+                                Button(room.isMuted ? "Unmute Notifications" : "Mute Notifications") {
+                                    Task {
+                                        await store.setMuted(roomId: room.id, muted: !room.isMuted)
+                                    }
+                                }
                                 Button(room.isPinned ? "Unpin" : "Pin to Top") {
                                     Task {
                                         await store.setPinned(roomId: room.id, pinned: !room.isPinned)
@@ -245,7 +250,11 @@ private struct ChatListRowView: View {
 
     @ViewBuilder
     private var previewText: some View {
-        if let draft = room.draftText, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let typing = store.typingIndicatorText(for: room) {
+            Text(typing)
+                .fontWeight(.medium)
+                .foregroundStyle(isSelected ? Color.white.opacity(0.95) : Color.accentColor)
+        } else if let draft = room.draftText, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             HStack(spacing: 3) {
                 Text("Draft:")
                     .fontWeight(.medium)

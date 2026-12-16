@@ -92,6 +92,21 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Notification payload emitted when a new unread message arrives in an unmuted room.
+public struct IncomingMessageNotification: Equatable, Sendable {
+    public let roomId: String
+    public let roomTitle: String
+    public let body: String
+    public let timestampMs: Int64?
+
+    public init(roomId: String, roomTitle: String, body: String, timestampMs: Int64?) {
+        self.roomId = roomId
+        self.roomTitle = roomTitle
+        self.body = body
+        self.timestampMs = timestampMs
+    }
+}
+
 /// Thin `@MainActor @Observable` UI state store wrapping the Rust `alkemio-ffi` engine.
 ///
 /// Keeps all protocol, sync, outbox, SQLite caching, and token refresh logic inside Rust while
@@ -118,6 +133,9 @@ public final class MessengerStore {
     public var historyNextBatch: String?
     public var isLoadingHistory: Bool = false
     public var scrollToMessageId: String?
+    /// Event ID before which the Telegram-style `"Unread Messages"` divider is rendered when
+    /// opening a room with unread messages. Cleared once the user reaches the bottom / marks read.
+    public private(set) var unreadDividerBeforeEventId: String?
 
     public var inspectorMode: InspectorMode = .none
     public var threadItems: [FfiTimelineItem] = []
@@ -160,6 +178,16 @@ public final class MessengerStore {
     public var sendKeyBehavior: SendKeyBehavior
     /// Called whenever `setSendKeyBehavior(_:)` updates the preference so the host app persists it.
     public var onSendKeyBehaviorChanged: ((SendKeyBehavior) -> Void)?
+    /// User-configurable toggle for automatic URL link preview cards (default `true`).
+    public var linkPreviewsEnabled: Bool
+    /// Called whenever `setLinkPreviewsEnabled(_:)` updates the preference so the host app persists it.
+    public var onLinkPreviewsEnabledChanged: ((Bool) -> Void)?
+    /// Called whenever the total unmuted unread badge label changes (`nil` when 0 or signed out).
+    public var onUnreadBadgeChanged: ((String?) -> Void)?
+    /// Called when a new unread message arrives in an unmuted room (after initial cold sync).
+    public var onIncomingUnreadNotification: ((IncomingMessageNotification) -> Void)?
+    /// Called when a room is marked read so delivered notifications for that room can be cleared.
+    public var onRoomMarkedRead: ((String) -> Void)?
 
     // MARK: - Dependencies & Internal Isolation State
 
@@ -181,7 +209,23 @@ public final class MessengerStore {
     private let retireTimeoutMs: UInt64
     private var draftSaveTask: Task<Void, Never>?
     private var typingResetTask: Task<Void, Never>?
+    private var highlightClearTask: Task<Void, Never>?
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
+    private enum UrlPreviewCacheEntry {
+        case loaded(FfiUrlPreview)
+        case empty
+    }
+    private var urlPreviewCache: [String: UrlPreviewCacheEntry] = [:]
+    private var inflightUrlPreviewTasks: [String: Task<FfiUrlPreview?, Never>] = [:]
+    /// Snapshot of unread state captured on `selectRoom` so cold history hydration can still place
+    /// the `"Unread Messages"` divider accurately and defer `markRead` until the user reaches bottom.
+    private var pendingUnreadOpenState: (unreadCount: UInt32, fullyReadEventId: String?)?
+    /// Unfiltered non-archived rooms snapshot used for Dock badge count & notification diffing
+    /// so switching sidebar filter pills (e.g. `Groups` or `Unread`) never skews badge totals.
+    private var allNonArchivedRooms: [FfiRoomSummary] = []
+    private var hasPrimedNotificationSnapshot: Bool = false
+    private var lastRoomNotificationSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?)] = [:]
+    private var lastPublishedDockBadge: String?
     /// Per-(room, threadRoot) in-memory reply drafts so switching threads or rooms can never
     /// leak or accidentally submit a draft into a different thread.
     private var threadDrafts: [String: String] = [:]
@@ -238,6 +282,22 @@ public final class MessengerStore {
     public var selectedRoom: FfiRoomSummary? {
         guard let selectedRoomId else { return nil }
         return rooms.first(where: { $0.id == selectedRoomId })
+            ?? allNonArchivedRooms.first(where: { $0.id == selectedRoomId })
+    }
+
+    public var myActorId: String? {
+        myProfile?.id
+    }
+
+    public var totalUnmutedUnreadCount: UInt32 {
+        Self.computeUnmutedUnreadCount(
+            rooms: allNonArchivedRooms,
+            isSignedIn: sessionState == .signedIn
+        )
+    }
+
+    public var dockBadgeLabel: String? {
+        Self.formatDockBadgeLabel(unreadCount: totalUnmutedUnreadCount)
     }
 
     public var activeThreadRootItem: FfiTimelineItem? {
@@ -253,6 +313,7 @@ public final class MessengerStore {
         oauthAuthorizer: OAuthAuthorizer? = nil,
         featureFlags: FeatureFlags = .mvp,
         sendKeyBehavior: SendKeyBehavior = .enter,
+        linkPreviewsEnabled: Bool = true,
         retireTimeoutMs: UInt64 = 5_000,
         clientFactory: @escaping ClientFactory = { config, store in
             try AlkemioClient(config: config, secureStore: store)
@@ -264,6 +325,7 @@ public final class MessengerStore {
         self.oauthAuthorizer = oauthAuthorizer ?? SystemBrowserOAuthAuthorizer()
         self.featureFlags = featureFlags
         self.sendKeyBehavior = sendKeyBehavior
+        self.linkPreviewsEnabled = linkPreviewsEnabled
         self.retireTimeoutMs = retireTimeoutMs
         self.clientFactory = clientFactory
     }
@@ -272,6 +334,74 @@ public final class MessengerStore {
         guard sendKeyBehavior != behavior else { return }
         sendKeyBehavior = behavior
         onSendKeyBehaviorChanged?(behavior)
+    }
+
+    public func setLinkPreviewsEnabled(_ enabled: Bool) {
+        guard linkPreviewsEnabled != enabled else { return }
+        linkPreviewsEnabled = enabled
+        onLinkPreviewsEnabledChanged?(enabled)
+    }
+
+    // MARK: - Pure WP-M2e Helpers (Unit-Testable)
+
+    /// Computes the event ID directly before which the `"Unread Messages"` divider should appear.
+    ///
+    /// - Returns `nil` when `unreadCount == 0` or `timeline` is empty.
+    /// - If `fullyReadEventId` is found in `timeline` with at least one newer item after it,
+    ///   places the divider directly after `fullyReadEventId` (i.e. before `timeline[idx + 1]`).
+    /// - Otherwise falls back to before the last `min(Int(unreadCount), timeline.count)` items.
+    public static func computeUnreadDividerEventId(
+        unreadCount: UInt32,
+        fullyReadEventId: String?,
+        timeline: [FfiTimelineItem]
+    ) -> String? {
+        guard unreadCount > 0, !timeline.isEmpty else { return nil }
+        if let fullyReadEventId,
+           let idx = timeline.firstIndex(where: { $0.id == fullyReadEventId }),
+           idx + 1 < timeline.count
+        {
+            return timeline[idx + 1].id
+        }
+        let count = min(Int(unreadCount), timeline.count)
+        let firstUnreadIndex = timeline.count - count
+        return timeline[firstUnreadIndex].id
+    }
+
+    /// Returns `true` when an outgoing sent message has been read by at least one peer in `room`.
+    public static func isOutgoingMessageRead(
+        item: FfiTimelineItem,
+        room: FfiRoomSummary,
+        myActorId: String?
+    ) -> Bool {
+        guard item.sendState == .sent,
+              let myActorId,
+              item.senderId == myActorId
+        else { return false }
+        if let peerReadId = room.peerReadEventId, item.id == peerReadId {
+            return true
+        }
+        if let peerTs = room.peerReadUpToTsMs, item.timestampMs <= peerTs {
+            return true
+        }
+        return false
+    }
+
+    /// Computes total unread count across unmuted conversations (0 when signed out).
+    public static func computeUnmutedUnreadCount(
+        rooms: [FfiRoomSummary],
+        isSignedIn: Bool
+    ) -> UInt32 {
+        guard isSignedIn else { return 0 }
+        return rooms.reduce(into: UInt32(0)) { total, room in
+            guard !room.isMuted else { return }
+            total = total.addingReportingOverflow(room.unreadCount).partialValue
+        }
+    }
+
+    /// Formats a macOS Dock badge label (`nil` when 0, `"99+"` when > 99).
+    public static func formatDockBadgeLabel(unreadCount: UInt32) -> String? {
+        guard unreadCount > 0 else { return nil }
+        return unreadCount > 99 ? "99+" : "\(unreadCount)"
     }
 
     // MARK: - Lifecycle & Authentication
@@ -311,6 +441,7 @@ public final class MessengerStore {
                 await attachAndStartSync(client: client, expectedSessionEpoch: restoredEpoch)
                 if authTransitionEpoch == transitionEpoch, sessionEpoch == restoredEpoch {
                     sessionState = .signedIn
+                    publishDockBadgeIfChanged()
                 }
             } else {
                 sessionState = .signedOut
@@ -390,6 +521,7 @@ public final class MessengerStore {
             await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
             if authTransitionEpoch == transitionEpoch, sessionEpoch == loginEpoch {
                 sessionState = .signedIn
+                publishDockBadgeIfChanged()
             }
         } catch OAuthAuthorizerError.cancelled {
             if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
@@ -463,6 +595,7 @@ public final class MessengerStore {
             await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
             if authTransitionEpoch == transitionEpoch, sessionEpoch == loginEpoch {
                 sessionState = .signedIn
+                publishDockBadgeIfChanged()
             }
         } catch {
             if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
@@ -583,6 +716,11 @@ public final class MessengerStore {
             eventSubscription?.cancel()
             eventSubscription = nil
             inflightMediaTasks.removeAll()
+            for task in inflightUrlPreviewTasks.values {
+                task.cancel()
+            }
+            inflightUrlPreviewTasks.removeAll()
+            urlPreviewCache.removeAll()
             client = nil
         }
         // `existing.shutdown(...)` has already signalled Rust cancellation on all in-flight
@@ -695,14 +833,27 @@ public final class MessengerStore {
             task.cancel()
         }
         inflightMediaTasks.removeAll()
+        for task in inflightUrlPreviewTasks.values {
+            task.cancel()
+        }
+        inflightUrlPreviewTasks.removeAll()
+        urlPreviewCache.removeAll()
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
         syncStatus = .disconnected
         sessionState = .signedOut
         rooms = []
+        allNonArchivedRooms = []
+        hasPrimedNotificationSnapshot = false
+        lastRoomNotificationSnapshot.removeAll()
+        publishDockBadgeIfChanged()
         selectedRoomId = nil
         timeline = []
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
         scrollToMessageId = nil
+        unreadDividerBeforeEventId = nil
+        pendingUnreadOpenState = nil
         pinnedSearchMessage = nil
         threadItems = []
         threadComposerText = ""
@@ -784,12 +935,71 @@ public final class MessengerStore {
     public func refreshCachedRooms() {
         guard let client else { return }
         do {
-            rooms = try client.cachedConversations(
+            let loaded = try client.cachedConversations(
                 filter: selectedFilter.ffiFilter,
                 includeArchived: showArchivedRooms
             )
+            rooms = loaded
+            if selectedFilter == .all && !showArchivedRooms {
+                allNonArchivedRooms = loaded
+            } else {
+                allNonArchivedRooms = (try? client.cachedConversations(
+                    filter: .all,
+                    includeArchived: false
+                )) ?? loaded
+            }
+            processRoomNotificationsAndBadge(for: allNonArchivedRooms)
         } catch {
             errorBanner = describeError(error)
+        }
+    }
+
+    private func processRoomNotificationsAndBadge(for latestRooms: [FfiRoomSummary]) {
+        publishDockBadgeIfChanged()
+
+        if !hasPrimedNotificationSnapshot {
+            hasPrimedNotificationSnapshot = true
+            lastRoomNotificationSnapshot = Dictionary(
+                uniqueKeysWithValues: latestRooms.map {
+                    ($0.id, (unreadCount: $0.unreadCount, lastMessageTsMs: $0.lastMessageTsMs))
+                }
+            )
+            return
+        }
+
+        var nextSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?)] = [:]
+        nextSnapshot.reserveCapacity(latestRooms.count)
+        for room in latestRooms {
+            let prev = lastRoomNotificationSnapshot[room.id]
+            nextSnapshot[room.id] = (unreadCount: room.unreadCount, lastMessageTsMs: room.lastMessageTsMs)
+
+            guard !room.isMuted, room.unreadCount > 0 else { continue }
+            let unreadIncreased: Bool
+            if let prev {
+                unreadIncreased = room.unreadCount > prev.unreadCount
+                    || (room.lastMessageTsMs != nil && room.lastMessageTsMs != prev.lastMessageTsMs && room.unreadCount >= prev.unreadCount)
+            } else {
+                unreadIncreased = true
+            }
+            if unreadIncreased {
+                let body = room.lastMessagePreview?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let notification = IncomingMessageNotification(
+                    roomId: room.id,
+                    roomTitle: room.title,
+                    body: (body?.isEmpty == false ? body! : "New message"),
+                    timestampMs: room.lastMessageTsMs
+                )
+                onIncomingUnreadNotification?(notification)
+            }
+        }
+        lastRoomNotificationSnapshot = nextSnapshot
+    }
+
+    private func publishDockBadgeIfChanged() {
+        let label = dockBadgeLabel
+        if label != lastPublishedDockBadge {
+            lastPublishedDockBadge = label
+            onUnreadBadgeChanged?(label)
         }
     }
 
@@ -801,6 +1011,8 @@ public final class MessengerStore {
         }
         roomSelectionEpoch &+= 1
         searchRequestEpoch &+= 1
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
         isSearching = false
         selectedRoomId = roomId
         composerMode = .normal
@@ -816,11 +1028,26 @@ public final class MessengerStore {
             threadComposerText = ""
         }
 
-        // Restore per-room draft instantly from room summary projection.
-        composerText = rooms.first(where: { $0.id == roomId })?.draftText ?? ""
+        let initialRoom = rooms.first(where: { $0.id == roomId })
+            ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+        let initialUnreadCount = initialRoom?.unreadCount ?? 0
+        let initialFullyReadEventId = initialRoom?.fullyReadEventId
+        pendingUnreadOpenState = (
+            unreadCount: initialUnreadCount,
+            fullyReadEventId: initialFullyReadEventId
+        )
 
-        // Paint instantly from SQLite (<16ms TDLib pattern), then hydrate history & mark read.
+        // Restore per-room draft instantly from room summary projection.
+        composerText = initialRoom?.draftText ?? ""
+
+        // Paint instantly from SQLite (<16ms TDLib pattern), then hydrate history.
         refreshCachedTimeline(for: roomId)
+        unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
+            unreadCount: initialUnreadCount,
+            fullyReadEventId: initialFullyReadEventId,
+            timeline: timeline
+        )
+
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
         Task {
@@ -829,6 +1056,19 @@ public final class MessengerStore {
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
             else { return }
+
+            // Recompute unread divider if initial cache was empty before history hydration.
+            if self.unreadDividerBeforeEventId == nil,
+               let pending = self.pendingUnreadOpenState,
+               pending.unreadCount > 0
+            {
+                self.unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
+                    unreadCount: pending.unreadCount,
+                    fullyReadEventId: pending.fullyReadEventId,
+                    timeline: self.timeline
+                )
+            }
+
             if self.inspectorMode == .roomInfo {
                 await self.loadMembers(for: roomId)
             }
@@ -836,9 +1076,63 @@ public final class MessengerStore {
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
             else { return }
-            if let newest = self.timeline.last, newest.roomId == roomId {
+
+            // Telegram behavior: when opening a room WITH unread messages, do NOT eagerly call
+            // `markRead` while unread items sit below the divider; wait until the user reaches the
+            // bottom or taps the floating scroll-to-bottom button.
+            let openedWithUnread = (self.pendingUnreadOpenState?.unreadCount ?? 0) > 0
+            if !openedWithUnread,
+               let newest = self.timeline.last,
+               newest.roomId == roomId,
+               newest.sendState == .sent,
+               newest.id != initialFullyReadEventId
+            {
                 await self.markLatestRead(roomId: roomId, eventId: newest.id, threadRootId: nil)
+                self.onRoomMarkedRead?(roomId)
             }
+        }
+    }
+
+    /// Marks the currently open room read up to the latest sent timeline item when the user
+    /// reaches the bottom of the timeline or taps the floating scroll-to-bottom button.
+    public func markCurrentRoomReadIfNeeded(force: Bool = false) async {
+        guard let roomId = selectedRoomId,
+              let newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })
+        else { return }
+
+        let currentUnread = selectedRoom?.unreadCount ?? 0
+        let hasUnreadDivider = unreadDividerBeforeEventId != nil
+        let hasPendingUnread = (pendingUnreadOpenState?.unreadCount ?? 0) > 0
+        guard force || currentUnread > 0 || hasUnreadDivider || hasPendingUnread else { return }
+
+        let capturedEpoch = sessionEpoch
+        let capturedSelection = roomSelectionEpoch
+        unreadDividerBeforeEventId = nil
+        pendingUnreadOpenState = nil
+        await markLatestRead(roomId: roomId, eventId: newest.id, threadRootId: nil)
+        guard sessionEpoch == capturedEpoch,
+              roomSelectionEpoch == capturedSelection,
+              selectedRoomId == roomId
+        else { return }
+        onRoomMarkedRead?(roomId)
+        refreshCachedRooms()
+    }
+
+    /// Scrolls to and briefly highlights a message in the current timeline (e.g. clicking a reply quote).
+    public func jumpToMessage(id: String) {
+        highlightClearTask?.cancel()
+        scrollToMessageId = id
+        let capturedEpoch = sessionEpoch
+        let capturedSelection = roomSelectionEpoch
+        highlightClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionEpoch == capturedEpoch,
+                  self.roomSelectionEpoch == capturedSelection,
+                  self.scrollToMessageId == id
+            else { return }
+            self.scrollToMessageId = nil
         }
     }
 
@@ -996,6 +1290,59 @@ public final class MessengerStore {
                 forKey: stagingScopeKey(roomId: roomId, threadRootId: nil)
             )
         }
+    }
+
+    /// Telegram speed shortcut: pressing `↑` in an empty main composer begins editing the user's
+    /// most recent non-redacted sent text message in the current room.
+    @discardableResult
+    public func beginEditLastOwnMessage() -> Bool {
+        guard composerMode == .normal,
+              composerText.isEmpty,
+              currentStagedAttachments.isEmpty,
+              let myId = myActorId
+        else { return false }
+
+        guard let target = timeline.last(where: {
+            $0.senderId == myId
+                && !$0.isRedacted
+                && $0.sendState == .sent
+                && $0.mediaMxcUri == nil
+                && !$0.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else {
+            return false
+        }
+        beginEdit(item: target)
+        return true
+    }
+
+    /// Telegram speed shortcut: pressing `Esc` cancels active reply or edit composer mode.
+    @discardableResult
+    public func handleEscapeKey() -> Bool {
+        guard composerMode != .normal else { return false }
+        cancelComposerMode()
+        return true
+    }
+
+    /// Human-readable live typing indicator for a room, excluding the signed-in user.
+    public func typingIndicatorText(for room: FfiRoomSummary) -> String? {
+        let others = room.typingActorIds.filter { $0 != myActorId }
+        guard !others.isEmpty else { return nil }
+        if room.kind == .direct {
+            return "typing…"
+        }
+        if room.id == selectedRoomId && !roomMembers.isEmpty {
+            let names: [String] = others.compactMap { actorId in
+                roomMembers.first(where: { $0.actorId == actorId })?.displayName
+            }
+            if names.count == 1 {
+                return "\(names[0]) is typing…"
+            } else if names.count == 2 {
+                return "\(names[0]), \(names[1]) are typing…"
+            } else if names.count > 2 {
+                return "\(names[0]) and \(names.count - 1) others are typing…"
+            }
+        }
+        return others.count == 1 ? "typing…" : "\(others.count) people are typing…"
     }
 
     private func stagingScopeKey(roomId: String, threadRootId: String? = nil) -> String {
@@ -1748,6 +2095,16 @@ public final class MessengerStore {
         }
     }
 
+    public func setMuted(roomId: String, muted: Bool) async {
+        guard let client else { return }
+        do {
+            try await client.setRoomMuted(roomUuid: roomId, muted: muted)
+            refreshCachedRooms()
+        } catch {
+            errorBanner = describeError(error)
+        }
+    }
+
     public func loadMembers(for roomId: String) async {
         guard let client else { return }
         let capturedEpoch = sessionEpoch
@@ -1873,6 +2230,56 @@ public final class MessengerStore {
         }
     }
 
+    /// Fetches and caches an SSRF-safe URL link preview via Rust (`alkemio-core`).
+    ///
+    /// Returns `nil` immediately when `linkPreviewsEnabled == false`. Coalesces concurrent fetches
+    /// for the same URL and caches results in memory for the current session (cleared on sign-out
+    /// or server switch).
+    public func urlPreview(for url: String) async -> FfiUrlPreview? {
+        guard linkPreviewsEnabled else { return nil }
+        if let cached = urlPreviewCache[url] {
+            switch cached {
+            case .loaded(let preview): return preview
+            case .empty: return nil
+            }
+        }
+        if let inflight = inflightUrlPreviewTasks[url] {
+            return await inflight.value
+        }
+        let capturedEpoch = sessionEpoch
+        guard let task = startUrlPreviewTask(url: url) else {
+            return nil
+        }
+        inflightUrlPreviewTasks[url] = task
+        let resolved = await task.value
+        if self.sessionEpoch == capturedEpoch {
+            inflightUrlPreviewTasks.removeValue(forKey: url)
+            if let resolved {
+                urlPreviewCache[url] = .loaded(resolved)
+            } else {
+                urlPreviewCache[url] = .empty
+            }
+        }
+        return resolved
+    }
+
+    private func startUrlPreviewTask(url: String) -> Task<FfiUrlPreview?, Never>? {
+        guard let fetchedClient = client else { return nil }
+        let box = ClientBox(fetchedClient)
+        let opId = beginProfileOperation()
+        return Task<FfiUrlPreview?, Never> { @MainActor [weak self] in
+            let resolved: FfiUrlPreview?
+            do {
+                resolved = try await box.client?.fetchUrlPreview(url: url)
+            } catch {
+                resolved = nil
+            }
+            box.client = nil
+            self?.endProfileOperation(opId)
+            return resolved
+        }
+    }
+
     /// Resolves an `mxc://` URI to a local disk cache file via Rust's authenticated Bearer media
     /// pipeline + LRU disk cache (`alkemio-store`).
     ///
@@ -1970,7 +2377,7 @@ public final class MessengerStore {
         return nil
     }
 
-    public func loadMyProfile() async {
+    public func loadMyProfile(silent: Bool = false) async {
         guard sessionState == .signedIn, client != nil else {
             return
         }
@@ -2010,7 +2417,7 @@ public final class MessengerStore {
                 )
             }
         } catch {
-            if sessionEpoch == capturedSession {
+            if !silent && sessionEpoch == capturedSession {
                 errorBanner = describeError(error)
             }
         }

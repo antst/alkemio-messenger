@@ -11,9 +11,15 @@ public struct TimelineView: View {
     @State private var showComposerEmojiPicker: Bool = false
     @State private var composerInsertion: ComposerInsertionRequest?
     /// Tracks the last room + tail message ID so room switching opens instantly at the bottom
-    /// via `.defaultScrollAnchor(.bottom)` without any visible scroll-through animation.
+    /// or unread divider without any visible scroll-through animation.
     @State private var observedRoomId: String?
     @State private var observedLastMessageId: String?
+    @State private var isAtBottom: Bool = true
+    @State private var hasCompletedInitialPositioningForRoomId: String?
+    @State private var snappedUnreadDividerForRoomId: String?
+
+    private static let unreadDividerAnchorId = "__alkemio_unread_divider__"
+    private static let bottomAnchorId = "__alkemio_timeline_bottom__"
 
     public init(store: MessengerStore) {
         self.store = store
@@ -83,7 +89,12 @@ public struct TimelineView: View {
                 Text(room.title)
                     .font(.system(size: 14.5, weight: .semibold))
                     .lineLimit(1)
-                if let topic = room.topic, !topic.isEmpty {
+                if let typing = store.typingIndicatorText(for: room) {
+                    Text(typing)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                } else if let topic = room.topic, !topic.isEmpty {
                     Text(topic)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -136,25 +147,42 @@ public struct TimelineView: View {
         let item: FfiTimelineItem
         let showSenderHeader: Bool
         let showDateDivider: Bool
+        let showUnreadDividerBefore: Bool
+        let isOutgoing: Bool
+        let isReadByPeer: Bool
         let replyTarget: FfiTimelineItem?
         var id: String { item.id }
     }
 
-    private func buildTimelineRows(from items: [FfiTimelineItem]) -> [TimelineRowModel] {
+    private func buildTimelineRows(
+        from items: [FfiTimelineItem],
+        room: FfiRoomSummary
+    ) -> [TimelineRowModel] {
         var itemsById: [String: FfiTimelineItem] = Dictionary(minimumCapacity: items.count)
         for item in items {
             itemsById[item.id] = item
         }
+        let myActorId = store.myActorId
+        let dividerEventId = store.unreadDividerBeforeEventId
         var rows: [TimelineRowModel] = []
         rows.reserveCapacity(items.count)
         var previous: FfiTimelineItem?
         for item in items {
             let replyTarget = item.replyToId.flatMap { itemsById[$0] }
+            let isOutgoing = (myActorId != nil && item.senderId == myActorId)
+            let isReadByPeer = MessengerStore.isOutgoingMessageRead(
+                item: item,
+                room: room,
+                myActorId: myActorId
+            )
             rows.append(
                 TimelineRowModel(
                     item: item,
                     showSenderHeader: shouldShowSenderHeader(item: item, previous: previous),
                     showDateDivider: shouldShowDateDivider(item: item, previous: previous),
+                    showUnreadDividerBefore: dividerEventId == item.id,
+                    isOutgoing: isOutgoing,
+                    isReadByPeer: isReadByPeer,
                     replyTarget: replyTarget
                 )
             )
@@ -164,7 +192,7 @@ public struct TimelineView: View {
     }
 
     private func messageList(room: FfiRoomSummary) -> some View {
-        let rows = buildTimelineRows(from: store.timeline)
+        let rows = buildTimelineRows(from: store.timeline, room: room)
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
@@ -198,24 +226,71 @@ public struct TimelineView: View {
                             datePill(timestampMs: row.item.timestampMs)
                         }
 
+                        if row.showUnreadDividerBefore {
+                            unreadDividerView
+                                .id(Self.unreadDividerAnchorId)
+                        }
+
                         MessageRowView(
                             item: row.item,
                             showSenderHeader: row.showSenderHeader,
+                            isOutgoing: row.isOutgoing,
+                            isReadByPeer: row.isReadByPeer,
                             isHighlighted: store.scrollToMessageId == row.item.id,
                             replyTarget: row.replyTarget,
                             store: store
                         )
                         .id(row.id)
                     }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.bottomAnchorId)
+                        .onAppear {
+                            isAtBottom = true
+                            if hasCompletedInitialPositioningForRoomId == room.id {
+                                Task { await store.markCurrentRoomReadIfNeeded() }
+                            }
+                        }
+                        .onDisappear {
+                            isAtBottom = false
+                        }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
             .defaultScrollAnchor(.bottom)
             .id(room.id)
+            .overlay(alignment: .bottomTrailing) {
+                if !isAtBottom {
+                    scrollToBottomButton(unreadCount: room.unreadCount) {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(Self.bottomAnchorId, anchor: .bottom)
+                        }
+                        isAtBottom = true
+                        Task { await store.markCurrentRoomReadIfNeeded(force: true) }
+                    }
+                    .padding(.trailing, 18)
+                    .padding(.bottom, 14)
+                }
+            }
             .onAppear {
                 observedRoomId = room.id
                 observedLastMessageId = store.timeline.last?.id
+                hasCompletedInitialPositioningForRoomId = nil
+                snappedUnreadDividerForRoomId = nil
+
+                if store.unreadDividerBeforeEventId != nil {
+                    snapToUnreadDivider(proxy: proxy, roomId: room.id)
+                } else {
+                    isAtBottom = true
+                    hasCompletedInitialPositioningForRoomId = room.id
+                }
+            }
+            .onChange(of: store.unreadDividerBeforeEventId) { _, dividerId in
+                if dividerId != nil, snappedUnreadDividerForRoomId != room.id {
+                    snapToUnreadDivider(proxy: proxy, roomId: room.id)
+                }
             }
             .onChange(of: store.scrollToMessageId) { _, targetId in
                 if let targetId {
@@ -232,17 +307,80 @@ public struct TimelineView: View {
                 observedLastMessageId = lastId
 
                 // Only animate when a genuinely new message arrives in the already-open room
-                // (never on room switch or initial cold hydration, where `.defaultScrollAnchor(.bottom)`
-                // already opens instantaneously at the bottom).
-                if isSameOpenRoom, hadPreviousTail, isNewTail, store.scrollToMessageId == nil,
-                   let lastId
+                // AND the user is currently at the bottom (never yank a scrolled-up reader or
+                // animate on room switch / initial cold hydration).
+                if isSameOpenRoom, hadPreviousTail, isNewTail, isAtBottom,
+                   store.scrollToMessageId == nil,
+                   store.unreadDividerBeforeEventId == nil
                 {
                     withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(lastId, anchor: .bottom)
+                        proxy.scrollTo(Self.bottomAnchorId, anchor: .bottom)
                     }
                 }
             }
         }
+    }
+
+    private func snapToUnreadDivider(proxy: ScrollViewProxy, roomId: String) {
+        snappedUnreadDividerForRoomId = roomId
+        isAtBottom = false
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            proxy.scrollTo(Self.unreadDividerAnchorId, anchor: UnitPoint(x: 0.5, y: 0.25))
+        }
+        DispatchQueue.main.async {
+            if store.selectedRoomId == roomId {
+                hasCompletedInitialPositioningForRoomId = roomId
+            }
+        }
+    }
+
+    private var unreadDividerView: some View {
+        HStack(spacing: 10) {
+            Rectangle()
+                .fill(Color.accentColor.opacity(0.35))
+                .frame(height: 1)
+            Text("Unread Messages")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.12), in: Capsule())
+            Rectangle()
+                .fill(Color.accentColor.opacity(0.35))
+                .frame(height: 1)
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func scrollToBottomButton(
+        unreadCount: UInt32,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            ZStack(alignment: .top) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 36, height: 36)
+                    .background(.regularMaterial, in: Circle())
+                    .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+
+                if unreadCount > 0 {
+                    Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.accentColor, in: Capsule())
+                        .offset(y: -10)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help(unreadCount > 0 ? "Jump to bottom (\(unreadCount) unread)" : "Scroll to bottom")
     }
 
     private var composerBar: some View {
@@ -326,6 +464,12 @@ public struct TimelineView: View {
                         insertionRequest: composerInsertion,
                         onPasteAttachments: { pasted in
                             store.stagePastedAttachments(pasted)
+                        },
+                        onUpArrowInEmptyComposer: {
+                            store.beginEditLastOwnMessage()
+                        },
+                        onEscape: {
+                            store.handleEscapeKey()
                         }
                     ) {
                         Task { await store.submitComposerMessage() }
@@ -548,12 +692,15 @@ struct StagedAttachmentChipView: View {
 struct MessageRowView: View {
     let item: FfiTimelineItem
     let showSenderHeader: Bool
+    let isOutgoing: Bool
+    let isReadByPeer: Bool
     let isHighlighted: Bool
     let replyTarget: FfiTimelineItem?
     let store: MessengerStore
 
     @State private var isHovered: Bool = false
     @State private var showReactionPicker: Bool = false
+    @State private var showDeleteConfirmation: Bool = false
 
     private let quickEmojis = EmojiCatalog.defaultQuickEmojis
 
@@ -598,23 +745,29 @@ struct MessageRowView: View {
                 }
 
                 if let replyTarget {
-                    HStack(spacing: 6) {
-                        Rectangle()
-                            .fill(Color.accentColor)
-                            .frame(width: 2.5)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(replyTarget.senderName ?? "Reply")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                            Text(replyTarget.maskedPreviewText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                    Button {
+                        store.jumpToMessage(id: replyTarget.id)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Rectangle()
+                                .fill(Color.accentColor)
+                                .frame(width: 2.5)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(replyTarget.senderName ?? "Reply")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                Text(replyTarget.maskedPreviewText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
+                        .padding(.vertical, 3)
+                        .padding(.horizontal, 6)
+                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                     }
-                    .padding(.vertical, 3)
-                    .padding(.horizontal, 6)
-                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    .buttonStyle(.plain)
+                    .help("Jump to replied message")
                 }
 
                 if item.isRedacted {
@@ -625,11 +778,22 @@ struct MessageRowView: View {
                 } else {
                     mediaAttachmentView
                     if !item.bodyPlain.isEmpty || !item.richBlocks.isEmpty {
-                        RichMessageView(
-                            blocks: item.richBlocks,
-                            fallbackPlain: item.bodyPlain,
-                            fontSize: 13.5
-                        )
+                        HStack(alignment: .bottom, spacing: 6) {
+                            RichMessageView(
+                                blocks: item.richBlocks,
+                                fallbackPlain: item.bodyPlain,
+                                fontSize: 13.5
+                            )
+                            if !showSenderHeader && isOutgoing {
+                                sendStateIcon
+                                    .padding(.bottom, 1)
+                            }
+                        }
+                    } else if !showSenderHeader && isOutgoing {
+                        sendStateIcon
+                    }
+                    if store.linkPreviewsEnabled, let previewURL = item.firstPreviewableURL {
+                        UrlPreviewCardView(url: previewURL, store: store)
                     }
                 }
 
@@ -756,16 +920,31 @@ struct MessageRowView: View {
         }
         .onDisappear {
             showReactionPicker = false
+            showDeleteConfirmation = false
             isHovered = false
         }
         .onChange(of: store.selectedRoomId) { _, _ in
             showReactionPicker = false
+            showDeleteConfirmation = false
             isHovered = false
         }
         .onChange(of: item.isRedacted) { _, redacted in
             if redacted {
                 showReactionPicker = false
+                showDeleteConfirmation = false
             }
+        }
+        .confirmationDialog(
+            "Delete this message?",
+            isPresented: $showDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                Task { await store.redact(item: item) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This message will be removed for everyone in the conversation.")
         }
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -801,7 +980,7 @@ struct MessageRowView: View {
                 }
                 Divider()
                 Button("Delete Message", role: .destructive) {
-                    Task { await store.redact(item: item) }
+                    showDeleteConfirmation = true
                 }
             }
         }
@@ -915,14 +1094,29 @@ struct MessageRowView: View {
             Image(systemName: "clock")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .help("Sending…")
         case .sent:
-            Image(systemName: "checkmark")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            if isOutgoing {
+                if isReadByPeer {
+                    HStack(spacing: -5) {
+                        Image(systemName: "checkmark")
+                        Image(systemName: "checkmark")
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .help("Read")
+                } else {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .help("Sent")
+                }
+            }
         case .failed:
             Image(systemName: "exclamationmark.circle.fill")
                 .font(.caption2)
                 .foregroundStyle(.red)
+                .help("Failed to send")
         }
     }
 }

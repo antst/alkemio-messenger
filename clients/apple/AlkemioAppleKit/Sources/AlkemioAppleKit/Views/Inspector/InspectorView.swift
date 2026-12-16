@@ -286,6 +286,24 @@ public struct InspectorView: View {
 
                     Divider()
 
+                    Toggle(
+                        isOn: Binding(
+                            get: { room.isMuted },
+                            set: { muted in
+                                Task { await store.setMuted(roomId: room.id, muted: muted) }
+                            }
+                        )
+                    ) {
+                        Label(
+                            room.isMuted ? "Notifications Muted" : "Mute Notifications",
+                            systemImage: room.isMuted ? "bell.slash.fill" : "bell"
+                        )
+                        .font(.subheadline)
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider()
+
                     VStack(alignment: .leading, spacing: 8) {
                         Text("MEMBERS (\(store.roomMembers.count))")
                             .font(.caption2.weight(.semibold))

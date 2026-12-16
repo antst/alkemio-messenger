@@ -42,6 +42,11 @@ public struct MessengerShellView: View {
                 store.lightboxMedia = nil
             }
         }
+        .task(id: store.sessionState) {
+            if store.sessionState == .signedIn && store.myProfile == nil {
+                await store.loadMyProfile(silent: true)
+            }
+        }
     }
 
     private var workspaceLayout: some View {
