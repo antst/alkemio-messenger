@@ -2884,4 +2884,85 @@ async fn restore_head_preserved_across_refresh_legacy_absent_target_and_concurre
         "at-foreign",
         "stale manager logout must never delete a foreign selector's slot"
     );
+    drop(guard_mgr);
+
+    // 3d (Round 22 Finding 2): A cancelled blocked `SecureStore` write MUST keep the
+    // single-writer lease alive even after the last `TokenManager` handle is dropped,
+    // preventing a replacement manager from racing the still-running blocking write!
+    struct BlockingLeaseStore {
+        inner: InMemorySecureStore,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl SecureStore for BlockingLeaseStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)
+        }
+    }
+    let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+    let blk_store = Arc::new(BlockingLeaseStore {
+        inner: InMemorySecureStore::default(),
+        entered: Mutex::new(Some(enter_tx)),
+        release: Mutex::new(Some(rel_rx)),
+    });
+    let blk_mgr = TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        blk_store.clone(),
+    )
+    .unwrap();
+    let blk_sess = make_sess(actor_a, "dev-blk", "at-blk", "rt-blk", None);
+    let blk_task = tokio::spawn(async move {
+        let _ = blk_mgr.set_session(blk_sess).await;
+    });
+    tokio::task::spawn_blocking(move || enter_rx.recv().unwrap())
+        .await
+        .unwrap();
+    // Abort caller so the last `TokenManager` handle drops while `spawn_blocking` is STILL running!
+    blk_task.abort();
+    let _ = blk_task.await;
+    assert!(
+        matches!(
+            TokenManager::new(
+                OidcClient::hardened().unwrap(),
+                OidcConfig::default(),
+                blk_store.clone()
+            ),
+            Err(DomainError::Unavailable(_))
+        ),
+        "writer lease must remain held while cancelled blocking write is still in progress"
+    );
+    // Unblock the write and wait briefly for the blocking worker to drop its `Arc<TokenManagerInner>`.
+    let _ = rel_tx.send(());
+    let mut reacquired = false;
+    for _ in 0..40 {
+        if TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            blk_store.clone(),
+        )
+        .is_ok()
+        {
+            reacquired = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        reacquired,
+        "writer lease must be released once blocked storage job finishes"
+    );
 }

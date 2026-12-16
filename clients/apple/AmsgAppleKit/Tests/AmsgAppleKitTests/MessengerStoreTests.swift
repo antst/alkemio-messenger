@@ -679,4 +679,57 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(freshStore.sessionState, .signedOut)
         XCTAssertEqual(freshClient.issuedSubscriptions.first?.cancelled, true)
     }
+
+    /// Round 22 Finding 1: switching servers in `signIn(with:)` after `bootstrap()` MUST
+    /// release the previous signed-out client BEFORE `clientFactory` constructs the replacement
+    /// (so single-writer `EngineDirLock` and `StoreWriterLease` are already freed).
+    func testSignInWithChangedServerReleasesPreviousClientBeforeFactory() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("amsg-switch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        weak var firstClientRef: MockAmsgClient?
+        var factoryCalls = 0
+        var previousDeallocatedBeforeSecondFactory = false
+
+        let store = MessengerStore(
+            dataDir: tmpDir.path,
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in
+                factoryCalls += 1
+                if factoryCalls == 2 {
+                    previousDeallocatedBeforeSecondFactory = (firstClientRef == nil)
+                }
+                let created = MockAmsgClient()
+                if factoryCalls == 1 {
+                    firstClientRef = created
+                }
+                return created
+            }
+        )
+
+        // Bootstrap constructs client #1 (no saved session -> signedOut).
+        await store.bootstrap()
+        XCTAssertEqual(store.sessionState, .signedOut)
+        XCTAssertEqual(factoryCalls, 1)
+        XCTAssertNotNil(firstClientRef)
+
+        // Switching to a new server config MUST release client #1 before calling factory #2!
+        let altConfig = AppConnectionConfig(
+            homeserverURL: "https://alt.alkem.io",
+            graphqlURL: "https://alt.alkem.io/graphql",
+            serverName: "alt.alkem.io",
+            oauthClientID: "alkemio-messenger",
+            oauthRedirectURI: "io.alkem.messenger:/callback"
+        )
+        await store.signIn(with: altConfig)
+        XCTAssertTrue(
+            previousDeallocatedBeforeSecondFactory,
+            "previous signed-out client must be deallocated before creating replacement engine"
+        )
+        XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertEqual(store.connectionConfig, altConfig)
+    }
 }

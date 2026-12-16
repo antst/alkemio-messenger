@@ -7381,4 +7381,87 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
         .expect("session A must remain restored on disk");
     assert_eq!(restored.session.actor_id, actor_a);
     assert_eq!(restored.session.access_token, "at-a");
+
+    // Second live engine on the SAME `data_dir` MUST be rejected until `engine` drops!
+    assert!(matches!(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        ),
+        Err(DomainError::Unavailable(_))
+    ));
+    drop(engine);
+
+    // Part 2 (Round 22 Finding 3): `logout()` reconciling an earlier `RestoreHead` promotes
+    // and revokes the deferred rejected grant immediately without waiting for `shutdown()`!
+    revoked_bearers.lock().unwrap().clear();
+    let store2 = Arc::new(UncertainHeadStore {
+        inner: InMemorySecureStore::default(),
+        fail_head: AtomicBool::new(false),
+        wrote_once: AtomicBool::new(false),
+    });
+    let engine2 = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        store2.clone(),
+    )
+    .unwrap();
+    engine2
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-a2".into()),
+            access_token: "at-a2".into(),
+            refresh_token: Some("rt-a2".into()),
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+    let req2 = engine2.begin_login().await.unwrap();
+    *last_device.lock().unwrap() = req2.device_id.as_str().to_string();
+    store2.fail_head.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        engine2.complete_login("code-b2", &req2.state).await,
+        Err(DomainError::Storage(_))
+    ));
+    assert!(revoked_bearers.lock().unwrap().is_empty());
+
+    // Heal `head` writes and run `logout()` -> reconciles `RestoreHead`, clears A, AND
+    // promotes+revokes B (`Bearer at-b-deferred`)!
+    store2.fail_head.store(false, Ordering::SeqCst);
+    engine2.logout().await.unwrap();
+    for _ in 0..40 {
+        if revoked_bearers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Bearer at-b-deferred")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        revoked_bearers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Bearer at-b-deferred"),
+        "logout reconciling RestoreHead must promote and revoke deferred login grant"
+    );
+    engine2.shutdown().await.unwrap();
 }

@@ -409,7 +409,40 @@ async fn execute_pending_login_revocation(
     }
 }
 
-type DeferredUncertainRevocations = Vec<(Uuid, Arc<Mutex<LoginGrantState>>)>;
+#[derive(Default)]
+struct DeferredRevocationQueue {
+    /// Rejected login grants waiting for `TokenManager` to confirm `RestoreHead` rolled back
+    /// their selector on disk.
+    entries: Vec<(Uuid, Arc<Mutex<LoginGrantState>>)>,
+    /// Rollback notifications consumed by `logout()` / `shutdown()` / session switch before
+    /// `commit_task` registered the matching `(slot_id, grant_state)` — preserved so no
+    /// notification is ever lost to interleaving.
+    reconciled_unmatched: HashSet<Uuid>,
+}
+
+/// Registers a rejected uncertain login grant handle; if its `slot_id` was ALREADY reconciled
+/// and consumed by an interleaved `logout()` or `shutdown()`, immediately promotes it into
+/// `pending` and returns the ready entry so the caller can spawn detached revocation.
+async fn register_deferred_uncertain_login_revocation(
+    slot_id: Uuid,
+    grant_state: Arc<Mutex<LoginGrantState>>,
+    deferred: &Mutex<DeferredRevocationQueue>,
+    pending: &Mutex<Vec<PendingLoginRevocation>>,
+) -> Option<PendingLoginRevocation> {
+    let mut def = deferred.lock().await;
+    let mut pend = pending.lock().await;
+    if def.reconciled_unmatched.remove(&slot_id) {
+        let entry = PendingLoginRevocation {
+            id: Uuid::new_v4(),
+            state: grant_state,
+            in_flight: InFlightSlot::new(),
+        };
+        pend.push(entry.clone());
+        return Some(entry);
+    }
+    def.entries.push((slot_id, grant_state));
+    None
+}
 
 /// Moves any deferred uncertain login grants whose `RestoreHead` rollback has now been
 /// confirmed on disk by `TokenManager` into `pending_login_revocations` so they can be
@@ -417,24 +450,26 @@ type DeferredUncertainRevocations = Vec<(Uuid, Arc<Mutex<LoginGrantState>>)>;
 ///
 /// Strictly cancellation-safe: acquires `deferred` and `pending` locks BEFORE calling
 /// `tokens.take_reconciled_rejected_slots().await` as the final `.await`, then transfers
-/// matching grants synchronously with zero `.await` points so a shutdown timeout can never
-/// drop a consumed notification or deferred grant.
+/// matching grants synchronously with zero `.await` points (and retains any not-yet-registered
+/// slot IDs in `reconciled_unmatched`) so neither a timeout nor an interleaved `logout()` can
+/// ever drop a rollback notification or deferred grant.
 async fn promote_reconciled_login_revocations_into(
     tokens: &TokenManager,
-    deferred: &Mutex<DeferredUncertainRevocations>,
+    deferred: &Mutex<DeferredRevocationQueue>,
     pending: &Mutex<Vec<PendingLoginRevocation>>,
 ) -> Vec<PendingLoginRevocation> {
     let mut def = deferred.lock().await;
     let mut pend = pending.lock().await;
     let reconciled = tokens.take_reconciled_rejected_slots().await;
-    if reconciled.is_empty() {
+    def.reconciled_unmatched.extend(reconciled);
+    if def.reconciled_unmatched.is_empty() || def.entries.is_empty() {
         return Vec::new();
     }
-    let reconciled_set: HashSet<Uuid> = reconciled.into_iter().collect();
     let mut promoted = Vec::new();
-    let mut remaining = Vec::with_capacity(def.len());
-    for (slot_id, state) in def.drain(..) {
-        if reconciled_set.contains(&slot_id) {
+    let mut remaining = Vec::with_capacity(def.entries.len());
+    let entries = std::mem::take(&mut def.entries);
+    for (slot_id, state) in entries {
+        if def.reconciled_unmatched.remove(&slot_id) {
             let entry = PendingLoginRevocation {
                 id: Uuid::new_v4(),
                 state,
@@ -446,7 +481,7 @@ async fn promote_reconciled_login_revocations_into(
             remaining.push((slot_id, state));
         }
     }
-    *def = remaining;
+    def.entries = remaining;
     promoted
 }
 
@@ -814,7 +849,7 @@ pub struct MessengerEngine {
     /// immediate rollback failed; retained until `TokenManager` confirms `RestoreHead` rolled
     /// back the selector (at which point they promote into `pending_login_revocations`), so
     /// we NEVER revoke a restorable credential AND NEVER leak a rolled-back live grant.
-    deferred_uncertain_login_revocations: Arc<Mutex<DeferredUncertainRevocations>>,
+    deferred_uncertain_login_revocations: Arc<Mutex<DeferredRevocationQueue>>,
     /// Set if an in-flight `exchange_code` failed with an ambiguous transport/5xx error (never
     /// returning a bearer to revoke) so graceful `shutdown()` surfaces the risk to the quit prompt.
     ambiguous_login_activation: Arc<AtomicBool>,
@@ -953,7 +988,9 @@ impl MessengerEngine {
             closing_login_waiters: Arc::new(AtomicUsize::new(0)),
             active_login_exchanges: Arc::new(watch::channel(0).0),
             pending_login_revocations: Arc::new(Mutex::new(Vec::new())),
-            deferred_uncertain_login_revocations: Arc::new(Mutex::new(Vec::new())),
+            deferred_uncertain_login_revocations: Arc::new(Mutex::new(
+                DeferredRevocationQueue::default(),
+            )),
             ambiguous_login_activation: Arc::new(AtomicBool::new(false)),
             sync_worker: Arc::new(RwLock::new(None)),
             outbox_notify: Arc::new(Notify::new()),
@@ -1336,25 +1373,51 @@ impl MessengerEngine {
                         (session, g, displaced)
                     }
                     Err(err) => {
-                        drop(_lifecycle);
                         if let Some(slot_id) = err.uncertain_slot_id {
                             // Never revoke a credential that may have already become the
-                            // selected restorable session on disk; keep `LoginExchangeGuard`
-                            // active until `(slot_id, grant_state)` is registered in
-                            // `deferred_uncertain_login_revocations` so `shutdown()` cannot
-                            // race past registration and miss the handle.
-                            if let Some((grant_state, login_guard)) =
+                            // selected restorable session on disk; register `(slot_id, grant_state)`
+                            // BEFORE releasing `_lifecycle` and `login_guard` (and handle any
+                            // already-consumed rollback notification via `reconciled_unmatched`)
+                            // so neither `logout()` nor `shutdown()` can miss the handle.
+                            let ready_now = if let Some((grant_state, login_guard)) =
                                 ctx.revoke_guard.take_for_deferred_registration()
                             {
-                                deferred_uncertain_login_revocations
-                                    .lock()
-                                    .await
-                                    .push((slot_id, grant_state));
+                                let ready = register_deferred_uncertain_login_revocation(
+                                    slot_id,
+                                    grant_state,
+                                    &deferred_uncertain_login_revocations,
+                                    &pending_login_revocations,
+                                )
+                                .await;
                                 drop(login_guard);
+                                ready
                             } else {
                                 ambiguous_login_activation.store(true, Ordering::Release);
+                                None
+                            };
+                            drop(_lifecycle);
+                            if let Some(entry) = ready_now {
+                                let http_bg = http.clone();
+                                let oidc_bg = oidc.clone();
+                                let oidc_cfg_bg = oidc_config.clone();
+                                let hs_bg = homeserver_url.clone();
+                                let pending_bg = pending_login_revocations.clone();
+                                let amb_bg = ambiguous_login_activation.clone();
+                                tokio::spawn(async move {
+                                    let _ = execute_pending_login_revocation(
+                                        entry,
+                                        http_bg,
+                                        oidc_bg,
+                                        oidc_cfg_bg,
+                                        hs_bg,
+                                        pending_bg,
+                                        amb_bg,
+                                    )
+                                    .await;
+                                });
                             }
                         } else {
+                            drop(_lifecycle);
                             ctx.revoke_guard.revoke_now().await;
                         }
                         return Err(err.error);
@@ -1764,6 +1827,7 @@ impl MessengerEngine {
                     .deferred_uncertain_login_revocations
                     .lock()
                     .await
+                    .entries
                     .is_empty()
             {
                 return Err(DomainError::Network(

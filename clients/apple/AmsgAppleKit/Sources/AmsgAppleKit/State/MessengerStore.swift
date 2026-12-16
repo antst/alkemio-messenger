@@ -206,12 +206,14 @@ public final class MessengerStore {
 
         let activeConfig = candidateConfig ?? connectionConfig
         let previousConfig = connectionConfig
-        let previousClient = client
+        let switchedServer = activeConfig != connectionConfig
 
-        if activeConfig != connectionConfig {
+        if switchedServer {
             activeSubscriptionEpoch &+= 1
             eventSubscription?.cancel()
             eventSubscription = nil
+            // Release the signed-out client BEFORE constructing the replacement so its
+            // single-writer `EngineDirLock` and `StoreWriterLease` are released first.
             client = nil
             connectionConfig = activeConfig
         }
@@ -251,14 +253,18 @@ public final class MessengerStore {
             }
         } catch OAuthAuthorizerError.cancelled {
             if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
-                connectionConfig = previousConfig
-                client = previousClient
+                if switchedServer {
+                    client = nil
+                    connectionConfig = previousConfig
+                }
                 sessionState = .signedOut
             }
         } catch {
             if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
-                connectionConfig = previousConfig
-                client = previousClient
+                if switchedServer {
+                    client = nil
+                    connectionConfig = previousConfig
+                }
                 sessionState = .signedOut
                 errorBanner = describeError(error)
             }

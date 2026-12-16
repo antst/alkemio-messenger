@@ -758,192 +758,188 @@ impl TokenManager {
             let client_id = self.inner.config.client_id.clone();
             #[cfg(test)]
             let hooks = self.inner.hooks.clone();
-            run_store_op_holding_state_custom(
-                self.inner.state.clone(),
-                self.inner.store.clone(),
-                move |st, store| {
-                    if st.closed || publish_gate.is_closed() {
-                        return Err(
-                            DomainError::Unavailable("token manager is shut down".into()).into(),
-                        );
-                    }
-                    // Resolve any outstanding `RestoreHead` rollback BEFORE mutating storage.
-                    if st.persistence.is_restore_head() {
-                        reconcile_persistence_in_state(store, st, &client_id)?;
-                    }
-                    // Fail BEFORE any write/delete if the current selector cannot be read.
-                    let (current_head, has_head_key) = read_head_only(store)?;
-                    let previous_target = if has_head_key {
-                        HeadTarget::Present(current_head.clone())
-                    } else {
-                        HeadTarget::Absent
-                    };
+            run_store_op_holding_state_custom(self.inner.clone(), move |st, store| {
+                if st.closed || publish_gate.is_closed() {
+                    return Err(
+                        DomainError::Unavailable("token manager is shut down".into()).into(),
+                    );
+                }
+                // Resolve any outstanding `RestoreHead` rollback BEFORE mutating storage.
+                if st.persistence.is_restore_head() {
+                    reconcile_persistence_in_state(store, st, &client_id)?;
+                }
+                // Fail BEFORE any write/delete if the current selector cannot be read.
+                let (current_head, has_head_key) = read_head_only(store)?;
+                let previous_target = if has_head_key {
+                    HeadTarget::Present(current_head.clone())
+                } else {
+                    HeadTarget::Absent
+                };
 
-                    match replacement {
-                        Some((new_sess, new_meta)) => {
-                            // Stage into a fresh UUID-keyed slot so concurrent managers sharing
-                            // a Keychain can NEVER collide on a staging key or mismatch `head.id`.
-                            let next_id = Uuid::new_v4();
-                            let next_key = slot_key(next_id);
-                            let slot_payload = CredentialSlot {
-                                id: next_id,
-                                record: StoredSessionRecord {
-                                    session: new_sess.clone(),
-                                    oauth_client_id: client_id.clone(),
-                                },
-                            };
-                            let slot_raw = serde_json::to_string(&slot_payload).map_err(|e| {
-                                DomainError::Storage(format!("serialize credential slot: {e}"))
-                            })?;
-                            // Step 2: Stage credentials into the unique unreferenced slot. `head`
-                            // is untouched, so any failure or forced shutdown here leaves staged
-                            // credentials invisible to restore.
-                            store.set(&next_key, &slot_raw)?;
+                match replacement {
+                    Some((new_sess, new_meta)) => {
+                        // Stage into a fresh UUID-keyed slot so concurrent managers sharing
+                        // a Keychain can NEVER collide on a staging key or mismatch `head.id`.
+                        let next_id = Uuid::new_v4();
+                        let next_key = slot_key(next_id);
+                        let slot_payload = CredentialSlot {
+                            id: next_id,
+                            record: StoredSessionRecord {
+                                session: new_sess.clone(),
+                                oauth_client_id: client_id.clone(),
+                            },
+                        };
+                        let slot_raw = serde_json::to_string(&slot_payload).map_err(|e| {
+                            DomainError::Storage(format!("serialize credential slot: {e}"))
+                        })?;
+                        // Step 2: Stage credentials into the unique unreferenced slot. `head`
+                        // is untouched, so any failure or forced shutdown here leaves staged
+                        // credentials invisible to restore.
+                        store.set(&next_key, &slot_raw)?;
 
-                            #[cfg(test)]
-                            {
-                                let hook = hooks.lock().unwrap().before_publish_claim.take();
-                                if let Some((arrived, resume)) = hook {
-                                    let _ = arrived.send(());
-                                    let _ = resume.recv();
-                                }
+                        #[cfg(test)]
+                        {
+                            let hook = hooks.lock().unwrap().before_publish_claim.take();
+                            if let Some((arrived, resume)) = hook {
+                                let _ = arrived.send(());
+                                let _ = resume.recv();
                             }
-
-                            // Step 3: Atomically claim permission to publish via CAS.
-                            if !publish_gate.claim_publish() {
-                                let _ = store.delete(&next_key);
-                                return Err(DomainError::Unavailable(
-                                    "token manager shut down before credential publication".into(),
-                                )
-                                .into());
-                            }
-                            let _claim_guard = PublishClaimGuard {
-                                gate: publish_gate.clone(),
-                            };
-
-                            #[cfg(test)]
-                            {
-                                let hook = hooks.lock().unwrap().after_publish_claim.take();
-                                if let Some((arrived, resume)) = hook {
-                                    let _ = arrived.send(());
-                                    let _ = resume.recv();
-                                }
-                            }
-
-                            // Step 4: Publish new selector atomically.
-                            let new_head = Head::Active {
-                                slot: None,
-                                id: next_id,
-                            };
-                            let new_head_raw = serde_json::to_string(&new_head).map_err(|e| {
-                                DomainError::Storage(format!("serialize session head: {e}"))
-                            })?;
-                            if let Err(err) = store.set(SESSION_HEAD_KEY, &new_head_raw) {
-                                // Resolve uncertain selector write before declaring failure so
-                                // we never revoke a credential that is now restorable on disk.
-                                let outcome = resolve_uncertain_head_write(
-                                    store,
-                                    st,
-                                    &previous_target,
-                                    &new_head,
-                                    Some(next_id),
-                                    err,
-                                );
-                                return Err(outcome);
-                            }
-
-                            // Step 5: Publish RAM state (even if `force_shutdown` raced into
-                            // `CLOSING_AFTER_PUBLISH` during step 4, the irrevocable commit
-                            // boundary already passed, so RAM matches disk and caller disarms
-                            // revocation).
-                            st.generation += 1;
-                            let g = st.generation;
-                            let prev = st.session.replace(new_sess);
-                            let prev_slot = st.active_slot_id.replace(next_id);
-                            let prev_meta = std::mem::replace(&mut st.metadata, new_meta);
-                            st.persistence = Persistence::Clean;
-                            if publish_gate.is_closed() {
-                                st.closed = true;
-                            }
-                            let raw_rx = st.inflight_refresh.take().map(|old| {
-                                let _ = old
-                                    .caller_tx
-                                    .send(Some(Err(DomainError::Unauthenticated(reason))));
-                                old.raw_rx
-                            });
-
-                            // Step 6: Best-effort cleanup of ONLY the previously superseded slot
-                            // and any legacy v1/Round-20 key.
-                            if let Head::Active {
-                                slot: old_slot,
-                                id: old_id,
-                            } = current_head
-                                && (old_slot.is_some() || old_id != next_id)
-                            {
-                                let _ = store.delete(&head_slot_key(old_slot, old_id));
-                            }
-                            if let Some(old_id) = prev_slot
-                                && old_id != next_id
-                            {
-                                let _ = store.delete(&slot_key(old_id));
-                            }
-                            let _ = store.delete(LEGACY_SESSION_KEY);
-                            Ok((g, prev, prev_meta, raw_rx))
                         }
-                        None => {
-                            // Store-boundary ownership guard: never clear or delete a newer
-                            // selector that does not match this manager's active session.
-                            if let (Some(my_id), Head::Active { id: disk_id, .. }) =
-                                (st.active_slot_id, &current_head)
-                                && *disk_id != my_id
-                            {
-                                return Err(DomainError::Storage(
-                                    "stored session selector was modified externally".into(),
-                                )
-                                .into());
-                            }
-                            let empty_raw = serde_json::to_string(&Head::Empty).map_err(|e| {
-                                DomainError::Storage(format!("serialize empty head: {e}"))
-                            })?;
-                            if let Err(err) = store.set(SESSION_HEAD_KEY, &empty_raw) {
-                                let outcome = resolve_uncertain_head_write(
-                                    store,
-                                    st,
-                                    &previous_target,
-                                    &Head::Empty,
-                                    None,
-                                    err,
-                                );
-                                return Err(outcome);
-                            }
-                            st.generation += 1;
-                            let g = st.generation;
-                            let prev = st.session.take();
-                            let prev_slot = st.active_slot_id.take();
-                            let prev_meta = st.metadata.take();
-                            st.persistence = Persistence::Clean;
-                            let raw_rx = st.inflight_refresh.take().map(|old| {
-                                let _ = old
-                                    .caller_tx
-                                    .send(Some(Err(DomainError::Unauthenticated(reason))));
-                                old.raw_rx
-                            });
-                            if let Head::Active {
-                                slot: old_slot,
-                                id: old_id,
-                            } = current_head
-                            {
-                                let _ = store.delete(&head_slot_key(old_slot, old_id));
-                            }
-                            if let Some(old_id) = prev_slot {
-                                let _ = store.delete(&slot_key(old_id));
-                            }
-                            let _ = store.delete(LEGACY_SESSION_KEY);
-                            Ok((g, prev, prev_meta, raw_rx))
+
+                        // Step 3: Atomically claim permission to publish via CAS.
+                        if !publish_gate.claim_publish() {
+                            let _ = store.delete(&next_key);
+                            return Err(DomainError::Unavailable(
+                                "token manager shut down before credential publication".into(),
+                            )
+                            .into());
                         }
+                        let _claim_guard = PublishClaimGuard {
+                            gate: publish_gate.clone(),
+                        };
+
+                        #[cfg(test)]
+                        {
+                            let hook = hooks.lock().unwrap().after_publish_claim.take();
+                            if let Some((arrived, resume)) = hook {
+                                let _ = arrived.send(());
+                                let _ = resume.recv();
+                            }
+                        }
+
+                        // Step 4: Publish new selector atomically.
+                        let new_head = Head::Active {
+                            slot: None,
+                            id: next_id,
+                        };
+                        let new_head_raw = serde_json::to_string(&new_head).map_err(|e| {
+                            DomainError::Storage(format!("serialize session head: {e}"))
+                        })?;
+                        if let Err(err) = store.set(SESSION_HEAD_KEY, &new_head_raw) {
+                            // Resolve uncertain selector write before declaring failure so
+                            // we never revoke a credential that is now restorable on disk.
+                            let outcome = resolve_uncertain_head_write(
+                                store,
+                                st,
+                                &previous_target,
+                                &new_head,
+                                Some(next_id),
+                                err,
+                            );
+                            return Err(outcome);
+                        }
+
+                        // Step 5: Publish RAM state (even if `force_shutdown` raced into
+                        // `CLOSING_AFTER_PUBLISH` during step 4, the irrevocable commit
+                        // boundary already passed, so RAM matches disk and caller disarms
+                        // revocation).
+                        st.generation += 1;
+                        let g = st.generation;
+                        let prev = st.session.replace(new_sess);
+                        let prev_slot = st.active_slot_id.replace(next_id);
+                        let prev_meta = std::mem::replace(&mut st.metadata, new_meta);
+                        st.persistence = Persistence::Clean;
+                        if publish_gate.is_closed() {
+                            st.closed = true;
+                        }
+                        let raw_rx = st.inflight_refresh.take().map(|old| {
+                            let _ = old
+                                .caller_tx
+                                .send(Some(Err(DomainError::Unauthenticated(reason))));
+                            old.raw_rx
+                        });
+
+                        // Step 6: Best-effort cleanup of ONLY the previously superseded slot
+                        // and any legacy v1/Round-20 key.
+                        if let Head::Active {
+                            slot: old_slot,
+                            id: old_id,
+                        } = current_head
+                            && (old_slot.is_some() || old_id != next_id)
+                        {
+                            let _ = store.delete(&head_slot_key(old_slot, old_id));
+                        }
+                        if let Some(old_id) = prev_slot
+                            && old_id != next_id
+                        {
+                            let _ = store.delete(&slot_key(old_id));
+                        }
+                        let _ = store.delete(LEGACY_SESSION_KEY);
+                        Ok((g, prev, prev_meta, raw_rx))
                     }
-                },
-            )
+                    None => {
+                        // Store-boundary ownership guard: never clear or delete a newer
+                        // selector that does not match this manager's active session.
+                        if let (Some(my_id), Head::Active { id: disk_id, .. }) =
+                            (st.active_slot_id, &current_head)
+                            && *disk_id != my_id
+                        {
+                            return Err(DomainError::Storage(
+                                "stored session selector was modified externally".into(),
+                            )
+                            .into());
+                        }
+                        let empty_raw = serde_json::to_string(&Head::Empty).map_err(|e| {
+                            DomainError::Storage(format!("serialize empty head: {e}"))
+                        })?;
+                        if let Err(err) = store.set(SESSION_HEAD_KEY, &empty_raw) {
+                            let outcome = resolve_uncertain_head_write(
+                                store,
+                                st,
+                                &previous_target,
+                                &Head::Empty,
+                                None,
+                                err,
+                            );
+                            return Err(outcome);
+                        }
+                        st.generation += 1;
+                        let g = st.generation;
+                        let prev = st.session.take();
+                        let prev_slot = st.active_slot_id.take();
+                        let prev_meta = st.metadata.take();
+                        st.persistence = Persistence::Clean;
+                        let raw_rx = st.inflight_refresh.take().map(|old| {
+                            let _ = old
+                                .caller_tx
+                                .send(Some(Err(DomainError::Unauthenticated(reason))));
+                            old.raw_rx
+                        });
+                        if let Head::Active {
+                            slot: old_slot,
+                            id: old_id,
+                        } = current_head
+                        {
+                            let _ = store.delete(&head_slot_key(old_slot, old_id));
+                        }
+                        if let Some(old_id) = prev_slot {
+                            let _ = store.delete(&slot_key(old_id));
+                        }
+                        let _ = store.delete(LEGACY_SESSION_KEY);
+                        Ok((g, prev, prev_meta, raw_rx))
+                    }
+                }
+            })
             .await?
         };
 
@@ -993,74 +989,68 @@ impl TokenManager {
         }
         let publish_gate = self.inner.publish_gate.clone();
         let expected_client_id = self.inner.config.client_id.clone();
-        run_store_op_holding_state(
-            self.inner.state.clone(),
-            self.inner.store.clone(),
-            move |st, store| {
-                if st.closed || publish_gate.is_closed() {
-                    return Err(DomainError::Unavailable(
-                        "token manager is shut down".into(),
-                    ));
-                }
-                if let Some(ref active) = st.session {
-                    return Ok(Some((active.clone(), st.generation)));
-                }
-                if st.persistence.is_dirty() {
-                    reconcile_persistence_in_state(store, st, &expected_client_id)?;
-                }
-                let (head, record_opt, is_legacy) = read_head_and_record(store)?;
-                let Some(record) = record_opt else {
-                    return Ok(None);
-                };
-                if !record.oauth_client_id.is_empty()
-                    && record.oauth_client_id != expected_client_id
-                {
-                    return Err(DomainError::InvalidConfig(format!(
-                        "saved session belongs to OAuth client {}, expected {}",
-                        record.oauth_client_id, expected_client_id
-                    )));
-                }
-                let slot_id = match (head, is_legacy) {
-                    (Head::Active { slot: None, id }, false) => id,
-                    (
-                        Head::Active {
-                            slot: Some(legacy_slot),
-                            ..
-                        },
-                        false,
-                    ) => {
-                        let client_id = if record.oauth_client_id.is_empty() {
-                            expected_client_id.as_str()
-                        } else {
-                            record.oauth_client_id.as_str()
-                        };
-                        migrate_to_uuid_slot(
-                            store,
-                            &record.session,
-                            client_id,
-                            Some(legacy_slot.key()),
-                        )?
-                    }
-                    (_, true) => migrate_to_uuid_slot(
+        run_store_op_holding_state(self.inner.clone(), move |st, store| {
+            if st.closed || publish_gate.is_closed() {
+                return Err(DomainError::Unavailable(
+                    "token manager is shut down".into(),
+                ));
+            }
+            if let Some(ref active) = st.session {
+                return Ok(Some((active.clone(), st.generation)));
+            }
+            if st.persistence.is_dirty() {
+                reconcile_persistence_in_state(store, st, &expected_client_id)?;
+            }
+            let (head, record_opt, is_legacy) = read_head_and_record(store)?;
+            let Some(record) = record_opt else {
+                return Ok(None);
+            };
+            if !record.oauth_client_id.is_empty() && record.oauth_client_id != expected_client_id {
+                return Err(DomainError::InvalidConfig(format!(
+                    "saved session belongs to OAuth client {}, expected {}",
+                    record.oauth_client_id, expected_client_id
+                )));
+            }
+            let slot_id = match (head, is_legacy) {
+                (Head::Active { slot: None, id }, false) => id,
+                (
+                    Head::Active {
+                        slot: Some(legacy_slot),
+                        ..
+                    },
+                    false,
+                ) => {
+                    let client_id = if record.oauth_client_id.is_empty() {
+                        expected_client_id.as_str()
+                    } else {
+                        record.oauth_client_id.as_str()
+                    };
+                    migrate_to_uuid_slot(
                         store,
                         &record.session,
-                        &expected_client_id,
-                        Some(LEGACY_SESSION_KEY),
-                    )?,
-                    _ => {
-                        return Err(DomainError::Storage(
-                            "inconsistent credential head state".into(),
-                        ));
-                    }
-                };
-                st.generation += 1;
-                st.session = Some(record.session.clone());
-                st.active_slot_id = Some(slot_id);
-                st.metadata = None;
-                st.persistence = Persistence::Clean;
-                Ok(Some((record.session, st.generation)))
-            },
-        )
+                        client_id,
+                        Some(legacy_slot.key()),
+                    )?
+                }
+                (_, true) => migrate_to_uuid_slot(
+                    store,
+                    &record.session,
+                    &expected_client_id,
+                    Some(LEGACY_SESSION_KEY),
+                )?,
+                _ => {
+                    return Err(DomainError::Storage(
+                        "inconsistent credential head state".into(),
+                    ));
+                }
+            };
+            st.generation += 1;
+            st.session = Some(record.session.clone());
+            st.active_slot_id = Some(slot_id);
+            st.metadata = None;
+            st.persistence = Persistence::Clean;
+            Ok(Some((record.session, st.generation)))
+        })
         .await
     }
 
@@ -1079,86 +1069,80 @@ impl TokenManager {
         let expected = expected.clone();
         let publish_gate = self.inner.publish_gate.clone();
         let expected_client_id = self.inner.config.client_id.clone();
-        run_store_op_holding_state(
-            self.inner.state.clone(),
-            self.inner.store.clone(),
-            move |st, store| {
-                if st.closed || publish_gate.is_closed() {
-                    return Err(DomainError::Unavailable(
-                        "token manager is shut down".into(),
-                    ));
-                }
-                if let Some(ref active) = st.session {
-                    if !session_identity_matches(active, &expected) {
-                        return Err(DomainError::Unauthenticated(
-                            "active session identity differs from restore target".into(),
-                        ));
-                    }
-                    return Ok((active.clone(), st.generation));
-                }
-                if st.persistence.is_dirty() {
-                    reconcile_persistence_in_state(store, st, &expected_client_id)?;
-                }
-                let (head, record_opt, is_legacy) = read_head_and_record(store)?;
-                let Some(record) = record_opt else {
+        run_store_op_holding_state(self.inner.clone(), move |st, store| {
+            if st.closed || publish_gate.is_closed() {
+                return Err(DomainError::Unavailable(
+                    "token manager is shut down".into(),
+                ));
+            }
+            if let Some(ref active) = st.session {
+                if !session_identity_matches(active, &expected) {
                     return Err(DomainError::Unauthenticated(
-                        "stored session cleared".into(),
-                    ));
-                };
-                if !record.oauth_client_id.is_empty()
-                    && record.oauth_client_id != expected_client_id
-                {
-                    return Err(DomainError::InvalidConfig(format!(
-                        "saved session belongs to OAuth client {}, expected {}",
-                        record.oauth_client_id, expected_client_id
-                    )));
-                }
-                if !session_identity_matches(&record.session, &expected) {
-                    return Err(DomainError::Unauthenticated(
-                        "stored session identity changed during restore".into(),
+                        "active session identity differs from restore target".into(),
                     ));
                 }
-                let slot_id = match (head, is_legacy) {
-                    (Head::Active { slot: None, id }, false) => id,
-                    (
-                        Head::Active {
-                            slot: Some(legacy_slot),
-                            ..
-                        },
-                        false,
-                    ) => {
-                        let client_id = if record.oauth_client_id.is_empty() {
-                            expected_client_id.as_str()
-                        } else {
-                            record.oauth_client_id.as_str()
-                        };
-                        migrate_to_uuid_slot(
-                            store,
-                            &record.session,
-                            client_id,
-                            Some(legacy_slot.key()),
-                        )?
-                    }
-                    (_, true) => migrate_to_uuid_slot(
+                return Ok((active.clone(), st.generation));
+            }
+            if st.persistence.is_dirty() {
+                reconcile_persistence_in_state(store, st, &expected_client_id)?;
+            }
+            let (head, record_opt, is_legacy) = read_head_and_record(store)?;
+            let Some(record) = record_opt else {
+                return Err(DomainError::Unauthenticated(
+                    "stored session cleared".into(),
+                ));
+            };
+            if !record.oauth_client_id.is_empty() && record.oauth_client_id != expected_client_id {
+                return Err(DomainError::InvalidConfig(format!(
+                    "saved session belongs to OAuth client {}, expected {}",
+                    record.oauth_client_id, expected_client_id
+                )));
+            }
+            if !session_identity_matches(&record.session, &expected) {
+                return Err(DomainError::Unauthenticated(
+                    "stored session identity changed during restore".into(),
+                ));
+            }
+            let slot_id = match (head, is_legacy) {
+                (Head::Active { slot: None, id }, false) => id,
+                (
+                    Head::Active {
+                        slot: Some(legacy_slot),
+                        ..
+                    },
+                    false,
+                ) => {
+                    let client_id = if record.oauth_client_id.is_empty() {
+                        expected_client_id.as_str()
+                    } else {
+                        record.oauth_client_id.as_str()
+                    };
+                    migrate_to_uuid_slot(
                         store,
                         &record.session,
-                        &expected_client_id,
-                        Some(LEGACY_SESSION_KEY),
-                    )?,
-                    _ => {
-                        return Err(DomainError::Storage(
-                            "inconsistent credential head state".into(),
-                        ));
-                    }
-                };
-                st.generation += 1;
-                st.session = Some(record.session.clone());
-                st.active_slot_id = Some(slot_id);
-                st.metadata = None;
-                st.persistence = Persistence::Clean;
-                Ok((record.session, st.generation))
-            },
-        )
+                        client_id,
+                        Some(legacy_slot.key()),
+                    )?
+                }
+                (_, true) => migrate_to_uuid_slot(
+                    store,
+                    &record.session,
+                    &expected_client_id,
+                    Some(LEGACY_SESSION_KEY),
+                )?,
+                _ => {
+                    return Err(DomainError::Storage(
+                        "inconsistent credential head state".into(),
+                    ));
+                }
+            };
+            st.generation += 1;
+            st.session = Some(record.session.clone());
+            st.active_slot_id = Some(slot_id);
+            st.metadata = None;
+            st.persistence = Persistence::Clean;
+            Ok((record.session, st.generation))
+        })
         .await
     }
 
@@ -1246,17 +1230,12 @@ impl TokenManager {
             };
             if needs_dirty_retry {
                 let client_id = self.inner.config.client_id.clone();
-                let _ = run_store_op_holding_state(
-                    self.inner.state.clone(),
-                    self.inner.store.clone(),
-                    move |st, store| {
-                        if !st.closed && st.generation == expected_gen && st.persistence.is_dirty()
-                        {
-                            let _ = reconcile_persistence_in_state(store, st, &client_id);
-                        }
-                        Ok(())
-                    },
-                )
+                let _ = run_store_op_holding_state(self.inner.clone(), move |st, store| {
+                    if !st.closed && st.generation == expected_gen && st.persistence.is_dirty() {
+                        let _ = reconcile_persistence_in_state(store, st, &client_id);
+                    }
+                    Ok(())
+                })
                 .await;
             }
             let mut st = self.inner.state.lock().await;
@@ -1416,20 +1395,16 @@ impl TokenManager {
         if needs_flush {
             let publish_gate = self.inner.publish_gate.clone();
             let client_id = self.inner.config.client_id.clone();
-            run_store_op_holding_state(
-                self.inner.state.clone(),
-                self.inner.store.clone(),
-                move |st, store| {
-                    if st.closed || publish_gate.is_closed() {
-                        st.closed = true;
-                        return Ok(());
-                    }
-                    if st.persistence.is_dirty() {
-                        reconcile_persistence_in_state(store, st, &client_id)?;
-                    }
-                    Ok(())
-                },
-            )
+            run_store_op_holding_state(self.inner.clone(), move |st, store| {
+                if st.closed || publish_gate.is_closed() {
+                    st.closed = true;
+                    return Ok(());
+                }
+                if st.persistence.is_dirty() {
+                    reconcile_persistence_in_state(store, st, &client_id)?;
+                }
+                Ok(())
+            })
             .await?;
         }
         // Step 2: Only the live (un-cancelled) shutdown caller commits terminal closure while
@@ -1526,24 +1501,23 @@ fn session_identity_matches(a: &AuthSession, b: &AuthSession) -> bool {
         && a.graphql_url == b.graphql_url
 }
 
-async fn run_store_op_holding_state<R, F>(
-    state_lock: Arc<Mutex<TokenState>>,
-    store: Arc<dyn SecureStore>,
-    op: F,
-) -> DomainResult<R>
+/// Runs a synchronous `SecureStore` operation inside `spawn_blocking` while retaining BOTH
+/// `OwnedMutexGuard<TokenState>` AND `Arc<TokenManagerInner>` (including `_writer_lease`),
+/// so cancelling the caller and dropping the last `TokenManager` handle can NEVER release the
+/// writer lease while a blocked Keychain write or rollback is still executing.
+async fn run_store_op_holding_state<R, F>(inner: Arc<TokenManagerInner>, op: F) -> DomainResult<R>
 where
     R: Send + 'static,
     F: FnOnce(&mut TokenState, &dyn SecureStore) -> DomainResult<R> + Send + 'static,
 {
-    let mut guard = state_lock.lock_owned().await;
-    tokio::task::spawn_blocking(move || op(&mut guard, &*store))
+    let mut guard = inner.state.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || op(&mut guard, &*inner.store))
         .await
         .map_err(|e| DomainError::Storage(format!("secure store worker panicked: {e}")))?
 }
 
 async fn run_store_op_holding_state_custom<R, E, F>(
-    state_lock: Arc<Mutex<TokenState>>,
-    store: Arc<dyn SecureStore>,
+    inner: Arc<TokenManagerInner>,
     op: F,
 ) -> Result<R, E>
 where
@@ -1551,8 +1525,8 @@ where
     E: From<DomainError> + Send + 'static,
     F: FnOnce(&mut TokenState, &dyn SecureStore) -> Result<R, E> + Send + 'static,
 {
-    let mut guard = state_lock.lock_owned().await;
-    tokio::task::spawn_blocking(move || op(&mut guard, &*store))
+    let mut guard = inner.state.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || op(&mut guard, &*inner.store))
         .await
         .map_err(|e| {
             E::from(DomainError::Storage(format!(
@@ -1808,65 +1782,48 @@ async fn run_detached_refresh(
     let orig_rt_for_wal = original_refresh_token.clone();
     let publish_gate_wal = inner.publish_gate.clone();
     let client_id_wal = inner.config.client_id.clone();
-    let wal_step = run_store_op_holding_state(
-        inner.state.clone(),
-        inner.store.clone(),
-        move |st, store| {
-            if st.closed || publish_gate_wal.is_closed() {
-                st.inflight_refresh = None;
-                return Ok(Err((
-                    DomainError::Unavailable("token manager is shut down".into()),
-                    RawRefreshOutcome::NotDispatched {
-                        refresh_token: orig_rt_for_wal,
-                        metadata: Some(meta_for_wal),
-                    },
-                )));
-            }
-            if st.generation != expected_gen
-                || st.inflight_refresh.as_ref().map(|f| f.flight_id) != Some(flight_id)
-            {
-                return Ok(Err((
-                    DomainError::Unauthenticated("session changed before refresh dispatch".into()),
-                    RawRefreshOutcome::NotDispatched {
-                        refresh_token: orig_rt_for_wal,
-                        metadata: Some(meta_for_wal),
-                    },
-                )));
-            }
-            let (Some(mut erased), Some(slot_id)) = (st.session.clone(), st.active_slot_id) else {
-                st.inflight_refresh = None;
-                let err = DomainError::Unauthenticated("no active session".into());
-                return Ok(Err((err.clone(), RawRefreshOutcome::Failed(err))));
-            };
-            let Some(rt) = erased.refresh_token.take() else {
-                st.inflight_refresh = None;
-                let err = DomainError::Unauthenticated("session has no refresh token".into());
-                return Ok(Err((err.clone(), RawRefreshOutcome::Failed(err))));
-            };
-            let serialized = match serde_json::to_string(&CredentialSlot {
-                id: slot_id,
-                record: StoredSessionRecord {
-                    session: erased.clone(),
-                    oauth_client_id: client_id_wal,
+    let wal_step = run_store_op_holding_state(inner.clone(), move |st, store| {
+        if st.closed || publish_gate_wal.is_closed() {
+            st.inflight_refresh = None;
+            return Ok(Err((
+                DomainError::Unavailable("token manager is shut down".into()),
+                RawRefreshOutcome::NotDispatched {
+                    refresh_token: orig_rt_for_wal,
+                    metadata: Some(meta_for_wal),
                 },
-            }) {
-                Ok(s) => s,
-                Err(e) => {
-                    let err = DomainError::Storage(format!("serialize slot WAL: {e}"));
-                    st.inflight_refresh = None;
-                    if !st.persistence.is_restore_head() {
-                        st.persistence = Persistence::SaveCurrent(err.clone());
-                    }
-                    return Ok(Err((
-                        err,
-                        RawRefreshOutcome::NotDispatched {
-                            refresh_token: rt,
-                            metadata: Some(meta_for_wal),
-                        },
-                    )));
-                }
-            };
-            if let Err(err) = store.set(&slot_key(slot_id), &serialized) {
+            )));
+        }
+        if st.generation != expected_gen
+            || st.inflight_refresh.as_ref().map(|f| f.flight_id) != Some(flight_id)
+        {
+            return Ok(Err((
+                DomainError::Unauthenticated("session changed before refresh dispatch".into()),
+                RawRefreshOutcome::NotDispatched {
+                    refresh_token: orig_rt_for_wal,
+                    metadata: Some(meta_for_wal),
+                },
+            )));
+        }
+        let (Some(mut erased), Some(slot_id)) = (st.session.clone(), st.active_slot_id) else {
+            st.inflight_refresh = None;
+            let err = DomainError::Unauthenticated("no active session".into());
+            return Ok(Err((err.clone(), RawRefreshOutcome::Failed(err))));
+        };
+        let Some(rt) = erased.refresh_token.take() else {
+            st.inflight_refresh = None;
+            let err = DomainError::Unauthenticated("session has no refresh token".into());
+            return Ok(Err((err.clone(), RawRefreshOutcome::Failed(err))));
+        };
+        let serialized = match serde_json::to_string(&CredentialSlot {
+            id: slot_id,
+            record: StoredSessionRecord {
+                session: erased.clone(),
+                oauth_client_id: client_id_wal,
+            },
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                let err = DomainError::Storage(format!("serialize slot WAL: {e}"));
                 st.inflight_refresh = None;
                 if !st.persistence.is_restore_head() {
                     st.persistence = Persistence::SaveCurrent(err.clone());
@@ -1879,14 +1836,27 @@ async fn run_detached_refresh(
                     },
                 )));
             }
-            st.session = Some(erased);
-            st.metadata = Some(meta_for_wal);
+        };
+        if let Err(err) = store.set(&slot_key(slot_id), &serialized) {
+            st.inflight_refresh = None;
             if !st.persistence.is_restore_head() {
-                st.persistence = Persistence::Clean;
+                st.persistence = Persistence::SaveCurrent(err.clone());
             }
-            Ok(Ok(rt))
-        },
-    )
+            return Ok(Err((
+                err,
+                RawRefreshOutcome::NotDispatched {
+                    refresh_token: rt,
+                    metadata: Some(meta_for_wal),
+                },
+            )));
+        }
+        st.session = Some(erased);
+        st.metadata = Some(meta_for_wal);
+        if !st.persistence.is_restore_head() {
+            st.persistence = Persistence::Clean;
+        }
+        Ok(Ok(rt))
+    })
     .await;
 
     let submitted_rt = match wal_step {
@@ -1950,31 +1920,27 @@ async fn run_detached_refresh(
 
     let creds_for_commit = creds.clone();
     let client_id_commit = inner.config.client_id.clone();
-    let commit_res = run_store_op_holding_state(
-        inner.state.clone(),
-        inner.store.clone(),
-        move |st, store| {
-            if st.generation != expected_gen
-                || st.inflight_refresh.as_ref().map(|f| f.flight_id) != Some(flight_id)
-            {
-                return Err(DomainError::Unauthenticated(
-                    "session changed during refresh".into(),
-                ));
-            }
-            st.inflight_refresh = None;
+    let commit_res = run_store_op_holding_state(inner.clone(), move |st, store| {
+        if st.generation != expected_gen
+            || st.inflight_refresh.as_ref().map(|f| f.flight_id) != Some(flight_id)
+        {
+            return Err(DomainError::Unauthenticated(
+                "session changed during refresh".into(),
+            ));
+        }
+        st.inflight_refresh = None;
 
-            let Some(ref mut session) = st.session else {
-                return Err(DomainError::Unauthenticated("no active session".into()));
-            };
-            session.access_token = creds_for_commit.access_token.clone();
-            session.refresh_token = creds_for_commit.refresh_token.clone();
-            session.expires_at_unix_secs = creds_for_commit.expires_at_unix_secs;
-            st.metadata = Some(creds_for_commit.metadata);
+        let Some(ref mut session) = st.session else {
+            return Err(DomainError::Unauthenticated("no active session".into()));
+        };
+        session.access_token = creds_for_commit.access_token.clone();
+        session.refresh_token = creds_for_commit.refresh_token.clone();
+        session.expires_at_unix_secs = creds_for_commit.expires_at_unix_secs;
+        st.metadata = Some(creds_for_commit.metadata);
 
-            write_active_slot_in_state(store, st, &client_id_commit)?;
-            Ok(creds_for_commit.access_token)
-        },
-    )
+        write_active_slot_in_state(store, st, &client_id_commit)?;
+        Ok(creds_for_commit.access_token)
+    })
     .await;
 
     if commit_res.is_err() {

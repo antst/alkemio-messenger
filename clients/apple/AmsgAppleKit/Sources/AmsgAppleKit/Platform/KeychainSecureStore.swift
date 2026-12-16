@@ -33,8 +33,13 @@ public final class KeychainSecureStore: FfiSecureStore, @unchecked Sendable {
         #endif
     }
 
+    /// Scoped strictly by `service` (NOT `accessGroup`): on Apple platforms an omitted
+    /// `kSecAttrAccessGroup` searches all accessible groups (including the default group),
+    /// so keying both the in-process lease and the cross-process `flock` by `service`
+    /// guarantees overlapping implicit-group and explicit-group queries contend on the
+    /// exact same single-writer lock.
     public func writerScopeId() -> String? {
-        "keychain:\(service):\(accessGroup ?? "")"
+        "keychain:\(service)"
     }
 
     private func ensureCrossProcessLock() throws {
@@ -47,7 +52,8 @@ public final class KeychainSecureStore: FfiSecureStore, @unchecked Sendable {
         let baseDir =
             FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let lockDir = baseDir.appendingPathComponent(service, isDirectory: true)
+        let safeService = service.replacingOccurrences(of: "/", with: "_")
+        let lockDir = baseDir.appendingPathComponent(safeService, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
         } catch {
@@ -55,8 +61,7 @@ public final class KeychainSecureStore: FfiSecureStore, @unchecked Sendable {
                 message: "Failed to create Keychain lock directory: \(error.localizedDescription)"
             )
         }
-        let suffix = accessGroup.map { "-\($0)" } ?? ""
-        let lockURL = lockDir.appendingPathComponent(".amsg-keychain\(suffix).lock")
+        let lockURL = lockDir.appendingPathComponent(".amsg-keychain.lock")
         let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
             throw FfiError.Storage(
