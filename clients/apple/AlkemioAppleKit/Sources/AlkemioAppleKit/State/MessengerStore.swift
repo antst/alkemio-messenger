@@ -932,13 +932,13 @@ public final class MessengerStore {
         case .roomsUpdated:
             refreshCachedRooms()
         case .timelineUpdated(let roomId):
-            refreshCachedRooms()
             if roomId == selectedRoomId {
                 refreshCachedTimeline(for: roomId)
                 if case .thread(let rootId) = inspectorMode {
                     refreshCachedThread(roomId: roomId, rootId: rootId)
                 }
             }
+            refreshCachedRooms()
         case .outboxUpdated(let roomId):
             if roomId == selectedRoomId {
                 refreshCachedTimeline(for: roomId)
@@ -1001,10 +1001,7 @@ public final class MessengerStore {
               let room = selectedRoom,
               unreadDividerBeforeEventId != nil || (pendingUnreadOpenState?.unreadCount ?? 0) > 0
         else { return }
-        let latestSentId = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
-        if room.unreadCount == 0
-            && (latestSentId == nil || room.fullyReadEventId == nil || room.fullyReadEventId == latestSentId)
-        {
+        if room.unreadCount == 0 {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
             onRoomMarkedRead?(roomId)
@@ -1200,16 +1197,14 @@ public final class MessengerStore {
     private func reconcileReadStateAfterMarkRead(roomId: String, ackedEventId: String) {
         refreshCachedRooms(reconcileActiveRoomReadState: false)
         let refreshedRoom = selectedRoom
-        let latestSentId = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
         let latestUnreadCount = refreshedRoom?.unreadCount ?? 0
         let effectiveFullyReadId = refreshedRoom?.fullyReadEventId ?? ackedEventId
-        let fullyReadCoversLatest = (latestSentId == nil || effectiveFullyReadId == latestSentId)
 
-        if fullyReadCoversLatest && (latestUnreadCount == 0 || refreshedRoom?.fullyReadEventId != nil) {
+        if latestUnreadCount == 0 {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
             onRoomMarkedRead?(roomId)
-        } else if latestUnreadCount > 0 {
+        } else {
             if let dividerId = Self.computeUnreadDividerEventId(
                 unreadCount: latestUnreadCount,
                 fullyReadEventId: effectiveFullyReadId,

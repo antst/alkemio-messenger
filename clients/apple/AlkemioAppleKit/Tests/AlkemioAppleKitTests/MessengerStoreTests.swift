@@ -3604,8 +3604,9 @@ final class MessengerStoreTests: XCTestCase {
         await olderAckTask.value
         XCTAssertNil(store.unreadDividerBeforeEventId)
 
-        // 6. Round 4 Finding 1: delayed sync tick leaves unreadCount > 0 while fullyReadEventId == evt-4
-        //    AND a late older ack completes -> computeUnreadDividerEventId returns nil and divider stays nil!
+        // 6. Round 5 Finding 3: timeline ends at evt-4 with fullyReadEventId == evt-4, while
+        //    Sliding Sync reports unreadCount == 1 for an uncached newer event C -> late older
+        //    markRead ack completes -> divider stays nil AND C's notification is NOT dismissed!
         XCTAssertNil(
             MessengerStore.computeUnreadDividerEventId(
                 unreadCount: 1,
@@ -3626,8 +3627,9 @@ final class MessengerStoreTests: XCTestCase {
         }
         await staleSyncGate.waitUntilEntered()
 
-        // Room is read through evt-4, but a stale sync snapshot still reports unreadCount == 1
-        // alongside fullyReadEventId == evt-4.
+        // Room is read through evt-4, and Sliding Sync publishes unreadCount == 1 for uncached C
+        // while cached timeline still ends at evt-4.
+        clearedNotificationsForRooms.removeAll()
         mockClient.timelines["room-race"] = [msg1, msg2, msg3, msg4]
         mockClient.rooms[0].fullyReadEventId = "evt-4"
         mockClient.rooms[0].unreadCount = 1
@@ -3637,23 +3639,25 @@ final class MessengerStoreTests: XCTestCase {
         await staleSyncGate.release()
         await staleAckTask.value
         XCTAssertNil(store.unreadDividerBeforeEventId)
+        XCTAssertTrue(clearedNotificationsForRooms.isEmpty)
 
-        // 7. Round 4 Finding 2: deferred background reconciliation (roomsUpdated) brings unreadCount to 0
-        //    and fullyReadEventId to latest -> clears active divider & notifications WITHOUT a second markRead!
+        // 7. Round 5 Finding 4: deferred background reconciliation brings unreadCount to 0 with
+        //    fullyReadEventId ahead of the visible timeline ([msg1, msg2]) -> .timelineUpdated /
+        //    .roomsUpdated clears active divider & notifications WITHOUT a second markRead!
         mockClient.markReadGatesByEventId.removeAll()
         mockClient.rooms[0].unreadCount = 1
-        mockClient.rooms[0].fullyReadEventId = "evt-3"
+        mockClient.rooms[0].fullyReadEventId = "evt-1"
         store.refreshCachedRooms()
         store.selectRoom("room-other-tmp")
-        mockClient.timelines["room-race"] = [msg1, msg2, msg3, msg4]
+        mockClient.timelines["room-race"] = [msg1, msg2]
         store.selectRoom("room-race")
-        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-4")
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-2")
 
         let markReadCountBefore = mockClient.markedReadCalls.count
         clearedNotificationsForRooms.removeAll()
         mockClient.rooms[0].unreadCount = 0
-        mockClient.rooms[0].fullyReadEventId = "evt-4"
-        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        mockClient.rooms[0].fullyReadEventId = "evt-future-c"
+        store.handleCoreEvent(.timelineUpdated(roomId: "room-race"))
 
         XCTAssertNil(store.unreadDividerBeforeEventId)
         XCTAssertEqual(clearedNotificationsForRooms, ["room-race"])
