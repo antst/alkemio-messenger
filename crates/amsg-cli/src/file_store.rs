@@ -219,30 +219,35 @@ impl FileSecureStore {
         })?;
         drop(file);
 
+        // Open parent directory BEFORE rename so missing/unopenable parent directory fails
+        // before mutating the destination path.
+        #[cfg(unix)]
+        let parent_dir = {
+            let sync_dir = match self.path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            fs::File::open(sync_dir).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                DomainError::Storage(format!(
+                    "open secrets parent directory {}: {e}",
+                    sync_dir.display()
+                ))
+            })?
+        };
+
         fs::rename(&tmp_path, &self.path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             DomainError::Storage(format!("commit secrets file {}: {e}", self.path.display()))
         })?;
         // Sync parent directory so the atomic rename is durable before WAL callers proceed.
         #[cfg(unix)]
-        {
-            let sync_dir = match self.path.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
-            let dir = fs::File::open(sync_dir).map_err(|e| {
-                DomainError::Storage(format!(
-                    "open secrets parent directory {}: {e}",
-                    sync_dir.display()
-                ))
-            })?;
-            dir.sync_all().map_err(|e| {
-                DomainError::Storage(format!(
-                    "sync secrets parent directory {}: {e}",
-                    sync_dir.display()
-                ))
-            })?;
-        }
+        parent_dir.sync_all().map_err(|e| {
+            DomainError::Storage(format!(
+                "sync secrets parent directory for {}: {e}",
+                self.path.display()
+            ))
+        })?;
         Ok(())
     }
 }

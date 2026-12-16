@@ -2900,13 +2900,14 @@ async fn logout_push_edge_cases_orphan_registration_different_endpoint_and_post_
             .await
     });
     sub_started.notified().await;
+    let mut dup_events = engine.subscribe();
     let eng_dup_lo = engine.clone();
     let dup_lo_task = tokio::spawn(async move { eng_dup_lo.logout().await });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             if let Ok(CoreEvent::SessionChanged {
                 authenticated: false,
-            }) = events.recv().await
+            }) = dup_events.recv().await
             {
                 break;
             }
@@ -6281,5 +6282,285 @@ async fn shutdown_is_reversible_on_storage_failure_and_terminal_shutdown_fences_
     assert!(matches!(
         engine2.begin_login().await,
         Err(DomainError::Unavailable(_))
+    ));
+}
+
+#[tokio::test]
+async fn shutdown_retries_failed_login_revocation_surfaces_lost_exchange_bounds_workers_and_fences_activation()
+ {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let matrix_user = codec.format_user(actor);
+
+    let fail_logout = Arc::new(AtomicBool::new(true));
+    let fail_logout_srv = fail_logout.clone();
+    let drop_token_conn = Arc::new(AtomicBool::new(false));
+    let drop_token_conn_srv = drop_token_conn.clone();
+    let pause_token = Arc::new(AtomicBool::new(false));
+    let pause_token_srv = pause_token.clone();
+    let token_started = Arc::new(tokio::sync::Notify::new());
+    let token_started_srv = token_started.clone();
+    let release_token = Arc::new(tokio::sync::Notify::new());
+    let release_token_srv = release_token.clone();
+    let sync_started = Arc::new(tokio::sync::Notify::new());
+    let sync_started_srv = sync_started.clone();
+    let revoked_ok: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let revoked_ok_srv = revoked_ok.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_str.clone();
+            let fail_lo = fail_logout_srv.clone();
+            let drop_tok = drop_token_conn_srv.clone();
+            let pause_tok = pause_token_srv.clone();
+            let tok_started = token_started_srv.clone();
+            let tok_release = release_token_srv.clone();
+            let s_started = sync_started_srv.clone();
+            let rev_ok = revoked_ok_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let auth = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if method == "GET"
+                    && path == "/_matrix/client/v1/auth_metadata"
+                {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/oauth2/auth","token_endpoint":"{base_url}/oauth2/token"}}"#
+                        ),
+                    )
+                } else if method == "POST" && path == "/oauth2/token" {
+                    if pause_tok.load(Ordering::SeqCst) {
+                        tok_started.notify_waiters();
+                        tok_release.notified().await;
+                    }
+                    if drop_tok.load(Ordering::SeqCst) {
+                        drop(socket);
+                        return;
+                    }
+                    (
+                        200,
+                        r#"{"access_token":"retry-revoke-at","token_type":"Bearer","expires_in":600,"refresh_token":"retry-revoke-rt"}"#.to_string(),
+                    )
+                } else if method == "POST" && path == "/_matrix/client/v3/logout" {
+                    if fail_lo.load(Ordering::SeqCst) {
+                        (503, r#"{"errcode":"M_UNKNOWN","error":"temp"}"#.to_string())
+                    } else {
+                        rev_ok.lock().unwrap().push(auth);
+                        (200, "{}".to_string())
+                    }
+                } else if method == "GET" && path == "/_matrix/client/versions" {
+                    (
+                        200,
+                        r#"{"versions":["v1.11"],"unstable_features":{"org.matrix.simplified_msc3575":true}}"#.to_string(),
+                    )
+                } else if path.contains("/org.matrix.simplified_msc3575/sync") {
+                    s_started.notify_waiters();
+                    // Stall sync response indefinitely to prove shutdown_with_timeout bounds worker teardown!
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 1. Aborted login whose `/v3/logout` returns 503 MUST fail graceful `shutdown()` and retry
+    //    cleanly once the server recovers!
+    let tmp1 = tempfile::tempdir().unwrap();
+    let engine1 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp1.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let req1 = engine1.begin_login().await.unwrap();
+    pause_token.store(true, Ordering::SeqCst);
+    let e1_login = engine1.clone();
+    let st1 = req1.state.clone();
+    let login1 = tokio::spawn(async move { e1_login.complete_login("c1", &st1).await });
+    token_started.notified().await;
+
+    let e1_shut = engine1.clone();
+    let shut1 = tokio::spawn(async move { e1_shut.shutdown().await });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    release_token.notify_waiters();
+
+    assert!(matches!(
+        shut1.await.unwrap(),
+        Err(DomainError::Unavailable(_))
+    ));
+    let _ = login1.await;
+    assert!(revoked_ok.lock().unwrap().is_empty());
+
+    // Server recovers -> retry `shutdown()` revokes `retry-revoke-at` and succeeds!
+    fail_logout.store(false, Ordering::SeqCst);
+    engine1.shutdown().await.unwrap();
+    assert!(
+        revoked_ok
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Bearer retry-revoke-at")
+    );
+
+    // 2. Lost `exchange_code` response (dropped socket) MUST surface an error on graceful `shutdown()`.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let engine2 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp2.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    pause_token.store(false, Ordering::SeqCst);
+    drop_token_conn.store(true, Ordering::SeqCst);
+    let req2 = engine2.begin_login().await.unwrap();
+    assert!(engine2.complete_login("c2", &req2.state).await.is_err());
+    assert!(matches!(
+        engine2.shutdown().await,
+        Err(DomainError::Network(_))
+    ));
+    // Warning surfaced once; subsequent retry succeeds cleanly.
+    engine2.shutdown().await.unwrap();
+
+    // 3. Hung sync worker MUST NOT exceed `shutdown_with_timeout()` deadline!
+    let tmp3 = tempfile::tempdir().unwrap();
+    let engine3 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp3.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    engine3
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: matrix_user.clone(),
+            device_id: DeviceId("dev-sync-bound".into()),
+            access_token: "at-sync".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+    engine3.start_sync().await.unwrap();
+    sync_started.notified().await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(600),
+        engine3.shutdown_with_timeout(Some(std::time::Duration::from_millis(120))),
+    )
+    .await
+    .expect("shutdown_with_timeout must bound worker teardown too")
+    .unwrap();
+
+    // 4. `force_shutdown()` racing `activate_session_locked` while blocked on `.outbox-media.lock`
+    //    MUST NOT allow activation to publish `runtime` or start the outbox worker after teardown!
+    let tmp4 = tempfile::tempdir().unwrap();
+    let acct_dir = amsg_core::account_storage_dir(
+        tmp4.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        "alkem.io",
+        actor,
+    );
+    let ext_store = amsg_store::LocalStore::open(&acct_dir, 1024 * 1024).unwrap();
+    let held_lock = ext_store.lock_outbox_media().unwrap();
+
+    let engine4 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp4.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let e4_act = engine4.clone();
+    let sess4 = AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: actor,
+        matrix_user_id: matrix_user,
+        device_id: DeviceId("dev-race".into()),
+        access_token: "at-race".into(),
+        refresh_token: None,
+        expires_at_unix_secs: None,
+    };
+    let act_task = tokio::spawn(async move { e4_act.login_with_session(sess4).await });
+    // Wait until activation has committed credentials into `SecureStore` and parked on `lock_outbox_media()`.
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        engine4.force_shutdown(),
+    )
+    .await
+    .expect("force_shutdown must not block on activation waiting on outbox media lock");
+
+    drop(held_lock);
+    let act_res = act_task.await.unwrap();
+    assert!(
+        matches!(act_res, Err(DomainError::Unavailable(_))),
+        "expected late activation after force_shutdown to fail Unavailable, got {act_res:?}"
+    );
+    assert!(matches!(
+        engine4.cached_conversations(&ChatFilter::All, false),
+        Err(DomainError::Unauthenticated(_))
     ));
 }

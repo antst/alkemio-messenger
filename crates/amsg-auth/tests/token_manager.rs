@@ -1851,3 +1851,214 @@ async fn force_refresh_current_rejects_interleaved_account_switch() {
     let err = refresh_task.await.unwrap().unwrap_err();
     assert!(matches!(err, DomainError::Unauthenticated(_)));
 }
+
+#[tokio::test]
+async fn blocked_keychain_write_honors_shutdown_timeout_and_nonblocking_force_shutdown() {
+    use amsg_auth::SecureStore;
+    use amsg_domain::DomainResult;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    struct BlockingSecureStore {
+        inner: InMemorySecureStore,
+        block_next_set: AtomicBool,
+        blocked_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl SecureStore for BlockingSecureStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            if self.block_next_set.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.blocked_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    let (blocked_tx, blocked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let store = Arc::new(BlockingSecureStore {
+        inner: InMemorySecureStore::default(),
+        block_next_set: AtomicBool::new(false),
+        blocked_tx: Mutex::new(Some(blocked_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        store.clone(),
+    ));
+    let actor = ActorId(Uuid::new_v4());
+    let base = Url::parse("http://127.0.0.1:9").unwrap();
+    let sess = AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: actor,
+        matrix_user_id: format!("@{}:alkem.io", actor.0),
+        device_id: DeviceId("dev-kc".into()),
+        access_token: "at-kc".into(),
+        refresh_token: Some("rt-kc".into()),
+        expires_at_unix_secs: Some(9_999_999_999),
+    };
+
+    // Wedge a synchronous Keychain `set()` inside `spawn_blocking`.
+    store.block_next_set.store(true, Ordering::SeqCst);
+    let mgr_set = mgr.clone();
+    let wedged_write = tokio::spawn(async move { mgr_set.set_session(sess).await });
+    tokio::task::spawn_blocking(move || blocked_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // 1. Bounded `shutdown_and_drain()` MUST time out cleanly (Tokio timer is NOT blocked).
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(80),
+            mgr.shutdown_and_drain()
+        )
+        .await
+        .is_err(),
+        "expected shutdown_and_drain to time out while Keychain write is wedged"
+    );
+
+    // 2. `force_shutdown()` ("Quit Anyway") MUST return immediately without waiting on Keychain!
+    tokio::time::timeout(std::time::Duration::from_millis(150), mgr.force_shutdown())
+        .await
+        .expect("force_shutdown must not block on a wedged synchronous SecureStore call");
+
+    let _ = release_tx.send(());
+    let _ = wedged_write.await;
+}
+
+#[tokio::test]
+async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
+    use amsg_auth::SecureStore;
+    use amsg_domain::DomainResult;
+    use std::sync::atomic::AtomicU8;
+
+    // Simulates a post-rename directory fsync failure: mutates storage BEFORE returning Err!
+    // mode 0 = normal, mode 1 = mutate-then-fail ONCE (rollback succeeds),
+    // mode 2 = mutate-then-fail ALL writes (rollback fails -> dirty flag reconciles on recovery).
+    struct PostRenameFailStore {
+        inner: InMemorySecureStore,
+        mode: AtomicU8,
+    }
+
+    impl SecureStore for PostRenameFailStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            self.inner.set(key, value)?;
+            match self.mode.load(Ordering::SeqCst) {
+                1 => {
+                    self.mode.store(0, Ordering::SeqCst);
+                    Err(DomainError::Storage("dir sync failed after rename".into()))
+                }
+                2 => Err(DomainError::Storage("dir sync persistently failing".into())),
+                _ => Ok(()),
+            }
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)?;
+            match self.mode.load(Ordering::SeqCst) {
+                1 => {
+                    self.mode.store(0, Ordering::SeqCst);
+                    Err(DomainError::Storage("dir sync failed after delete".into()))
+                }
+                2 => Err(DomainError::Storage("dir sync persistently failing".into())),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    let store = Arc::new(PostRenameFailStore {
+        inner: InMemorySecureStore::default(),
+        mode: AtomicU8::new(0),
+    });
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        store.clone(),
+    ));
+    let base = Url::parse("https://alkem.io").unwrap();
+    let make_sess = |dev: &str, at: &str| {
+        let actor = ActorId(Uuid::new_v4());
+        AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:alkem.io", actor.0),
+            device_id: DeviceId(dev.into()),
+            access_token: at.into(),
+            refresh_token: Some(format!("rt-{dev}")),
+            expires_at_unix_secs: Some(9_999_999_999),
+        }
+    };
+
+    // 1. Initial login fails post-rename -> rollback scrubs uncommitted session from disk!
+    store.mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        mgr.set_session(make_sess("init", "at-init")).await,
+        Err(DomainError::Storage(_))
+    ));
+    assert!(mgr.read_stored_session().unwrap().is_none());
+
+    // 2. Active session A -> switch to B fails post-rename with rollback succeeding -> disk has A!
+    let sess_a = make_sess("dev-a", "at-a");
+    let sess_b = make_sess("dev-b", "at-b");
+    mgr.set_session(sess_a.clone()).await.unwrap();
+    store.mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        mgr.set_session(sess_b.clone()).await,
+        Err(DomainError::Storage(_))
+    ));
+    assert_eq!(
+        mgr.read_stored_session().unwrap().unwrap().access_token,
+        "at-a"
+    );
+
+    // 3. Active session A -> switch to B fails persistently -> dirty flag blocks clean drain until
+    //    storage recovers, at which point drain reconciles disk back to A (NEVER leaving B on disk!).
+    store.mode.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        mgr.set_session(sess_b).await,
+        Err(DomainError::Storage(_))
+    ));
+    assert!(matches!(
+        mgr.drain_inflight_refresh().await,
+        Err(DomainError::Storage(_))
+    ));
+    store.mode.store(0, Ordering::SeqCst);
+    mgr.drain_inflight_refresh().await.unwrap();
+    assert_eq!(
+        mgr.read_stored_session().unwrap().unwrap().access_token,
+        "at-a"
+    );
+
+    // 4. Active session A -> logout fails post-rename -> rollback restores A on disk so the user
+    //    stays cleanly signed in and can retry logout to revoke remote device!
+    store.mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        mgr.take_session_for_logout().await,
+        Err(DomainError::Storage(_))
+    ));
+    assert_eq!(
+        mgr.read_stored_session().unwrap().unwrap().access_token,
+        "at-a"
+    );
+    assert!(mgr.take_session_for_logout().await.unwrap().is_some());
+    assert!(mgr.read_stored_session().unwrap().is_none());
+}

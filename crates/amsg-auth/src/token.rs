@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use amsg_domain::{AuthSession, DomainError, DomainResult};
@@ -256,7 +257,11 @@ struct TokenManagerInner {
     /// without deadlocking and while blocking any late foreground 401 from starting a new
     /// rotation.
     admission: Mutex<()>,
-    state: Mutex<TokenState>,
+    /// Lock-free terminal shutdown flag set immediately by `force_shutdown()` (and under
+    /// `state` by `shutdown_and_drain()`), so forced termination never blocks on a wedged
+    /// synchronous `SecureStore` call.
+    closed: Arc<AtomicBool>,
+    state: Arc<Mutex<TokenState>>,
     oidc: OidcClient,
     config: OidcConfig,
     store: Arc<dyn SecureStore>,
@@ -286,7 +291,8 @@ impl TokenManager {
         Self {
             inner: Arc::new(TokenManagerInner {
                 admission: Mutex::new(()),
-                state: Mutex::new(TokenState::default()),
+                closed: Arc::new(AtomicBool::new(false)),
+                state: Arc::new(Mutex::new(TokenState::default())),
                 oidc,
                 config,
                 store,
@@ -312,7 +318,8 @@ impl TokenManager {
             Self {
                 inner: Arc::new(TokenManagerInner {
                     admission: Mutex::new(()),
-                    state: Mutex::new(initial),
+                    closed: Arc::new(AtomicBool::new(false)),
+                    state: Arc::new(Mutex::new(initial)),
                     oidc,
                     config,
                     store: Arc::new(InMemorySecureStore::default()),
@@ -379,8 +386,10 @@ impl TokenManager {
     }
 
     /// Shared synchronous displacement path for both `replace_session_with_metadata` and
-    /// `take_session_for_logout`. Acquires `admission -> state` FIRST so no `.await` sits
-    /// between the `SecureStore` write/delete and the RAM state transition.
+    /// `take_session_for_logout`. Runs the `SecureStore` mutation + RAM state transition
+    /// atomically inside `spawn_blocking` while holding `OwnedMutexGuard<TokenState>` so
+    /// cancelling/timing out the caller can never split disk and RAM, and any post-rename
+    /// failure rolls back or marks `dirty = true` to reconcile uncertain disk state.
     async fn displace_session(
         &self,
         replacement: Option<(AuthSession, Option<AuthMetadata>)>,
@@ -388,48 +397,71 @@ impl TokenManager {
     ) -> DomainResult<(u64, Option<(AuthSession, Arc<LogoutTokenProvider>)>)> {
         let (new_gen, prev_session, prev_meta, inflight_raw) = {
             let _admission = self.inner.admission.lock().await;
-            let mut st = self.inner.state.lock().await;
-            if st.closed {
+            if self.inner.closed.load(Ordering::Acquire) {
                 return Err(DomainError::Unavailable(
                     "token manager is shut down".into(),
                 ));
             }
-            match replacement {
-                Some((new_sess, new_meta)) => {
-                    let serialized = serde_json::to_string(&new_sess)
-                        .map_err(|e| DomainError::Storage(format!("serialize session: {e}")))?;
-                    self.inner.store.set(SESSION_STORE_KEY, &serialized)?;
-                    st.generation += 1;
-                    let g = st.generation;
-                    let prev = st.session.replace(new_sess);
-                    let prev_meta = std::mem::replace(&mut st.metadata, new_meta);
-                    st.dirty = false;
-                    st.last_persist_error = None;
-                    let raw_rx = st.inflight_refresh.take().map(|old| {
-                        let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
-                            cancel_reason.into(),
-                        ))));
-                        old.raw_rx
-                    });
-                    (g, prev, prev_meta, raw_rx)
-                }
-                None => {
-                    self.inner.store.delete(SESSION_STORE_KEY)?;
-                    st.generation += 1;
-                    let g = st.generation;
-                    let prev = st.session.take();
-                    let prev_meta = st.metadata.take();
-                    st.dirty = false;
-                    st.last_persist_error = None;
-                    let raw_rx = st.inflight_refresh.take().map(|old| {
-                        let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
-                            cancel_reason.into(),
-                        ))));
-                        old.raw_rx
-                    });
-                    (g, prev, prev_meta, raw_rx)
-                }
-            }
+            let reason = cancel_reason.to_string();
+            let closed_flag = self.inner.closed.clone();
+            run_store_op_holding_state(
+                self.inner.state.clone(),
+                self.inner.store.clone(),
+                move |st, store| {
+                    if st.closed || closed_flag.load(Ordering::Acquire) {
+                        return Err(DomainError::Unavailable(
+                            "token manager is shut down".into(),
+                        ));
+                    }
+                    match replacement {
+                        Some((new_sess, new_meta)) => {
+                            let serialized = serde_json::to_string(&new_sess).map_err(|e| {
+                                DomainError::Storage(format!("serialize session: {e}"))
+                            })?;
+                            if let Err(err) = store.set(SESSION_STORE_KEY, &serialized) {
+                                // Uncertain commit (e.g. post-rename dir sync error): attempt to
+                                // restore the previous RAM state to disk; if that also fails,
+                                // mark `dirty` so subsequent retries/shutdown reconcile disk.
+                                reconcile_uncertain_store_error(store, st, &err);
+                                return Err(err);
+                            }
+                            st.generation += 1;
+                            let g = st.generation;
+                            let prev = st.session.replace(new_sess);
+                            let prev_meta = std::mem::replace(&mut st.metadata, new_meta);
+                            st.dirty = false;
+                            st.last_persist_error = None;
+                            let raw_rx = st.inflight_refresh.take().map(|old| {
+                                let _ = old
+                                    .caller_tx
+                                    .send(Some(Err(DomainError::Unauthenticated(reason))));
+                                old.raw_rx
+                            });
+                            Ok((g, prev, prev_meta, raw_rx))
+                        }
+                        None => {
+                            if let Err(err) = store.delete(SESSION_STORE_KEY) {
+                                reconcile_uncertain_store_error(store, st, &err);
+                                return Err(err);
+                            }
+                            st.generation += 1;
+                            let g = st.generation;
+                            let prev = st.session.take();
+                            let prev_meta = st.metadata.take();
+                            st.dirty = false;
+                            st.last_persist_error = None;
+                            let raw_rx = st.inflight_refresh.take().map(|old| {
+                                let _ = old
+                                    .caller_tx
+                                    .send(Some(Err(DomainError::Unauthenticated(reason))));
+                                old.raw_rx
+                            });
+                            Ok((g, prev, prev_meta, raw_rx))
+                        }
+                    }
+                },
+            )
+            .await?
         };
 
         let Some(prev) = prev_session else {
@@ -480,14 +512,22 @@ impl TokenManager {
     /// in-flight refresh from disk.
     pub async fn restore_session(&self) -> DomainResult<Option<(AuthSession, u64)>> {
         let _admission = self.inner.admission.lock().await;
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(DomainError::Unavailable(
+                "token manager is shut down".into(),
+            ));
+        }
         let mut st = self.inner.state.lock().await;
-        if st.closed {
+        if st.closed || self.inner.closed.load(Ordering::Acquire) {
             return Err(DomainError::Unavailable(
                 "token manager is shut down".into(),
             ));
         }
         if let Some(ref active) = st.session {
             return Ok(Some((active.clone(), st.generation)));
+        }
+        if st.dirty {
+            reconcile_dirty_in_state(&*self.inner.store, &mut st)?;
         }
         let Some(session) = self.read_stored_session()? else {
             return Ok(None);
@@ -509,8 +549,13 @@ impl TokenManager {
         expected: &AuthSession,
     ) -> DomainResult<(AuthSession, u64)> {
         let _admission = self.inner.admission.lock().await;
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(DomainError::Unavailable(
+                "token manager is shut down".into(),
+            ));
+        }
         let mut st = self.inner.state.lock().await;
-        if st.closed {
+        if st.closed || self.inner.closed.load(Ordering::Acquire) {
             return Err(DomainError::Unavailable(
                 "token manager is shut down".into(),
             ));
@@ -522,6 +567,9 @@ impl TokenManager {
                 ));
             }
             return Ok((active.clone(), st.generation));
+        }
+        if st.dirty {
+            reconcile_dirty_in_state(&*self.inner.store, &mut st)?;
         }
         let Some(latest) = self.read_stored_session()? else {
             return Err(DomainError::Unauthenticated(
@@ -563,9 +611,14 @@ impl TokenManager {
     /// `expected_gen` under `state` before returning the cloned `AuthSession` so an
     /// interleaved account switch can never leak another account's credentials.
     pub async fn force_refresh_current(&self) -> DomainResult<AuthSession> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(DomainError::Unavailable(
+                "token manager is shut down".into(),
+            ));
+        }
         let (expected_gen, current_bearer) = {
             let st = self.inner.state.lock().await;
-            if st.closed {
+            if st.closed || self.inner.closed.load(Ordering::Acquire) {
                 return Err(DomainError::Unavailable(
                     "token manager is shut down".into(),
                 ));
@@ -580,7 +633,7 @@ impl TokenManager {
             .acquire_token_inner(expected_gen, Some(&current_bearer))
             .await?;
         let st = self.inner.state.lock().await;
-        if st.closed {
+        if st.closed || self.inner.closed.load(Ordering::Acquire) {
             return Err(DomainError::Unavailable(
                 "token manager is shut down".into(),
             ));
@@ -603,8 +656,31 @@ impl TokenManager {
     ) -> DomainResult<String> {
         let rx = {
             let _admission = self.inner.admission.lock().await;
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(DomainError::Unavailable(
+                    "token manager is shut down".into(),
+                ));
+            }
+            // Retry any dirty persistence off the async executor before deciding on refresh.
+            let needs_dirty_retry = {
+                let st = self.inner.state.lock().await;
+                !st.closed && st.generation == expected_gen && st.dirty
+            };
+            if needs_dirty_retry {
+                let _ = run_store_op_holding_state(
+                    self.inner.state.clone(),
+                    self.inner.store.clone(),
+                    move |st, store| {
+                        if !st.closed && st.generation == expected_gen && st.dirty {
+                            let _ = reconcile_dirty_in_state(store, st);
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            }
             let mut st = self.inner.state.lock().await;
-            if st.closed {
+            if st.closed || self.inner.closed.load(Ordering::Acquire) {
                 return Err(DomainError::Unavailable(
                     "token manager is shut down".into(),
                 ));
@@ -613,12 +689,6 @@ impl TokenManager {
                 return Err(DomainError::Unauthenticated(
                     "session has ended or switched".into(),
                 ));
-            }
-            if st.dirty {
-                // Retry persistence using the CURRENT session in RAM; a dirty but usable
-                // bearer remains usable during a transient Keychain outage while `dirty`
-                // stays true until a write succeeds.
-                let _ = persist_session_in_state(&*self.inner.store, &mut st);
             }
             let session = st
                 .session
@@ -684,8 +754,13 @@ impl TokenManager {
         // Revalidate generation and read current bearer under `state` after waiter wakeup so
         // a replacement or shutdown occurring between notification and wakeup never leaks an
         // ended session's bearer.
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(DomainError::Unavailable(
+                "token manager is shut down".into(),
+            ));
+        }
         let st = self.inner.state.lock().await;
-        if st.closed {
+        if st.closed || self.inner.closed.load(Ordering::Acquire) {
             return Err(DomainError::Unavailable(
                 "token manager is shut down".into(),
             ));
@@ -716,23 +791,19 @@ impl TokenManager {
         self.drain_inner(true).await
     }
 
-    /// Explicit forced terminal shutdown ("Quit Anyway"): NEVER blocks on `admission` or a
-    /// stalled network refresh. Immediately commits `closed = true`, wakes waiters with
-    /// `Unavailable`, and makes a synchronous best-effort flush of any already-rotated
-    /// credentials currently in RAM.
+    /// Explicit forced terminal shutdown ("Quit Anyway"): LOCK-FREE and strictly
+    /// non-blocking. Sets the atomic `closed` flag immediately, NEVER waits on `admission`,
+    /// `state`, a stalled OAuth refresh, or a wedged Keychain write, and best-effort wakes
+    /// any waiters if `state` is not currently contended.
     pub async fn force_shutdown(&self) {
-        let mut st = self.inner.state.lock().await;
-        if st.closed {
-            return;
-        }
-        st.closed = true;
-        if let Some(old) = st.inflight_refresh.take() {
-            let _ = old.caller_tx.send(Some(Err(DomainError::Unavailable(
-                "token manager force-shut down".into(),
-            ))));
-        }
-        if st.dirty && st.session.is_some() {
-            let _ = persist_session_in_state(&*self.inner.store, &mut st);
+        self.inner.closed.store(true, Ordering::Release);
+        if let Ok(mut st) = self.inner.state.try_lock() {
+            st.closed = true;
+            if let Some(old) = st.inflight_refresh.take() {
+                let _ = old.caller_tx.send(Some(Err(DomainError::Unavailable(
+                    "token manager force-shut down".into(),
+                ))));
+            }
         }
     }
 
@@ -745,6 +816,9 @@ impl TokenManager {
                 let _ = arrived.send(());
             }
         }
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let rx = {
             let st = self.inner.state.lock().await;
             if st.closed {
@@ -755,25 +829,27 @@ impl TokenManager {
         if let Some(rx) = rx {
             let _ = wait_caller_refresh(rx).await;
         }
-        let mut st = self.inner.state.lock().await;
-        if st.closed {
-            return Ok(());
-        }
-        if st.dirty || st.last_persist_error.is_some() {
-            if st.session.is_some() {
-                persist_session_in_state(&*self.inner.store, &mut st)?;
-            } else {
-                return Err(st
-                    .last_persist_error
-                    .clone()
-                    .unwrap_or_else(|| DomainError::Storage("unpersisted session state".into())));
-            }
-        }
-        if close_on_commit {
-            st.closed = true;
-            st.inflight_refresh = None;
-        }
-        Ok(())
+        let closed_flag = self.inner.closed.clone();
+        run_store_op_holding_state(
+            self.inner.state.clone(),
+            self.inner.store.clone(),
+            move |st, store| {
+                if st.closed || closed_flag.load(Ordering::Acquire) {
+                    st.closed = true;
+                    return Ok(());
+                }
+                if st.dirty || st.last_persist_error.is_some() {
+                    reconcile_dirty_in_state(store, st)?;
+                }
+                if close_on_commit {
+                    st.closed = true;
+                    st.inflight_refresh = None;
+                    closed_flag.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     fn is_expiring(expires_at_unix_secs: Option<i64>) -> bool {
@@ -793,6 +869,21 @@ fn session_identity_matches(a: &AuthSession, b: &AuthSession) -> bool {
         && a.graphql_url == b.graphql_url
 }
 
+async fn run_store_op_holding_state<R, F>(
+    state_lock: Arc<Mutex<TokenState>>,
+    store: Arc<dyn SecureStore>,
+    op: F,
+) -> DomainResult<R>
+where
+    R: Send + 'static,
+    F: FnOnce(&mut TokenState, &dyn SecureStore) -> DomainResult<R> + Send + 'static,
+{
+    let mut guard = state_lock.lock_owned().await;
+    tokio::task::spawn_blocking(move || op(&mut guard, &*store))
+        .await
+        .map_err(|e| DomainError::Storage(format!("secure store worker panicked: {e}")))?
+}
+
 fn persist_session_in_state(store: &dyn SecureStore, st: &mut TokenState) -> DomainResult<()> {
     let Some(ref session) = st.session else {
         return Ok(());
@@ -807,6 +898,43 @@ fn persist_session_in_state(store: &dyn SecureStore, st: &mut TokenState) -> Dom
     st.dirty = false;
     st.last_persist_error = None;
     Ok(())
+}
+
+/// Reconciles `SecureStore` with the current RAM `st.session` when `dirty` is set (persisting
+/// `Some(session)` or deleting the stored entry when RAM has `None`).
+fn reconcile_dirty_in_state(store: &dyn SecureStore, st: &mut TokenState) -> DomainResult<()> {
+    if st.session.is_some() {
+        persist_session_in_state(store, st)
+    } else {
+        if let Err(err) = store.delete(SESSION_STORE_KEY) {
+            st.dirty = true;
+            st.last_persist_error = Some(err.clone());
+            return Err(err);
+        }
+        st.dirty = false;
+        st.last_persist_error = None;
+        Ok(())
+    }
+}
+
+/// Handles an uncertain `SecureStore` mutation error (e.g. a post-rename directory fsync
+/// failure where the file on disk may already reflect the aborted write/delete) by immediately
+/// attempting to restore disk to match the unchanged RAM `st.session`, leaving `dirty = true`
+/// if rollback also fails so subsequent retries/shutdown reconcile disk.
+fn reconcile_uncertain_store_error(
+    store: &dyn SecureStore,
+    st: &mut TokenState,
+    err: &DomainError,
+) {
+    let rollback = if st.session.is_some() {
+        persist_session_in_state(store, st)
+    } else {
+        store.delete(SESSION_STORE_KEY)
+    };
+    if rollback.is_err() {
+        st.dirty = true;
+        st.last_persist_error = Some(err.clone());
+    }
 }
 
 /// Detached single-flight Hydra refresh rotation with write-ahead invalidation:
@@ -856,69 +984,98 @@ async fn run_detached_refresh(
         }
     }
 
-    // Step C: Common write-ahead invalidation under `state` (NO `admission`, NO HTTP yet!).
-    let submitted_rt = {
-        let mut st = inner.state.lock().await;
-        if st.generation != expected_gen
-            || st.inflight_refresh.as_ref().map(|f| f.flight_id) != Some(flight_id)
-        {
+    // Step C: Common write-ahead invalidation under `state` on the blocking pool (NO `admission`, NO HTTP yet!).
+    let meta_for_wal = metadata.clone();
+    let orig_rt_for_wal = original_refresh_token.clone();
+    let closed_for_wal = inner.closed.clone();
+    let wal_step = run_store_op_holding_state(
+        inner.state.clone(),
+        inner.store.clone(),
+        move |st, store| {
+            if st.closed || closed_for_wal.load(Ordering::Acquire) {
+                st.inflight_refresh = None;
+                return Ok(Err((
+                    DomainError::Unavailable("token manager is shut down".into()),
+                    RawRefreshOutcome::NotDispatched {
+                        refresh_token: orig_rt_for_wal,
+                        metadata: Some(meta_for_wal),
+                    },
+                )));
+            }
+            if st.generation != expected_gen
+                || st.inflight_refresh.as_ref().map(|f| f.flight_id) != Some(flight_id)
+            {
+                return Ok(Err((
+                    DomainError::Unauthenticated("session changed before refresh dispatch".into()),
+                    RawRefreshOutcome::NotDispatched {
+                        refresh_token: orig_rt_for_wal,
+                        metadata: Some(meta_for_wal),
+                    },
+                )));
+            }
+            let Some(mut erased) = st.session.clone() else {
+                st.inflight_refresh = None;
+                let err = DomainError::Unauthenticated("no active session".into());
+                return Ok(Err((err.clone(), RawRefreshOutcome::Failed(err))));
+            };
+            let Some(rt) = erased.refresh_token.take() else {
+                st.inflight_refresh = None;
+                let err = DomainError::Unauthenticated("session has no refresh token".into());
+                return Ok(Err((err.clone(), RawRefreshOutcome::Failed(err))));
+            };
+            let serialized = match serde_json::to_string(&erased) {
+                Ok(s) => s,
+                Err(e) => {
+                    let err = DomainError::Storage(format!("serialize session: {e}"));
+                    st.inflight_refresh = None;
+                    st.dirty = true;
+                    st.last_persist_error = Some(err.clone());
+                    return Ok(Err((
+                        err,
+                        RawRefreshOutcome::NotDispatched {
+                            refresh_token: rt,
+                            metadata: Some(meta_for_wal),
+                        },
+                    )));
+                }
+            };
+            if let Err(err) = store.set(SESSION_STORE_KEY, &serialized) {
+                // WAL erase failed BEFORE any HTTP dispatch: retain unspent `rt` in RAM, clear
+                // flight, mark dirty, and send ZERO HTTP requests!
+                st.inflight_refresh = None;
+                st.dirty = true;
+                st.last_persist_error = Some(err.clone());
+                return Ok(Err((
+                    err,
+                    RawRefreshOutcome::NotDispatched {
+                        refresh_token: rt,
+                        metadata: Some(meta_for_wal),
+                    },
+                )));
+            }
+            // WAL committed: `rt` is durably erased on disk and in RAM; this detached task
+            // exclusively owns its single submission to Hydra.
+            st.session = Some(erased);
+            st.metadata = Some(meta_for_wal);
+            st.dirty = false;
+            st.last_persist_error = None;
+            Ok(Ok(rt))
+        },
+    )
+    .await;
+
+    let submitted_rt = match wal_step {
+        Ok(Ok(rt)) => rt,
+        Ok(Err((err, raw))) => return (Err(err), raw),
+        Err(err) => {
             return (
-                Err(DomainError::Unauthenticated(
-                    "session changed before refresh dispatch".into(),
-                )),
+                Err(err),
                 RawRefreshOutcome::NotDispatched {
                     refresh_token: original_refresh_token,
                     metadata: Some(metadata),
                 },
             );
         }
-        let Some(mut erased) = st.session.clone() else {
-            st.inflight_refresh = None;
-            let err = DomainError::Unauthenticated("no active session".into());
-            return (Err(err.clone()), RawRefreshOutcome::Failed(err));
-        };
-        let Some(rt) = erased.refresh_token.take() else {
-            st.inflight_refresh = None;
-            let err = DomainError::Unauthenticated("session has no refresh token".into());
-            return (Err(err.clone()), RawRefreshOutcome::Failed(err));
-        };
-        let serialized = match serde_json::to_string(&erased) {
-            Ok(s) => s,
-            Err(e) => {
-                let err = DomainError::Storage(format!("serialize session: {e}"));
-                st.inflight_refresh = None;
-                st.dirty = true;
-                st.last_persist_error = Some(err.clone());
-                return (
-                    Err(err),
-                    RawRefreshOutcome::NotDispatched {
-                        refresh_token: rt,
-                        metadata: Some(metadata),
-                    },
-                );
-            }
-        };
-        if let Err(err) = inner.store.set(SESSION_STORE_KEY, &serialized) {
-            // WAL erase failed BEFORE any HTTP dispatch: retain unspent `rt` in RAM, clear
-            // flight, mark dirty, and send ZERO HTTP requests!
-            st.inflight_refresh = None;
-            st.dirty = true;
-            st.last_persist_error = Some(err.clone());
-            return (
-                Err(err),
-                RawRefreshOutcome::NotDispatched {
-                    refresh_token: rt,
-                    metadata: Some(metadata),
-                },
-            );
-        }
-        // WAL committed: `rt` is durably erased on disk and in RAM; this detached task
-        // exclusively owns its single submission to Hydra.
-        st.session = Some(erased);
-        st.metadata = Some(metadata.clone());
-        st.dirty = false;
-        st.last_persist_error = None;
-        rt
     };
 
     #[cfg(test)]
@@ -936,10 +1093,10 @@ async fn run_detached_refresh(
         .refresh(&metadata, &inner.config, &submitted_rt)
         .await;
 
-    let mut st = inner.state.lock().await;
     let rotated = match refresh_res {
         Ok(r) => r,
         Err(err) => {
+            let mut st = inner.state.lock().await;
             if st.generation == expected_gen
                 && st.inflight_refresh.as_ref().map(|f| f.flight_id) == Some(flight_id)
             {
@@ -961,38 +1118,36 @@ async fn run_detached_refresh(
         metadata,
     };
 
-    if st.generation != expected_gen
-        || st.inflight_refresh.as_ref().map(|f| f.flight_id) != Some(flight_id)
-    {
-        return (
-            Err(DomainError::Unauthenticated(
-                "session changed during refresh".into(),
-            )),
-            RawRefreshOutcome::Rotated(creds),
-        );
-    }
-    st.inflight_refresh = None;
+    let creds_for_commit = creds.clone();
+    let commit_res = run_store_op_holding_state(
+        inner.state.clone(),
+        inner.store.clone(),
+        move |st, store| {
+            if st.generation != expected_gen
+                || st.inflight_refresh.as_ref().map(|f| f.flight_id) != Some(flight_id)
+            {
+                return Err(DomainError::Unauthenticated(
+                    "session changed during refresh".into(),
+                ));
+            }
+            st.inflight_refresh = None;
 
-    let Some(ref mut session) = st.session else {
-        return (
-            Err(DomainError::Unauthenticated("no active session".into())),
-            RawRefreshOutcome::Rotated(creds),
-        );
-    };
-    session.access_token = creds.access_token.clone();
-    session.refresh_token = creds.refresh_token.clone();
-    session.expires_at_unix_secs = creds.expires_at_unix_secs;
-    st.metadata = Some(creds.metadata.clone());
-    st.dirty = true;
+            let Some(ref mut session) = st.session else {
+                return Err(DomainError::Unauthenticated("no active session".into()));
+            };
+            session.access_token = creds_for_commit.access_token.clone();
+            session.refresh_token = creds_for_commit.refresh_token.clone();
+            session.expires_at_unix_secs = creds_for_commit.expires_at_unix_secs;
+            st.metadata = Some(creds_for_commit.metadata);
+            st.dirty = true;
 
-    if let Err(err) = persist_session_in_state(&*inner.store, &mut st) {
-        return (Err(err), RawRefreshOutcome::Rotated(creds));
-    }
-
-    (
-        Ok(creds.access_token.clone()),
-        RawRefreshOutcome::Rotated(creds),
+            persist_session_in_state(store, st)?;
+            Ok(creds_for_commit.access_token)
+        },
     )
+    .await;
+
+    (commit_res, RawRefreshOutcome::Rotated(creds))
 }
 
 async fn wait_caller_refresh(mut rx: CallerRefreshRx) -> DomainResult<String> {
