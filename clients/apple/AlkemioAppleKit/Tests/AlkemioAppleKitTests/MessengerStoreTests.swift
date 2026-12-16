@@ -346,12 +346,18 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         markedReadCalls.append((roomUuid, eventUuid, threadRootUuid))
         if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
             let latestSentId = timelines[roomUuid]?.last(where: { $0.sendState == .sent })?.id
-            // Monotonic fullyReadEventId: never regress once latestSentId is already read.
-            if rooms[idx].fullyReadEventId != latestSentId {
-                rooms[idx].fullyReadEventId = eventUuid
-            }
-            if !preserveUnreadOnMarkReadForOlderTail || latestSentId == nil || latestSentId == eventUuid {
-                rooms[idx].unreadCount = 0
+            let roomMarkerIsAheadOfCache = rooms[idx].fullyReadEventId.map { marker in
+                !(timelines[roomUuid]?.contains(where: { $0.id == marker }) ?? false)
+            } ?? false
+            // Monotonic fullyReadEventId & unreadCount: never regress once read state has
+            // advanced past the cached timeline or already covers latestSentId.
+            if !roomMarkerIsAheadOfCache {
+                if rooms[idx].fullyReadEventId != latestSentId {
+                    rooms[idx].fullyReadEventId = eventUuid
+                }
+                if !preserveUnreadOnMarkReadForOlderTail || latestSentId == nil || latestSentId == eventUuid {
+                    rooms[idx].unreadCount = 0
+                }
             }
         }
     }
@@ -3667,9 +3673,25 @@ final class MessengerStoreTests: XCTestCase {
             replyToId: nil, threadRootId: nil, threadReplyCount: 0,
             reactions: [], sendState: .sent
         )
+        // Start a gated markRead(evt-4) BEFORE another device advances fullyRead to uncached C.
+        let lateBetweenGate = AsyncGate()
+        mockClient.markReadGatesByEventId["evt-4"] = lateBetweenGate
+        let lateBetweenAckTask = Task { @MainActor in
+            await store.markCurrentRoomReadIfNeeded(force: true)
+        }
+        await lateBetweenGate.waitUntilEntered()
+
         mockClient.rooms[0].fullyReadEventId = "evt-future-c"
         mockClient.rooms[0].unreadCount = 1
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+        XCTAssertTrue(clearedNotificationsForRooms.isEmpty)
+
+        // Release late markRead(evt-4) right between `.roomsUpdated(fullyRead: C, unread: 1)` and
+        // `.timelineUpdated([A..D])`: divider MUST stay `nil` (never placed before already-read evt-4!).
+        await lateBetweenGate.release()
+        await lateBetweenAckTask.value
+        mockClient.markReadGatesByEventId.removeValue(forKey: "evt-4")
         XCTAssertNil(store.unreadDividerBeforeEventId)
         XCTAssertTrue(clearedNotificationsForRooms.isEmpty)
 

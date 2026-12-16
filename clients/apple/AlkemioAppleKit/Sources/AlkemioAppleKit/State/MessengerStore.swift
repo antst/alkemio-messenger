@@ -1001,40 +1001,58 @@ public final class MessengerStore {
               let room = selectedRoom,
               unreadDividerBeforeEventId != nil || (pendingUnreadOpenState?.unreadCount ?? 0) > 0
         else { return }
-        if room.unreadCount == 0 {
+        reconcileActiveRoomReadState(
+            roomId: roomId,
+            room: room,
+            fallbackFullyReadId: nil
+        )
+    }
+
+    private func reconcileActiveRoomReadState(
+        roomId: String,
+        room: FfiRoomSummary?,
+        fallbackFullyReadId: String?
+    ) {
+        let latestUnreadCount = room?.unreadCount ?? 0
+        if latestUnreadCount == 0 {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
             onRoomMarkedRead?(roomId)
-        } else {
-            let prevMarker = pendingUnreadOpenState?.fullyReadEventId
-            if let roomMarker = room.fullyReadEventId,
-               !timeline.contains(where: { $0.id == roomMarker }),
-               let prevMarker,
-               prevMarker != roomMarker,
-               timeline.contains(where: { $0.id == prevMarker })
-            {
-                // Monotonic `room.fullyReadEventId` has advanced past the currently cached timeline
-                // tail (e.g. read on another device before newer messages hydrated). Do not fall
-                // back and place the divider before an already-read cached message; keep `prevMarker`
-                // until the newer timeline hydrates.
-                unreadDividerBeforeEventId = nil
-                pendingUnreadOpenState = (
-                    unreadCount: room.unreadCount,
-                    fullyReadEventId: prevMarker
-                )
-            } else {
-                let effectiveFullyReadId = room.fullyReadEventId ?? prevMarker
-                unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
-                    unreadCount: room.unreadCount,
-                    fullyReadEventId: effectiveFullyReadId,
-                    timeline: timeline
-                )
-                pendingUnreadOpenState = (
-                    unreadCount: room.unreadCount,
-                    fullyReadEventId: effectiveFullyReadId
-                )
-            }
+            return
         }
+
+        let prevMarker = pendingUnreadOpenState?.fullyReadEventId
+        let roomMarker = room?.fullyReadEventId
+        if let roomMarker,
+           !timeline.contains(where: { $0.id == roomMarker }),
+           let anchor = [prevMarker, fallbackFullyReadId]
+               .compactMap({ $0 })
+               .first(where: { candidate in
+                   candidate != roomMarker && timeline.contains(where: { $0.id == candidate })
+               })
+        {
+            // Monotonic `room.fullyReadEventId` has advanced past the currently cached timeline
+            // tail (e.g. read on another device before newer messages hydrated). Never fall back
+            // to placing the divider before an already-read cached item; keep `anchor` until the
+            // newer timeline hydrates.
+            unreadDividerBeforeEventId = nil
+            pendingUnreadOpenState = (
+                unreadCount: latestUnreadCount,
+                fullyReadEventId: anchor
+            )
+            return
+        }
+
+        let effectiveFullyReadId = roomMarker ?? prevMarker ?? fallbackFullyReadId
+        unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
+            unreadCount: latestUnreadCount,
+            fullyReadEventId: effectiveFullyReadId,
+            timeline: timeline
+        )
+        pendingUnreadOpenState = (
+            unreadCount: latestUnreadCount,
+            fullyReadEventId: effectiveFullyReadId
+        )
     }
 
     private func processRoomNotificationsAndBadge(for latestRooms: [FfiRoomSummary]) {
@@ -1225,25 +1243,11 @@ public final class MessengerStore {
 
     private func reconcileReadStateAfterMarkRead(roomId: String, ackedEventId: String) {
         refreshCachedRooms(reconcileActiveRoomReadState: false)
-        let refreshedRoom = selectedRoom
-        let latestUnreadCount = refreshedRoom?.unreadCount ?? 0
-        let effectiveFullyReadId = refreshedRoom?.fullyReadEventId ?? ackedEventId
-
-        if latestUnreadCount == 0 {
-            unreadDividerBeforeEventId = nil
-            pendingUnreadOpenState = nil
-            onRoomMarkedRead?(roomId)
-        } else {
-            unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
-                unreadCount: latestUnreadCount,
-                fullyReadEventId: effectiveFullyReadId,
-                timeline: timeline
-            )
-            pendingUnreadOpenState = (
-                unreadCount: latestUnreadCount,
-                fullyReadEventId: effectiveFullyReadId
-            )
-        }
+        reconcileActiveRoomReadState(
+            roomId: roomId,
+            room: selectedRoom,
+            fallbackFullyReadId: ackedEventId
+        )
     }
 
     /// Scrolls to and briefly highlights a message in the current timeline (e.g. clicking a reply quote).
