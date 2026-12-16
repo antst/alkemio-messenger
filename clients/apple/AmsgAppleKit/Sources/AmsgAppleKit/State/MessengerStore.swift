@@ -357,6 +357,15 @@ public final class MessengerStore {
         }
     }
 
+    /// Gracefully stops Rust workers and flushes any rotated OAuth credentials to Keychain
+    /// before app termination.
+    public func shutdown() async {
+        flushPendingDraftNow()
+        if let client {
+            try? await client.shutdown()
+        }
+    }
+
     private func performLocalSessionTeardown() {
         sessionEpoch &+= 1
         authTransitionEpoch &+= 1

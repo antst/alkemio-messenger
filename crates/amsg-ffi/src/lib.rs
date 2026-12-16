@@ -777,6 +777,13 @@ impl AmsgClient {
         self.engine.stop_sync().await;
     }
 
+    /// Gracefully stops background sync/outbox workers and drains/retries any rotated
+    /// OAuth credential persistence before app termination.
+    pub async fn shutdown(&self) -> Result<(), FfiError> {
+        self.engine.shutdown().await?;
+        Ok(())
+    }
+
     // ---- Instant Local-First Reads ----
 
     pub fn cached_conversations(

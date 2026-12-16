@@ -54,6 +54,7 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     var searchResults = FfiSearchResults(hits: [], approximateCount: 0, nextBatch: nil)
 
     var startedSync = false
+    var didShutdown = false
     var loggedOut = false
     var completeLoginDelayNs: UInt64 = 0
     var completeLoginCancelledByLogout = false
@@ -222,6 +223,10 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     func setTyping(roomUuid: String, typing: Bool) async throws {}
     func startSync() async throws { startedSync = true }
     func stopSync() async { startedSync = false }
+    func shutdown() async throws {
+        startedSync = false
+        didShutdown = true
+    }
     func subscribeEvents(listener: FfiEventListener) async -> FfiSubscription {
         let sub = FakeSubscription()
         issuedSubscriptions.append(sub)
@@ -422,6 +427,10 @@ final class MessengerStoreTests: XCTestCase {
         store.threadComposerText = "Thread follow-up"
         await store.sendThreadReply()
         XCTAssertEqual(mockClient.sentMessages.last?.threadRoot, "msg-1")
+
+        // Graceful termination flushes pending drafts and drains Rust credential persistence
+        await store.shutdown()
+        XCTAssertTrue(mockClient.didShutdown)
 
         // Local Keychain delete failure during signOut must keep session signedIn
         mockClient.logoutError = FfiError.Storage(message: "Keychain locked")

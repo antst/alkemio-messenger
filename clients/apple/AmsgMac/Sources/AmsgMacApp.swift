@@ -1,10 +1,31 @@
 import AmsgAppleKit
 import AmsgFFI
+import AppKit
 import Foundation
 import SwiftUI
 
+@MainActor
+final class AmsgMacAppDelegate: NSObject, NSApplicationDelegate {
+    var onTerminate: (() async -> Void)?
+    private var isTerminating: Bool = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isTerminating {
+            return .terminateLater
+        }
+        guard let onTerminate else { return .terminateNow }
+        isTerminating = true
+        Task { @MainActor in
+            await onTerminate()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
 @main
 struct AmsgMacApp: App {
+    @NSApplicationDelegateAdaptor(AmsgMacAppDelegate.self) private var appDelegate
     @State private var store: MessengerStore
 
     init() {
@@ -26,6 +47,9 @@ struct AmsgMacApp: App {
             MessengerShellView(store: store)
                 .frame(minWidth: 820, minHeight: 540)
                 .task {
+                    appDelegate.onTerminate = { [store] in
+                        await store.shutdown()
+                    }
                     await store.bootstrap()
                 }
         }

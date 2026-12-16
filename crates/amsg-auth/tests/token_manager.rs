@@ -1117,10 +1117,11 @@ async fn failed_after_dispatch_refresh_never_replays_spent_token_after_settling(
         registration_endpoint: None,
         account_management_uri: None,
     };
+    let secure_store = Arc::new(InMemorySecureStore::default());
     let mgr = Arc::new(TokenManager::new(
         OidcClient::new(reqwest::Client::new()),
         OidcConfig::default(),
-        Arc::new(InMemorySecureStore::default()),
+        secure_store.clone(),
     ));
     let actor = ActorId(Uuid::new_v4());
     let g = mgr
@@ -1146,10 +1147,21 @@ async fn failed_after_dispatch_refresh_never_replays_spent_token_after_settling(
     assert!(provider.access_token().await.is_err());
     assert_eq!(token_hits.load(Ordering::SeqCst), 1);
 
-    // After the task settles, neither a subsequent foreground refresh NOR a subsequent logout
-    // may replay `single-use-spent-rt`!
+    // After the task settles, neither a subsequent foreground refresh, a cold restart through
+    // a fresh `TokenManager` reading the same `SecureStore`, NOR logout may replay the spent token!
     assert!(matches!(
         provider.access_token().await,
+        Err(DomainError::Unauthenticated(_))
+    ));
+    let fresh_mgr = Arc::new(TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        secure_store,
+    ));
+    let (restored, fresh_gen) = fresh_mgr.restore_session().await.unwrap().unwrap();
+    assert!(restored.refresh_token.is_none());
+    assert!(matches!(
+        fresh_mgr.scoped_provider(fresh_gen).access_token().await,
         Err(DomainError::Unauthenticated(_))
     ));
     let (_, logout_provider) = mgr.take_session_for_logout().await.unwrap().unwrap();
@@ -1310,6 +1322,87 @@ async fn queued_refresh_uses_generation_bound_metadata_not_replacement_endpoint(
     let tok = displaced_provider.access_token().await.unwrap();
     assert_eq!(tok, "v1-at");
     assert_eq!(ep1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ep2_hits.load(Ordering::SeqCst), 0);
+
+    // Complementary case: session ALREADY has `meta_v1` bound, a refresh is queued on an
+    // unaccepted listener (before server accepts/receives the request), and replacement with
+    // `meta_v2` commits immediately — the queued refresh MUST hit `/token-v1`, NEVER `/token-v2`!
+    let ep1_bound_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep1_bound_addr = ep1_bound_listener.local_addr().unwrap();
+    let ep1_bound_base = Url::parse(&format!("http://{ep1_bound_addr}")).unwrap();
+    let meta_v1_bound = amsg_auth::AuthMetadata {
+        issuer: base.to_string(),
+        authorization_endpoint: ep1_bound_base.join("/auth-v1").unwrap().to_string(),
+        token_endpoint: ep1_bound_base.join("/token-v1").unwrap().to_string(),
+        revocation_endpoint: None,
+        registration_endpoint: None,
+        account_management_uri: None,
+    };
+    let meta_v2_again = amsg_auth::AuthMetadata {
+        issuer: base.to_string(),
+        authorization_endpoint: base.join("/auth-v2").unwrap().to_string(),
+        token_endpoint: base.join("/token-v2").unwrap().to_string(),
+        revocation_endpoint: None,
+        registration_endpoint: None,
+        account_management_uri: None,
+    };
+    let g_bound = mgr
+        .set_session_with_metadata(
+            AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: format!("@{}:alkem.io", actor.0),
+                device_id: DeviceId("dev-bound-1".into()),
+                access_token: "expired-bound".into(),
+                refresh_token: Some("rt-bound-1".into()),
+                expires_at_unix_secs: Some(1),
+            },
+            Some(meta_v1_bound),
+        )
+        .await
+        .unwrap();
+    let p_bound = mgr.scoped_provider(g_bound);
+    let queued = tokio::spawn(async move { p_bound.access_token().await });
+    // Yield once so `queued` reserves `inflight_refresh` while `ep1_bound_listener` has NOT yet accepted!
+    tokio::task::yield_now().await;
+    let _ = mgr
+        .replace_session_with_metadata(
+            AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: format!("@{}:alkem.io", actor.0),
+                device_id: DeviceId("dev-bound-2".into()),
+                access_token: "fresh-bound-2".into(),
+                refresh_token: Some("rt-bound-2".into()),
+                expires_at_unix_secs: Some(9_999_999_999),
+            },
+            Some(meta_v2_again),
+        )
+        .await
+        .unwrap();
+    // Accept the single request on `ep1_bound_listener` and verify it hit `/token-v1` (NOT `/token-v2`).
+    let (mut sock, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        ep1_bound_listener.accept(),
+    )
+    .await
+    .expect("expected queued bound-metadata refresh to connect to ep1")
+    .unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = sock.read(&mut buf).await.unwrap();
+    let req_str = String::from_utf8_lossy(&buf[..n]);
+    assert!(req_str.starts_with("POST /token-v1"));
+    let ok_body = r#"{"access_token":"bound-at","token_type":"Bearer","expires_in":600,"refresh_token":"bound-rt-2"}"#;
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+        ok_body.len()
+    );
+    let _ = sock.write_all(resp.as_bytes()).await;
+    let _ = queued.await;
     assert_eq!(ep2_hits.load(Ordering::SeqCst), 0);
 }
 

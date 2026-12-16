@@ -500,7 +500,7 @@ impl TokenManager {
     }
 
     pub async fn access_token_for(&self, expected_gen: u64) -> DomainResult<String> {
-        let (snapshot, inflight_rx) = {
+        let (snapshot, inflight_rx, needs_persist_retry) = {
             let st = self.inner.state.read().await;
             if st.generation != expected_gen {
                 return Err(DomainError::Unauthenticated(
@@ -512,11 +512,19 @@ impl TokenManager {
                 .clone()
                 .ok_or_else(|| DomainError::Unauthenticated("no active session".into()))?;
             let rx = st.inflight_refresh.as_ref().map(|i| i.caller_rx.clone());
-            (sess, rx)
+            let retry = st.last_persist_error.is_some();
+            (sess, rx, retry)
         };
 
         if let Some(rx) = inflight_rx {
             return wait_caller_refresh(rx).await;
+        }
+        if needs_persist_retry {
+            let _store_guard = self.inner.store_lock.lock().await;
+            let mut st = self.inner.state.write().await;
+            if st.generation == expected_gen && st.last_persist_error.is_some() {
+                let _ = persist_session_in_state(&*self.inner.store, &mut st);
+            }
         }
         if !Self::is_expiring(snapshot.expires_at_unix_secs) {
             return Ok(snapshot.access_token);
@@ -616,11 +624,8 @@ impl TokenManager {
         let _store_guard = self.inner.store_lock.lock().await;
         let mut st = self.inner.state.write().await;
         if let Some(prev_err) = st.last_persist_error.clone() {
-            if let Some(ref session) = st.session {
-                let serialized = serde_json::to_string(session)
-                    .map_err(|e| DomainError::Storage(format!("serialize session: {e}")))?;
-                self.inner.store.set(SESSION_STORE_KEY, &serialized)?;
-                st.last_persist_error = None;
+            if st.session.is_some() {
+                persist_session_in_state(&*self.inner.store, &mut st)?;
                 return Ok(());
             }
             return Err(prev_err);
@@ -730,12 +735,13 @@ async fn run_detached_refresh(
             if st.generation == expected_gen {
                 st.inflight_refresh = None;
                 // Hydra single-use refresh token was dispatched and its outcome is unknown/failed;
-                // erase it from the in-memory session so neither a retry nor logout can ever
-                // replay a potentially spent token.
+                // erase it from both memory AND `SecureStore` so neither a retry, logout, nor
+                // cold app/CLI restart can ever replay a potentially spent token.
                 if let Some(ref mut sess) = st.session
                     && sess.refresh_token.as_deref() == Some(refresh_token.as_str())
                 {
                     sess.refresh_token = None;
+                    let _ = persist_session_in_state(&*inner.store, &mut st);
                 }
             }
             return (Err(err.clone()), RawRefreshOutcome::Failed(err));
@@ -773,27 +779,30 @@ async fn run_detached_refresh(
     // Retain the accepted rotated credentials in memory BEFORE `SecureStore::set` so:
     // - the spent refresh token can never be replayed if persistence fails,
     // - logout still holds the live rotated bearer to revoke the grant on Matrix,
-    // - and `drain_inflight_refresh()` can retry persistence or surface `last_persist_error`.
-    st.session = Some(session.clone());
-
-    let serialized = match serde_json::to_string(&session) {
-        Ok(s) => s,
-        Err(e) => {
-            let err = DomainError::Storage(format!("serialize session: {e}"));
-            st.last_persist_error = Some(err.clone());
-            return (Err(err), RawRefreshOutcome::Rotated(rotated, used_metadata));
-        }
-    };
-    if let Err(err) = inner.store.set(SESSION_STORE_KEY, &serialized) {
-        st.last_persist_error = Some(err.clone());
+    // - and subsequent foreground calls or `drain_inflight_refresh()` retry persistence.
+    st.session = Some(session);
+    if let Err(err) = persist_session_in_state(&*inner.store, &mut st) {
         return (Err(err), RawRefreshOutcome::Rotated(rotated, used_metadata));
     }
-    st.last_persist_error = None;
 
     (
         Ok(rotated.access_token.clone()),
         RawRefreshOutcome::Rotated(rotated, used_metadata),
     )
+}
+
+fn persist_session_in_state(store: &dyn SecureStore, st: &mut TokenState) -> DomainResult<()> {
+    let Some(ref session) = st.session else {
+        return Ok(());
+    };
+    let serialized = serde_json::to_string(session)
+        .map_err(|e| DomainError::Storage(format!("serialize session: {e}")))?;
+    if let Err(err) = store.set(SESSION_STORE_KEY, &serialized) {
+        st.last_persist_error = Some(err.clone());
+        return Err(err);
+    }
+    st.last_persist_error = None;
+    Ok(())
 }
 
 async fn wait_caller_refresh(mut rx: CallerRefreshRx) -> DomainResult<String> {
