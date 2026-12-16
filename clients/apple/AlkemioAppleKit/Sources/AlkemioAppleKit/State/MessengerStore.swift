@@ -1005,6 +1005,20 @@ public final class MessengerStore {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
             onRoomMarkedRead?(roomId)
+        } else if unreadDividerBeforeEventId == nil,
+                  let pending = pendingUnreadOpenState,
+                  pending.unreadCount > 0
+        {
+            let effectiveFullyReadId = room.fullyReadEventId ?? pending.fullyReadEventId
+            unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
+                unreadCount: room.unreadCount,
+                fullyReadEventId: effectiveFullyReadId,
+                timeline: timeline
+            )
+            pendingUnreadOpenState = (
+                unreadCount: room.unreadCount,
+                fullyReadEventId: effectiveFullyReadId
+            )
         }
     }
 
