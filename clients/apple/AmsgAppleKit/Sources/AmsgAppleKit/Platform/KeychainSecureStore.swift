@@ -65,6 +65,15 @@ public final class KeychainSecureStore: FfiSecureStore, @unchecked Sendable {
             addQuery[k] = v
         }
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            // Concurrent first-insert of the same key (e.g. `amsg.auth.session.head`):
+            // retry update once so `set` stays idempotent under shared Keychain access.
+            let retryStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+            guard retryStatus == errSecSuccess else {
+                throw FfiError.Storage(message: "Keychain retry update failed (OSStatus \(retryStatus))")
+            }
+            return
+        }
         guard addStatus == errSecSuccess else {
             throw FfiError.Storage(message: "Keychain insert failed (OSStatus \(addStatus))")
         }

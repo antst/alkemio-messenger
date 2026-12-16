@@ -2023,7 +2023,7 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         .err()
         .expect("expected Storage error");
     assert!(matches!(init_err.error, DomainError::Storage(_)));
-    assert!(!init_err.may_have_persisted);
+    assert!(!init_err.may_have_persisted());
     assert!(mgr.read_stored_session().unwrap().is_none());
 
     // 2. Active session A -> switch to B fails on inactive slot write -> `head` stays cleanly on A!
@@ -2036,7 +2036,7 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         .await
         .err()
         .unwrap();
-    assert!(!slot_err.may_have_persisted);
+    assert!(!slot_err.may_have_persisted());
     assert_eq!(
         mgr.read_stored_session().unwrap().unwrap().access_token,
         "at-a"
@@ -2053,7 +2053,7 @@ async fn uncertain_post_rename_store_failure_reconciles_disk_with_ram() {
         .err()
         .unwrap();
     assert!(matches!(head_err.error, DomainError::Storage(_)));
-    assert!(head_err.may_have_persisted);
+    assert!(head_err.may_have_persisted());
     // Subsequent login while `RestoreHead(A)` is pending MUST fail without losing target A!
     assert!(matches!(
         mgr.set_session(make_sess("dev-c", "at-c")).await,
@@ -2418,4 +2418,257 @@ async fn timed_out_shutdown_does_not_close_token_manager_when_keychain_save_fini
         mgr.read_stored_session().unwrap().unwrap().access_token,
         "rot-at-later"
     );
+}
+
+#[tokio::test]
+async fn restore_head_preserved_across_refresh_legacy_absent_target_and_concurrent_managers() {
+    use amsg_auth::SecureStore;
+    use amsg_domain::DomainResult;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Mock OAuth token server for Part 1 (refresh during pending RestoreHead).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_srv = base.to_string();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let b = base_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("GET /_matrix/client/v1/auth_metadata") {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{b}","authorization_endpoint":"{b}auth","token_endpoint":"{b}token"}}"#
+                        ),
+                    )
+                } else if first.starts_with("POST /token") {
+                    (
+                        200,
+                        r#"{"access_token":"at-a-rotated","token_type":"Bearer","expires_in":600,"refresh_token":"rt-a-rotated"}"#
+                            .to_string(),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Store that can fail `amsg.auth.session.head` writes (post-write or outright) and deletes
+    // while allowing slot writes to succeed.
+    struct HeadFailureStore {
+        inner: InMemorySecureStore,
+        /// 0 = ok, 1 = write head then return Storage error (and fail subsequent head set/delete)
+        mode: AtomicUsize,
+        first_head_written: std::sync::atomic::AtomicBool,
+    }
+    impl SecureStore for HeadFailureStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            if key == "amsg.auth.session.head" && self.mode.load(Ordering::SeqCst) == 1 {
+                if !self.first_head_written.swap(true, Ordering::SeqCst) {
+                    // Mutate disk first, then return uncertain Storage error.
+                    let _ = self.inner.set(key, value);
+                }
+                return Err(DomainError::Storage("head write failed".into()));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            if key == "amsg.auth.session.head" && self.mode.load(Ordering::SeqCst) == 1 {
+                return Err(DomainError::Storage("head delete failed".into()));
+            }
+            self.inner.delete(key)
+        }
+    }
+
+    let actor_a = ActorId(Uuid::new_v4());
+    let actor_b = ActorId(Uuid::new_v4());
+    let make_sess = |actor: ActorId, dev: &str, at: &str, rt: &str, exp: Option<i64>| AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: actor,
+        matrix_user_id: format!("@{}:alkem.io", actor.0),
+        device_id: DeviceId(dev.into()),
+        access_token: at.into(),
+        refresh_token: Some(rt.into()),
+        expires_at_unix_secs: exp,
+    };
+
+    // Part 1 (Finding 1): Active session A -> failed switch to B leaves `RestoreHead(A)` pending.
+    // Refreshing A while `head` writes still fail MUST NOT erase `RestoreHead(A)`!
+    let store1 = Arc::new(HeadFailureStore {
+        inner: InMemorySecureStore::default(),
+        mode: AtomicUsize::new(0),
+        first_head_written: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mgr1 = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        store1.clone(),
+    ));
+    let g_a = mgr1
+        .set_session(make_sess(actor_a, "dev-a", "at-a1", "rt-a1", Some(1)))
+        .await
+        .unwrap();
+
+    store1.mode.store(1, Ordering::SeqCst);
+    let sw_err = mgr1
+        .replace_session_with_metadata_checked(
+            make_sess(actor_b, "dev-b", "at-b1", "rt-b1", Some(9_999_999_999)),
+            None,
+        )
+        .await
+        .err()
+        .expect("head write must fail");
+    assert!(sw_err.may_have_persisted());
+    let rejected_b_id = sw_err.uncertain_slot_id.expect("uncertain slot id");
+    // Disk currently points to B while RAM is still A!
+    assert_eq!(
+        amsg_auth::read_stored_session_record(&*store1)
+            .unwrap()
+            .unwrap()
+            .session
+            .access_token,
+        "at-b1"
+    );
+
+    // Trigger refresh on A while `head` writes STILL fail (slot writes succeed):
+    let p_a = mgr1.scoped_provider(g_a);
+    assert_eq!(p_a.access_token().await.unwrap(), "at-a-rotated");
+
+    // `RestoreHead(A)` MUST STILL be pending: `shutdown_and_drain()` MUST fail while `head` fails!
+    assert!(matches!(
+        mgr1.shutdown_and_drain().await,
+        Err(DomainError::Storage(_))
+    ));
+
+    // Once `head` writes heal, `shutdown_and_drain()` reconciles `head` back to A, emits
+    // `rejected_b_id`, AND persists rotated `rt-a-rotated`!
+    store1.mode.store(0, Ordering::SeqCst);
+    mgr1.shutdown_and_drain().await.unwrap();
+    assert_eq!(
+        mgr1.take_reconciled_rejected_slots().await,
+        vec![rejected_b_id]
+    );
+    let restored = amsg_auth::read_stored_session_record(&*store1)
+        .unwrap()
+        .expect("session A must be restored, not B");
+    assert_eq!(restored.session.actor_id, actor_a);
+    assert_eq!(restored.session.access_token, "at-a-rotated");
+    assert_eq!(
+        restored.session.refresh_token.as_deref(),
+        Some("rt-a-rotated")
+    );
+
+    // Part 2 (Finding 2): Legacy v1 session on disk with NO `amsg.auth.session.head`.
+    // Uncertain head write + failed immediate rollback MUST save `HeadTarget::Absent` and
+    // delete `amsg.auth.session.head` on recovery (never writing `Head::Empty` to hide v1!).
+    let store2 = Arc::new(HeadFailureStore {
+        inner: InMemorySecureStore::default(),
+        mode: AtomicUsize::new(0),
+        first_head_written: std::sync::atomic::AtomicBool::new(false),
+    });
+    let legacy_sess = make_sess(
+        actor_a,
+        "dev-legacy",
+        "at-legacy",
+        "rt-legacy",
+        Some(9_999_999_999),
+    );
+    store2
+        .inner
+        .set(
+            "amsg.auth.session.v1",
+            &serde_json::to_string(&legacy_sess).unwrap(),
+        )
+        .unwrap();
+    let mgr2 = TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        store2.clone(),
+    );
+    store2.mode.store(1, Ordering::SeqCst);
+    let leg_err = mgr2
+        .replace_session_with_metadata_checked(
+            make_sess(actor_b, "dev-b2", "at-b2", "rt-b2", Some(9_999_999_999)),
+            None,
+        )
+        .await
+        .err()
+        .expect("head write must fail");
+    assert!(leg_err.may_have_persisted());
+    // Heal head writes and recover -> `amsg.auth.session.head` MUST be deleted so v1 restores!
+    store2.mode.store(0, Ordering::SeqCst);
+    mgr2.drain_inflight_refresh().await.unwrap();
+    assert!(
+        store2
+            .inner
+            .get("amsg.auth.session.head")
+            .unwrap()
+            .is_none(),
+        "rollback to absent selector must delete head key, not write Head::Empty"
+    );
+    let legacy_restored = amsg_auth::read_stored_session_record(&*store2)
+        .unwrap()
+        .expect("valid legacy v1 session must remain restorable after rollback");
+    assert_eq!(legacy_restored.session.access_token, "at-legacy");
+
+    // Part 3 (Finding 5): Two separate `TokenManager` instances sharing the exact same store
+    // racing concurrent publications MUST NEVER collide on a staging slot or corrupt `head`.
+    let shared_store = Arc::new(InMemorySecureStore::default());
+    let shared_m1 = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        shared_store.clone(),
+    ));
+    let shared_m2 = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        shared_store.clone(),
+    ));
+    shared_m1
+        .set_session(make_sess(actor_a, "seed", "at-seed", "rt-seed", None))
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for i in 0..16 {
+        let mgr = if i % 2 == 0 {
+            shared_m1.clone()
+        } else {
+            shared_m2.clone()
+        };
+        let sess = make_sess(
+            if i % 2 == 0 { actor_a } else { actor_b },
+            &format!("dev-race-{i}"),
+            &format!("at-race-{i}"),
+            &format!("rt-race-{i}"),
+            None,
+        );
+        tasks.push(tokio::spawn(async move { mgr.set_session(sess).await }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    let final_rec = amsg_auth::read_stored_session_record(&*shared_store)
+        .expect("shared store must never produce slot id mismatch or missing slot")
+        .expect("final session must exist");
+    assert!(final_rec.session.access_token.starts_with("at-race-"));
 }

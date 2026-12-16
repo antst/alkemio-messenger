@@ -8,6 +8,8 @@ use amsg_auth::{SecureStore, StoredSessionRecord, read_stored_session_record};
 use amsg_domain::{DomainError, DomainResult};
 use serde::{Deserialize, Serialize};
 
+const LEGACY_PROFILE_BINDING_KEY: &str = "amsg.cli.profile_binding.v1";
+
 /// Expected server/client identity for a CLI profile so a saved bearer token can never
 /// be restored or sent to a different `--homeserver`, `--graphql`, `--server-name`, or
 /// `--client-id`.
@@ -101,14 +103,14 @@ impl FileSecureStore {
     }
 
     /// Rejects restoring a saved session when the caller's target server/client differs
-    /// from the self-contained stored session record.
+    /// from the self-contained stored session record (or legacy v1 profile binding).
     pub fn verify_binding(&self, expected: &ProfileBinding) -> DomainResult<()> {
         let Some(record) = read_stored_session_record(self)? else {
             return Err(DomainError::Unauthenticated(
                 "no saved session found — run `amsg-cli login` first".into(),
             ));
         };
-        validate_record_binding(&record, expected)
+        validate_record_binding(self, &record, expected)
     }
 
     /// Defense-in-depth check before `amsg-cli login`: if a saved session already exists in
@@ -117,7 +119,7 @@ impl FileSecureStore {
         let Some(record) = read_stored_session_record(self)? else {
             return Ok(());
         };
-        validate_record_binding(&record, expected)
+        validate_record_binding(self, &record, expected)
     }
 
     fn read_map(&self) -> DomainResult<BTreeMap<String, String>> {
@@ -200,15 +202,35 @@ impl FileSecureStore {
 }
 
 fn validate_record_binding(
+    store: &FileSecureStore,
     record: &StoredSessionRecord,
     expected: &ProfileBinding,
 ) -> DomainResult<()> {
     let urls_match = record.session.homeserver_url.as_str() == expected.homeserver_url
         && record.session.graphql_url.as_str() == expected.graphql_url
         && record.session.server_name == expected.server_name;
-    let client_matches =
-        record.oauth_client_id.is_empty() || record.oauth_client_id == expected.client_id;
-    if urls_match && client_matches {
+    let legacy_binding: Option<ProfileBinding> = if record.oauth_client_id.is_empty() {
+        match store.get(LEGACY_PROFILE_BINDING_KEY)? {
+            Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| {
+                DomainError::Storage(format!("corrupt legacy profile binding: {e}"))
+            })?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let effective_client_id = if !record.oauth_client_id.is_empty() {
+        Some(record.oauth_client_id.as_str())
+    } else {
+        legacy_binding.as_ref().map(|b| b.client_id.as_str())
+    };
+    let legacy_urls_match = legacy_binding.as_ref().is_none_or(|b| {
+        b.homeserver_url == expected.homeserver_url
+            && b.graphql_url == expected.graphql_url
+            && b.server_name == expected.server_name
+    });
+    let client_matches = effective_client_id.is_none_or(|cid| cid == expected.client_id);
+    if urls_match && legacy_urls_match && client_matches {
         return Ok(());
     }
     Err(DomainError::InvalidConfig(format!(
@@ -217,11 +239,7 @@ fn validate_record_binding(
         record.session.homeserver_url,
         record.session.graphql_url,
         record.session.server_name,
-        if record.oauth_client_id.is_empty() {
-            "<legacy>"
-        } else {
-            record.oauth_client_id.as_str()
-        },
+        effective_client_id.unwrap_or("<legacy>"),
         expected.homeserver_url,
         expected.graphql_url,
         expected.server_name,
@@ -398,7 +416,8 @@ mod tests {
             .verify_binding_if_present(&different_client)
             .unwrap();
 
-        // Legacy v1 record (no `amsg.auth.session.head`) recovers when URLs match.
+        // Legacy v1 record (no `amsg.auth.session.head`) recovers when URLs match AND
+        // honors any legacy `amsg.cli.profile_binding.v1` OAuth client_id before migration!
         let legacy_dir =
             std::env::temp_dir().join(format!("amsg-cli-legacy-{}", uuid::Uuid::new_v4()));
         let legacy_store = FileSecureStore::new(legacy_dir.join("secrets.json")).unwrap();
@@ -408,9 +427,24 @@ mod tests {
                 &serde_json::to_string(&sess).unwrap(),
             )
             .unwrap();
+        legacy_store
+            .set(
+                LEGACY_PROFILE_BINDING_KEY,
+                &serde_json::to_string(&bound).unwrap(),
+            )
+            .unwrap();
         legacy_store.verify_binding(&bound).unwrap();
+        legacy_store.verify_binding_if_present(&bound).unwrap();
         assert!(matches!(
             legacy_store.verify_binding(&different_graphql),
+            Err(DomainError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            legacy_store.verify_binding(&different_client),
+            Err(DomainError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            legacy_store.verify_binding_if_present(&different_client),
             Err(DomainError::InvalidConfig(_))
         ));
 

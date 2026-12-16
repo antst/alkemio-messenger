@@ -7209,3 +7209,176 @@ async fn detached_login_revocation_survives_shutdown_timeout_coalesces_overlaps_
     );
     engine2.force_shutdown().await;
 }
+
+#[tokio::test]
+async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor_a = ActorId(Uuid::new_v4());
+    let actor_b = ActorId(Uuid::new_v4());
+    let actor_b_mx = codec.format_user(actor_b);
+
+    let revoked_bearers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let revoked_srv = revoked_bearers.clone();
+    let last_device = Arc::new(Mutex::new(String::new()));
+    let last_device_srv = last_device.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_srv = base.to_string();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let b = base_srv.clone();
+            let rev = revoked_srv.clone();
+            let b_mx = actor_b_mx.clone();
+            let ldev = last_device_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let auth = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("authorization") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                let (status, body) = if first.starts_with("GET /_matrix/client/v1/auth_metadata") {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{b}","authorization_endpoint":"{b}auth","token_endpoint":"{b}token"}}"#
+                        ),
+                    )
+                } else if first.starts_with("POST /token") {
+                    (
+                        200,
+                        r#"{"access_token":"at-b-deferred","token_type":"Bearer","expires_in":600,"refresh_token":"rt-b-deferred"}"#
+                            .to_string(),
+                    )
+                } else if first.starts_with("GET /_matrix/client/v3/account/whoami") {
+                    let dev = ldev.lock().unwrap().clone();
+                    (
+                        200,
+                        format!(r#"{{"user_id":"{b_mx}","device_id":"{dev}"}}"#),
+                    )
+                } else if first.starts_with("POST /_matrix/client/v3/logout") {
+                    rev.lock().unwrap().push(auth);
+                    (200, "{}".to_string())
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    struct UncertainHeadStore {
+        inner: InMemorySecureStore,
+        fail_head: AtomicBool,
+        wrote_once: AtomicBool,
+    }
+    impl amsg_auth::SecureStore for UncertainHeadStore {
+        fn get(&self, key: &str) -> amsg_domain::DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> amsg_domain::DomainResult<()> {
+            if key == "amsg.auth.session.head" && self.fail_head.load(Ordering::SeqCst) {
+                if !self.wrote_once.swap(true, Ordering::SeqCst) {
+                    let _ = self.inner.set(key, value);
+                }
+                return Err(DomainError::Storage("head write uncertain".into()));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> amsg_domain::DomainResult<()> {
+            if key == "amsg.auth.session.head" && self.fail_head.load(Ordering::SeqCst) {
+                return Err(DomainError::Storage("head delete failed".into()));
+            }
+            self.inner.delete(key)
+        }
+    }
+
+    let store = Arc::new(UncertainHeadStore {
+        inner: InMemorySecureStore::default(),
+        fail_head: AtomicBool::new(false),
+        wrote_once: AtomicBool::new(false),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        store.clone(),
+    )
+    .unwrap();
+
+    // Activate session A first.
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: codec.format_user(actor_a),
+            device_id: DeviceId("dev-a".into()),
+            access_token: "at-a".into(),
+            refresh_token: Some("rt-a".into()),
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    // Complete login B while `head` fails uncertainly AND immediate rollback fails:
+    // `complete_login()` MUST NOT revoke `at-b-deferred` yet (since disk currently points to B!).
+    let req = engine.begin_login().await.unwrap();
+    *last_device.lock().unwrap() = req.device_id.as_str().to_string();
+    store.fail_head.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        engine.complete_login("code-b", &req.state).await,
+        Err(DomainError::Storage(_))
+    ));
+    assert!(
+        revoked_bearers.lock().unwrap().is_empty(),
+        "must NOT revoke grant while disk selector may still point to it"
+    );
+
+    // Shutdown while `head` STILL fails MUST return Storage and STILL NOT revoke B!
+    assert!(matches!(
+        engine.shutdown().await,
+        Err(DomainError::Storage(_))
+    ));
+    assert!(revoked_bearers.lock().unwrap().is_empty());
+
+    // Heal `head` writes: shutdown reconciles selector back to A, promotes the retained grant
+    // handle for B, revokes `Bearer at-b-deferred` on `/v3/logout`, and returns Ok(())!
+    store.fail_head.store(false, Ordering::SeqCst);
+    engine.shutdown().await.unwrap();
+    assert_eq!(
+        revoked_bearers.lock().unwrap().as_slice(),
+        &["Bearer at-b-deferred".to_string()],
+        "rolled-back login grant MUST be revoked once selector rollback succeeds"
+    );
+    let restored = amsg_auth::read_stored_session_record(&*store)
+        .unwrap()
+        .expect("session A must remain restored on disk");
+    assert_eq!(restored.session.actor_id, actor_a);
+    assert_eq!(restored.session.access_token, "at-a");
+}

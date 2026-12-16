@@ -273,6 +273,10 @@ impl RevokeTokenGuard {
         self.armed = None;
     }
 
+    fn take_grant_state_and_disarm(&mut self) -> Option<Arc<Mutex<LoginGrantState>>> {
+        self.armed.take().map(|a| a.state)
+    }
+
     async fn revoke_now(&mut self) {
         if let Some(armed) = self.armed.take() {
             let _ = tokio::spawn(run_armed_login_revocation(armed)).await;
@@ -398,6 +402,51 @@ async fn execute_pending_login_revocation(
             ClaimOutcome::Done(res) => return res,
         }
     }
+}
+
+type DeferredUncertainRevocations = Vec<(Uuid, Arc<Mutex<LoginGrantState>>)>;
+
+/// Moves any deferred uncertain login grants whose `RestoreHead` rollback has now been
+/// confirmed on disk by `TokenManager` into `pending_login_revocations` so they can be
+/// revoked through the unified detached `InFlightSlot` path.
+async fn promote_reconciled_login_revocations_into(
+    tokens: &TokenManager,
+    deferred: &Mutex<DeferredUncertainRevocations>,
+    pending: &Mutex<Vec<PendingLoginRevocation>>,
+) -> Vec<PendingLoginRevocation> {
+    let reconciled = tokens.take_reconciled_rejected_slots().await;
+    if reconciled.is_empty() {
+        return Vec::new();
+    }
+    let reconciled_set: HashSet<Uuid> = reconciled.into_iter().collect();
+    let mut ready_states = Vec::new();
+    {
+        let mut def = deferred.lock().await;
+        let mut remaining = Vec::with_capacity(def.len());
+        for (slot_id, state) in def.drain(..) {
+            if reconciled_set.contains(&slot_id) {
+                ready_states.push(state);
+            } else {
+                remaining.push((slot_id, state));
+            }
+        }
+        *def = remaining;
+    }
+    if ready_states.is_empty() {
+        return Vec::new();
+    }
+    let mut promoted = Vec::with_capacity(ready_states.len());
+    let mut pend = pending.lock().await;
+    for state in ready_states {
+        let entry = PendingLoginRevocation {
+            id: Uuid::new_v4(),
+            state,
+            in_flight: InFlightSlot::new(),
+        };
+        pend.push(entry.clone());
+        promoted.push(entry);
+    }
+    promoted
 }
 
 /// Revokes a Matrix device grant via `POST /_matrix/client/v3/logout`, strictly distinguishing:
@@ -760,6 +809,11 @@ pub struct MessengerEngine {
     /// transport); retried on graceful `shutdown()` (including refresh fallback if the access
     /// token expired) without removing entries until revocation succeeds.
     pending_login_revocations: Arc<Mutex<Vec<PendingLoginRevocation>>>,
+    /// Rejected login grants whose `SESSION_HEAD_KEY` write failed uncertainly AND whose
+    /// immediate rollback failed; retained until `TokenManager` confirms `RestoreHead` rolled
+    /// back the selector (at which point they promote into `pending_login_revocations`), so
+    /// we NEVER revoke a restorable credential AND NEVER leak a rolled-back live grant.
+    deferred_uncertain_login_revocations: Arc<Mutex<DeferredUncertainRevocations>>,
     /// Set if an in-flight `exchange_code` failed with an ambiguous transport/5xx error (never
     /// returning a bearer to revoke) so graceful `shutdown()` surfaces the risk to the quit prompt.
     ambiguous_login_activation: Arc<AtomicBool>,
@@ -825,6 +879,7 @@ impl MessengerEngine {
             closing_login_waiters: Arc::new(AtomicUsize::new(0)),
             active_login_exchanges: Arc::new(watch::channel(0).0),
             pending_login_revocations: Arc::new(Mutex::new(Vec::new())),
+            deferred_uncertain_login_revocations: Arc::new(Mutex::new(Vec::new())),
             ambiguous_login_activation: Arc::new(AtomicBool::new(false)),
             sync_worker: Arc::new(RwLock::new(None)),
             outbox_notify: Arc::new(Notify::new()),
@@ -1162,6 +1217,12 @@ impl MessengerEngine {
         let active_unconfirmed_endpoints = self.active_unconfirmed_endpoints.clone();
         let push_seq = self.push_seq.clone();
         let push_locks = self.push_locks.clone();
+        let pending_login_revocations = self.pending_login_revocations.clone();
+        let deferred_uncertain_login_revocations =
+            self.deferred_uncertain_login_revocations.clone();
+        let oidc = self.oidc.clone();
+        let oidc_config = self.config.oidc.clone();
+        let homeserver_url = self.config.homeserver_url.clone();
         let pending_push_unsubscribes = self.pending_push_unsubscribes.clone();
         let pending_unconfirmed_push_cleanups = self.pending_unconfirmed_push_cleanups.clone();
         let completed_orphan_unsubscribes = self.completed_orphan_unsubscribes.clone();
@@ -1201,12 +1262,21 @@ impl MessengerEngine {
                     }
                     Err(err) => {
                         drop(_lifecycle);
-                        if err.may_have_persisted {
+                        if let Some(slot_id) = err.uncertain_slot_id {
                             // Never revoke a credential that may have already become the
-                            // selected restorable session on disk; disarm revocation and
-                            // surface the sticky quit warning.
-                            ctx.revoke_guard.disarm();
-                            ambiguous_login_activation.store(true, Ordering::Release);
+                            // selected restorable session on disk; retain its grant handle
+                            // until `TokenManager` confirms `RestoreHead` rolled back the
+                            // selector, at which point it promotes into `pending_login_revocations`.
+                            if let Some(grant_state) =
+                                ctx.revoke_guard.take_grant_state_and_disarm()
+                            {
+                                deferred_uncertain_login_revocations
+                                    .lock()
+                                    .await
+                                    .push((slot_id, grant_state));
+                            } else {
+                                ambiguous_login_activation.store(true, Ordering::Release);
+                            }
                         } else {
                             ctx.revoke_guard.revoke_now().await;
                         }
@@ -1220,6 +1290,34 @@ impl MessengerEngine {
                 let (s, g) = tokens.restore_matching_session(&session).await?;
                 (s, g, None)
             };
+            // If this displacement/restore reconciled an earlier `RestoreHead`, immediately
+            // promote and spawn detached revocation for those now-non-restorable login grants.
+            let promoted = promote_reconciled_login_revocations_into(
+                &tokens,
+                &deferred_uncertain_login_revocations,
+                &pending_login_revocations,
+            )
+            .await;
+            for entry in promoted {
+                let http_bg = http.clone();
+                let oidc_bg = oidc.clone();
+                let oidc_cfg_bg = oidc_config.clone();
+                let hs_bg = homeserver_url.clone();
+                let pending_bg = pending_login_revocations.clone();
+                let amb_bg = ambiguous_login_activation.clone();
+                tokio::spawn(async move {
+                    let _ = execute_pending_login_revocation(
+                        entry,
+                        http_bg,
+                        oidc_bg,
+                        oidc_cfg_bg,
+                        hs_bg,
+                        pending_bg,
+                        amb_bg,
+                    )
+                    .await;
+                });
+            }
             let scoped_tokens = tokens.scoped_provider(generation);
 
             // Infallible post-commit switchover (zero `?` returns after credential commit):
@@ -1563,21 +1661,34 @@ impl MessengerEngine {
             let mut login_rx = self.active_login_exchanges.subscribe();
             let _ = login_rx.wait_for(|&count| count == 0).await;
 
-            // 1. Retry any pending aborted-login `/v3/logout` revocations (through shared
-            //    detached `InFlightSlot` execution so timeouts never lose rotated tokens).
-            let revoc_res = self.drain_pending_login_revocations().await;
-
-            // 2. Always perform a reversible, non-closing credential flush BEFORE returning
-            //    any remote revocation error or sticky warning so an unconfirmed remote
-            //    warning never blocks saving recoverable dirty Keychain credentials!
+            // 1. Always perform a reversible, non-closing credential flush FIRST so:
+            //    (a) recoverable dirty Keychain credentials (including `RestoreHead`) save
+            //        before any remote revocation error or sticky warning is surfaced, and
+            //    (b) any resolved `RestoreHead` emits its `reconciled_rejected_slots` before
+            //        we promote and drain pending login revocations.
             self.tokens.drain_inflight_refresh().await?;
 
-            revoc_res?;
+            // 2. Promote any deferred uncertain login grants whose `RestoreHead` rollback has
+            //    now been confirmed on disk, then drain all pending aborted-login revocations
+            //    through shared detached `InFlightSlot` execution.
+            let _ = promote_reconciled_login_revocations_into(
+                &self.tokens,
+                &self.deferred_uncertain_login_revocations,
+                &self.pending_login_revocations,
+            )
+            .await;
+            self.drain_pending_login_revocations().await?;
 
             // 3. Sticky non-consuming read: Retry NEVER silently acknowledges an unconfirmable
             //    remote activation/revocation; only explicit `force_shutdown()` ("Quit Anyway")
             //    acknowledges that risk.
-            if self.ambiguous_login_activation.load(Ordering::Acquire) {
+            if self.ambiguous_login_activation.load(Ordering::Acquire)
+                || !self
+                    .deferred_uncertain_login_revocations
+                    .lock()
+                    .await
+                    .is_empty()
+            {
                 return Err(DomainError::Network(
                     "sign-in or login revocation could not be confirmed on the server; an active device may remain".into(),
                 ));
@@ -2788,6 +2899,34 @@ impl MessengerEngine {
         let current_actor = local_logout_task
             .await
             .map_err(|e| DomainError::Protocol(format!("local logout task failed: {e}")))??;
+        // If `take_session_for_logout()` reconciled an earlier `RestoreHead`, immediately
+        // promote and spawn detached revocation for those now-non-restorable login grants.
+        let promoted = promote_reconciled_login_revocations_into(
+            &self.tokens,
+            &self.deferred_uncertain_login_revocations,
+            &self.pending_login_revocations,
+        )
+        .await;
+        for entry in promoted {
+            let http_bg = self.http.clone();
+            let oidc_bg = self.oidc.clone();
+            let oidc_cfg_bg = self.config.oidc.clone();
+            let hs_bg = self.config.homeserver_url.clone();
+            let pending_bg = self.pending_login_revocations.clone();
+            let amb_bg = self.ambiguous_login_activation.clone();
+            tokio::spawn(async move {
+                let _ = execute_pending_login_revocation(
+                    entry,
+                    http_bg,
+                    oidc_bg,
+                    oidc_cfg_bg,
+                    hs_bg,
+                    pending_bg,
+                    amb_bg,
+                )
+                .await;
+            });
+        }
         // `lifecycle_lock` is now released: local sign-out is complete and the next sign-in
         // can proceed immediately even if remote revocation below is slow or stalled.
 
