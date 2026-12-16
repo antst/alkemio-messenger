@@ -225,7 +225,9 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     func setTyping(roomUuid: String, typing: Bool) async throws {}
     func startSync() async throws { startedSync = true }
     func stopSync() async { startedSync = false }
-    func shutdown() async throws {
+    var lastShutdownTimeoutMs: UInt64?
+    func shutdown(timeoutMs: UInt64?) async throws {
+        lastShutdownTimeoutMs = timeoutMs
         if !shutdownErrors.isEmpty {
             throw shutdownErrors.removeFirst()
         }
@@ -457,9 +459,12 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertFalse(mockClient.didForceShutdown)
 
         mockClient.didShutdown = false
-        mockClient.shutdownErrors = [FfiError.Storage(message: "Keychain broken")]
-        let forcedQuit = await store.handleTerminationRequest { _ in .quitAnyway }
+        mockClient.shutdownErrors = [
+            FfiError.Unavailable(message: "timed out waiting for active sign-in or credential save")
+        ]
+        let forcedQuit = await store.handleTerminationRequest(timeoutMs: 2_000) { _ in .quitAnyway }
         XCTAssertTrue(forcedQuit)
+        XCTAssertEqual(mockClient.lastShutdownTimeoutMs, 2_000)
         XCTAssertTrue(mockClient.didForceShutdown)
         mockClient.didForceShutdown = false
 

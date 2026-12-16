@@ -246,6 +246,7 @@ struct TestHooks {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    shutdown_admission: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 struct TokenManagerInner {
@@ -558,7 +559,9 @@ impl TokenManager {
     }
 
     /// Forces a refresh on the currently active session without re-installing any old
-    /// snapshot (used by the live verification harness).
+    /// snapshot (used by the live verification harness). Re-validates `closed` and
+    /// `expected_gen` under `state` before returning the cloned `AuthSession` so an
+    /// interleaved account switch can never leak another account's credentials.
     pub async fn force_refresh_current(&self) -> DomainResult<AuthSession> {
         let (expected_gen, current_bearer) = {
             let st = self.inner.state.lock().await;
@@ -576,8 +579,19 @@ impl TokenManager {
         let _ = self
             .acquire_token_inner(expected_gen, Some(&current_bearer))
             .await?;
-        self.current_session()
-            .await
+        let st = self.inner.state.lock().await;
+        if st.closed {
+            return Err(DomainError::Unavailable(
+                "token manager is shut down".into(),
+            ));
+        }
+        if st.generation != expected_gen {
+            return Err(DomainError::Unauthenticated(
+                "session changed during refresh".into(),
+            ));
+        }
+        st.session
+            .clone()
             .ok_or_else(|| DomainError::Unauthenticated("session cleared during refresh".into()))
     }
 
@@ -690,7 +704,7 @@ impl TokenManager {
     /// Drains any in-flight refresh and flushes any dirty credentials to `SecureStore`
     /// without closing the manager (reversible).
     pub async fn drain_inflight_refresh(&self) -> DomainResult<()> {
-        self.drain_inner(false, false).await
+        self.drain_inner(false).await
     }
 
     /// Reversible admission-fenced shutdown: holds `admission` (blocking any new foreground
@@ -699,22 +713,38 @@ impl TokenManager {
     /// fails or this future is cancelled before commit, `admission` drops via RAII and the
     /// manager remains fully live.
     pub async fn shutdown_and_drain(&self) -> DomainResult<()> {
-        self.drain_inner(true, false).await
+        self.drain_inner(true).await
     }
 
-    /// Explicit forced terminal shutdown ("Quit Anyway"): drains any active flight, makes a
-    /// best-effort persistence attempt, and commits `closed = true` even if `SecureStore` is
-    /// unavailable.
+    /// Explicit forced terminal shutdown ("Quit Anyway"): NEVER blocks on `admission` or a
+    /// stalled network refresh. Immediately commits `closed = true`, wakes waiters with
+    /// `Unavailable`, and makes a synchronous best-effort flush of any already-rotated
+    /// credentials currently in RAM.
     pub async fn force_shutdown(&self) {
-        let _ = self.drain_inner(true, true).await;
+        let mut st = self.inner.state.lock().await;
+        if st.closed {
+            return;
+        }
+        st.closed = true;
+        if let Some(old) = st.inflight_refresh.take() {
+            let _ = old.caller_tx.send(Some(Err(DomainError::Unavailable(
+                "token manager force-shut down".into(),
+            ))));
+        }
+        if st.dirty && st.session.is_some() {
+            let _ = persist_session_in_state(&*self.inner.store, &mut st);
+        }
     }
 
-    async fn drain_inner(
-        &self,
-        close_on_commit: bool,
-        ignore_persist_error: bool,
-    ) -> DomainResult<()> {
+    async fn drain_inner(&self, close_on_commit: bool) -> DomainResult<()> {
         let _admission = self.inner.admission.lock().await;
+        #[cfg(test)]
+        if close_on_commit {
+            let hook = self.inner.hooks.lock().unwrap().shutdown_admission.take();
+            if let Some(arrived) = hook {
+                let _ = arrived.send(());
+            }
+        }
         let rx = {
             let st = self.inner.state.lock().await;
             if st.closed {
@@ -730,18 +760,13 @@ impl TokenManager {
             return Ok(());
         }
         if st.dirty || st.last_persist_error.is_some() {
-            let res = if st.session.is_some() {
-                persist_session_in_state(&*self.inner.store, &mut st)
+            if st.session.is_some() {
+                persist_session_in_state(&*self.inner.store, &mut st)?;
             } else {
-                Err(st
+                return Err(st
                     .last_persist_error
                     .clone()
-                    .unwrap_or_else(|| DomainError::Storage("unpersisted session state".into())))
-            };
-            if let Err(err) = res
-                && !ignore_persist_error
-            {
-                return Err(err);
+                    .unwrap_or_else(|| DomainError::Storage("unpersisted session state".into())));
             }
         }
         if close_on_commit {
@@ -1182,5 +1207,137 @@ mod tests {
         assert_eq!(logout_a2.access_token().await.unwrap(), "at-a-rotated");
         assert_eq!(ep_a_hits.load(Ordering::SeqCst), 2);
         assert_eq!(ep_b_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn deterministic_shutdown_admission_fence_and_nonblocking_force_shutdown() {
+        use amsg_domain::{ActorId, DeviceId};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use uuid::Uuid;
+
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_srv = token_hits.clone();
+        let req_started = Arc::new(tokio::sync::Notify::new());
+        let req_started_srv = req_started.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_srv = release.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = token_hits_srv.clone();
+                let started = req_started_srv.clone();
+                let rel = release_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    started.notify_waiters();
+                    rel.notified().await;
+                    let body = format!(
+                        r#"{{"access_token":"rot-at-{n}","token_type":"Bearer","expires_in":600,"refresh_token":"rot-rt-{n}"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let meta = AuthMetadata {
+            issuer: base.to_string(),
+            authorization_endpoint: base.join("/auth").unwrap().to_string(),
+            token_endpoint: base.join("/token").unwrap().to_string(),
+            revocation_endpoint: None,
+            registration_endpoint: None,
+            account_management_uri: None,
+        };
+        let actor = ActorId(Uuid::new_v4());
+        let make_sess = |dev: &str, at: &str, rt: &str| AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:alkem.io", actor.0),
+            device_id: DeviceId(dev.into()),
+            access_token: at.into(),
+            refresh_token: Some(rt.into()),
+            expires_at_unix_secs: Some(1),
+        };
+
+        // Part 1: Deterministic barrier proving `late_401` arrives strictly AFTER
+        // `shutdown_and_drain` acquires `admission` (zero `yield_now()`).
+        let mgr = Arc::new(TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            Arc::new(InMemorySecureStore::default()),
+        ));
+        let g1 = mgr
+            .set_session_with_metadata(make_sess("dev-fence", "old-at", "rt-1"), Some(meta.clone()))
+            .await
+            .unwrap();
+        let p1 = mgr.scoped_provider(g1);
+
+        let p1_inflight = p1.clone();
+        let inflight_call = tokio::spawn(async move { p1_inflight.access_token().await });
+        req_started.notified().await;
+
+        let (adm_tx, adm_rx) = oneshot::channel();
+        mgr.inner.hooks.lock().unwrap().shutdown_admission = Some(adm_tx);
+        let mgr_shut = mgr.clone();
+        let shut_task = tokio::spawn(async move { mgr_shut.shutdown_and_drain().await });
+        adm_rx.await.unwrap();
+
+        // Spawn `late_401` ONLY AFTER `shutdown_and_drain` holds `admission`.
+        let p1_late = p1.clone();
+        let late_401 = tokio::spawn(async move { p1_late.refresh_rejected("rot-at-1").await });
+        release.notify_waiters();
+
+        shut_task.await.unwrap().unwrap();
+        let _ = inflight_call.await.unwrap();
+        assert!(matches!(
+            late_401.await.unwrap(),
+            Err(DomainError::Unavailable(_))
+        ));
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+        // Part 2: `force_shutdown()` returns IMMEDIATELY even while a refresh HTTP call is stalled
+        // indefinitely (never hanging macOS Quit Anyway).
+        let mgr2 = Arc::new(TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            Arc::new(InMemorySecureStore::default()),
+        ));
+        let g2 = mgr2
+            .set_session_with_metadata(make_sess("dev-stall", "old-at-2", "rt-2"), Some(meta))
+            .await
+            .unwrap();
+        let p2 = mgr2.scoped_provider(g2);
+        let p2_stalled = p2.clone();
+        let stalled_call = tokio::spawn(async move { p2_stalled.access_token().await });
+        req_started.notified().await;
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), mgr2.force_shutdown())
+            .await
+            .expect("force_shutdown must return immediately even when OAuth refresh is stalled");
+        assert!(matches!(
+            stalled_call.await.unwrap(),
+            Err(DomainError::Unavailable(_))
+        ));
+        assert!(matches!(
+            p2.access_token().await,
+            Err(DomainError::Unavailable(_))
+        ));
     }
 }

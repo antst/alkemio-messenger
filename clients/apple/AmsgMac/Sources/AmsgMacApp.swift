@@ -34,9 +34,9 @@ final class AmsgMacAppDelegate: NSObject, NSApplicationDelegate {
     ) -> MessengerStore.TerminationDecision {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Couldn’t save your sign-in"
+        alert.messageText = "Couldn’t finish saving your sign-in"
         alert.informativeText =
-            "Your updated credentials could not be saved to Keychain (\(error.localizedDescription)). Quitting now may require you to sign in again."
+            "Your sign-in or credential update could not be finalized (\(error.localizedDescription)). Quitting now may leave an active device or require you to sign in again."
         alert.addButton(withTitle: "Retry")
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Quit Anyway")

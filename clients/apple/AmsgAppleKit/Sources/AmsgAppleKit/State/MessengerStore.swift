@@ -360,14 +360,16 @@ public final class MessengerStore {
     }
 
     /// Reversible admission-fenced shutdown: flushes pending drafts and drains/persists
-    /// rotated OAuth credentials before stopping Rust workers. Propagates storage errors
-    /// so macOS can let the user retry, cancel, or explicitly quit anyway.
-    public func shutdown() async throws {
+    /// rotated OAuth credentials and in-flight login exchanges before stopping Rust workers.
+    /// Passes an explicit `timeoutMs` (default 5s) so a stalled OAuth request surfaces a
+    /// user prompt (`Retry` / `Cancel` / `Quit Anyway`) rather than hanging macOS quit.
+    public func shutdown(timeoutMs: UInt64? = 5_000) async throws {
         flushPendingDraftNow()
-        try await client?.shutdown()
+        try await client?.shutdown(timeoutMs: timeoutMs)
     }
 
-    /// Explicit forced terminal shutdown ("Quit Anyway") allowing credential persistence loss.
+    /// Explicit forced terminal shutdown ("Quit Anyway"): never waits on stalled network
+    /// OAuth calls or workers, allowing credential persistence loss.
     public func forceShutdown() async {
         flushPendingDraftNow()
         await client?.forceShutdown()
@@ -377,11 +379,12 @@ public final class MessengerStore {
     /// Returns `true` when the app should terminate, or `false` if the user cancelled quit
     /// (leaving the active session, subscription, and workers running intact).
     public func handleTerminationRequest(
+        timeoutMs: UInt64? = 5_000,
         promptOnFailure: @MainActor (Error) -> TerminationDecision
     ) async -> Bool {
         while true {
             do {
-                try await shutdown()
+                try await shutdown(timeoutMs: timeoutMs)
                 return true
             } catch {
                 errorBanner = describeError(error)

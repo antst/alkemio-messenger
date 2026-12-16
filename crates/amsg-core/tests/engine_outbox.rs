@@ -6184,9 +6184,12 @@ async fn shutdown_is_reversible_on_storage_failure_and_terminal_shutdown_fences_
     pause_discover.store(false, Ordering::SeqCst);
     let req_active = new_begin.await.unwrap().unwrap();
 
-    // 4. Start `complete_login()` paused during token exchange, then execute terminal `shutdown()`.
-    //    `shutdown()` MUST succeed, persist the rotated session, fence all future lifecycle calls
-    //    with `Unavailable`, and the late `complete_login()` MUST revoke its exchanged bearer!
+    // 4. Start `complete_login()` paused during token exchange:
+    //    4a. `shutdown_with_timeout(Some(80ms))` MUST time out cleanly with `Unavailable` while
+    //        leaving the engine alive (so macOS can show Retry / Cancel / Quit Anyway).
+    //    4b. Graceful `shutdown()` MUST wait until `complete_login()` receives the newly activated
+    //        bearer AND finishes `POST /_matrix/client/v3/logout` BEFORE returning `Ok(())` (so
+    //        AppKit exiting immediately after `shutdown()` returns can NEVER orphan a live device!).
     pause_token.store(true, Ordering::SeqCst);
     let eng_late = engine.clone();
     let state_active = req_active.state.clone();
@@ -6197,21 +6200,39 @@ async fn shutdown_is_reversible_on_storage_failure_and_terminal_shutdown_fences_
     });
     token_started.notified().await;
 
-    engine.shutdown().await.unwrap();
-    release_token.notify_waiters();
+    let timeout_err = engine
+        .shutdown_with_timeout(Some(std::time::Duration::from_millis(80)))
+        .await
+        .unwrap_err();
+    assert!(matches!(timeout_err, DomainError::Unavailable(_)));
 
-    let late_err = late_login.await.unwrap().unwrap_err();
+    let eng_shut = engine.clone();
+    let mut shut_task = tokio::spawn(async move { eng_shut.shutdown().await });
+    // `shutdown()` must stay pending while `complete_login()` is still awaiting `exchange_code`.
     assert!(
-        matches!(late_err, DomainError::Unavailable(_)),
-        "expected Unavailable for post-shutdown complete_login, got {late_err:?}"
+        tokio::time::timeout(std::time::Duration::from_millis(60), &mut shut_task)
+            .await
+            .is_err(),
+        "graceful shutdown returned BEFORE in-flight complete_login exchange & revocation finished"
     );
+
+    release_token.notify_waiters();
+    shut_task.await.unwrap().unwrap();
+    // IMMEDIATELY upon `shutdown()` returning `Ok(())` (before awaiting `late_login` or sleeping),
+    // the newly activated Matrix bearer MUST ALREADY have been revoked on `/v3/logout`!
     assert!(
         logout_bearers
             .lock()
             .unwrap()
             .iter()
             .any(|b| b == "Bearer late-post-shutdown-at"),
-        "late post-shutdown login bearer must be revoked via POST /_matrix/client/v3/logout"
+        "graceful shutdown returned before late login bearer was revoked on POST /_matrix/client/v3/logout"
+    );
+
+    let late_err = late_login.await.unwrap().unwrap_err();
+    assert!(
+        matches!(late_err, DomainError::Unavailable(_)),
+        "expected Unavailable for post-shutdown complete_login, got {late_err:?}"
     );
     assert!(matches!(
         engine.begin_login().await,
@@ -6223,6 +6244,42 @@ async fn shutdown_is_reversible_on_storage_failure_and_terminal_shutdown_fences_
     ));
     assert!(matches!(
         engine.start_sync().await,
+        Err(DomainError::Unavailable(_))
+    ));
+
+    // 5. `force_shutdown()` ("Quit Anyway") MUST return immediately even when an OAuth login
+    //    exchange is permanently stalled!
+    let tmp2 = tempfile::tempdir().unwrap();
+    let engine2 = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp2.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+    let req_stall = engine2.begin_login().await.unwrap();
+    let eng2_login = engine2.clone();
+    let state_stall = req_stall.state.clone();
+    let _stalled_login = tokio::spawn(async move {
+        eng2_login
+            .complete_login("stalled-code", &state_stall)
+            .await
+    });
+    token_started.notified().await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        engine2.force_shutdown(),
+    )
+    .await
+    .expect("force_shutdown must return immediately even when OAuth exchange is stalled");
+    assert!(matches!(
+        engine2.begin_login().await,
         Err(DomainError::Unavailable(_))
     ));
 }

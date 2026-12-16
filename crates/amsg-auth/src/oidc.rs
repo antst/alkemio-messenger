@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use amsg_domain::{DeviceId, DomainError, DomainResult};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -69,11 +71,14 @@ impl OidcClient {
 
     /// Builds a dedicated OIDC HTTP client with redirects and automatic protocol retries
     /// disabled so single-use PKCE codes and rotating Hydra refresh tokens are never silently
-    /// replayed or redirected to another origin.
+    /// replayed or redirected to another origin, plus bounded connect/request timeouts so
+    /// short-lived OAuth RPCs cannot hang indefinitely on a dead socket.
     pub fn hardened() -> DomainResult<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| DomainError::InvalidConfig(format!("build OIDC HTTP client: {e}")))?;
         Ok(Self { http })

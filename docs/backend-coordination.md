@@ -4,7 +4,7 @@
 
 ## 1. Combined Matrix + GraphQL OAuth Client (Needed for M1/M2)
 
-- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/263 (Approved — build lane `seed/messenger-login`)
+- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/263 (**Merged** on `alkem-io/server-go develop` via PR `#271`, commit `4298429`; live e2e verified with `amsg-cli`)
 - **Approved Contract (via `seed@yolo5` & `seed/messenger-login@yolo5`):**
   - Provisioned public PKCE client `alkemio-messenger` carrying Matrix (`urn:alkemio:matrix`) + GraphQL (`alkemio-web`) audiences and identity claims (`alkemio_actor_id`, `email`, `email_verified`).
   - Authorize request sends **only** `scope="urn:matrix:client:api:* urn:matrix:client:device:<fresh-uuid>"` (no `offline_access`, `openid`, `profile`, `email`, or `act-as`; the server grants `offline_access` and both audiences automatically; requesting `offline_access` fails consent with `access_denied`).
@@ -14,7 +14,7 @@
 - **Acceptance Sign-In Matrix Gate (approved via `seed@yolo5`):**
   - Always use the system browser (`ASWebAuthenticationSession` on macOS/iOS, Custom Tabs on Android, default browser + loopback on desktop) — **never** an embedded WebView.
   - Once running against acceptance, test **Microsoft, LinkedIn, GitHub, and Cleverbase** on real iOS and Android devices, specifically checking providers that hand off to native apps so the return callback does not strand in the default browser; report each Provider × Platform as PASS or exact failure point.
-- **Workaround until merged:** Dev/local prototyping can test Matrix flows using an existing Matrix OAuth client or a Hydra-managed dev client.
+- **Status:** Shipped on `server-go develop` (`4298429`); verified end-to-end with `amsg-cli verify-live` (authorize, code exchange, `whoami`, Matrix Classic + MSC4186 Sliding Sync, GraphQL `viewer` + push subscribe/unsubscribe, single-use refresh rotation, logout + `400 invalid_grant` revocation).
 
 ## 2. Multi-App APNs Topic & Rich Push Payload (Needed for M3/M4)
 

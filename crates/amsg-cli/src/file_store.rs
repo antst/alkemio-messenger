@@ -223,11 +223,25 @@ impl FileSecureStore {
             let _ = fs::remove_file(&tmp_path);
             DomainError::Storage(format!("commit secrets file {}: {e}", self.path.display()))
         })?;
-        // Best-effort parent directory fsync so atomic rename survives sudden power loss.
-        if let Some(parent) = self.path.parent()
-            && let Ok(dir) = fs::File::open(parent)
+        // Sync parent directory so the atomic rename is durable before WAL callers proceed.
+        #[cfg(unix)]
         {
-            let _ = dir.sync_all();
+            let sync_dir = match self.path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let dir = fs::File::open(sync_dir).map_err(|e| {
+                DomainError::Storage(format!(
+                    "open secrets parent directory {}: {e}",
+                    sync_dir.display()
+                ))
+            })?;
+            dir.sync_all().map_err(|e| {
+                DomainError::Storage(format!(
+                    "sync secrets parent directory {}: {e}",
+                    sync_dir.display()
+                ))
+            })?;
         }
         Ok(())
     }

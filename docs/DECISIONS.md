@@ -44,3 +44,12 @@
 - **Status:** Accepted
 - **Decision:** Keep Matrix Sliding Sync (`m.room.member` / `/_matrix/client/v3/profile`) strictly as the lightweight `{displayName, avatarMxc}` projection for fast chat list rows and timeline bubbles. Route rich actor profile viewing (Users, Virtual Contributors / AI Agents, Organizations via `node(id)` / `viewer`) and own-profile editing (`updateActor`, `upsertLink`, `deleteLink`, `setLabels`) through native Alkemio GraphQL (`amsg-graphql` -> `amsg-core` -> `amsg-ffi`).
 - **Rationale:** Verified against `alkem-io/server-go` (`internal/adapter/graphql/schema/actors.graphql` vs `internal/adapter/matrixclient/profile_test.go`): `server-go`'s Matrix profile route is read-only (`displayname` + `avatar_url`), whereas Alkemio GraphQL already exposes full profile metadata, `can.update` / PII authz gating, Agent `modelCard`/`kind`, and `updateActor` mutations over the same combined `#263` bearer token.
+
+## ADR-0008: 2-Mutex WAL `TokenManager`, Reversible Shutdown & Explicit OIDC Quit Bounds
+- **Date:** 2026-12-16
+- **Status:** Accepted
+- **Decision:**
+  - `amsg-auth::TokenManager` uses a strict 2-mutex hierarchy (`admission -> state`, detached refresh tasks acquire `state` only) with write-ahead invalidation (`refresh_token: None` durably written to `SecureStore` before any `POST /oauth2/token` refresh) and synchronous `SecureStore` mutations inside `state`.
+  - `OidcClient::hardened()` disables redirects (`redirect::Policy::none()`) and automatic protocol retries (`retry::never()`) and applies explicit short-lived OAuth RPC timeouts (`10s` connect / `30s` total request) so a dead TCP socket never hangs auth RPCs indefinitely.
+  - Graceful `MessengerEngine::shutdown_with_timeout(timeout)` drains in-flight `complete_login()` exchanges (and their `/v3/logout` revocations) and `TokenManager` rotations/dirty saves before stopping workers, reverting cleanly on failure or timeout. macOS `applicationShouldTerminate` passes a `5s` graceful timeout and presents a native `NSAlert` (`Retry` / `Cancel` / `Quit Anyway`), where `Quit Anyway` invokes non-blocking `force_shutdown()`.
+- **Rationale:** Ory Hydra treats any reuse of a rotating refresh token as theft and revokes the entire device grant, while macOS treats an unbounded `terminateLater` hang as unresponsive. Separating reversible graceful drain (5s interactive prompt window) from non-blocking `force_shutdown()` guarantees both zero silent token replay and guaranteed user-controlled macOS quit.

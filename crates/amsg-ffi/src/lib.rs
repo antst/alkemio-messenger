@@ -777,15 +777,18 @@ impl AmsgClient {
         self.engine.stop_sync().await;
     }
 
-    /// Reversible admission-fenced shutdown: drains in-flight OAuth rotations and retries
-    /// dirty credential persistence before stopping workers. If persistence fails, workers
-    /// remain live and the error propagates to the native app so the user can retry or cancel.
-    pub async fn shutdown(&self) -> Result<(), FfiError> {
-        self.engine.shutdown().await?;
+    /// Reversible admission-fenced shutdown: drains in-flight login exchanges/revocations and
+    /// OAuth token rotations and retries dirty credential persistence before stopping workers.
+    /// Pass `timeout_ms` from OS termination hooks so a stalled OAuth request times out cleanly
+    /// and prompts the user (`Retry` / `Cancel` / `Quit Anyway`) while workers stay live.
+    pub async fn shutdown(&self, timeout_ms: Option<u64>) -> Result<(), FfiError> {
+        let timeout = timeout_ms.map(std::time::Duration::from_millis);
+        self.engine.shutdown_with_timeout(timeout).await?;
         Ok(())
     }
 
-    /// Explicit forced terminal shutdown ("Quit Anyway") allowing credential persistence loss.
+    /// Explicit forced terminal shutdown ("Quit Anyway"): never waits on stalled network OAuth
+    /// calls or workers; closes immediately with best-effort synchronous credential flush.
     pub async fn force_shutdown(&self) {
         self.engine.force_shutdown().await;
     }

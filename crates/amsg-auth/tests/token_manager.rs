@@ -1694,9 +1694,8 @@ async fn dirty_retry_cold_restore_and_reversible_shutdown_invariants() {
     assert!(matches!(shut_err, DomainError::Storage(_)));
 
     // 4. Manager is still live: once storage recovers, a second `shutdown_and_drain()` persists
-    //    `rot-at-1`/`rot-rt-1` and transitions to closed!
-    //    First test that while an inflight refresh is running, `shutdown_and_drain` holds
-    //    `admission` so a late 401 refresh is queued behind shutdown and rejected once closed.
+    //    `rot-at-1`/`rot-rt-1` and closes cleanly! (The deterministic admission-fence barrier
+    //    test lives in `token::tests::deterministic_shutdown_admission_fence_and_nonblocking_force_shutdown`.)
     store.fail_mode.store(0, Ordering::SeqCst);
     assert_eq!(p1.access_token().await.unwrap(), "rot-at-1");
     pause_second.store(true, Ordering::SeqCst);
@@ -1707,14 +1706,6 @@ async fn dirty_retry_cold_restore_and_reversible_shutdown_invariants() {
 
     let mgr_shut = mgr.clone();
     let shut_task = tokio::spawn(async move { mgr_shut.shutdown_and_drain().await });
-    tokio::task::yield_now().await;
-
-    // Late 401 arriving while `shutdown_and_drain` holds `admission`:
-    let p1_late = p1.clone();
-    let late_401 = tokio::spawn(async move { p1_late.refresh_rejected("rot-at-2").await });
-    tokio::task::yield_now().await;
-
-    // Release the inflight refresh -> shutdown persists `rot-at-2` and closes; late 401 is rejected!
     release_second.notify_waiters();
     shut_task.await.unwrap().unwrap();
     let inflight_res = inflight_call.await.unwrap();
@@ -1724,7 +1715,7 @@ async fn dirty_retry_cold_restore_and_reversible_shutdown_invariants() {
         "expected inflight caller to observe rot-at-2 or Unavailable after shutdown, got {inflight_res:?}"
     );
     assert!(matches!(
-        late_401.await.unwrap(),
+        p1.refresh_rejected("rot-at-2").await,
         Err(DomainError::Unavailable(_))
     ));
     let stored = mgr.read_stored_session().unwrap().unwrap();
@@ -1767,4 +1758,96 @@ async fn dirty_retry_cold_restore_and_reversible_shutdown_invariants() {
         mgr2.scoped_provider(g_force).access_token().await,
         Err(DomainError::Unavailable(_))
     ));
+}
+
+#[tokio::test]
+async fn force_refresh_current_rejects_interleaved_account_switch() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_srv = started.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_srv = release.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let s = started_srv.clone();
+            let r = release_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                s.notify_waiters();
+                r.notified().await;
+                let body = r#"{"access_token":"acct-a-rotated","token_type":"Bearer","expires_in":600,"refresh_token":"acct-a-rt2"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let meta = amsg_auth::AuthMetadata {
+        issuer: base.to_string(),
+        authorization_endpoint: base.join("/auth").unwrap().to_string(),
+        token_endpoint: base.join("/token").unwrap().to_string(),
+        revocation_endpoint: None,
+        registration_endpoint: None,
+        account_management_uri: None,
+    };
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        Arc::new(InMemorySecureStore::default()),
+    ));
+    let actor_a = ActorId(Uuid::new_v4());
+    let actor_b = ActorId(Uuid::new_v4());
+    mgr.set_session_with_metadata(
+        AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_a,
+            matrix_user_id: format!("@{}:alkem.io", actor_a.0),
+            device_id: DeviceId("dev-a".into()),
+            access_token: "acct-a-at".into(),
+            refresh_token: Some("acct-a-rt".into()),
+            expires_at_unix_secs: Some(9_999_999_999),
+        },
+        Some(meta.clone()),
+    )
+    .await
+    .unwrap();
+
+    let mgr_task = mgr.clone();
+    let refresh_task = tokio::spawn(async move { mgr_task.force_refresh_current().await });
+    started.notified().await;
+
+    // Switch to Account B while Account A's `force_refresh_current()` is in flight!
+    mgr.set_session_with_metadata(
+        AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor_b,
+            matrix_user_id: format!("@{}:alkem.io", actor_b.0),
+            device_id: DeviceId("dev-b".into()),
+            access_token: "acct-b-secret-at".into(),
+            refresh_token: Some("acct-b-secret-rt".into()),
+            expires_at_unix_secs: Some(9_999_999_999),
+        },
+        Some(meta),
+    )
+    .await
+    .unwrap();
+    release.notify_waiters();
+
+    let err = refresh_task.await.unwrap().unwrap_err();
+    assert!(matches!(err, DomainError::Unauthenticated(_)));
 }

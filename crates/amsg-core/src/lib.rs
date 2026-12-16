@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -136,17 +136,72 @@ struct LoginCommitContext {
     revoke_guard: RevokeTokenGuard,
 }
 
+/// RAII guard tracking an in-flight `complete_login()` exchange and any post-exchange
+/// `/v3/logout` revocation so graceful `shutdown()` never exits while a newly activated
+/// Matrix device could still be orphaned.
+struct LoginExchangeGuard {
+    tx: Arc<watch::Sender<usize>>,
+}
+
+impl LoginExchangeGuard {
+    fn new(tx: Arc<watch::Sender<usize>>) -> Self {
+        tx.send_modify(|n| *n += 1);
+        Self { tx }
+    }
+}
+
+impl Drop for LoginExchangeGuard {
+    fn drop(&mut self) {
+        self.tx.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// Reversible guard marking graceful shutdown in progress while draining in-flight login
+/// exchanges; decrements on drop if graceful shutdown fails, times out, or is cancelled.
+struct ClosingLoginsGuard {
+    counter: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl ClosingLoginsGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClosingLoginsGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Cancel-safe guard revoking a freshly exchanged Matrix access token via
 /// `POST /_matrix/client/v3/logout` if `complete_login` errors OR its future is dropped before
-/// credential commit.
+/// credential commit. Owns the `LoginExchangeGuard` so graceful `shutdown()` waits until even a
+/// detached post-cancellation revocation completes.
 struct RevokeTokenGuard {
-    armed: Option<(reqwest::Client, Url, String)>,
+    armed: Option<(reqwest::Client, Url, String, LoginExchangeGuard)>,
 }
 
 impl RevokeTokenGuard {
-    fn new(http: reqwest::Client, homeserver_url: Url, access_token: String) -> Self {
+    fn new(
+        http: reqwest::Client,
+        homeserver_url: Url,
+        access_token: String,
+        login_guard: LoginExchangeGuard,
+    ) -> Self {
         Self {
-            armed: Some((http, homeserver_url, access_token)),
+            armed: Some((http, homeserver_url, access_token, login_guard)),
         }
     }
 
@@ -155,14 +210,14 @@ impl RevokeTokenGuard {
     }
 
     async fn revoke_now(&mut self) {
-        if let Some((http, homeserver_url, access_token)) = self.armed.take() {
+        if let Some((http, homeserver_url, access_token, login_guard)) = self.armed.take() {
             // Transfer to a detached task BEFORE awaiting so cancelling the caller mid-revocation
-            // never drops the outbound `POST /_matrix/client/v3/logout` request.
-            let _ = tokio::spawn(revoke_matrix_bearer_best_effort(
-                http,
-                homeserver_url,
-                access_token,
-            ))
+            // never drops the outbound `POST /_matrix/client/v3/logout` request, and keep
+            // `login_guard` alive until revocation completes.
+            let _ = tokio::spawn(async move {
+                revoke_matrix_bearer_best_effort(http, homeserver_url, access_token).await;
+                drop(login_guard);
+            })
             .await;
         }
     }
@@ -170,14 +225,13 @@ impl RevokeTokenGuard {
 
 impl Drop for RevokeTokenGuard {
     fn drop(&mut self) {
-        if let Some((http, homeserver_url, access_token)) = self.armed.take()
+        if let Some((http, homeserver_url, access_token, login_guard)) = self.armed.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            handle.spawn(revoke_matrix_bearer_best_effort(
-                http,
-                homeserver_url,
-                access_token,
-            ));
+            handle.spawn(async move {
+                revoke_matrix_bearer_best_effort(http, homeserver_url, access_token).await;
+                drop(login_guard);
+            });
         }
     }
 }
@@ -450,6 +504,12 @@ pub struct MessengerEngine {
     auth_seq: Arc<AtomicU64>,
     /// Set atomically once terminal `shutdown()` / `force_shutdown()` commits.
     shut_down: Arc<AtomicBool>,
+    /// Non-zero while graceful `shutdown()` is draining in-flight `complete_login()` exchanges;
+    /// reverts to 0 if graceful shutdown fails, times out, or is cancelled.
+    closing_login_waiters: Arc<AtomicUsize>,
+    /// Count of active `complete_login()` code exchanges / post-exchange revocations so graceful
+    /// `shutdown()` never exits while a newly activated Matrix device is unrevoked.
+    active_login_exchanges: Arc<watch::Sender<usize>>,
     sync_worker: Arc<RwLock<Option<WorkerHandle>>>,
     outbox_notify: Arc<Notify>,
     outbox_worker: Arc<RwLock<Option<WorkerHandle>>>,
@@ -509,6 +569,8 @@ impl MessengerEngine {
             pending_auth: Arc::new(RwLock::new(None)),
             auth_seq: Arc::new(AtomicU64::new(0)),
             shut_down: Arc::new(AtomicBool::new(false)),
+            closing_login_waiters: Arc::new(AtomicUsize::new(0)),
+            active_login_exchanges: Arc::new(watch::channel(0).0),
             sync_worker: Arc::new(RwLock::new(None)),
             outbox_notify: Arc::new(Notify::new()),
             outbox_worker: Arc::new(RwLock::new(None)),
@@ -530,11 +592,16 @@ impl MessengerEngine {
 
     // ---- Authentication & Session Lifecycle ----
 
+    fn is_closing_or_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::Acquire)
+            || self.closing_login_waiters.load(Ordering::Acquire) > 0
+    }
+
     pub async fn begin_login(&self) -> DomainResult<AuthorizationRequest> {
         let attempt_seq = {
             let mut guard = self.pending_auth.write().await;
-            if self.shut_down.load(Ordering::Acquire) {
-                return Err(DomainError::Unavailable("engine is shut down".into()));
+            if self.is_closing_or_shut_down() {
+                return Err(DomainError::Unavailable("engine is shutting down".into()));
             }
             // Atomically clear any previous pending flow when advancing `auth_seq` so a
             // callback for the older attempt cannot exchange a code while discovery runs.
@@ -550,8 +617,8 @@ impl MessengerEngine {
         // Check-and-publish under `pending_auth`'s write lock so a stalled discovery can never
         // overwrite a newer `begin_login()`, `logout()`, or terminal `shutdown()`.
         let mut guard = self.pending_auth.write().await;
-        if self.shut_down.load(Ordering::Acquire) {
-            return Err(DomainError::Unavailable("engine is shut down".into()));
+        if self.is_closing_or_shut_down() {
+            return Err(DomainError::Unavailable("engine is shutting down".into()));
         }
         if self.auth_seq.load(Ordering::Acquire) != attempt_seq {
             return Err(DomainError::Unauthenticated(
@@ -571,11 +638,13 @@ impl MessengerEngine {
         returned_state: &str,
     ) -> DomainResult<AuthSession> {
         // Validate shutdown, sequence, and `returned_state` BEFORE removing `pending_auth`
-        // or calling `exchange_code` (which activates a live Matrix device on `server-go`).
-        let (metadata, pending, attempt_seq) = {
+        // or calling `exchange_code` (which activates a live Matrix device on `server-go`),
+        // and arm `LoginExchangeGuard` under `pending_auth.write()` so graceful `shutdown()`
+        // always observes and drains this exchange.
+        let (metadata, pending, attempt_seq, login_guard) = {
             let mut guard = self.pending_auth.write().await;
-            if self.shut_down.load(Ordering::Acquire) {
-                return Err(DomainError::Unavailable("engine is shut down".into()));
+            if self.is_closing_or_shut_down() {
+                return Err(DomainError::Unavailable("engine is shutting down".into()));
             }
             match guard.as_ref() {
                 None => {
@@ -590,7 +659,11 @@ impl MessengerEngine {
                 Some((_, p, _)) if p.state != returned_state => {
                     return Err(DomainError::Unauthenticated("OAuth state mismatch".into()));
                 }
-                Some(_) => guard.take().expect("checked Some above"),
+                Some(_) => {
+                    let (metadata, pending, seq) = guard.take().expect("checked Some above");
+                    let login_guard = LoginExchangeGuard::new(self.active_login_exchanges.clone());
+                    (metadata, pending, seq, login_guard)
+                }
             }
         };
 
@@ -600,16 +673,18 @@ impl MessengerEngine {
             .await?;
 
         // Arm a cancel-safe revocation guard immediately after `exchange_code`: any error or
-        // future drop before credential commit revokes this Matrix grant on `/v3/logout`.
+        // future drop before credential commit revokes this Matrix grant on `/v3/logout` while
+        // keeping `login_guard` alive until revocation completes.
         let mut revoke_guard = RevokeTokenGuard::new(
             self.http.clone(),
             self.config.homeserver_url.clone(),
             token_resp.access_token.clone(),
+            login_guard,
         );
 
-        if self.shut_down.load(Ordering::Acquire) {
+        if self.is_closing_or_shut_down() {
             revoke_guard.revoke_now().await;
-            return Err(DomainError::Unavailable("engine is shut down".into()));
+            return Err(DomainError::Unavailable("engine is shutting down".into()));
         }
         if self.auth_seq.load(Ordering::Acquire) != attempt_seq {
             revoke_guard.revoke_now().await;
@@ -730,8 +805,10 @@ impl MessengerEngine {
         //    session's workers: reject terminal shutdown, enforce exact deployment match against
         //    `EngineConfig`, open the deployment+actor-scoped account store, and validate Matrix.
         let prep: DomainResult<(Arc<LocalStore>, PathBuf, MatrixIdCodec)> = async {
-            if self.shut_down.load(Ordering::Acquire) {
-                return Err(DomainError::Unavailable("engine is shut down".into()));
+            if self.shut_down.load(Ordering::Acquire)
+                || (login_ctx.is_some() && self.is_closing_or_shut_down())
+            {
+                return Err(DomainError::Unavailable("engine is shutting down".into()));
             }
             if session.homeserver_url != self.config.homeserver_url
                 || session.graphql_url != self.config.graphql_url
@@ -1134,39 +1211,78 @@ impl MessengerEngine {
     }
 
     /// Reversible admission-fenced shutdown:
-    /// 1. Acquires `lifecycle_lock` and closes `TokenManager` refresh admission, draining any
+    /// 1. Fences new logins and waits for any in-flight `complete_login()` exchange (including
+    ///    post-exchange `/v3/logout` revocation) so graceful quit never orphans a newly activated
+    ///    Matrix device.
+    /// 2. Acquires `lifecycle_lock` and closes `TokenManager` refresh admission, draining any
     ///    in-flight rotation and retrying dirty `SecureStore` persistence BEFORE stopping
-    ///    workers. If persistence fails or this future is cancelled before commit, workers
-    ///    remain running and the engine stays fully usable.
-    /// 2. Once `TokenManager` commits terminal closure, runs the irreversible worker/call/auth
+    ///    workers. If persistence fails, times out, or this future is cancelled before commit,
+    ///    workers remain running and the engine stays fully usable.
+    /// 3. Once `TokenManager` commits terminal closure, runs the irreversible worker/call/auth
     ///    teardown in a cancel-safe detached task owning `lifecycle_lock`.
     pub async fn shutdown(&self) -> DomainResult<()> {
-        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
-        if self.shut_down.load(Ordering::Acquire) {
-            return Ok(());
+        self.shutdown_with_timeout(None).await
+    }
+
+    /// Bounded variant of [`Self::shutdown`] used by native OS termination hooks (e.g. macOS
+    /// `applicationShouldTerminate`) so a stalled OAuth request surfaces a prompt (`Retry` /
+    /// `Cancel` / `Quit Anyway`) instead of hanging app termination indefinitely.
+    pub async fn shutdown_with_timeout(&self, timeout: Option<Duration>) -> DomainResult<()> {
+        let drain = async {
+            let mut closing_guard = ClosingLoginsGuard::new(self.closing_login_waiters.clone());
+            // Acquire & release `pending_auth.write()` as a happens-before fence with
+            // `complete_login()`: any exchange admitted prior to `closing_login_waiters += 1`
+            // has already incremented `active_login_exchanges`, and any later call is rejected.
+            {
+                let _fence = self.pending_auth.write().await;
+            }
+            let mut login_rx = self.active_login_exchanges.subscribe();
+            let _ = login_rx.wait_for(|&count| count == 0).await;
+
+            let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+            if self.shut_down.load(Ordering::Acquire) {
+                closing_guard.disarm();
+                return Ok(None);
+            }
+            self.tokens.shutdown_and_drain().await?;
+            closing_guard.disarm();
+            Ok(Some(lifecycle_guard))
+        };
+
+        let lifecycle_opt = match timeout {
+            Some(limit) => tokio::time::timeout(limit, drain).await.map_err(|_| {
+                DomainError::Unavailable(
+                    "timed out waiting for active sign-in or credential save to finish".into(),
+                )
+            })??,
+            None => drain.await?,
+        };
+        if let Some(lifecycle_guard) = lifecycle_opt {
+            // Synchronous spawn with ZERO `.await` after `shutdown_and_drain()` commits
+            // `closed = true`, so cancellation after commit still finishes terminal teardown.
+            let teardown = self.spawn_terminal_teardown(Some(lifecycle_guard), false);
+            let _ = teardown.await;
         }
-        self.tokens.shutdown_and_drain().await?;
-        // Synchronous spawn with ZERO `.await` after `shutdown_and_drain()` commits `closed = true`,
-        // so cancellation after commit still runs terminal teardown to completion.
-        let teardown = self.spawn_terminal_teardown(lifecycle_guard);
-        let _ = teardown.await;
         Ok(())
     }
 
-    /// Explicit forced terminal shutdown ("Quit Anyway"): drains any active refresh, makes a
-    /// best-effort persistence attempt, closes `TokenManager`, and stops all workers/heartbeats
-    /// even if `SecureStore` is unavailable.
+    /// Explicit forced terminal shutdown ("Quit Anyway"): NEVER blocks on a stalled OAuth
+    /// request or hung worker HTTP call. Immediately marks `shut_down = true`, closes
+    /// `TokenManager` with best-effort synchronous flush, and aborts background workers.
     pub async fn force_shutdown(&self) {
-        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
-        if self.shut_down.load(Ordering::Acquire) {
-            return;
-        }
+        self.shut_down.store(true, Ordering::Release);
+        self.auth_seq.fetch_add(1, Ordering::AcqRel);
         self.tokens.force_shutdown().await;
-        let teardown = self.spawn_terminal_teardown(lifecycle_guard);
+        let lifecycle_guard = self.lifecycle_lock.clone().try_lock_owned().ok();
+        let teardown = self.spawn_terminal_teardown(lifecycle_guard, true);
         let _ = teardown.await;
     }
 
-    fn spawn_terminal_teardown(&self, lifecycle_guard: OwnedMutexGuard<()>) -> JoinHandle<()> {
+    fn spawn_terminal_teardown(
+        &self,
+        lifecycle_guard: Option<OwnedMutexGuard<()>>,
+        abort_workers: bool,
+    ) -> JoinHandle<()> {
         let shut_down = self.shut_down.clone();
         let pending_auth = self.pending_auth.clone();
         let auth_seq = self.auth_seq.clone();
@@ -1198,11 +1314,29 @@ impl MessengerEngine {
             if let Ok(mut guard) = active_store.write() {
                 *guard = None;
             }
-            stop_workers(&sync_worker, &outbox_worker, &outbox_notify).await;
-            for mut call in drained_calls {
-                if let Some(hb) = call.heartbeat.take() {
-                    let _ = hb.stop_tx.send(true);
-                    let _ = hb.join.await;
+            if abort_workers {
+                if let Some(worker) = sync_worker.write().await.take() {
+                    let _ = worker.stop_tx.send(true);
+                    worker.join.abort();
+                }
+                if let Some(worker) = outbox_worker.write().await.take() {
+                    let _ = worker.stop_tx.send(true);
+                    outbox_notify.notify_waiters();
+                    worker.join.abort();
+                }
+                for mut call in drained_calls {
+                    if let Some(hb) = call.heartbeat.take() {
+                        let _ = hb.stop_tx.send(true);
+                        hb.join.abort();
+                    }
+                }
+            } else {
+                stop_workers(&sync_worker, &outbox_worker, &outbox_notify).await;
+                for mut call in drained_calls {
+                    if let Some(hb) = call.heartbeat.take() {
+                        let _ = hb.stop_tx.send(true);
+                        let _ = hb.join.await;
+                    }
                 }
             }
         })
