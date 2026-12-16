@@ -246,11 +246,11 @@ fn sanitize_language_tag(raw: &str) -> Option<String> {
 
 fn is_safe_link_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    let bytes = trimmed.as_bytes();
+    let has_safe_scheme = (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+        || (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"mailto:"));
+    has_safe_scheme && !trimmed.chars().any(char::is_control)
 }
 
 fn push_escaped_html(out: &mut String, text: &str) {
@@ -546,20 +546,26 @@ fn flush_prose_lines(
 }
 
 /// Strict O(N) inline parser:
-/// 1. Extracts inline backtick code spans first (so markup inside code stays literal).
-/// 2. Parses `**bold**`, `~~strike~~`, `||spoiler||`, `<u>underline</u>`, `*italic*`,
-///    `[label](url)` links, and bare `http://` / `https://` auto-links in non-code segments
-///    using pre-indexed delimiter positions and monotonic cursors (guaranteed O(N)).
+/// 1. Extracts inline backtick code spans and `||spoiler||` spans in a single left-to-right
+///    O(N) pass so neither backticks inside a spoiler (`||secret `code`||`) nor pipes inside
+///    inline code (`` `a || b || c` ``) can break or expose the outer construct.
+/// 2. Parses `**bold**`, `~~strike~~`, `<u>underline</u>`, `*italic*`, `[label](url)` links,
+///    and bare `http://` / `https://` auto-links in remaining segments using pre-indexed
+///    delimiter positions and monotonic cursors (guaranteed O(N)).
 fn parse_inline_markdown(text: &str) -> (Vec<InlineSpan>, bool) {
-    let code_split = split_inline_code(text);
+    let primary_split = split_inline_code_and_spoilers(text);
     let mut out = Vec::new();
     let mut has_explicit = false;
 
-    for seg in code_split {
+    for seg in primary_split {
         match seg {
             InlineSpan::Code(c) => {
                 has_explicit = true;
                 out.push(InlineSpan::Code(c));
+            }
+            InlineSpan::Spoiler(s) => {
+                has_explicit = true;
+                out.push(InlineSpan::Spoiler(s));
             }
             InlineSpan::Text(raw) => {
                 let (parsed, explicit) = parse_non_code_inline(&raw);
@@ -579,8 +585,8 @@ fn parse_inline_markdown(text: &str) -> (Vec<InlineSpan>, bool) {
     (out, has_explicit)
 }
 
-fn split_inline_code(text: &str) -> Vec<InlineSpan> {
-    if !text.contains('`') {
+fn split_inline_code_and_spoilers(text: &str) -> Vec<InlineSpan> {
+    if !text.contains('`') && !text.contains("||") {
         return if text.is_empty() {
             Vec::new()
         } else {
@@ -590,6 +596,7 @@ fn split_inline_code(text: &str) -> Vec<InlineSpan> {
 
     let bytes = text.as_bytes();
     let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut double_pipes: Vec<usize> = Vec::new();
     let mut k = 0;
     while k < bytes.len() {
         if bytes[k] == b'`' {
@@ -598,11 +605,15 @@ fn split_inline_code(text: &str) -> Vec<InlineSpan> {
                 k += 1;
             }
             runs_by_len.entry(k - start).or_default().push((start, k));
+        } else if k + 1 < bytes.len() && bytes[k] == b'|' && bytes[k + 1] == b'|' {
+            double_pipes.push(k);
+            k += 2;
         } else {
             k += 1;
         }
     }
     let mut run_cursors: HashMap<usize, usize> = HashMap::new();
+    let mut pipe_cursor: usize = 0;
 
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut text_buf = String::new();
@@ -646,6 +657,24 @@ fn split_inline_code(text: &str) -> Vec<InlineSpan> {
             }
 
             text_buf.push_str(&text[start..i]);
+        } else if i + 1 < bytes.len() && bytes[i] == b'|' && bytes[i + 1] == b'|' {
+            let content_start = i + 2;
+            while pipe_cursor < double_pipes.len() && double_pipes[pipe_cursor] < content_start {
+                pipe_cursor += 1;
+            }
+            if let Some(&close) = double_pipes.get(pipe_cursor) {
+                let inner = &text[content_start..close];
+                if !inner.is_empty() {
+                    if !text_buf.is_empty() {
+                        push_text_span(&mut spans, std::mem::take(&mut text_buf));
+                    }
+                    spans.push(InlineSpan::Spoiler(inner.to_string()));
+                    i = close + 2;
+                    continue;
+                }
+            }
+            text_buf.push_str("||");
+            i += 2;
         } else {
             let ch = text[i..].chars().next().unwrap();
             text_buf.push(ch);
@@ -665,22 +694,23 @@ struct DelimiterIndex {
     double_star: Vec<usize>,
     single_star: Vec<usize>,
     double_tilde: Vec<usize>,
-    double_pipe: Vec<usize>,
     close_u: Vec<usize>,
     close_bracket_open_paren: Vec<usize>,
     close_paren: Vec<usize>,
     newlines: Vec<usize>,
     open_brackets: Vec<usize>,
+    /// Byte offsets of whitespace and control characters for amortized O(1) URL destination validation.
+    invalid_url_chars: Vec<usize>,
     c_double_star: usize,
     c_single_star: usize,
     c_double_tilde: usize,
-    c_double_pipe: usize,
     c_close_u: usize,
     c_bracket_paren: usize,
     c_close_paren: usize,
     c_newlines_italic: usize,
     c_newlines_link: usize,
     c_open_brackets: usize,
+    c_invalid_url_chars: usize,
 }
 
 impl DelimiterIndex {
@@ -690,23 +720,28 @@ impl DelimiterIndex {
             double_star: Vec::new(),
             single_star: Vec::new(),
             double_tilde: Vec::new(),
-            double_pipe: Vec::new(),
             close_u: Vec::new(),
             close_bracket_open_paren: Vec::new(),
             close_paren: Vec::new(),
             newlines: Vec::new(),
             open_brackets: Vec::new(),
+            invalid_url_chars: Vec::new(),
             c_double_star: 0,
             c_single_star: 0,
             c_double_tilde: 0,
-            c_double_pipe: 0,
             c_close_u: 0,
             c_bracket_paren: 0,
             c_close_paren: 0,
             c_newlines_italic: 0,
             c_newlines_link: 0,
             c_open_brackets: 0,
+            c_invalid_url_chars: 0,
         };
+        for (pos, ch) in text.char_indices() {
+            if ch.is_whitespace() || ch.is_control() {
+                idx.invalid_url_chars.push(pos);
+            }
+        }
         let mut i = 0;
         while i < bytes.len() {
             match bytes[i] {
@@ -727,11 +762,6 @@ impl DelimiterIndex {
                 }
                 b'~' if i + 1 < bytes.len() && bytes[i + 1] == b'~' => {
                     idx.double_tilde.push(i);
-                    i += 2;
-                    continue;
-                }
-                b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
-                    idx.double_pipe.push(i);
                     i += 2;
                     continue;
                 }
@@ -826,29 +856,7 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
             continue;
         }
 
-        // 3. Spoiler: `||text||`
-        if i + 2 <= bytes.len() && &bytes[i..i + 2] == b"||" {
-            let content_start = i + 2;
-            if let Some(close) = DelimiterIndex::next_pos(
-                &index.double_pipe,
-                &mut index.c_double_pipe,
-                content_start,
-            ) {
-                let inner = &text[content_start..close];
-                if !inner.is_empty() {
-                    flush_buf(&mut spans, &mut text_buf);
-                    spans.push(InlineSpan::Spoiler(inner.to_string()));
-                    has_explicit = true;
-                    i = close + 2;
-                    continue;
-                }
-            }
-            text_buf.push_str("||");
-            i += 2;
-            continue;
-        }
-
-        // 4. Underline: `<u>text</u>`
+        // 3. Underline: `<u>text</u>`
         if i + 3 <= bytes.len() && bytes[i..i + 3].eq_ignore_ascii_case(b"<u>") {
             let content_start = i + 3;
             if let Some(close) =
@@ -925,19 +933,31 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
                         &mut index.c_close_paren,
                         url_start,
                     ) {
-                        let url = text[url_start..paren_pos].trim();
-                        if !url.contains('\n')
-                            && !url.contains(char::is_whitespace)
-                            && is_safe_link_url(url)
-                        {
-                            flush_buf(&mut spans, &mut text_buf);
-                            spans.push(InlineSpan::Link {
-                                label: format_anti_spoof_label(label, url),
-                                url: url.to_string(),
-                            });
-                            has_explicit = true;
-                            i = paren_pos + 1;
-                            continue;
+                        let has_invalid = DelimiterIndex::any_in_range(
+                            &index.invalid_url_chars,
+                            &mut index.c_invalid_url_chars,
+                            url_start,
+                            paren_pos,
+                        );
+                        if !has_invalid {
+                            let url = &text[url_start..paren_pos];
+                            let url_bytes = url.as_bytes();
+                            let has_safe_scheme = (url_bytes.len() > 8
+                                && url_bytes[..8].eq_ignore_ascii_case(b"https://"))
+                                || (url_bytes.len() > 7
+                                    && url_bytes[..7].eq_ignore_ascii_case(b"http://"))
+                                || (url_bytes.len() > 7
+                                    && url_bytes[..7].eq_ignore_ascii_case(b"mailto:"));
+                            if has_safe_scheme {
+                                flush_buf(&mut spans, &mut text_buf);
+                                spans.push(InlineSpan::Link {
+                                    label: format_anti_spoof_label(label, url),
+                                    url: url.to_string(),
+                                });
+                                has_explicit = true;
+                                i = paren_pos + 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1117,8 +1137,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
     let mut pre_buf = String::new();
     let mut inline_code_buf = String::new();
     let mut skip_tag_depth: usize = 0;
-    // Active `<a href="...">`: `(safe_href, collected_visible_label)`
-    let mut active_link: Option<(String, String)> = None;
+    // Active `<a href="...">`: `(safe_href, collected_visible_label, emitted_fragment)`
+    let mut active_link: Option<(String, String, bool)> = None;
 
     let flush_current = |blocks: &mut Vec<RichBlock>,
                          cur_spans: &mut Vec<InlineSpan>,
@@ -1192,11 +1212,11 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 } else if spoiler_depth > 0 {
                     spoiler_buf.push_str(&decoded);
                 } else if in_inline_code {
-                    if let Some((_, ref mut label)) = active_link {
+                    if let Some((_, ref mut label, _)) = active_link {
                         label.push_str(&decoded);
                     }
                     inline_code_buf.push_str(&decoded);
-                } else if let Some((_, ref mut label)) = active_link {
+                } else if let Some((_, ref mut label, _)) = active_link {
                     label.push_str(&decoded);
                 } else if let Some((_, ref mut buf)) = active_style {
                     buf.push_str(&decoded);
@@ -1354,7 +1374,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         flush_style(&mut cur_spans, &mut active_style);
                     }
                 }
-                "span" if !in_pre && !in_inline_code && active_link.is_none() => {
+                "span" if !in_pre => {
                     if !is_closing {
                         let is_spoiler = tag_body.to_ascii_lowercase().contains("data-mx-spoiler");
                         if !raw_tag.ends_with('/') {
@@ -1362,6 +1382,27 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                             if is_spoiler {
                                 if spoiler_depth == 0 {
                                     flush_style(&mut cur_spans, &mut active_style);
+                                    if in_inline_code && !inline_code_buf.is_empty() {
+                                        if active_link.is_none() {
+                                            cur_spans.push(InlineSpan::Code(std::mem::take(
+                                                &mut inline_code_buf,
+                                            )));
+                                        } else {
+                                            inline_code_buf.clear();
+                                        }
+                                    }
+                                    if let Some((ref href, ref mut label, ref mut emitted)) =
+                                        active_link
+                                    {
+                                        if !label.is_empty() {
+                                            let pre = std::mem::take(label);
+                                            cur_spans.push(InlineSpan::Link {
+                                                label: format_anti_spoof_label(&pre, href),
+                                                url: href.clone(),
+                                            });
+                                        }
+                                        *emitted = true;
+                                    }
                                 }
                                 spoiler_depth += 1;
                             }
@@ -1394,14 +1435,16 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                             flush_style(&mut cur_spans, &mut active_style);
                             match parse_anchor_href(tag_body) {
                                 AnchorHref::Safe(href) => {
-                                    active_link = Some((href, String::new()));
+                                    active_link = Some((href, String::new(), false));
                                 }
                                 AnchorHref::None => {}
                                 AnchorHref::Unpreservable => {
                                     return None;
                                 }
                             }
-                        } else if let Some((href, label)) = active_link.take() {
+                        } else if let Some((href, label, emitted)) = active_link.take()
+                            && (!label.trim().is_empty() || !emitted)
+                        {
                             cur_spans.push(InlineSpan::Link {
                                 label: format_anti_spoof_label(&label, &href),
                                 url: href,
@@ -1510,7 +1553,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     spoiler_buf.push_str(&decoded);
                 } else if in_inline_code {
                     inline_code_buf.push_str(&decoded);
-                } else if let Some((_, ref mut label)) = active_link {
+                } else if let Some((_, ref mut label, _)) = active_link {
                     label.push_str(&decoded);
                 } else if let Some((_, ref mut buf)) = active_style {
                     buf.push_str(&decoded);
@@ -1524,7 +1567,9 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
 
     flush_spoiler(&mut cur_spans, &mut spoiler_buf);
     flush_style(&mut cur_spans, &mut active_style);
-    if let Some((href, label)) = active_link.take() {
+    if let Some((href, label, emitted)) = active_link.take()
+        && (!label.trim().is_empty() || !emitted)
+    {
         cur_spans.push(InlineSpan::Link {
             label: format_anti_spoof_label(&label, &href),
             url: href,
@@ -2042,6 +2087,59 @@ mod tests {
             format_preview_text("Watch out: ||Darth Vader is Luke's father||!", None).as_deref(),
             Some("Watch out: ████!")
         );
+
+        // Markdown spoiler containing inline backtick code MUST keep the code hidden,
+        // while inline backtick code containing `||` stays literal code!
+        let md_spoiler_with_code = MessageBody {
+            plain: "Check ||secret `token_123` here|| and `a || b || c`".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&md_spoiler_with_code),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("Check ".into()),
+                    InlineSpan::Spoiler("secret `token_123` here".into()),
+                    InlineSpan::Text(" and ".into()),
+                    InlineSpan::Code("a || b || c".into()),
+                ],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(&md_spoiler_with_code.plain, None).as_deref(),
+            Some("Check ████ and a || b || c")
+        );
+
+        // HTML `<span data-mx-spoiler>` nested inside `<a href="...">` MUST stay hidden!
+        let link_spoiler = MessageBody {
+            plain: "Open docs secret now".into(),
+            html: Some(
+                "<p><a href=\"https://alkem.io\">Open <span data-mx-spoiler>secret</span> now</a></p>"
+                    .into(),
+            ),
+            mentions: Mentions::default(),
+        };
+        assert_eq!(
+            parse_message_blocks(&link_spoiler),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Link {
+                        label: "Open".into(),
+                        url: "https://alkem.io".into(),
+                    },
+                    InlineSpan::Spoiler("secret".into()),
+                    InlineSpan::Link {
+                        label: "now".into(),
+                        url: "https://alkem.io".into(),
+                    },
+                ],
+            }]
+        );
+        assert_eq!(
+            format_preview_text(&link_spoiler.plain, link_spoiler.html.as_deref()).as_deref(),
+            Some("Open████now")
+        );
     }
 
     #[test]
@@ -2101,5 +2199,20 @@ mod tests {
                 ],
             }]
         );
+
+        // 4. 5,000 malformed Markdown link openers sharing one final `)` (whitespace / bad scheme)
+        let many_malformed_links = format!("{})", "[a](https://x ".repeat(5_000));
+        let t4 = std::time::Instant::now();
+        let blocks4 = parse_message_blocks(&MessageBody {
+            plain: many_malformed_links,
+            html: None,
+            mentions: Mentions::default(),
+        });
+        assert!(
+            t4.elapsed() < std::time::Duration::from_secs(1),
+            "5k malformed Markdown links took too long: {:?}",
+            t4.elapsed()
+        );
+        assert!(!blocks4.is_empty());
     }
 }

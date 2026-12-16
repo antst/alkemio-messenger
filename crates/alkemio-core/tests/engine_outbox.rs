@@ -618,7 +618,15 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
     // Seed a prior synced anchor (`ev1`) so this exercises incremental multi-page catch-up
     // across `page1` (ev3, ev2) -> `page2` (ev1).
     acct_store
-        .complete_room_reconcile(room_id, &[], &[], Some(ev1), None, &[])
+        .complete_room_reconcile(alkemio_store::RoomReconcileCommit {
+            room_id,
+            items: &[],
+            relation_links: &[],
+            redacted_reactions: &[],
+            newest_event_id: Some(ev1),
+            expected_fence: None,
+            cleared_targets: &[],
+        })
         .unwrap();
     acct_store.mark_rooms_dirty(&[room_id]).unwrap();
 
@@ -11025,6 +11033,372 @@ async fn toggle_reaction_works_against_server_go_key_count_aggregates_and_cross_
     );
     let tl3 = engine.cached_timeline(room_id, None, 10).unwrap();
     assert!(tl3[0].reactions.is_empty());
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_toggle_reaction_serializes_add_then_remove_without_duplicate_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let target_id = MessageId(Uuid::new_v4());
+    let rxn_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+
+    let live_reactions: Arc<Mutex<Vec<(String, MessageId)>>> = Arc::new(Mutex::new(Vec::new()));
+    let live_reactions_srv = live_reactions.clone();
+    let relations_calls = Arc::new(AtomicUsize::new(0));
+    let relations_calls_srv = relations_calls.clone();
+    let codec_srv = codec.clone();
+
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_target: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(target_id).as_bytes()).collect();
+    let relations_path = format!(
+        "/_matrix/client/v1/rooms/{encoded_room}/relations/{encoded_target}/m.annotation/m.reaction?dir=f&limit=100"
+    );
+    let event_path = format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_target}");
+    let send_rxn_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/send/m.reaction/");
+    let redact_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/redact/");
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 0 } },
+                    "rooms": {}
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == relations_path {
+            if relations_calls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Slow first read so an unserialized second click would definitely race here!
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            let chunk: Vec<serde_json::Value> = live_reactions_srv
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, id)| {
+                    json!({
+                        "type": "m.reaction",
+                        "event_id": codec_srv.format_event(*id),
+                        "sender": codec_srv.format_user(actor),
+                        "origin_server_ts": 2000,
+                        "content": {
+                            "m.relates_to": {
+                                "rel_type": "m.annotation",
+                                "event_id": codec_srv.format_event(target_id),
+                                "key": k
+                            }
+                        }
+                    })
+                })
+                .collect();
+            return (200, serde_json::to_vec(&json!({ "chunk": chunk })).unwrap());
+        }
+        if req.method == "PUT" && req.path.starts_with(&send_rxn_prefix) {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            let key = body["m.relates_to"]["key"].as_str().unwrap().to_string();
+            let mut guard = live_reactions_srv.lock().unwrap();
+            if guard.iter().any(|(k, _)| k == &key) {
+                // Mirror `server-go`'s duplicate reaction rejection!
+                return (
+                    400,
+                    b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"duplicate reaction\"}".to_vec(),
+                );
+            }
+            guard.push((key, rxn_id));
+            return (
+                200,
+                serde_json::to_vec(&json!({ "event_id": codec_srv.format_event(rxn_id) })).unwrap(),
+            );
+        }
+        if req.method == "PUT" && req.path.starts_with(&redact_prefix) {
+            live_reactions_srv.lock().unwrap().clear();
+            return (
+                200,
+                serde_json::to_vec(&json!({ "event_id": codec_srv.format_event(MessageId(Uuid::new_v4())) }))
+                    .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == event_path {
+            let agg: Vec<serde_json::Value> = live_reactions_srv
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, _)| json!({ "type": "m.reaction", "key": k, "count": 1 }))
+                .collect();
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(target_id),
+                    "sender": codec_srv.format_user(actor),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "double click me" },
+                    "unsigned": { "m.relations": { "m.annotation": { "chunk": agg } } }
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-rxn-race".into()),
+            access_token: "tok-rxn-race".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    // Two concurrent clicks on the same (room, target, emoji) MUST serialize: first adds, second removes!
+    let (r1, r2) = tokio::join!(
+        engine.toggle_reaction(room_id, target_id, "🎉"),
+        engine.toggle_reaction(room_id, target_id, "🎉"),
+    );
+    let b1 = r1.expect("first toggle must succeed");
+    let b2 = r2.expect("second toggle must serialize and undo instead of failing with duplicate");
+    assert_ne!(
+        b1, b2,
+        "one toggle must add (true) and the other remove (false)"
+    );
+    assert!(live_reactions.lock().unwrap().is_empty());
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_other_user_still_reacted()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let target_id = MessageId(Uuid::new_v4());
+    let my_rxn_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_target: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(target_id).as_bytes()).collect();
+    let messages_prefix = format!("/_matrix/client/v3/rooms/{encoded_room}/messages");
+    let event_path = format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_target}");
+    let codec_srv = codec.clone();
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "pos": "1",
+                    "lists": { "direct_messages": { "count": 0 }, "group_conversations": { "count": 0 } },
+                    "rooms": {}
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path.starts_with(&messages_prefix) {
+            // Catch-up `/messages` discovers ONLY the redacted `m.reaction` (`content: {}`, `redacted_because`).
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [{
+                        "type": "m.reaction",
+                        "event_id": codec_srv.format_event(my_rxn_id),
+                        "sender": codec_srv.format_user(me),
+                        "origin_server_ts": 2000,
+                        "content": {},
+                        "unsigned": {
+                            "redacted_because": { "type": "m.room.redaction" }
+                        }
+                    }]
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == event_path {
+            // Another user STILL has `👍` on `target_id` (`count: 1`, no `sender`/`event_id`).
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(target_id),
+                    "sender": codec_srv.format_user(me),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "two people reacted" },
+                    "unsigned": {
+                        "m.relations": {
+                            "m.annotation": {
+                                "chunk": [{ "type": "m.reaction", "key": "👍", "count": 1 }]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-rxn-catchup".into()),
+            access_token: "tok-rxn-catchup".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Peer".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: Some(target_id),
+            last_message_preview: Some("two people reacted".into()),
+            last_message_ts_ms: Some(1000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    // Seed cached message where both `me` (`my_rxn_id`) and another user had reacted `👍`.
+    acct_store
+        .record_my_reaction(room_id, target_id, "👍", my_rxn_id)
+        .unwrap();
+    acct_store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: target_id,
+            matrix_event_id: codec.format_event(target_id),
+            room_id,
+            sender_id: me,
+            sender_name: Some("Alice".into()),
+            sender_avatar_mxc: None,
+            timestamp_ms: 1000,
+            content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+                plain: "two people reacted".into(),
+                html: None,
+                mentions: alkemio_domain::Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![alkemio_domain::ReactionGroup {
+                key: "👍".into(),
+                count: 2,
+                reacted_by_me: true,
+                my_reaction_event_id: Some(my_rxn_id),
+            }],
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    // Run catch-up reconciliation: discovers `my_rxn_id` redacted via `/messages` and refreshes `target_id`.
+    engine.reconcile_pending_rooms().await.unwrap();
+
+    let tl = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert_eq!(tl.len(), 1);
+    assert_eq!(tl[0].reactions.len(), 1);
+    assert_eq!(tl[0].reactions[0].key, "👍");
+    assert_eq!(tl[0].reactions[0].count, 1);
+    assert!(
+        !tl[0].reactions[0].reacted_by_me,
+        "other user's remaining 👍 MUST NOT be hydrated as reacted_by_me after our reaction was redacted in catch-up"
+    );
+    assert_eq!(tl[0].reactions[0].my_reaction_event_id, None);
 
     engine.shutdown().await.unwrap();
 }

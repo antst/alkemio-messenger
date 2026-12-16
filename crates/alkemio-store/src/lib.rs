@@ -154,6 +154,17 @@ pub enum ReconcileCommitOutcome {
     Committed { summary_updated: bool },
 }
 
+/// Atomic commit payload for [`LocalStore::complete_room_reconcile`].
+pub struct RoomReconcileCommit<'a> {
+    pub room_id: RoomId,
+    pub items: &'a [TimelineItem],
+    pub relation_links: &'a [(RoomId, MessageId, MessageId)],
+    pub redacted_reactions: &'a [MessageId],
+    pub newest_event_id: Option<MessageId>,
+    pub expected_fence: Option<(i64, i64)>,
+    pub cleared_targets: &'a [(MessageId, i64)],
+}
+
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `alkemio-core`.
 /// Enables instant (<16ms) paint of chat lists, timelines, threads, drafts,
 /// multi-level Space/Forum scopes, and crash-safe optimistic send queues.
@@ -1025,13 +1036,17 @@ impl LocalStore {
     /// newer `membership_gen`.
     pub fn complete_room_reconcile(
         &self,
-        room_id: RoomId,
-        items: &[TimelineItem],
-        relation_links: &[(RoomId, MessageId, MessageId)],
-        newest_event_id: Option<MessageId>,
-        expected_fence: Option<(i64, i64)>,
-        cleared_targets: &[(MessageId, i64)],
+        commit: RoomReconcileCommit<'_>,
     ) -> DomainResult<ReconcileCommitOutcome> {
+        let RoomReconcileCommit {
+            room_id,
+            items,
+            relation_links,
+            redacted_reactions,
+            newest_event_id,
+            expected_fence,
+            cleared_targets,
+        } = commit;
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
@@ -1061,6 +1076,22 @@ impl LocalStore {
                     rel_id.0.to_string(),
                     target_id.0.to_string(),
                 ],
+            )
+            .map_err(sql_err)?;
+        }
+        // Apply discovered redacted reactions BEFORE upserting refreshed parent aggregates
+        // in the same transaction so removed ownership rows never mis-hydrate another user's
+        // remaining reaction with the same emoji key as ours.
+        for rxn_id in redacted_reactions {
+            let rxn_key = rxn_id.0.to_string();
+            tx.execute(
+                "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
+                params![room_key, rxn_key],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
+                params![room_key, rxn_key],
             )
             .map_err(sql_err)?;
         }
