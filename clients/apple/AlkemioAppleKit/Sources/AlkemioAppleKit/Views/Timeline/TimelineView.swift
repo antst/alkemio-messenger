@@ -8,6 +8,12 @@ public struct TimelineView: View {
     @State private var showFileImporter: Bool = false
     @State private var pendingPickerTarget: (roomId: String, sessionEpoch: UInt64)?
     @State private var isDropTargeted: Bool = false
+    @State private var showComposerEmojiPicker: Bool = false
+    @State private var composerInsertion: ComposerInsertionRequest?
+    /// Tracks the last room + tail message ID so room switching opens instantly at the bottom
+    /// via `.defaultScrollAnchor(.bottom)` without any visible scroll-through animation.
+    @State private var observedRoomId: String?
+    @State private var observedLastMessageId: String?
 
     public init(store: MessengerStore) {
         self.store = store
@@ -27,7 +33,7 @@ public struct TimelineView: View {
                             .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
                             .background(Color.accentColor.opacity(0.08))
                             .overlay {
-                                Label("Drop file to send", systemImage: "paperclip")
+                                Label("Drop file to stage", systemImage: "paperclip")
                                     .font(.headline)
                                     .foregroundStyle(Color.accentColor)
                             }
@@ -181,6 +187,12 @@ public struct TimelineView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .defaultScrollAnchor(.bottom)
+            .id(room.id)
+            .onAppear {
+                observedRoomId = room.id
+                observedLastMessageId = store.timeline.last?.id
+            }
             .onChange(of: store.scrollToMessageId) { _, targetId in
                 if let targetId {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -189,7 +201,18 @@ public struct TimelineView: View {
                 }
             }
             .onChange(of: store.timeline.last?.id) { _, lastId in
-                if store.scrollToMessageId == nil, let lastId {
+                let isSameOpenRoom = observedRoomId == room.id
+                let hadPreviousTail = observedLastMessageId != nil
+                let isNewTail = lastId != nil && lastId != observedLastMessageId
+                observedRoomId = room.id
+                observedLastMessageId = lastId
+
+                // Only animate when a genuinely new message arrives in the already-open room
+                // (never on room switch or initial cold hydration, where `.defaultScrollAnchor(.bottom)`
+                // already opens instantaneously at the bottom).
+                if isSameOpenRoom, hadPreviousTail, isNewTail, store.scrollToMessageId == nil,
+                   let lastId
+                {
                     withAnimation(.easeOut(duration: 0.15)) {
                         proxy.scrollTo(lastId, anchor: .bottom)
                     }
@@ -218,7 +241,39 @@ public struct TimelineView: View {
                 )
             }
 
-            HStack(alignment: .bottom, spacing: 10) {
+            // Staged clipboard/dropped attachments preview strip
+            let staged = store.currentStagedAttachments
+            if !staged.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(staged) { attachment in
+                            StagedAttachmentChipView(attachment: attachment) {
+                                store.removeStagedAttachment(id: attachment.id)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                }
+                .background(Color.primary.opacity(0.03))
+                Divider()
+            }
+
+            // Inline `:shortcode` emoji autocomplete
+            if let shortcode = EmojiCatalog.trailingShortcodeQuery(in: store.composerText) {
+                EmojiShortcodeBarView(
+                    suggestions: EmojiCatalog.shared.search(query: shortcode.query, limit: 8)
+                ) { entry in
+                    let updated = EmojiCatalog.applyingShortcode(
+                        entry.emoji,
+                        to: store.composerText,
+                        query: shortcode
+                    )
+                    store.onComposerTextChanged(updated)
+                }
+            }
+
+            HStack(alignment: .bottom, spacing: 8) {
                 Button {
                     if let roomId = store.selectedRoomId {
                         pendingPickerTarget = (roomId: roomId, sessionEpoch: store.sessionEpoch)
@@ -228,13 +283,30 @@ public struct TimelineView: View {
                     Image(systemName: "paperclip")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
                 .help("Attach file or image")
 
+                Button {
+                    showComposerEmojiPicker.toggle()
+                } label: {
+                    Image(systemName: "face.smiling")
+                        .font(.system(size: 17))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .help("Insert emoji")
+                .popover(isPresented: $showComposerEmojiPicker, arrowEdge: .top) {
+                    EmojiPickerView { emoji in
+                        composerInsertion = ComposerInsertionRequest(text: emoji)
+                        showComposerEmojiPicker = false
+                    }
+                }
+
                 ComposerTextInput(
-                    placeholder: "Write a message…",
+                    placeholder: staged.isEmpty ? "Write a message…" : "Add a caption…",
                     text: Binding(
                         get: { store.composerText },
                         set: { store.onComposerTextChanged($0) }
@@ -242,7 +314,12 @@ public struct TimelineView: View {
                     contextID: store.selectedRoomId ?? "",
                     sendKeyBehavior: store.sendKeyBehavior,
                     maxLines: 6,
-                    fontSize: 14
+                    fontSize: 14,
+                    insertionRequest: composerInsertion,
+                    onPasteAttachments: { urls in
+                        let isClipboardTemp = urls.allSatisfy { $0.path.contains("/alkemio-clipboard/") }
+                        store.stageAttachments(urls: urls, isClipboardTemp: isClipboardTemp)
+                    }
                 ) {
                     Task { await store.submitComposerMessage() }
                 }
@@ -256,13 +333,13 @@ public struct TimelineView: View {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 26))
                         .foregroundStyle(
-                            store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? Color.secondary.opacity(0.4)
-                                : Color.accentColor
+                            store.canSubmitComposer
+                                ? Color.accentColor
+                                : Color.secondary.opacity(0.4)
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!store.canSubmitComposer)
                 .help(store.sendKeyBehavior.sendButtonTooltip)
             }
             .padding(.horizontal, 14)
@@ -358,26 +435,73 @@ public struct TimelineView: View {
         _ providers: [NSItemProvider],
         targetRoomId: String
     ) -> Bool {
-        guard let provider = providers.first else { return false }
+        guard !providers.isEmpty else { return false }
         let capturedEpoch = store.sessionEpoch
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            guard let data = item as? Data,
-                  let url = URL(dataRepresentation: data, relativeTo: nil)
-            else { return }
-            Task { @MainActor in
-                await store.sendAttachment(
-                    fileURL: url,
-                    targetRoomId: targetRoomId,
-                    expectedSessionEpoch: capturedEpoch
-                )
+        for provider in providers {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                guard let data = item as? Data,
+                      let url = URL(dataRepresentation: data, relativeTo: nil)
+                else { return }
+                Task { @MainActor in
+                    guard store.sessionEpoch == capturedEpoch else { return }
+                    store.stageAttachments(
+                        urls: [url],
+                        targetRoomId: targetRoomId,
+                        isClipboardTemp: false
+                    )
+                }
             }
         }
         return true
     }
 }
 
-/// Telegram-style message row with avatar grouping, reply preview, media rendering,
-/// emoji reactions, thread launcher (`💬 N replies ›`), and optimistic send-state feedback.
+private struct StagedAttachmentChipView: View {
+    let attachment: StagedAttachment
+    let onRemove: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            if attachment.isImage, let img = loadPlatformImage(from: attachment.fileURL) {
+                img
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 68, height: 68)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                    )
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text(attachment.filename)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .frame(maxWidth: 140, alignment: .leading)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white, Color.black.opacity(0.65))
+            }
+            .buttonStyle(.plain)
+            .offset(x: 5, y: -5)
+            .help("Remove attachment")
+        }
+        .padding(.top, 4)
+        .padding(.trailing, 4)
+    }
+}
+
+/// Telegram-style message row with avatar grouping, reply preview, media rendering + lightbox,
+/// hover quick-reactions + full Unicode emoji picker, thread launcher, and send-state feedback.
 struct MessageRowView: View {
     let item: FfiTimelineItem
     let showSenderHeader: Bool
@@ -385,7 +509,10 @@ struct MessageRowView: View {
     let replyTarget: FfiTimelineItem?
     let store: MessengerStore
 
-    private let quickEmojis = ["👍", "❤️", "🔥", "😂", "🎉", "👀"]
+    @State private var isHovered: Bool = false
+    @State private var showReactionPicker: Bool = false
+
+    private let quickEmojis = EmojiCatalog.defaultQuickEmojis
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -508,6 +635,22 @@ struct MessageRowView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .help(reactionTooltip(reaction))
+                        }
+
+                        if !item.reactions.isEmpty && !item.isRedacted {
+                            Button {
+                                showReactionPicker = true
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 5)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Add reaction")
                         }
 
                         if item.threadReplyCount > 0 {
@@ -543,10 +686,21 @@ struct MessageRowView: View {
         .padding(.vertical, showSenderHeader ? 4 : 1)
         .padding(.horizontal, 4)
         .background(
-            isHighlighted ? Color.accentColor.opacity(0.14) : Color.clear,
+            isHighlighted
+                ? Color.accentColor.opacity(0.14)
+                : (isHovered ? Color.primary.opacity(0.03) : Color.clear),
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
+        .overlay(alignment: .topTrailing) {
+            if !item.isRedacted && (isHovered || showReactionPicker) {
+                hoverActionBar
+                    .offset(x: -4, y: -12)
+            }
+        }
         .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
         .onTapGesture(count: 2) {
             if !item.isRedacted {
                 store.beginReply(to: item)
@@ -557,8 +711,13 @@ struct MessageRowView: View {
                 Menu("React") {
                     ForEach(quickEmojis, id: \.self) { emoji in
                         Button(emoji) {
+                            RecentEmojiStore.shared.record(emoji)
                             Task { await store.toggleReaction(on: item, emoji: emoji) }
                         }
+                    }
+                    Divider()
+                    Button("More Emojis…") {
+                        showReactionPicker = true
                     }
                 }
                 Button("Reply") {
@@ -578,12 +737,91 @@ struct MessageRowView: View {
         }
     }
 
+    private var hoverActionBar: some View {
+        HStack(spacing: 2) {
+            ForEach(quickEmojis, id: \.self) { emoji in
+                Button {
+                    RecentEmojiStore.shared.record(emoji)
+                    Task { await store.toggleReaction(on: item, emoji: emoji) }
+                } label: {
+                    Text(emoji)
+                        .font(.system(size: 13))
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                showReactionPicker.toggle()
+            } label: {
+                Image(systemName: "face.smiling")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help("More reactions")
+            .popover(isPresented: $showReactionPicker, arrowEdge: .bottom) {
+                EmojiPickerView { emoji in
+                    showReactionPicker = false
+                    Task { await store.toggleReaction(on: item, emoji: emoji) }
+                }
+            }
+
+            Divider()
+                .frame(height: 14)
+                .padding(.horizontal, 2)
+
+            Button {
+                store.beginReply(to: item)
+            } label: {
+                Image(systemName: "arrowshape.turn.up.left")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help("Reply")
+
+            Button {
+                store.openThread(rootMessageId: item.id)
+            } label: {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help("Reply in thread")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 1))
+        .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+    }
+
+    private func reactionTooltip(_ reaction: FfiReactionGroup) -> String {
+        let countLabel = reaction.count == 1 ? "1 reaction" : "\(reaction.count) reactions"
+        let actionHint = reaction.reactedByMe ? "Click to remove your reaction" : "Click to react"
+        return "\(reaction.key) · \(countLabel) — \(actionHint)"
+    }
+
     @ViewBuilder
     private var mediaAttachmentView: some View {
         if let mxcUri = item.mediaMxcUri {
             let mime = item.mediaMimeType ?? ""
             if mime.hasPrefix("image/") {
-                CachedMediaImageView(mxcUri: mxcUri, store: store)
+                Button {
+                    store.lightboxMedia = LightboxMediaItem(
+                        mxcUri: mxcUri,
+                        filename: item.mediaFilename
+                    )
+                } label: {
+                    CachedMediaImageView(mxcUri: mxcUri, store: store)
+                }
+                .buttonStyle(.plain)
+                .help("Click to view full size")
             } else {
                 HStack(spacing: 8) {
                     Image(systemName: item.isVoiceNote ? "waveform" : "doc.fill")

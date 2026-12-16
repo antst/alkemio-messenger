@@ -1932,4 +1932,221 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.timeline.map(\.id), ["root-1"])
         await store.signOut()
     }
+
+    func testEmojiCatalogLoadsFullUnicodeSetAndShortcodeAutocomplete() {
+        let catalog = EmojiCatalog.shared
+        XCTAssertGreaterThan(catalog.all.count, 1_800, "full Unicode CLDR catalog must load")
+        for category in EmojiCategory.catalogCategories {
+            XCTAssertFalse(
+                (catalog.byCategory[category] ?? []).isEmpty,
+                "category \(category.rawValue) must not be empty"
+            )
+        }
+
+        let fireResults = catalog.search(query: "fire")
+        XCTAssertTrue(fireResults.contains(where: { $0.emoji == "🔥" }))
+        let thumbsResults = catalog.search(query: "thumbsup")
+        XCTAssertEqual(thumbsResults.first?.emoji, "👍")
+
+        // Shortcode detection ignores URLs (`https://`) and 1-char prefixes, matches `:fir`.
+        XCTAssertNil(EmojiCatalog.trailingShortcodeQuery(in: "Visit https://alkem.io"))
+        XCTAssertNil(EmojiCatalog.trailingShortcodeQuery(in: "Hi :a"))
+        let match = EmojiCatalog.trailingShortcodeQuery(in: "Ship it :roc")
+        XCTAssertEqual(match?.query, "roc")
+        if let match {
+            let replaced = EmojiCatalog.applyingShortcode("🚀", to: "Ship it :roc", query: match)
+            XCTAssertEqual(replaced, "Ship it 🚀 ")
+        }
+    }
+
+    func testTelegramComposerTransformationsAndShortcuts() {
+        // Wrap & toggle-unwrap for all Telegram inline styles
+        let bold = ComposerFormatting.transform(selectedText: "hello", transform: .bold)
+        XCTAssertEqual(bold.replacement, "**hello**")
+        XCTAssertEqual(
+            ComposerFormatting.transform(selectedText: bold.replacement, transform: .bold).replacement,
+            "hello"
+        )
+
+        XCTAssertEqual(
+            ComposerFormatting.transform(selectedText: "ital", transform: .italic).replacement,
+            "*ital*"
+        )
+        XCTAssertEqual(
+            ComposerFormatting.transform(selectedText: "under", transform: .underline).replacement,
+            "<u>under</u>"
+        )
+        XCTAssertEqual(
+            ComposerFormatting.transform(selectedText: "gone", transform: .strikethrough).replacement,
+            "~~gone~~"
+        )
+        XCTAssertEqual(
+            ComposerFormatting.transform(selectedText: "cmd", transform: .monospace).replacement,
+            "`cmd`"
+        )
+        XCTAssertEqual(
+            ComposerFormatting.transform(selectedText: "secret", transform: .spoiler).replacement,
+            "||secret||"
+        )
+        XCTAssertEqual(
+            ComposerFormatting.transform(selectedText: "let x = 1", transform: .codeBlock).replacement,
+            "```\nlet x = 1\n```"
+        )
+
+        // Multi-line quote and toggle-unquote
+        let quoted = ComposerFormatting.transform(selectedText: "line 1\nline 2", transform: .quote)
+        XCTAssertEqual(quoted.replacement, "> line 1\n> line 2")
+        XCTAssertEqual(
+            ComposerFormatting.transform(selectedText: quoted.replacement, transform: .quote).replacement,
+            "line 1\nline 2"
+        )
+
+        // Link creation & Clear Formatting
+        XCTAssertEqual(
+            ComposerFormatting.transform(
+                selectedText: "Alkemio",
+                transform: .link(url: "https://alkem.io")
+            ).replacement,
+            "[Alkemio](https://alkem.io)"
+        )
+        let mixed = "> **Bold** *ital* <u>under</u> ~~old~~ ||secret|| `code` [docs](https://alkem.io)"
+        XCTAssertEqual(
+            ComposerFormatting.transform(selectedText: mixed, transform: .clearFormatting).replacement,
+            "Bold ital under old secret code docs"
+        )
+
+        // Shortcuts match Telegram set without colliding with ⌘K Quick Switcher
+        XCTAssertEqual(
+            ComposerFormatting.shortcutTransform(charactersIgnoringModifiers: "b", modifiers: .command),
+            .bold
+        )
+        XCTAssertEqual(
+            ComposerFormatting.shortcutTransform(charactersIgnoringModifiers: "i", modifiers: .command),
+            .italic
+        )
+        XCTAssertEqual(
+            ComposerFormatting.shortcutTransform(charactersIgnoringModifiers: "u", modifiers: .command),
+            .underline
+        )
+        XCTAssertEqual(
+            ComposerFormatting.shortcutTransform(charactersIgnoringModifiers: "x", modifiers: [.command, .shift]),
+            .strikethrough
+        )
+        XCTAssertEqual(
+            ComposerFormatting.shortcutTransform(charactersIgnoringModifiers: "m", modifiers: [.command, .shift]),
+            .monospace
+        )
+        XCTAssertEqual(
+            ComposerFormatting.shortcutTransform(charactersIgnoringModifiers: "c", modifiers: [.command, .option]),
+            .codeBlock
+        )
+        XCTAssertEqual(
+            ComposerFormatting.shortcutTransform(charactersIgnoringModifiers: "q", modifiers: [.command, .shift]),
+            .quote
+        )
+        XCTAssertEqual(
+            ComposerFormatting.shortcutTransform(charactersIgnoringModifiers: "p", modifiers: [.command, .shift]),
+            .spoiler
+        )
+        XCTAssertEqual(
+            ComposerFormatting.shortcutTransform(charactersIgnoringModifiers: "\\", modifiers: .command),
+            .clearFormatting
+        )
+        XCTAssertTrue(
+            ComposerFormatting.isAddLinkShortcut(charactersIgnoringModifiers: "k", modifiers: [.command, .shift])
+        )
+        XCTAssertFalse(
+            ComposerFormatting.isAddLinkShortcut(charactersIgnoringModifiers: "k", modifiers: .command),
+            "⌘K must stay reserved for Quick Switcher"
+        )
+    }
+
+    func testStagedClipboardAttachmentCaptionSendAndCleanup() async throws {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!room-a:alkem.io",
+                kind: .direct,
+                title: "Room A",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+            FfiRoomSummary(
+                id: "room-b",
+                matrixRoomId: "!room-b:alkem.io",
+                kind: .group,
+                title: "Room B",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+        ]
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-staged-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clipImg = tempDir.appendingPathComponent("clip.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: clipImg)
+        let userFile = tempDir.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: userFile)
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-staged-store-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-a")
+
+        // Stage a non-temp file and remove it -> original user file MUST remain on disk!
+        store.stageAttachments(urls: [userFile], isClipboardTemp: false)
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+        XCTAssertTrue(store.canSubmitComposer)
+        store.removeStagedAttachment(id: store.currentStagedAttachments[0].id)
+        XCTAssertTrue(store.currentStagedAttachments.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: userFile.path))
+
+        // Stage a pasted clipboard image in room A, verify room B isolation, then send with caption!
+        store.stageAttachments(urls: [clipImg], isClipboardTemp: true)
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+        XCTAssertTrue(store.currentStagedAttachments[0].isImage)
+
+        store.selectRoom("room-b")
+        XCTAssertTrue(store.currentStagedAttachments.isEmpty)
+
+        store.selectRoom("room-a")
+        store.onComposerTextChanged("Screenshot caption")
+        await store.submitComposerMessage()
+
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].roomUuid, "room-a")
+        XCTAssertEqual(mockClient.sentMediaRequests[0].filename, "clip.png")
+        XCTAssertEqual(mockClient.sentMediaRequests[0].captionPlain, "Screenshot caption")
+        XCTAssertTrue(store.currentStagedAttachments.isEmpty)
+        XCTAssertEqual(store.composerText, "")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: clipImg.path),
+            "temporary clipboard PNG must be cleaned up after Rust stages it"
+        )
+        await store.signOut()
+    }
 }

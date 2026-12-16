@@ -22,6 +22,34 @@ private final class EventListenerBridge: FfiEventListener, @unchecked Sendable {
     }
 }
 
+/// Pending local attachment staged above the composer (from clipboard paste, drop, or file picker)
+/// so the user can review a thumbnail and optionally type a caption before sending.
+public struct StagedAttachment: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let fileURL: URL
+    public let filename: String
+    public let mimeType: String
+    public let isTemporaryClipboardFile: Bool
+
+    public var isImage: Bool {
+        mimeType.hasPrefix("image/")
+    }
+
+    public init(
+        id: UUID = UUID(),
+        fileURL: URL,
+        filename: String,
+        mimeType: String,
+        isTemporaryClipboardFile: Bool = false
+    ) {
+        self.id = id
+        self.fileURL = fileURL
+        self.filename = filename
+        self.mimeType = mimeType
+        self.isTemporaryClipboardFile = isTemporaryClipboardFile
+    }
+}
+
 /// Thin `@MainActor @Observable` UI state store wrapping the Rust `alkemio-ffi` engine.
 ///
 /// Keeps all protocol, sync, outbox, SQLite caching, and token refresh logic inside Rust while
@@ -59,6 +87,8 @@ public final class MessengerStore {
 
     public var composerText: String = ""
     public var composerMode: ComposerMode = .normal
+    public var stagedAttachmentsByRoom: [String: [StagedAttachment]] = [:]
+    public var lightboxMedia: LightboxMediaItem?
 
     public var searchQuery: String = ""
     public var searchResults: FfiSearchResults?
@@ -632,6 +662,8 @@ public final class MessengerStore {
         inspectorMode = .none
         composerText = ""
         composerMode = .normal
+        clearAllStagedAttachments()
+        lightboxMedia = nil
         searchResults = nil
         isSearching = false
         activeCallRoomIds = []
@@ -895,17 +927,119 @@ public final class MessengerStore {
         composerMode = .normal
     }
 
+    public var currentStagedAttachments: [StagedAttachment] {
+        guard let roomId = selectedRoomId else { return [] }
+        return stagedAttachmentsByRoom[roomId] ?? []
+    }
+
+    public var canSubmitComposer: Bool {
+        !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !currentStagedAttachments.isEmpty
+    }
+
+    public func stageAttachments(
+        urls: [URL],
+        targetRoomId: String? = nil,
+        isClipboardTemp: Bool = false
+    ) {
+        guard let roomId = targetRoomId ?? selectedRoomId, !urls.isEmpty else { return }
+        var existing = stagedAttachmentsByRoom[roomId] ?? []
+        for url in urls {
+            let mime = guessMimeType(for: url)
+            let att = StagedAttachment(
+                fileURL: url,
+                filename: url.lastPathComponent,
+                mimeType: mime,
+                isTemporaryClipboardFile: isClipboardTemp
+            )
+            existing.append(att)
+        }
+        stagedAttachmentsByRoom[roomId] = existing
+    }
+
+    public func removeStagedAttachment(id: UUID, targetRoomId: String? = nil) {
+        guard let roomId = targetRoomId ?? selectedRoomId else { return }
+        guard var list = stagedAttachmentsByRoom[roomId] else { return }
+        if let idx = list.firstIndex(where: { $0.id == id }) {
+            let removed = list.remove(at: idx)
+            cleanupTempAttachmentIfNeeded(removed)
+        }
+        if list.isEmpty {
+            stagedAttachmentsByRoom.removeValue(forKey: roomId)
+        } else {
+            stagedAttachmentsByRoom[roomId] = list
+        }
+    }
+
+    private func clearAllStagedAttachments() {
+        for list in stagedAttachmentsByRoom.values {
+            for att in list {
+                cleanupTempAttachmentIfNeeded(att)
+            }
+        }
+        stagedAttachmentsByRoom.removeAll()
+    }
+
+    private func cleanupTempAttachmentIfNeeded(_ attachment: StagedAttachment) {
+        guard attachment.isTemporaryClipboardFile else { return }
+        try? FileManager.default.removeItem(at: attachment.fileURL)
+    }
+
     public func submitComposerMessage() async {
         guard let client, let roomId = selectedRoomId else { return }
         let capturedEpoch = sessionEpoch
         let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let staged = stagedAttachmentsByRoom.removeValue(forKey: roomId) ?? []
+        guard !text.isEmpty || !staged.isEmpty else { return }
 
         let currentMode = composerMode
         composerText = ""
         composerMode = .normal
         persistDraft(roomId: roomId, text: "")
         notifyTyping(roomId: roomId, typing: false)
+
+        if !staged.isEmpty {
+            let replyTo: String? = {
+                if case .reply(let target) = currentMode { return target.id }
+                return nil
+            }()
+            let threadRoot: String? = {
+                if case .reply(let target) = currentMode { return target.threadRootId }
+                return nil
+            }()
+            var remaining = staged
+            for (index, att) in staged.enumerated() {
+                let caption = (index == 0 && !text.isEmpty) ? text : nil
+                let ok = await sendAttachment(
+                    fileURL: att.fileURL,
+                    targetRoomId: roomId,
+                    expectedSessionEpoch: capturedEpoch,
+                    threadRootId: threadRoot,
+                    replyToOverride: index == 0 ? replyTo : nil,
+                    captionPlain: caption
+                )
+                if ok {
+                    remaining.removeFirst()
+                    cleanupTempAttachmentIfNeeded(att)
+                } else {
+                    if self.sessionEpoch == capturedEpoch {
+                        var merged = remaining
+                        if let newer = stagedAttachmentsByRoom[roomId] {
+                            merged.append(contentsOf: newer)
+                        }
+                        stagedAttachmentsByRoom[roomId] = merged
+                        if self.selectedRoomId == roomId && index == 0 && !text.isEmpty
+                            && composerText.isEmpty
+                        {
+                            composerText = text
+                            composerMode = currentMode
+                        }
+                    }
+                    break
+                }
+            }
+            return
+        }
 
         do {
             switch currentMode {
@@ -952,18 +1086,21 @@ public final class MessengerStore {
     /// directory and reclaims that copy automatically on delivery, cancellation, or restart.
     /// When `expectedSessionEpoch` is supplied (e.g. from an async drag-and-drop callback),
     /// aborts if the session changed while the drop item resolved.
+    @discardableResult
     public func sendAttachment(
         fileURL: URL,
         targetRoomId: String? = nil,
         expectedSessionEpoch: UInt64? = nil,
-        threadRootId: String? = nil
-    ) async {
+        threadRootId: String? = nil,
+        replyToOverride: String? = nil,
+        captionPlain: String? = nil
+    ) async -> Bool {
         if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
-            return
+            return false
         }
-        guard let client, let roomId = targetRoomId ?? selectedRoomId else { return }
+        guard let client, let roomId = targetRoomId ?? selectedRoomId else { return false }
         let capturedEpoch = sessionEpoch
-        let replyTo: String? = {
+        let replyTo: String? = replyToOverride ?? {
             if roomId == selectedRoomId, case .reply(let target) = composerMode { return target.id }
             return nil
         }()
@@ -983,17 +1120,24 @@ public final class MessengerStore {
                     localPath: fileURL.path,
                     filename: filename,
                     mimeType: mimeType,
-                    captionPlain: nil,
+                    captionPlain: captionPlain,
                     isVoiceNote: false,
                     replyToUuid: replyTo,
                     threadRootUuid: threadRootId
                 )
             )
-            guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else { return }
+            guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else {
+                return true
+            }
             composerMode = .normal
             refreshCachedTimeline(for: roomId)
+            if let threadRootId, case .thread(let openRoot) = inspectorMode, openRoot == threadRootId {
+                refreshCachedThread(roomId: roomId, rootId: threadRootId)
+            }
+            return true
         } catch {
             errorBanner = describeError(error)
+            return false
         }
     }
 

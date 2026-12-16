@@ -5,6 +5,8 @@ import SwiftUI
 /// Hosts Threads, Room Info & Members, Shared Media, and Server-Side Message Search.
 public struct InspectorView: View {
     @Bindable var store: MessengerStore
+    @State private var showThreadEmojiPicker: Bool = false
+    @State private var threadInsertion: ComposerInsertionRequest?
 
     public init(store: MessengerStore) {
         self.store = store
@@ -115,7 +117,37 @@ public struct InspectorView: View {
 
             Divider()
 
-            HStack(alignment: .bottom, spacing: 8) {
+            if let shortcode = EmojiCatalog.trailingShortcodeQuery(in: store.threadComposerText) {
+                EmojiShortcodeBarView(
+                    suggestions: EmojiCatalog.shared.search(query: shortcode.query, limit: 8)
+                ) { entry in
+                    let updated = EmojiCatalog.applyingShortcode(
+                        entry.emoji,
+                        to: store.threadComposerText,
+                        query: shortcode
+                    )
+                    store.onThreadComposerTextChanged(updated)
+                }
+            }
+
+            HStack(alignment: .bottom, spacing: 6) {
+                Button {
+                    showThreadEmojiPicker.toggle()
+                } label: {
+                    Image(systemName: "face.smiling")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .help("Insert emoji")
+                .popover(isPresented: $showThreadEmojiPicker, arrowEdge: .top) {
+                    EmojiPickerView { emoji in
+                        threadInsertion = ComposerInsertionRequest(text: emoji)
+                        showThreadEmojiPicker = false
+                    }
+                }
+
                 ComposerTextInput(
                     placeholder: "Reply in thread…",
                     text: Binding(
@@ -125,7 +157,25 @@ public struct InspectorView: View {
                     contextID: "\(store.selectedRoomId ?? "")|\(rootId)",
                     sendKeyBehavior: store.sendKeyBehavior,
                     maxLines: 4,
-                    fontSize: 13
+                    fontSize: 13,
+                    insertionRequest: threadInsertion,
+                    onPasteAttachments: { urls in
+                        guard let roomId = store.selectedRoomId else { return }
+                        let epoch = store.sessionEpoch
+                        Task {
+                            for url in urls {
+                                _ = await store.sendAttachment(
+                                    fileURL: url,
+                                    targetRoomId: roomId,
+                                    expectedSessionEpoch: epoch,
+                                    threadRootId: rootId
+                                )
+                                if url.path.contains("/alkemio-clipboard/") {
+                                    try? FileManager.default.removeItem(at: url)
+                                }
+                            }
+                        }
+                    }
                 ) {
                     Task { await store.sendThreadReply() }
                 }
@@ -255,12 +305,20 @@ public struct InspectorView: View {
                     ForEach(mediaItems, id: \.id) { item in
                         if let mxc = item.mediaMxcUri {
                             if (item.mediaMimeType ?? "").hasPrefix("image/") {
-                                CachedMediaImageView(
-                                    mxcUri: mxc,
-                                    maxWidth: 140,
-                                    maxHeight: 120,
-                                    store: store
-                                )
+                                Button {
+                                    store.lightboxMedia = LightboxMediaItem(
+                                        mxcUri: mxc,
+                                        filename: item.mediaFilename
+                                    )
+                                } label: {
+                                    CachedMediaImageView(
+                                        mxcUri: mxc,
+                                        maxWidth: 140,
+                                        maxHeight: 120,
+                                        store: store
+                                    )
+                                }
+                                .buttonStyle(.plain)
                             } else {
                                 VStack(spacing: 4) {
                                     Image(systemName: "doc.fill")

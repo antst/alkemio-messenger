@@ -350,14 +350,26 @@ impl From<ReactionGroup> for FfiReactionGroup {
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiInlineSpan {
     Text { text: String },
+    Bold { text: String },
+    Italic { text: String },
+    Underline { text: String },
+    Strikethrough { text: String },
     Code { code: String },
+    Spoiler { text: String },
+    Link { label: String, url: String },
 }
 
 impl From<InlineSpan> for FfiInlineSpan {
     fn from(s: InlineSpan) -> Self {
         match s {
             InlineSpan::Text(text) => Self::Text { text },
+            InlineSpan::Bold(text) => Self::Bold { text },
+            InlineSpan::Italic(text) => Self::Italic { text },
+            InlineSpan::Underline(text) => Self::Underline { text },
+            InlineSpan::Strikethrough(text) => Self::Strikethrough { text },
             InlineSpan::Code(code) => Self::Code { code },
+            InlineSpan::Spoiler(text) => Self::Spoiler { text },
+            InlineSpan::Link { label, url } => Self::Link { label, url },
         }
     }
 }
@@ -366,6 +378,16 @@ impl From<InlineSpan> for FfiInlineSpan {
 pub enum FfiRichBlock {
     Paragraph {
         spans: Vec<FfiInlineSpan>,
+    },
+    Quote {
+        spans: Vec<FfiInlineSpan>,
+    },
+    BulletList {
+        items: Vec<Vec<FfiInlineSpan>>,
+    },
+    OrderedList {
+        start: u32,
+        items: Vec<Vec<FfiInlineSpan>>,
     },
     CodeBlock {
         language: Option<String>,
@@ -378,6 +400,22 @@ impl From<RichBlock> for FfiRichBlock {
         match b {
             RichBlock::Paragraph { spans } => Self::Paragraph {
                 spans: spans.into_iter().map(Into::into).collect(),
+            },
+            RichBlock::Quote { spans } => Self::Quote {
+                spans: spans.into_iter().map(Into::into).collect(),
+            },
+            RichBlock::BulletList { items } => Self::BulletList {
+                items: items
+                    .into_iter()
+                    .map(|row| row.into_iter().map(Into::into).collect())
+                    .collect(),
+            },
+            RichBlock::OrderedList { start, items } => Self::OrderedList {
+                start,
+                items: items
+                    .into_iter()
+                    .map(|row| row.into_iter().map(Into::into).collect())
+                    .collect(),
             },
             RichBlock::CodeBlock { language, code } => Self::CodeBlock { language, code },
         }

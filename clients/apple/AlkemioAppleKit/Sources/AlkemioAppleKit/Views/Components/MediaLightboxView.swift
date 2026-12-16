@@ -1,0 +1,187 @@
+import Foundation
+import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
+/// Full-screen / modal lightbox payload for inspecting images in full resolution.
+public struct LightboxMediaItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let mxcUri: String
+    public let filename: String
+
+    public init(mxcUri: String, filename: String?) {
+        self.id = mxcUri
+        self.mxcUri = mxcUri
+        self.filename = (filename?.isEmpty == false ? filename! : "image.png")
+    }
+}
+
+/// Telegram-style full-resolution image viewer with zoom, Copy Image, and Save As.
+public struct MediaLightboxView: View {
+    let media: LightboxMediaItem
+    let store: MessengerStore
+    let onDismiss: () -> Void
+
+    @State private var localURL: URL?
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var copied: Bool = false
+    @State private var saveError: String?
+
+    public init(
+        media: LightboxMediaItem,
+        store: MessengerStore,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.media = media
+        self.store = store
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Top toolbar
+            HStack(spacing: 12) {
+                Text(media.filename)
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                HStack(spacing: 4) {
+                    Button {
+                        zoomScale = max(0.5, zoomScale - 0.25)
+                    } label: {
+                        Image(systemName: "minus.magnifyingglass")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(zoomScale <= 0.5)
+
+                    Button("\(Int(zoomScale * 100))%") {
+                        zoomScale = 1.0
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .monospacedDigit()
+
+                    Button {
+                        zoomScale = min(4.0, zoomScale + 0.25)
+                    } label: {
+                        Image(systemName: "plus.magnifyingglass")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(zoomScale >= 4.0)
+                }
+
+                #if os(macOS)
+                Button {
+                    copyImageToClipboard()
+                } label: {
+                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(localURL == nil)
+
+                Button {
+                    saveImageAs()
+                } label: {
+                    Label("Save As…", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(localURL == nil)
+                #endif
+
+                Button {
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.bar)
+
+            if let saveError {
+                Text(saveError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.vertical, 4)
+            }
+
+            Divider()
+
+            // Image canvas
+            ZStack {
+                Color.black.opacity(0.88)
+                if let localURL, let image = loadPlatformImage(from: localURL) {
+                    ScrollView([.horizontal, .vertical]) {
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .scaleEffect(zoomScale)
+                            .frame(
+                                minWidth: 680 * zoomScale,
+                                minHeight: 480 * zoomScale
+                            )
+                            .padding(20)
+                    }
+                } else {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.large)
+                        Text("Loading original image…")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 740, minHeight: 560)
+        .task(id: media.mxcUri) {
+            localURL = await store.resolveMediaURL(
+                mxcUri: media.mxcUri,
+                thumbWidth: nil,
+                thumbHeight: nil
+            )
+        }
+    }
+
+    #if os(macOS)
+    private func copyImageToClipboard() {
+        guard let localURL, let nsImage = NSImage(contentsOf: localURL) else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([nsImage])
+        copied = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
+        }
+    }
+
+    private func saveImageAs() {
+        guard let localURL else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = media.filename
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.copyItem(at: localURL, to: dest)
+            saveError = nil
+        } catch {
+            saveError = "Save failed: \(error.localizedDescription)"
+        }
+    }
+    #endif
+}

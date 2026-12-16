@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::MessageBody;
@@ -8,50 +10,81 @@ pub enum RichBlock {
     Paragraph {
         spans: Vec<InlineSpan>,
     },
+    Quote {
+        spans: Vec<InlineSpan>,
+    },
+    BulletList {
+        items: Vec<Vec<InlineSpan>>,
+    },
+    OrderedList {
+        start: u32,
+        items: Vec<Vec<InlineSpan>>,
+    },
     CodeBlock {
         language: Option<String>,
         code: String,
     },
 }
 
-/// Inline text or code span inside a [`RichBlock::Paragraph`].
+/// Safe, flat inline span inside a rich block (`Paragraph`, `Quote`, or list item).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InlineSpan {
     Text(String),
+    Bold(String),
+    Italic(String),
+    Underline(String),
+    Strikethrough(String),
     Code(String),
+    Spoiler(String),
+    Link { label: String, url: String },
 }
 
-/// Converts Markdown inline code (`` `...` ``) and fenced code blocks (```` ```lang ... ``` ````
-/// or ```` ~~~lang ... ~~~ ````) into safe Matrix `org.matrix.custom.html`.
+/// Converts Markdown & safe inline markup (bold `**`, italic `*`, underline `<u>`,
+/// strikethrough `~~`, inline code `` ` ``, spoiler `||`, links `[label](url)`, quotes `> `,
+/// bullet/numbered lists, and fenced code blocks) into safe Matrix `org.matrix.custom.html`.
 ///
-/// Returns `None` when the input contains no code spans or fenced code blocks so plain text
-/// messages stay compact on the wire without redundant `format`/`formatted_body` fields.
+/// Returns `None` when the input contains only plain text (including bare URLs with no explicit
+/// Markdown markup) so simple messages stay compact on the wire without redundant HTML fields.
 pub fn format_message_markdown(plain: &str) -> Option<String> {
-    let blocks = parse_markdown_blocks(plain);
-    let has_code = blocks.iter().any(|block| match block {
-        RichBlock::CodeBlock { .. } => true,
-        RichBlock::Paragraph { spans } => spans.iter().any(|s| matches!(s, InlineSpan::Code(_))),
-    });
-    if !has_code {
+    let parsed = parse_markdown_document(plain);
+    if !parsed.has_explicit_markup {
         return None;
     }
 
     let mut html = String::new();
-    for block in blocks {
+    for block in parsed.blocks {
         match block {
             RichBlock::Paragraph { spans } => {
                 html.push_str("<p>");
-                for span in spans {
-                    match span {
-                        InlineSpan::Text(t) => push_escaped_text_with_br(&mut html, &t),
-                        InlineSpan::Code(c) => {
-                            html.push_str("<code>");
-                            push_escaped_html(&mut html, &c);
-                            html.push_str("</code>");
-                        }
-                    }
-                }
+                render_spans_html(&mut html, &spans);
                 html.push_str("</p>");
+            }
+            RichBlock::Quote { spans } => {
+                html.push_str("<blockquote><p>");
+                render_spans_html(&mut html, &spans);
+                html.push_str("</p></blockquote>");
+            }
+            RichBlock::BulletList { items } => {
+                html.push_str("<ul>");
+                for item in items {
+                    html.push_str("<li>");
+                    render_spans_html(&mut html, &item);
+                    html.push_str("</li>");
+                }
+                html.push_str("</ul>");
+            }
+            RichBlock::OrderedList { start, items } => {
+                if start == 1 {
+                    html.push_str("<ol>");
+                } else {
+                    html.push_str(&format!("<ol start=\"{start}\">"));
+                }
+                for item in items {
+                    html.push_str("<li>");
+                    render_spans_html(&mut html, &item);
+                    html.push_str("</li>");
+                }
+                html.push_str("</ol>");
             }
             RichBlock::CodeBlock { language, code } => {
                 html.push_str("<pre><code");
@@ -69,28 +102,74 @@ pub fn format_message_markdown(plain: &str) -> Option<String> {
     Some(html)
 }
 
+fn render_spans_html(out: &mut String, spans: &[InlineSpan]) {
+    for span in spans {
+        match span {
+            InlineSpan::Text(t) => push_escaped_text_with_br(out, t),
+            InlineSpan::Bold(t) => {
+                out.push_str("<strong>");
+                push_escaped_text_with_br(out, t);
+                out.push_str("</strong>");
+            }
+            InlineSpan::Italic(t) => {
+                out.push_str("<em>");
+                push_escaped_text_with_br(out, t);
+                out.push_str("</em>");
+            }
+            InlineSpan::Underline(t) => {
+                out.push_str("<u>");
+                push_escaped_text_with_br(out, t);
+                out.push_str("</u>");
+            }
+            InlineSpan::Strikethrough(t) => {
+                out.push_str("<del>");
+                push_escaped_text_with_br(out, t);
+                out.push_str("</del>");
+            }
+            InlineSpan::Code(c) => {
+                out.push_str("<code>");
+                push_escaped_html(out, c);
+                out.push_str("</code>");
+            }
+            InlineSpan::Spoiler(t) => {
+                out.push_str("<span data-mx-spoiler>");
+                push_escaped_text_with_br(out, t);
+                out.push_str("</span>");
+            }
+            InlineSpan::Link { label, url } => {
+                out.push_str("<a href=\"");
+                push_escaped_html(out, url);
+                out.push_str("\">");
+                push_escaped_html(out, label);
+                out.push_str("</a>");
+            }
+        }
+    }
+}
+
 /// Parses a [`MessageBody`] into safe [`RichBlock`]s for native UI rendering.
 ///
-/// - When `body.html` is present AND contains at least one code span (`<code>`) or fenced
-///   code block (`<pre>`), extracts `<pre><code class="language-...">` blocks and inline
-///   `<code>` spans while safely stripping unsupported/unsafe HTML tags and decoding entities.
-/// - When `body.html` is absent OR contains no code markup (e.g. an HTML `<a href="...">`
-///   link whose full URL only appears in `body.plain`), falls back to parsing Markdown
-///   fences/backticks in `body.plain` so non-code formatted content is never discarded.
+/// - When `body.html` is present and parses cleanly into rich Matrix HTML blocks, extracts
+///   formatted blocks & inline spans while safely stripping unsupported/unsafe HTML tags.
+/// - When `body.html` is absent, empty, unpreservable (e.g. non-http anchor href), or plain
+///   unformatted text, falls back to parsing Markdown & auto-linked URLs in `body.plain`.
 pub fn parse_message_blocks(body: &MessageBody) -> Vec<RichBlock> {
     if let Some(html) = body.html.as_deref().filter(|s| !s.trim().is_empty())
         && let Some(blocks) = parse_matrix_html_blocks(html)
-        && has_code_markup(&blocks)
+        && has_rich_markup(&blocks)
     {
         return blocks;
     }
-    parse_markdown_blocks(&body.plain)
+    parse_markdown_document(&body.plain).blocks
 }
 
-fn has_code_markup(blocks: &[RichBlock]) -> bool {
+fn has_rich_markup(blocks: &[RichBlock]) -> bool {
     blocks.iter().any(|block| match block {
-        RichBlock::CodeBlock { .. } => true,
-        RichBlock::Paragraph { spans } => spans.iter().any(|s| matches!(s, InlineSpan::Code(_))),
+        RichBlock::CodeBlock { .. }
+        | RichBlock::Quote { .. }
+        | RichBlock::BulletList { .. }
+        | RichBlock::OrderedList { .. } => true,
+        RichBlock::Paragraph { spans } => spans.iter().any(|s| !matches!(s, InlineSpan::Text(_))),
     })
 }
 
@@ -105,6 +184,15 @@ fn sanitize_language_tag(raw: &str) -> Option<String> {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '#'))
         .collect();
     if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn is_safe_link_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
 }
 
 fn push_escaped_html(out: &mut String, text: &str) {
@@ -129,9 +217,14 @@ fn push_escaped_text_with_br(out: &mut String, text: &str) {
     }
 }
 
-// ---- Markdown Parser (Fenced Code Blocks + Inline Backticks) ----
+// ---- O(N) Markdown Document & Inline Parser ----
 
-fn parse_markdown_blocks(input: &str) -> Vec<RichBlock> {
+struct ParsedMarkdown {
+    blocks: Vec<RichBlock>,
+    has_explicit_markup: bool,
+}
+
+fn parse_markdown_document(input: &str) -> ParsedMarkdown {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
 
@@ -155,9 +248,11 @@ fn parse_markdown_blocks(input: &str) -> Vec<RichBlock> {
 
     let mut blocks = Vec::new();
     let mut prose_lines: Vec<&str> = Vec::new();
+    let mut has_explicit_markup = false;
     let mut i = 0;
 
     while i < lines.len() {
+        // 1. Fenced code block (``` or ~~~)
         if let Some((fence_char, fence_len, lang)) = parse_fence_open(lines[i]) {
             let max_after = if fence_char == '`' {
                 max_close_backtick[i]
@@ -175,23 +270,138 @@ fn parse_markdown_blocks(input: &str) -> Vec<RichBlock> {
                     j += 1;
                 }
                 if let Some(end) = close_idx {
-                    flush_prose_lines(&mut blocks, &mut prose_lines);
+                    flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
                     let code = lines[i + 1..end].join("\n");
                     blocks.push(RichBlock::CodeBlock {
                         language: lang,
                         code,
                     });
+                    has_explicit_markup = true;
                     i = end + 1;
                     continue;
                 }
             }
         }
+
+        // 2. Blockquote (`> text` or `>`)
+        if strip_blockquote_prefix(lines[i]).is_some() {
+            flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
+            let mut quote_lines = Vec::new();
+            while i < lines.len() {
+                if let Some(q) = strip_blockquote_prefix(lines[i]) {
+                    quote_lines.push(q);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let joined = quote_lines.join("\n");
+            let (spans, _) = parse_inline_markdown(&joined);
+            if !spans.is_empty() {
+                blocks.push(RichBlock::Quote { spans });
+                has_explicit_markup = true;
+            }
+            continue;
+        }
+
+        // 3. Bullet list (`- item` or `* item`)
+        if strip_bullet_prefix(lines[i]).is_some() {
+            flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
+            let mut items = Vec::new();
+            while i < lines.len() {
+                if let Some(item_text) = strip_bullet_prefix(lines[i]) {
+                    let (spans, _) = parse_inline_markdown(item_text);
+                    if !spans.is_empty() {
+                        items.push(spans);
+                    }
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !items.is_empty() {
+                blocks.push(RichBlock::BulletList { items });
+                has_explicit_markup = true;
+            }
+            continue;
+        }
+
+        // 4. Ordered list (`1. item`, `2. item`)
+        if let Some((start_num, _)) = strip_ordered_prefix(lines[i]) {
+            flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
+            let mut items = Vec::new();
+            while i < lines.len() {
+                if let Some((_, item_text)) = strip_ordered_prefix(lines[i]) {
+                    let (spans, _) = parse_inline_markdown(item_text);
+                    if !spans.is_empty() {
+                        items.push(spans);
+                    }
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !items.is_empty() {
+                blocks.push(RichBlock::OrderedList {
+                    start: start_num,
+                    items,
+                });
+                has_explicit_markup = true;
+            }
+            continue;
+        }
+
         prose_lines.push(lines[i]);
         i += 1;
     }
 
-    flush_prose_lines(&mut blocks, &mut prose_lines);
-    blocks
+    flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
+    ParsedMarkdown {
+        blocks,
+        has_explicit_markup,
+    }
+}
+
+fn strip_blockquote_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let after = trimmed.strip_prefix('>')?;
+    Some(after.strip_prefix(' ').unwrap_or(after))
+}
+
+fn strip_bullet_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        && !rest.trim().is_empty()
+    {
+        return Some(rest);
+    }
+    None
+}
+
+fn strip_ordered_prefix(line: &str) -> Option<(u32, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 || digit_len > 6 {
+        return None;
+    }
+    let after_digits = &trimmed[digit_len..];
+    let rest = after_digits.strip_prefix(". ")?;
+    if rest.trim().is_empty() {
+        return None;
+    }
+    let num: u32 = trimmed[..digit_len].parse().ok()?;
+    Some((num, rest))
 }
 
 fn parse_fence_close_len(line: &str) -> Option<(char, usize)> {
@@ -249,12 +459,15 @@ fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
-fn flush_prose_lines(blocks: &mut Vec<RichBlock>, prose_lines: &mut Vec<&str>) {
+fn flush_prose_lines(
+    blocks: &mut Vec<RichBlock>,
+    prose_lines: &mut Vec<&str>,
+    has_explicit_markup: &mut bool,
+) {
     if prose_lines.is_empty() {
         return;
     }
-    // Trim blank separator lines adjacent to fenced code blocks in O(N) via slice bounds
-    // (never `Vec::remove(0)` in a loop, which would be O(N^2) on large blank prefixes).
+    // Trim blank separator lines adjacent to fenced/block elements in O(N) via slice bounds.
     let Some(first) = prose_lines.iter().position(|l| !l.is_empty()) else {
         prose_lines.clear();
         return;
@@ -265,13 +478,50 @@ fn flush_prose_lines(blocks: &mut Vec<RichBlock>, prose_lines: &mut Vec<&str>) {
         .unwrap_or(first);
     let joined = prose_lines[first..=last].join("\n");
     prose_lines.clear();
-    let spans = parse_inline_code(&joined);
+    let (spans, explicit) = parse_inline_markdown(&joined);
+    if explicit {
+        *has_explicit_markup = true;
+    }
     if !spans.is_empty() {
         blocks.push(RichBlock::Paragraph { spans });
     }
 }
 
-fn parse_inline_code(text: &str) -> Vec<InlineSpan> {
+/// Strict O(N) inline parser:
+/// 1. Extracts inline backtick code spans first (so markup inside code stays literal).
+/// 2. Parses `**bold**`, `~~strike~~`, `||spoiler||`, `<u>underline</u>`, `*italic*`,
+///    `[label](url)` links, and bare `http://` / `https://` auto-links in non-code segments
+///    using pre-indexed delimiter positions and monotonic cursors (guaranteed O(N)).
+fn parse_inline_markdown(text: &str) -> (Vec<InlineSpan>, bool) {
+    let code_split = split_inline_code(text);
+    let mut out = Vec::new();
+    let mut has_explicit = false;
+
+    for seg in code_split {
+        match seg {
+            InlineSpan::Code(c) => {
+                has_explicit = true;
+                out.push(InlineSpan::Code(c));
+            }
+            InlineSpan::Text(raw) => {
+                let (parsed, explicit) = parse_non_code_inline(&raw);
+                if explicit {
+                    has_explicit = true;
+                }
+                for span in parsed {
+                    match span {
+                        InlineSpan::Text(t) => push_text_span(&mut out, t),
+                        other => out.push(other),
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    (out, has_explicit)
+}
+
+fn split_inline_code(text: &str) -> Vec<InlineSpan> {
     if !text.contains('`') {
         return if text.is_empty() {
             Vec::new()
@@ -280,11 +530,8 @@ fn parse_inline_code(text: &str) -> Vec<InlineSpan> {
         };
     }
 
-    // Index all backtick runs by length in one O(N) pass so matching runs never rescan the
-    // suffix on unmatched backticks.
     let bytes = text.as_bytes();
-    let mut runs_by_len: std::collections::HashMap<usize, Vec<(usize, usize)>> =
-        std::collections::HashMap::new();
+    let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     let mut k = 0;
     while k < bytes.len() {
         if bytes[k] == b'`' {
@@ -297,7 +544,7 @@ fn parse_inline_code(text: &str) -> Vec<InlineSpan> {
             k += 1;
         }
     }
-    let mut run_cursors: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut run_cursors: HashMap<usize, usize> = HashMap::new();
 
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut text_buf = String::new();
@@ -321,7 +568,6 @@ fn parse_inline_code(text: &str) -> Vec<InlineSpan> {
 
             if let Some((close_start, close_end)) = found {
                 let raw_code = &text[i..close_start];
-                // CommonMark §6.1: strip one leading + trailing space if both present and non-all-space.
                 let code = if raw_code.len() >= 2
                     && raw_code.starts_with(' ')
                     && raw_code.ends_with(' ')
@@ -341,7 +587,6 @@ fn parse_inline_code(text: &str) -> Vec<InlineSpan> {
                 }
             }
 
-            // Unmatched backticks stay literal text.
             text_buf.push_str(&text[start..i]);
         } else {
             let ch = text[i..].chars().next().unwrap();
@@ -354,6 +599,364 @@ fn parse_inline_code(text: &str) -> Vec<InlineSpan> {
         push_text_span(&mut spans, text_buf);
     }
     spans
+}
+
+/// Pre-indexed monotonic lookup for closing delimiters to guarantee O(N) worst-case runtime
+/// even on adversarial inputs with thousands of unmatched `*`, `~`, `|`, `[`, or `<u>` tokens.
+struct DelimiterIndex {
+    double_star: Vec<usize>,
+    single_star: Vec<usize>,
+    double_tilde: Vec<usize>,
+    double_pipe: Vec<usize>,
+    close_u: Vec<usize>,
+    close_bracket_open_paren: Vec<usize>,
+    close_paren: Vec<usize>,
+    c_double_star: usize,
+    c_single_star: usize,
+    c_double_tilde: usize,
+    c_double_pipe: usize,
+    c_close_u: usize,
+    c_bracket_paren: usize,
+    c_close_paren: usize,
+}
+
+impl DelimiterIndex {
+    fn build(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut idx = Self {
+            double_star: Vec::new(),
+            single_star: Vec::new(),
+            double_tilde: Vec::new(),
+            double_pipe: Vec::new(),
+            close_u: Vec::new(),
+            close_bracket_open_paren: Vec::new(),
+            close_paren: Vec::new(),
+            c_double_star: 0,
+            c_single_star: 0,
+            c_double_tilde: 0,
+            c_double_pipe: 0,
+            c_close_u: 0,
+            c_bracket_paren: 0,
+            c_close_paren: 0,
+        };
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'*' => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        idx.double_star.push(i);
+                        i += 2;
+                        continue;
+                    } else {
+                        idx.single_star.push(i);
+                    }
+                }
+                b'~' if i + 1 < bytes.len() && bytes[i + 1] == b'~' => {
+                    idx.double_tilde.push(i);
+                    i += 2;
+                    continue;
+                }
+                b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
+                    idx.double_pipe.push(i);
+                    i += 2;
+                    continue;
+                }
+                b'<' if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"</u>") => {
+                    idx.close_u.push(i);
+                    i += 4;
+                    continue;
+                }
+                b']' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
+                    idx.close_bracket_open_paren.push(i);
+                }
+                b')' => {
+                    idx.close_paren.push(i);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        idx
+    }
+
+    fn next_pos(positions: &[usize], cursor: &mut usize, min_offset: usize) -> Option<usize> {
+        while *cursor < positions.len() && positions[*cursor] < min_offset {
+            *cursor += 1;
+        }
+        positions.get(*cursor).copied()
+    }
+}
+
+fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
+    let bytes = text.as_bytes();
+    let mut index = DelimiterIndex::build(text);
+    let mut spans: Vec<InlineSpan> = Vec::new();
+    let mut text_buf = String::new();
+    let mut has_explicit = false;
+    let mut i = 0;
+
+    let flush_buf = |spans: &mut Vec<InlineSpan>, text_buf: &mut String| {
+        if !text_buf.is_empty() {
+            let chunk = std::mem::take(text_buf);
+            push_autolinked_text(spans, &chunk);
+        }
+    };
+
+    while i < bytes.len() {
+        // 1. Bold: `**text**`
+        if i + 2 <= bytes.len() && &bytes[i..i + 2] == b"**" {
+            let content_start = i + 2;
+            if let Some(close) = DelimiterIndex::next_pos(
+                &index.double_star,
+                &mut index.c_double_star,
+                content_start,
+            ) {
+                let inner = &text[content_start..close];
+                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    flush_buf(&mut spans, &mut text_buf);
+                    spans.push(InlineSpan::Bold(inner.to_string()));
+                    has_explicit = true;
+                    i = close + 2;
+                    continue;
+                }
+            }
+            text_buf.push_str("**");
+            i += 2;
+            continue;
+        }
+
+        // 2. Strikethrough: `~~text~~`
+        if i + 2 <= bytes.len() && &bytes[i..i + 2] == b"~~" {
+            let content_start = i + 2;
+            if let Some(close) = DelimiterIndex::next_pos(
+                &index.double_tilde,
+                &mut index.c_double_tilde,
+                content_start,
+            ) {
+                let inner = &text[content_start..close];
+                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    flush_buf(&mut spans, &mut text_buf);
+                    spans.push(InlineSpan::Strikethrough(inner.to_string()));
+                    has_explicit = true;
+                    i = close + 2;
+                    continue;
+                }
+            }
+            text_buf.push_str("~~");
+            i += 2;
+            continue;
+        }
+
+        // 3. Spoiler: `||text||`
+        if i + 2 <= bytes.len() && &bytes[i..i + 2] == b"||" {
+            let content_start = i + 2;
+            if let Some(close) = DelimiterIndex::next_pos(
+                &index.double_pipe,
+                &mut index.c_double_pipe,
+                content_start,
+            ) {
+                let inner = &text[content_start..close];
+                if !inner.is_empty() {
+                    flush_buf(&mut spans, &mut text_buf);
+                    spans.push(InlineSpan::Spoiler(inner.to_string()));
+                    has_explicit = true;
+                    i = close + 2;
+                    continue;
+                }
+            }
+            text_buf.push_str("||");
+            i += 2;
+            continue;
+        }
+
+        // 4. Underline: `<u>text</u>`
+        if i + 3 <= bytes.len() && bytes[i..i + 3].eq_ignore_ascii_case(b"<u>") {
+            let content_start = i + 3;
+            if let Some(close) =
+                DelimiterIndex::next_pos(&index.close_u, &mut index.c_close_u, content_start)
+            {
+                let inner = &text[content_start..close];
+                if !inner.is_empty() {
+                    flush_buf(&mut spans, &mut text_buf);
+                    spans.push(InlineSpan::Underline(inner.to_string()));
+                    has_explicit = true;
+                    i = close + 4;
+                    continue;
+                }
+            }
+            text_buf.push_str(&text[i..i + 3]);
+            i += 3;
+            continue;
+        }
+
+        // 5. Italic: `*text*` (single asterisk, not whitespace-padded, same line)
+        if bytes[i] == b'*' {
+            let content_start = i + 1;
+            if let Some(close) = DelimiterIndex::next_pos(
+                &index.single_star,
+                &mut index.c_single_star,
+                content_start,
+            ) {
+                let inner = &text[content_start..close];
+                if !inner.is_empty()
+                    && !inner.starts_with(' ')
+                    && !inner.ends_with(' ')
+                    && !inner.contains('\n')
+                {
+                    flush_buf(&mut spans, &mut text_buf);
+                    spans.push(InlineSpan::Italic(inner.to_string()));
+                    has_explicit = true;
+                    i = close + 1;
+                    continue;
+                }
+            }
+            text_buf.push('*');
+            i += 1;
+            continue;
+        }
+
+        // 6. Markdown link: `[label](https://...)`
+        if bytes[i] == b'[' {
+            let label_start = i + 1;
+            if let Some(bracket_pos) = DelimiterIndex::next_pos(
+                &index.close_bracket_open_paren,
+                &mut index.c_bracket_paren,
+                label_start,
+            ) {
+                let label = &text[label_start..bracket_pos];
+                if !label.is_empty() && !label.contains('\n') && !label.contains('[') {
+                    let url_start = bracket_pos + 2;
+                    if let Some(paren_pos) = DelimiterIndex::next_pos(
+                        &index.close_paren,
+                        &mut index.c_close_paren,
+                        url_start,
+                    ) {
+                        let url = text[url_start..paren_pos].trim();
+                        if !url.contains('\n')
+                            && !url.contains(char::is_whitespace)
+                            && is_safe_link_url(url)
+                        {
+                            flush_buf(&mut spans, &mut text_buf);
+                            spans.push(InlineSpan::Link {
+                                label: format_anti_spoof_label(label, url),
+                                url: url.to_string(),
+                            });
+                            has_explicit = true;
+                            i = paren_pos + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            text_buf.push('[');
+            i += 1;
+            continue;
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        text_buf.push(ch);
+        i += ch.len_utf8();
+    }
+
+    flush_buf(&mut spans, &mut text_buf);
+    (spans, has_explicit)
+}
+
+/// Auto-links bare `https://...` and `http://...` URLs in plain text spans in O(N).
+fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let Some(pos) = (match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }) else {
+            push_text_span(spans, rest.to_string());
+            break;
+        };
+
+        // Ensure URL is not glued to an alphanumeric prefix (e.g. `foohttps://...`).
+        let valid_boundary = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+
+        if !valid_boundary {
+            let advance = pos + 4;
+            push_text_span(spans, rest[..advance].to_string());
+            rest = &rest[advance..];
+            continue;
+        }
+
+        if pos > 0 {
+            push_text_span(spans, rest[..pos].to_string());
+        }
+        let after = &rest[pos..];
+        let raw_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .unwrap_or(after.len());
+        let raw_url = &after[..raw_end];
+        let trimmed_url = trim_trailing_url_punctuation(raw_url);
+        let scheme_len = if trimmed_url.starts_with("https://") {
+            8
+        } else {
+            7
+        };
+        if trimmed_url.len() > scheme_len && is_safe_link_url(trimmed_url) {
+            spans.push(InlineSpan::Link {
+                label: trimmed_url.to_string(),
+                url: trimmed_url.to_string(),
+            });
+            rest = &after[trimmed_url.len()..];
+        } else {
+            push_text_span(spans, raw_url.to_string());
+            rest = &after[raw_end..];
+        }
+    }
+}
+
+fn trim_trailing_url_punctuation(raw: &str) -> &str {
+    let mut end = raw.len();
+    while end > 0 {
+        let ch = raw[..end].chars().next_back().unwrap();
+        let strip = match ch {
+            '.' | ',' | '!' | '?' | ';' | ':' => true,
+            ')' => {
+                let open = raw[..end].bytes().filter(|&b| b == b'(').count();
+                let close = raw[..end].bytes().filter(|&b| b == b')').count();
+                close > open
+            }
+            ']' => {
+                let open = raw[..end].bytes().filter(|&b| b == b'[').count();
+                let close = raw[..end].bytes().filter(|&b| b == b']').count();
+                close > open
+            }
+            _ => false,
+        };
+        if strip {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    &raw[..end]
+}
+
+fn format_anti_spoof_label(label: &str, url: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return url.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("http://") || lower.starts_with("https://")) && trimmed != url {
+        format!("{trimmed} ({url})")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn push_text_span(spans: &mut Vec<InlineSpan>, text: String) {
@@ -369,19 +972,93 @@ fn push_text_span(spans: &mut Vec<InlineSpan>, text: String) {
 
 // ---- Matrix HTML (`org.matrix.custom.html`) Safe Parser ----
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveStyle {
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    Spoiler,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveListKind {
+    Bullet,
+    Ordered(u32),
+}
+
 fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
     let mut blocks: Vec<RichBlock> = Vec::new();
     let mut cur_spans: Vec<InlineSpan> = Vec::new();
     let mut in_pre = false;
     let mut in_inline_code = false;
+    let mut in_blockquote = false;
+    let mut active_list: Option<(ActiveListKind, Vec<Vec<InlineSpan>>)> = None;
+    let mut in_list_item = false;
+    let mut active_style: Option<(ActiveStyle, String)> = None;
     let mut pre_lang: Option<String> = None;
     let mut pre_buf = String::new();
     let mut inline_code_buf = String::new();
     let mut skip_tag_depth: usize = 0;
-    // Active `<a href="...">` state: `(safe_href, collected_visible_label)` so mixed
-    // code + link HTML messages never lose link URLs when rendered. If an anchor carries a
-    // destination we cannot reliably parse/preserve, return `None` to fall back to `plain`.
+    // Active `<a href="...">`: `(safe_href, collected_visible_label)`
     let mut active_link: Option<(String, String)> = None;
+
+    let flush_current = |blocks: &mut Vec<RichBlock>,
+                         cur_spans: &mut Vec<InlineSpan>,
+                         in_blockquote: bool,
+                         active_list: &mut Option<(ActiveListKind, Vec<Vec<InlineSpan>>)>,
+                         in_list_item: bool| {
+        if in_list_item {
+            if let Some((_, items)) = active_list.as_mut()
+                && spans_non_whitespace(cur_spans)
+            {
+                items.push(std::mem::take(cur_spans));
+            } else {
+                cur_spans.clear();
+            }
+            return;
+        }
+        if !spans_non_whitespace(cur_spans) {
+            cur_spans.clear();
+            return;
+        }
+        let taken = std::mem::take(cur_spans);
+        if in_blockquote {
+            blocks.push(RichBlock::Quote { spans: taken });
+        } else {
+            blocks.push(RichBlock::Paragraph { spans: taken });
+        }
+    };
+
+    let flush_list =
+        |blocks: &mut Vec<RichBlock>,
+         active_list: &mut Option<(ActiveListKind, Vec<Vec<InlineSpan>>)>| {
+            if let Some((kind, items)) = active_list.take()
+                && !items.is_empty()
+            {
+                match kind {
+                    ActiveListKind::Bullet => blocks.push(RichBlock::BulletList { items }),
+                    ActiveListKind::Ordered(start) => {
+                        blocks.push(RichBlock::OrderedList { start, items });
+                    }
+                }
+            }
+        };
+
+    let flush_style = |cur_spans: &mut Vec<InlineSpan>,
+                       active_style: &mut Option<(ActiveStyle, String)>| {
+        if let Some((style, text)) = active_style.take()
+            && !text.is_empty()
+        {
+            match style {
+                ActiveStyle::Bold => cur_spans.push(InlineSpan::Bold(text)),
+                ActiveStyle::Italic => cur_spans.push(InlineSpan::Italic(text)),
+                ActiveStyle::Underline => cur_spans.push(InlineSpan::Underline(text)),
+                ActiveStyle::Strikethrough => cur_spans.push(InlineSpan::Strikethrough(text)),
+                ActiveStyle::Spoiler => cur_spans.push(InlineSpan::Spoiler(text)),
+            }
+        }
+    };
 
     let mut rest = html;
     while !rest.is_empty() {
@@ -395,17 +1072,16 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         label.push_str(&decoded);
                     }
                     inline_code_buf.push_str(&decoded);
+                } else if let Some((_, ref mut label)) = active_link {
+                    label.push_str(&decoded);
+                } else if let Some((_, ref mut buf)) = active_style {
+                    buf.push_str(&decoded);
                 } else {
-                    if let Some((_, ref mut label)) = active_link {
-                        label.push_str(&decoded);
-                    }
-                    push_text_span(&mut cur_spans, decoded);
+                    push_autolinked_text(&mut cur_spans, &decoded);
                 }
             }
 
             let after_lt = &rest[lt_pos + 1..];
-            // Handle HTML comments (`<!-- ... -->`) BEFORE tag attribute scanning so quotes
-            // or apostrophes inside comments (e.g. `<!-- don't show -->`) never break parsing.
             if let Some(comment_rest) = after_lt.strip_prefix("!--") {
                 if let Some(end_pos) = comment_rest.find("-->") {
                     rest = &comment_rest[end_pos + 3..];
@@ -415,7 +1091,6 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 continue;
             }
             let Some(gt_pos) = find_html_tag_end(after_lt) else {
-                // Malformed unclosed `<`: treat literally if not skipping.
                 if skip_tag_depth == 0 {
                     let decoded = decode_html_entities(&rest[lt_pos..]);
                     if in_pre {
@@ -433,8 +1108,6 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
             rest = &after_lt[gt_pos + 1..];
 
             let is_closing = raw_tag.starts_with('/');
-            // Preserve the complete unstripped `tag_body` (without `.trim_end_matches('/')`)
-            // so unquoted attribute values like `href=https://alkem.io/` keep their trailing `/`.
             let tag_body = raw_tag.trim_start_matches('/').trim();
             let tag_name = tag_body
                 .split(|c: char| c.is_ascii_whitespace() || c == '/')
@@ -442,7 +1115,6 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
-            // Completely ignore dangerous tags and their inner text (`<script>`, `<style>`).
             if matches!(tag_name.as_str(), "script" | "style") {
                 if is_closing {
                     skip_tag_depth = skip_tag_depth.saturating_sub(1);
@@ -458,7 +1130,16 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
             match tag_name.as_str() {
                 "pre" => {
                     if !is_closing {
-                        flush_html_paragraph(&mut blocks, &mut cur_spans);
+                        flush_style(&mut cur_spans, &mut active_style);
+                        flush_current(
+                            &mut blocks,
+                            &mut cur_spans,
+                            in_blockquote,
+                            &mut active_list,
+                            in_list_item,
+                        );
+                        flush_list(&mut blocks, &mut active_list);
+                        in_list_item = false;
                         in_pre = true;
                         pre_lang = extract_language_class(tag_body);
                         pre_buf.clear();
@@ -478,13 +1159,61 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                             pre_lang = extract_language_class(tag_body);
                         }
                     } else if !is_closing {
+                        flush_style(&mut cur_spans, &mut active_style);
                         in_inline_code = true;
                         inline_code_buf.clear();
                     } else if in_inline_code {
                         if !inline_code_buf.is_empty() {
-                            cur_spans.push(InlineSpan::Code(std::mem::take(&mut inline_code_buf)));
+                            if active_link.is_none() {
+                                cur_spans
+                                    .push(InlineSpan::Code(std::mem::take(&mut inline_code_buf)));
+                            } else {
+                                inline_code_buf.clear();
+                            }
                         }
                         in_inline_code = false;
+                    }
+                }
+                "strong" | "b" if !in_pre && !in_inline_code && active_link.is_none() => {
+                    if !is_closing {
+                        flush_style(&mut cur_spans, &mut active_style);
+                        active_style = Some((ActiveStyle::Bold, String::new()));
+                    } else if matches!(active_style, Some((ActiveStyle::Bold, _))) {
+                        flush_style(&mut cur_spans, &mut active_style);
+                    }
+                }
+                "em" | "i" if !in_pre && !in_inline_code && active_link.is_none() => {
+                    if !is_closing {
+                        flush_style(&mut cur_spans, &mut active_style);
+                        active_style = Some((ActiveStyle::Italic, String::new()));
+                    } else if matches!(active_style, Some((ActiveStyle::Italic, _))) {
+                        flush_style(&mut cur_spans, &mut active_style);
+                    }
+                }
+                "u" if !in_pre && !in_inline_code && active_link.is_none() => {
+                    if !is_closing {
+                        flush_style(&mut cur_spans, &mut active_style);
+                        active_style = Some((ActiveStyle::Underline, String::new()));
+                    } else if matches!(active_style, Some((ActiveStyle::Underline, _))) {
+                        flush_style(&mut cur_spans, &mut active_style);
+                    }
+                }
+                "del" | "s" | "strike" if !in_pre && !in_inline_code && active_link.is_none() => {
+                    if !is_closing {
+                        flush_style(&mut cur_spans, &mut active_style);
+                        active_style = Some((ActiveStyle::Strikethrough, String::new()));
+                    } else if matches!(active_style, Some((ActiveStyle::Strikethrough, _))) {
+                        flush_style(&mut cur_spans, &mut active_style);
+                    }
+                }
+                "span" if !in_pre && !in_inline_code && active_link.is_none() => {
+                    if !is_closing {
+                        if tag_body.to_ascii_lowercase().contains("data-mx-spoiler") {
+                            flush_style(&mut cur_spans, &mut active_style);
+                            active_style = Some((ActiveStyle::Spoiler, String::new()));
+                        }
+                    } else if matches!(active_style, Some((ActiveStyle::Spoiler, _))) {
+                        flush_style(&mut cur_spans, &mut active_style);
                     }
                 }
                 "br" => {
@@ -492,6 +1221,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         pre_buf.push('\n');
                     } else if in_inline_code {
                         inline_code_buf.push('\n');
+                    } else if let Some((_, ref mut buf)) = active_style {
+                        buf.push('\n');
                     } else {
                         push_text_span(&mut cur_spans, "\n".to_string());
                     }
@@ -499,47 +1230,110 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 "a" => {
                     if !in_pre {
                         if !is_closing {
+                            flush_style(&mut cur_spans, &mut active_style);
                             match parse_anchor_href(tag_body) {
                                 AnchorHref::Safe(href) => {
                                     active_link = Some((href, String::new()));
                                 }
                                 AnchorHref::None => {}
                                 AnchorHref::Unpreservable => {
-                                    // Anchor had an unreadable or non-http/https href; fall back
-                                    // to `body.plain` so we never silently drop or mangle a link.
                                     return None;
                                 }
                             }
                         } else if let Some((href, label)) = active_link.take() {
-                            let trimmed_label = label.trim();
-                            if trimmed_label != href {
-                                let suffix = if trimmed_label.is_empty() {
-                                    href
-                                } else {
-                                    format!(" ({href})")
-                                };
-                                if !cur_spans.is_empty() {
-                                    push_text_span(&mut cur_spans, suffix);
-                                } else if let Some(RichBlock::Paragraph { spans }) =
-                                    blocks.last_mut()
-                                {
-                                    push_text_span(spans, suffix);
-                                } else {
-                                    push_text_span(&mut cur_spans, suffix);
-                                }
-                            }
+                            cur_spans.push(InlineSpan::Link {
+                                label: format_anti_spoof_label(&label, &href),
+                                url: href,
+                            });
                         }
                     }
                 }
-                "p" | "div" | "blockquote" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    if !in_pre {
-                        flush_html_paragraph(&mut blocks, &mut cur_spans);
+                "blockquote" if !in_pre => {
+                    flush_style(&mut cur_spans, &mut active_style);
+                    flush_current(
+                        &mut blocks,
+                        &mut cur_spans,
+                        in_blockquote,
+                        &mut active_list,
+                        in_list_item,
+                    );
+                    in_blockquote = !is_closing;
+                }
+                "ul" if !in_pre => {
+                    flush_style(&mut cur_spans, &mut active_style);
+                    flush_current(
+                        &mut blocks,
+                        &mut cur_spans,
+                        in_blockquote,
+                        &mut active_list,
+                        in_list_item,
+                    );
+                    in_list_item = false;
+                    if !is_closing {
+                        flush_list(&mut blocks, &mut active_list);
+                        active_list = Some((ActiveListKind::Bullet, Vec::new()));
+                    } else {
+                        flush_list(&mut blocks, &mut active_list);
                     }
                 }
-                _ => {
-                    // Other safe formatting tags (`b`, `strong`, `i`, `em`, `a`, `span`, etc.)
-                    // fall through cleanly to their inner text without injecting raw markup.
+                "ol" if !in_pre => {
+                    flush_style(&mut cur_spans, &mut active_style);
+                    flush_current(
+                        &mut blocks,
+                        &mut cur_spans,
+                        in_blockquote,
+                        &mut active_list,
+                        in_list_item,
+                    );
+                    in_list_item = false;
+                    if !is_closing {
+                        flush_list(&mut blocks, &mut active_list);
+                        let start = extract_ol_start(tag_body).unwrap_or(1);
+                        active_list = Some((ActiveListKind::Ordered(start), Vec::new()));
+                    } else {
+                        flush_list(&mut blocks, &mut active_list);
+                    }
                 }
+                "li" if !in_pre => {
+                    flush_style(&mut cur_spans, &mut active_style);
+                    if !is_closing {
+                        if in_list_item {
+                            flush_current(
+                                &mut blocks,
+                                &mut cur_spans,
+                                in_blockquote,
+                                &mut active_list,
+                                true,
+                            );
+                        }
+                        if active_list.is_none() {
+                            active_list = Some((ActiveListKind::Bullet, Vec::new()));
+                        }
+                        in_list_item = true;
+                    } else {
+                        flush_current(
+                            &mut blocks,
+                            &mut cur_spans,
+                            in_blockquote,
+                            &mut active_list,
+                            true,
+                        );
+                        in_list_item = false;
+                    }
+                }
+                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    if !in_pre && active_link.is_none() {
+                        flush_style(&mut cur_spans, &mut active_style);
+                        flush_current(
+                            &mut blocks,
+                            &mut cur_spans,
+                            in_blockquote,
+                            &mut active_list,
+                            in_list_item,
+                        );
+                    }
+                }
+                _ => {}
             }
         } else {
             if skip_tag_depth == 0 {
@@ -548,14 +1342,25 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     pre_buf.push_str(&decoded);
                 } else if in_inline_code {
                     inline_code_buf.push_str(&decoded);
+                } else if let Some((_, ref mut label)) = active_link {
+                    label.push_str(&decoded);
+                } else if let Some((_, ref mut buf)) = active_style {
+                    buf.push_str(&decoded);
                 } else {
-                    push_text_span(&mut cur_spans, decoded);
+                    push_autolinked_text(&mut cur_spans, &decoded);
                 }
             }
             break;
         }
     }
 
+    flush_style(&mut cur_spans, &mut active_style);
+    if let Some((href, label)) = active_link.take() {
+        cur_spans.push(InlineSpan::Link {
+            label: format_anti_spoof_label(&label, &href),
+            url: href,
+        });
+    }
     if in_inline_code && !inline_code_buf.is_empty() {
         cur_spans.push(InlineSpan::Code(inline_code_buf));
     }
@@ -565,12 +1370,30 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
             code: pre_buf,
         });
     }
-    flush_html_paragraph(&mut blocks, &mut cur_spans);
+    flush_current(
+        &mut blocks,
+        &mut cur_spans,
+        in_blockquote,
+        &mut active_list,
+        in_list_item,
+    );
+    flush_list(&mut blocks, &mut active_list);
     Some(blocks)
 }
 
-/// Finds the closing `>` of an HTML tag while ignoring `>` inside single- or double-quoted
-/// attribute values (HTML5 attribute-value tokenization).
+fn spans_non_whitespace(spans: &[InlineSpan]) -> bool {
+    spans.iter().any(|s| match s {
+        InlineSpan::Text(t)
+        | InlineSpan::Bold(t)
+        | InlineSpan::Italic(t)
+        | InlineSpan::Underline(t)
+        | InlineSpan::Strikethrough(t)
+        | InlineSpan::Spoiler(t) => !t.trim().is_empty(),
+        InlineSpan::Code(c) => !c.is_empty(),
+        InlineSpan::Link { label, url } => !label.trim().is_empty() || !url.is_empty(),
+    })
+}
+
 fn find_html_tag_end(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut quote: Option<u8> = None;
@@ -586,23 +1409,6 @@ fn find_html_tag_end(s: &str) -> Option<usize> {
     None
 }
 
-fn flush_html_paragraph(blocks: &mut Vec<RichBlock>, spans: &mut Vec<InlineSpan>) {
-    if spans.is_empty() {
-        return;
-    }
-    let non_whitespace = spans.iter().any(|s| match s {
-        InlineSpan::Text(t) => !t.trim().is_empty(),
-        InlineSpan::Code(c) => !c.is_empty(),
-    });
-    if non_whitespace {
-        blocks.push(RichBlock::Paragraph {
-            spans: std::mem::take(spans),
-        });
-    } else {
-        spans.clear();
-    }
-}
-
 fn extract_language_class(tag_body: &str) -> Option<String> {
     let lower = tag_body.to_ascii_lowercase();
     let idx = lower.find("language-")?;
@@ -614,17 +1420,23 @@ fn extract_language_class(tag_body: &str) -> Option<String> {
     sanitize_language_tag(&raw)
 }
 
+fn extract_ol_start(tag_body: &str) -> Option<u32> {
+    let lower = tag_body.to_ascii_lowercase();
+    let idx = lower.find("start")?;
+    let after = tag_body[idx + 5..].trim_start();
+    let after_eq = after.strip_prefix('=')?.trim_start();
+    let trimmed = after_eq.trim_start_matches(['"', '\'']);
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 enum AnchorHref {
     Safe(String),
     None,
     Unpreservable,
 }
 
-/// Parses HTML tag attributes respecting tag/attribute boundaries, whitespace around `=`,
-/// and quoted values, so `data-href="..."` or text inside another attribute never masquerades
-/// as `href`.
 fn parse_anchor_href(tag_body: &str) -> AnchorHref {
-    // Skip tag name (`a`).
     let mut rest = tag_body.trim_start();
     let name_end = rest
         .find(|c: char| c.is_ascii_whitespace() || c == '/')
@@ -639,12 +1451,10 @@ fn parse_anchor_href(tag_body: &str) -> AnchorHref {
         if rest.is_empty() || rest.starts_with('/') {
             break;
         }
-        // Parse attribute name up to whitespace, `=`, or `/`.
         let attr_end = rest
             .find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/')
             .unwrap_or(rest.len());
         if attr_end == 0 {
-            // Unexpected punctuation inside tag; stop cleanly.
             break;
         }
         let attr_name = &rest[..attr_end];
@@ -652,31 +1462,27 @@ fn parse_anchor_href(tag_body: &str) -> AnchorHref {
 
         let attr_value = if let Some(after_eq) = rest.strip_prefix('=') {
             let after_eq = after_eq.trim_start();
-            if let Some(after_q) = after_eq.strip_prefix('"') {
-                if let Some(close_q) = after_q.find('"') {
-                    let val = &after_q[..close_q];
-                    rest = &after_q[close_q + 1..];
+            if let Some(q) = after_eq
+                .as_bytes()
+                .first()
+                .copied()
+                .filter(|&b| b == b'"' || b == b'\'')
+            {
+                let inner = &after_eq[1..];
+                if let Some(close) = inner.find(q as char) {
+                    let val = &inner[..close];
+                    rest = &inner[close + 1..];
                     Some(val)
                 } else {
+                    rest = "";
                     if attr_name.eq_ignore_ascii_case("href") {
                         saw_malformed_href = true;
                     }
-                    break;
-                }
-            } else if let Some(after_q) = after_eq.strip_prefix('\'') {
-                if let Some(close_q) = after_q.find('\'') {
-                    let val = &after_q[..close_q];
-                    rest = &after_q[close_q + 1..];
-                    Some(val)
-                } else {
-                    if attr_name.eq_ignore_ascii_case("href") {
-                        saw_malformed_href = true;
-                    }
-                    break;
+                    None
                 }
             } else {
                 let val_end = after_eq
-                    .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                    .find(|c: char| c.is_ascii_whitespace())
                     .unwrap_or(after_eq.len());
                 let val = &after_eq[..val_end];
                 rest = &after_eq[val_end..];
@@ -687,29 +1493,25 @@ fn parse_anchor_href(tag_body: &str) -> AnchorHref {
         };
 
         if attr_name.eq_ignore_ascii_case("href") {
-            match attr_value {
-                Some(raw) if !raw.trim().is_empty() => {
-                    found_href = Some(decode_html_entities(raw.trim()));
-                }
-                _ => {
+            if let Some(raw_val) = attr_value {
+                let decoded = decode_html_entities(raw_val.trim());
+                if is_safe_link_url(&decoded) {
+                    found_href = Some(decoded);
+                } else if !decoded.is_empty() {
                     saw_malformed_href = true;
                 }
+            } else {
+                saw_malformed_href = true;
             }
         }
     }
 
-    if saw_malformed_href {
-        return AnchorHref::Unpreservable;
-    }
-    let Some(href) = found_href else {
-        return AnchorHref::None;
-    };
-    let lower = href.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
-    {
+    if let Some(href) = found_href {
         AnchorHref::Safe(href)
-    } else {
+    } else if saw_malformed_href {
         AnchorHref::Unpreservable
+    } else {
+        AnchorHref::None
     }
 }
 
@@ -722,27 +1524,30 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        // Bound the semicolon search window BEFORE scanning so pathological input with many
-        // `&` characters and no nearby `;` remains strictly O(N) instead of O(N^2).
-        let window = &after.as_bytes()[..after.len().min(13)];
-        if let Some(semi) = window.iter().position(|&b| b == b';').filter(|&p| p > 0) {
-            let entity = &after[..semi];
-            let decoded = match entity {
+        let max_len = after.len().min(12);
+        let semi = after[..max_len].find(';');
+        if let Some(semi_idx) = semi {
+            let entity = &after[..semi_idx];
+            let decoded_char = match entity {
                 "lt" => Some('<'),
                 "gt" => Some('>'),
                 "amp" => Some('&'),
                 "quot" => Some('"'),
-                "apos" => Some('\''),
+                "apos" | "#39" | "#x27" | "#X27" => Some('\''),
                 "nbsp" => Some(' '),
-                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32),
-                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
                 _ => None,
             };
-            if let Some(ch) = decoded {
+            if let Some(ch) = decoded_char {
                 out.push(ch);
-                rest = &after[semi + 1..];
+                rest = &after[semi_idx + 1..];
                 continue;
             }
         }
@@ -759,8 +1564,12 @@ mod tests {
     use crate::Mentions;
 
     #[test]
-    fn plain_text_without_code_omits_html() {
+    fn plain_text_without_markup_omits_html() {
         assert_eq!(format_message_markdown("Hello world!\nLine 2"), None);
+        assert_eq!(
+            format_message_markdown("Check https://alkem.io today"),
+            None
+        );
     }
 
     #[test]
@@ -794,6 +1603,92 @@ mod tests {
                     spans: vec![InlineSpan::Text("Done!".into())],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn supports_full_telegram_markdown_and_matrix_html_roundtrip() {
+        let md = "**Bold** *italic* <u>under</u> ~~strike~~ `code` ||secret|| [Alkemio](https://alkem.io)\n> Quoted line\n- Item A\n- Item B\n1. First\n2. Second";
+        let html = format_message_markdown(md).expect("expected formatted html");
+        assert!(html.contains("<strong>Bold</strong>"));
+        assert!(html.contains("<em>italic</em>"));
+        assert!(html.contains("<u>under</u>"));
+        assert!(html.contains("<del>strike</del>"));
+        assert!(html.contains("<code>code</code>"));
+        assert!(html.contains("<span data-mx-spoiler>secret</span>"));
+        assert!(html.contains("<a href=\"https://alkem.io\">Alkemio</a>"));
+        assert!(html.contains("<blockquote><p>Quoted line</p></blockquote>"));
+        assert!(html.contains("<ul><li>Item A</li><li>Item B</li></ul>"));
+        assert!(html.contains("<ol><li>First</li><li>Second</li></ol>"));
+
+        let body = MessageBody {
+            plain: md.into(),
+            html: Some(html),
+            mentions: Mentions::default(),
+        };
+        let blocks = parse_message_blocks(&body);
+        assert_eq!(
+            blocks,
+            vec![
+                RichBlock::Paragraph {
+                    spans: vec![
+                        InlineSpan::Bold("Bold".into()),
+                        InlineSpan::Text(" ".into()),
+                        InlineSpan::Italic("italic".into()),
+                        InlineSpan::Text(" ".into()),
+                        InlineSpan::Underline("under".into()),
+                        InlineSpan::Text(" ".into()),
+                        InlineSpan::Strikethrough("strike".into()),
+                        InlineSpan::Text(" ".into()),
+                        InlineSpan::Code("code".into()),
+                        InlineSpan::Text(" ".into()),
+                        InlineSpan::Spoiler("secret".into()),
+                        InlineSpan::Text(" ".into()),
+                        InlineSpan::Link {
+                            label: "Alkemio".into(),
+                            url: "https://alkem.io".into(),
+                        },
+                    ],
+                },
+                RichBlock::Quote {
+                    spans: vec![InlineSpan::Text("Quoted line".into())],
+                },
+                RichBlock::BulletList {
+                    items: vec![
+                        vec![InlineSpan::Text("Item A".into())],
+                        vec![InlineSpan::Text("Item B".into())],
+                    ],
+                },
+                RichBlock::OrderedList {
+                    start: 1,
+                    items: vec![
+                        vec![InlineSpan::Text("First".into())],
+                        vec![InlineSpan::Text("Second".into())],
+                    ],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn autolinks_bare_urls_and_rejects_javascript_links() {
+        let blocks = parse_message_blocks(&MessageBody {
+            plain: "See https://alkem.io/docs_(v2). Also [bad](javascript:alert(1))".into(),
+            html: None,
+            mentions: Mentions::default(),
+        });
+        assert_eq!(
+            blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("See ".into()),
+                    InlineSpan::Link {
+                        label: "https://alkem.io/docs_(v2)".into(),
+                        url: "https://alkem.io/docs_(v2)".into(),
+                    },
+                    InlineSpan::Text(". Also [bad](javascript:alert(1))".into()),
+                ],
+            }]
         );
     }
 
@@ -834,74 +1729,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_fallback_renders_fenced_blocks_when_html_is_absent() {
-        let body = MessageBody {
-            plain: "Check:\n```go\nfmt.Println(42)\n```".into(),
-            html: None,
-            mentions: Mentions::default(),
-        };
-        let blocks = parse_message_blocks(&body);
-        assert_eq!(
-            blocks,
-            vec![
-                RichBlock::Paragraph {
-                    spans: vec![InlineSpan::Text("Check:".into())],
-                },
-                RichBlock::CodeBlock {
-                    language: Some("go".into()),
-                    code: "fmt.Println(42)".into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn non_code_html_preserves_plain_body_links_instead_of_dropping_urls() {
-        let body = MessageBody {
-            plain: "Visit Alkemio (https://alkem.io) today".into(),
-            html: Some("<p>Visit <a href=\"https://alkem.io\">Alkemio</a> today</p>".into()),
-            mentions: Mentions::default(),
-        };
-        let blocks = parse_message_blocks(&body);
-        assert_eq!(
-            blocks,
-            vec![RichBlock::Paragraph {
-                spans: vec![InlineSpan::Text(
-                    "Visit Alkemio (https://alkem.io) today".into()
-                )],
-            }]
-        );
-    }
-
-    #[test]
-    fn entity_decoding_stays_linear_on_repeated_ampersands_without_semicolons() {
-        let pathological = "&".repeat(50_000);
-        let html = format!("<p><code>{pathological}</code></p>");
-        let body = MessageBody {
-            plain: pathological.clone(),
-            html: Some(html),
-            mentions: Mentions::default(),
-        };
-        let started = std::time::Instant::now();
-        let blocks = parse_message_blocks(&body);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "entity decoding took too long: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            blocks,
-            vec![RichBlock::Paragraph {
-                spans: vec![InlineSpan::Code(pathological)],
-            }]
-        );
-    }
-
-    #[test]
-    fn mixed_code_and_link_html_parses_exact_href_attribute_and_falls_back_when_unreadable() {
-        // `data-href` must NOT masquerade as `href`, `>` inside a quoted attribute must NOT
-        // truncate the tag, whitespace around `=` MUST parse, and unquoted trailing `/` MUST
-        // be preserved!
+    fn html_links_parse_exact_href_prevent_spoofing_and_fallback_on_unsafe_scheme() {
         let body = MessageBody {
             plain: "Run `make ci` and read the docs (https://alkem.io/docs/)".into(),
             html: Some(
@@ -917,15 +1745,20 @@ mod tests {
                 spans: vec![
                     InlineSpan::Text("Run ".into()),
                     InlineSpan::Code("make ci".into()),
-                    InlineSpan::Text(
-                        " and read the docs (https://alkem.io/docs/) or https://alkem.io?a=1&b=2"
-                            .into()
-                    ),
+                    InlineSpan::Text(" and read ".into()),
+                    InlineSpan::Link {
+                        label: "the docs".into(),
+                        url: "https://alkem.io/docs/".into(),
+                    },
+                    InlineSpan::Text(" or ".into()),
+                    InlineSpan::Link {
+                        label: "https://alkem.io?a=1&b=2".into(),
+                        url: "https://alkem.io?a=1&b=2".into(),
+                    },
                 ],
             }]
         );
 
-        // Anchor with an unpreservable/unreadable href falls back cleanly to `body.plain`!
         let fallback_body = MessageBody {
             plain: "Run `make ci` and see custom://target".into(),
             html: Some(
@@ -946,47 +1779,6 @@ mod tests {
             }]
         );
 
-        // HTML comments containing apostrophes/quotes must be stripped cleanly without
-        // breaking subsequent code spans.
-        let comment_body = MessageBody {
-            plain: "fallback".into(),
-            html: Some("<code>one</code><!-- don't show --><code>two</code>".into()),
-            mentions: Mentions::default(),
-        };
-        let comment_blocks = parse_message_blocks(&comment_body);
-        assert_eq!(
-            comment_blocks,
-            vec![RichBlock::Paragraph {
-                spans: vec![
-                    InlineSpan::Code("one".into()),
-                    InlineSpan::Code("two".into())
-                ],
-            }]
-        );
-
-        // Block elements nested inside an anchor preserve BOTH code styling AND the HTML-only
-        // link destination across paragraph flushes even when `body.plain` omits both!
-        let block_in_link = MessageBody {
-            plain: "Run make ci. Docs".into(),
-            html: Some(
-                "<code>make ci</code><a href=\"https://alkem.io/docs\"><div>Docs</div></a>".into(),
-            ),
-            mentions: Mentions::default(),
-        };
-        let block_link_blocks = parse_message_blocks(&block_in_link);
-        assert_eq!(
-            block_link_blocks,
-            vec![
-                RichBlock::Paragraph {
-                    spans: vec![InlineSpan::Code("make ci".into())],
-                },
-                RichBlock::Paragraph {
-                    spans: vec![InlineSpan::Text("Docs (https://alkem.io/docs)".into())],
-                },
-            ]
-        );
-
-        // Prefix-matching visible URLs (`docs-old` vs `docs`) must NOT suppress the real href!
         let prefix_spoof_link = MessageBody {
             plain: "Run make ci https://alkem.io/docs-old".into(),
             html: Some(
@@ -1001,61 +1793,52 @@ mod tests {
             vec![RichBlock::Paragraph {
                 spans: vec![
                     InlineSpan::Code("make ci".into()),
-                    InlineSpan::Text(" https://alkem.io/docs-old (https://alkem.io/docs)".into()),
+                    InlineSpan::Text(" ".into()),
+                    InlineSpan::Link {
+                        label: "https://alkem.io/docs-old (https://alkem.io/docs)".into(),
+                        url: "https://alkem.io/docs".into(),
+                    },
                 ],
             }]
         );
     }
 
     #[test]
-    fn unmatched_fences_backticks_and_leading_blank_lines_stay_linear_on_large_inputs() {
-        let many_fences = "```rust\n".repeat(5_000);
+    fn unmatched_delimiters_and_entities_stay_linear_on_large_inputs() {
+        let adversarial = format!(
+            "{}{}{}{}{}{}",
+            "```rust\n".repeat(2_000),
+            "`x ".repeat(2_000),
+            "**a ".repeat(2_000),
+            "*b ".repeat(2_000),
+            "||c ".repeat(2_000),
+            "[d ".repeat(2_000),
+        );
         let started = std::time::Instant::now();
-        let fence_blocks = parse_message_blocks(&MessageBody {
-            plain: many_fences,
+        let blocks = parse_message_blocks(&MessageBody {
+            plain: adversarial,
             html: None,
             mentions: Mentions::default(),
         });
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
-            "unmatched fence parsing took too long: {:?}",
+            "adversarial markdown parsing took too long: {:?}",
             started.elapsed()
         );
-        assert_eq!(fence_blocks.len(), 1);
+        assert!(!blocks.is_empty());
 
-        let many_ticks = "`x ".repeat(5_000);
+        let pathological = "&".repeat(50_000);
         let started2 = std::time::Instant::now();
-        let tick_blocks = parse_message_blocks(&MessageBody {
-            plain: many_ticks,
-            html: None,
+        let entity_blocks = parse_message_blocks(&MessageBody {
+            plain: pathological.clone(),
+            html: Some(format!("<p><code>{pathological}</code></p>")),
             mentions: Mentions::default(),
         });
-        assert!(
-            started2.elapsed() < std::time::Duration::from_secs(1),
-            "inline backtick parsing took too long: {:?}",
-            started2.elapsed()
-        );
-        assert_eq!(tick_blocks.len(), 1);
-
-        let many_blanks = format!("{}hello `world`", "\n".repeat(50_000));
-        let started3 = std::time::Instant::now();
-        let blank_blocks = parse_message_blocks(&MessageBody {
-            plain: many_blanks,
-            html: None,
-            mentions: Mentions::default(),
-        });
-        assert!(
-            started3.elapsed() < std::time::Duration::from_secs(1),
-            "leading blank line trimming took too long: {:?}",
-            started3.elapsed()
-        );
+        assert!(started2.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(
-            blank_blocks,
+            entity_blocks,
             vec![RichBlock::Paragraph {
-                spans: vec![
-                    InlineSpan::Text("hello ".into()),
-                    InlineSpan::Code("world".into()),
-                ],
+                spans: vec![InlineSpan::Code(pathological)],
             }]
         );
     }

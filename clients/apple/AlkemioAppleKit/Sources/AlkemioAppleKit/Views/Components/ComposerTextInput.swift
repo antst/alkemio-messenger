@@ -1,9 +1,10 @@
+import Foundation
 import SwiftUI
 #if os(macOS)
 import AppKit
 #endif
 
-/// Semantic keyboard modifiers relevant to composer Return/Enter handling.
+/// Semantic keyboard modifiers relevant to composer Return/Enter and formatting shortcuts.
 ///
 /// Intentionally excludes non-semantic hardware flags such as Caps Lock, Numeric Pad,
 /// and Function so pressing Numpad Enter or typing with Caps Lock enabled never breaks
@@ -93,8 +94,202 @@ public enum ComposerKeyAction: Equatable, Sendable {
     }
 }
 
+/// Telegram-style text formatting transformations exposed in the composer right-click
+/// **Transformations** submenu and keyboard shortcuts.
+public enum ComposerTextTransform: Equatable, Sendable {
+    case bold
+    case italic
+    case underline
+    case strikethrough
+    case monospace
+    case codeBlock
+    case quote
+    case spoiler
+    case link(url: String)
+    case clearFormatting
+}
+
+public struct ComposerTransformResult: Equatable, Sendable {
+    public let replacement: String
+    public let relativeSelection: NSRange
+}
+
+/// Pure, unit-testable Markdown transformation engine shared by right-click Transformations
+/// and formatting shortcuts (`⌘B`, `⌘I`, `⌘U`, `⌘⇧X`, `⌘⇧M`, `⌘⌥C`, `⌘⇧Q`, `⌘⇧P`, `⌘⇧K`, `⌘\`).
+public enum ComposerFormatting {
+    /// Computes the replacement text and new relative selection range for a selected slice.
+    public static func transform(
+        selectedText: String,
+        transform: ComposerTextTransform
+    ) -> ComposerTransformResult {
+        switch transform {
+        case .bold:
+            return wrap(selectedText, prefix: "**", suffix: "**")
+        case .italic:
+            return wrap(selectedText, prefix: "*", suffix: "*")
+        case .underline:
+            return wrap(selectedText, prefix: "<u>", suffix: "</u>")
+        case .strikethrough:
+            return wrap(selectedText, prefix: "~~", suffix: "~~")
+        case .monospace:
+            return wrap(selectedText, prefix: "`", suffix: "`")
+        case .spoiler:
+            return wrap(selectedText, prefix: "||", suffix: "||")
+        case .codeBlock:
+            if selectedText.isEmpty {
+                let rep = "```\n\n```"
+                return ComposerTransformResult(
+                    replacement: rep,
+                    relativeSelection: NSRange(location: 4, length: 0)
+                )
+            }
+            let rep = "```\n\(selectedText)\n```"
+            return ComposerTransformResult(
+                replacement: rep,
+                relativeSelection: NSRange(location: 4, length: (selectedText as NSString).length)
+            )
+        case .quote:
+            if selectedText.isEmpty {
+                return ComposerTransformResult(
+                    replacement: "> ",
+                    relativeSelection: NSRange(location: 2, length: 0)
+                )
+            }
+            let lines = selectedText.components(separatedBy: "\n")
+            let allQuoted = lines.allSatisfy { $0.hasPrefix("> ") || $0 == ">" }
+            let transformed = lines.map { line -> String in
+                if allQuoted {
+                    if line.hasPrefix("> ") { return String(line.dropFirst(2)) }
+                    if line == ">" { return "" }
+                    return line
+                }
+                return line.isEmpty ? ">" : "> \(line)"
+            }.joined(separator: "\n")
+            return ComposerTransformResult(
+                replacement: transformed,
+                relativeSelection: NSRange(location: 0, length: (transformed as NSString).length)
+            )
+        case .link(let rawURL):
+            let url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = selectedText.isEmpty ? url : selectedText
+            let rep = "[\(label)](\(url))"
+            return ComposerTransformResult(
+                replacement: rep,
+                relativeSelection: NSRange(location: (rep as NSString).length, length: 0)
+            )
+        case .clearFormatting:
+            let cleaned = stripMarkdownFormatting(selectedText)
+            return ComposerTransformResult(
+                replacement: cleaned,
+                relativeSelection: NSRange(location: 0, length: (cleaned as NSString).length)
+            )
+        }
+    }
+
+    /// Maps macOS keyboard shortcuts when the composer has focus.
+    /// Deliberately avoids `⌘K` (reserved for Quick Switcher) by using `⌘⇧K` for Add Link.
+    public static func shortcutTransform(
+        charactersIgnoringModifiers: String?,
+        modifiers: ComposerKeyModifiers
+    ) -> ComposerTextTransform? {
+        guard let ch = charactersIgnoringModifiers?.lowercased() else { return nil }
+        switch (ch, modifiers) {
+        case ("b", .command): return .bold
+        case ("i", .command): return .italic
+        case ("u", .command): return .underline
+        case ("x", [.command, .shift]): return .strikethrough
+        case ("m", [.command, .shift]): return .monospace
+        case ("c", [.command, .option]): return .codeBlock
+        case ("q", [.command, .shift]): return .quote
+        case ("p", [.command, .shift]): return .spoiler
+        case ("\\", .command): return .clearFormatting
+        default: return nil
+        }
+    }
+
+    public static func isAddLinkShortcut(
+        charactersIgnoringModifiers: String?,
+        modifiers: ComposerKeyModifiers
+    ) -> Bool {
+        charactersIgnoringModifiers?.lowercased() == "k" && modifiers == [.command, .shift]
+    }
+
+    private static func wrap(
+        _ text: String,
+        prefix: String,
+        suffix: String
+    ) -> ComposerTransformResult {
+        if !text.isEmpty && text.hasPrefix(prefix) && text.hasSuffix(suffix)
+            && text.count >= prefix.count + suffix.count
+        {
+            let unwrapped = String(text.dropFirst(prefix.count).dropLast(suffix.count))
+            return ComposerTransformResult(
+                replacement: unwrapped,
+                relativeSelection: NSRange(location: 0, length: (unwrapped as NSString).length)
+            )
+        }
+        let wrapped = "\(prefix)\(text)\(suffix)"
+        let prefixLen = (prefix as NSString).length
+        let innerLen = (text as NSString).length
+        return ComposerTransformResult(
+            replacement: wrapped,
+            relativeSelection: NSRange(location: prefixLen, length: innerLen)
+        )
+    }
+
+    private static func stripMarkdownFormatting(_ text: String) -> String {
+        var result = text
+        // Unwrap fenced code block if entire selection is fenced
+        let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("```") && trimmed.hasSuffix("```") && trimmed.count >= 6 {
+            let lines = trimmed.components(separatedBy: "\n")
+            if lines.count >= 2 {
+                result = lines.dropFirst().dropLast().joined(separator: "\n")
+            }
+        }
+        // Strip blockquote prefixes line-by-line
+        result = result
+            .components(separatedBy: "\n")
+            .map { line in
+                if line.hasPrefix("> ") { return String(line.dropFirst(2)) }
+                if line == ">" { return "" }
+                return line
+            }
+            .joined(separator: "\n")
+        // Strip common inline wrappers (`**`, `~~`, `||`, `<u>`, `` ` ``, `*`, `[label](url)`)
+        let patterns: [(String, String)] = [
+            (#"\[([^\]]+)\]\((https?://[^)\s]+|mailto:[^)\s]+)\)"#, "$1"),
+            (#"<u>(.*?)</u>"#, "$1"),
+            (#"\*\*(.+?)\*\*"#, "$1"),
+            (#"~~(.+?)~~"#, "$1"),
+            (#"\|\|(.+?)\|\|"#, "$1"),
+            (#"`([^`]+)`"#, "$1"),
+            (#"\*([^*\n]+)\*"#, "$1"),
+        ]
+        for (pattern, template) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) {
+                let nsRange = NSRange(location: 0, length: (result as NSString).length)
+                result = regex.stringByReplacingMatches(in: result, range: nsRange, withTemplate: template)
+            }
+        }
+        return result
+    }
+}
+
+/// Token triggering insertion of a string (e.g., picked emoji) at the composer's current caret.
+public struct ComposerInsertionRequest: Equatable, Sendable {
+    public let id: UUID
+    public let text: String
+
+    public init(id: UUID = UUID(), text: String) {
+        self.id = id
+        self.text = text
+    }
+}
+
 /// Multiline chat/thread message composer supporting `Shift+Enter` newlines,
-/// configurable `Enter` vs `⌘+Enter` sending, IME composition safety, and auto-growing height.
+/// configurable `Enter` vs `⌘+Enter` sending, Telegram-style right-click **Transformations**,
+/// formatting shortcuts, clipboard image/file paste, caret emoji insertion, and IME safety.
 public struct ComposerTextInput: View {
     let placeholder: String
     @Binding var text: String
@@ -102,7 +297,9 @@ public struct ComposerTextInput: View {
     let sendKeyBehavior: SendKeyBehavior
     let maxLines: Int
     let fontSize: CGFloat
+    let insertionRequest: ComposerInsertionRequest?
     let onTextChanged: ((String) -> Void)?
+    let onPasteAttachments: (([URL]) -> Void)?
     let onSend: () -> Void
 
     public init(
@@ -112,7 +309,9 @@ public struct ComposerTextInput: View {
         sendKeyBehavior: SendKeyBehavior,
         maxLines: Int = 6,
         fontSize: CGFloat = 14,
+        insertionRequest: ComposerInsertionRequest? = nil,
         onTextChanged: ((String) -> Void)? = nil,
+        onPasteAttachments: (([URL]) -> Void)? = nil,
         onSend: @escaping () -> Void
     ) {
         self.placeholder = placeholder
@@ -121,7 +320,9 @@ public struct ComposerTextInput: View {
         self.sendKeyBehavior = sendKeyBehavior
         self.maxLines = max(1, maxLines)
         self.fontSize = fontSize
+        self.insertionRequest = insertionRequest
         self.onTextChanged = onTextChanged
+        self.onPasteAttachments = onPasteAttachments
         self.onSend = onSend
     }
 
@@ -141,7 +342,9 @@ public struct ComposerTextInput: View {
                 sendKeyBehavior: sendKeyBehavior,
                 maxLines: maxLines,
                 fontSize: fontSize,
+                insertionRequest: insertionRequest,
                 onTextChanged: onTextChanged,
+                onPasteAttachments: onPasteAttachments,
                 onSend: onSend
             )
         }
@@ -172,19 +375,20 @@ public struct ComposerTextInput: View {
 private final class AlkemioComposerNSTextView: NSTextView {
     var sendKeyBehavior: SendKeyBehavior = .enter
     var onSend: (() -> Void)?
+    var onPasteAttachments: (([URL]) -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        // Only handle key equivalents like `⌘+Enter` when THIS composer actually has focus
-        // (avoids stealing `⌘+Enter` between the main timeline composer and the thread inspector).
+        // Only handle composer shortcuts when THIS composer actually has focus.
         guard window?.firstResponder === self else {
             return super.performKeyEquivalent(with: event)
         }
+        let modifiers = ComposerKeyModifiers(nsEventFlags: event.modifierFlags)
         let action = ComposerKeyAction.resolve(
             isReturnOrEnterKey: ComposerKeyAction.isReturnOrEnterKey(
                 keyCode: event.keyCode,
                 charactersIgnoringModifiers: event.charactersIgnoringModifiers
             ),
-            modifiers: ComposerKeyModifiers(nsEventFlags: event.modifierFlags),
+            modifiers: modifiers,
             hasMarkedText: hasMarkedText(),
             behavior: sendKeyBehavior,
             useCommandModifier: true
@@ -194,6 +398,26 @@ private final class AlkemioComposerNSTextView: NSTextView {
                 onSend?()
             }
             return true
+        }
+        if !hasMarkedText() {
+            if ComposerFormatting.isAddLinkShortcut(
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                modifiers: modifiers
+            ) {
+                if !event.isARepeat {
+                    promptAndInsertLink()
+                }
+                return true
+            }
+            if let transform = ComposerFormatting.shortcutTransform(
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                modifiers: modifiers
+            ) {
+                if !event.isARepeat {
+                    applyTransform(transform)
+                }
+                return true
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -220,6 +444,228 @@ private final class AlkemioComposerNSTextView: NSTextView {
             super.keyDown(with: event)
         }
     }
+
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        var types = super.readablePasteboardTypes
+        for extra: NSPasteboard.PasteboardType in [.png, .tiff, .fileURL] where !types.contains(extra) {
+            types.append(extra)
+        }
+        return types
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSText.paste(_:)) {
+            if isEditable && onPasteAttachments != nil {
+                let pb = NSPasteboard.general
+                if pb.availableType(from: [.png, .tiff, .fileURL, .string]) != nil {
+                    return true
+                }
+            }
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    override func paste(_ sender: Any?) {
+        let pasteboard = NSPasteboard.general
+        if let onPasteAttachments, let pastedURLs = extractClipboardAttachments(from: pasteboard), !pastedURLs.isEmpty {
+            onPasteAttachments(pastedURLs)
+            return
+        }
+        // Always paste plain text so rich HTML/RTF styling from browsers never pollutes composer fonts.
+        pasteAsPlainText(sender)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let baseMenu = super.menu(for: event) ?? NSMenu()
+        let transformMenu = buildTelegramTransformationsMenu()
+
+        // Replace macOS's minimal default "Transformations" submenu (Upper/Lower/Capitalize)
+        // with Telegram's full Transformations submenu (keeping case transforms at the bottom).
+        if let existingIdx = baseMenu.items.firstIndex(where: {
+            $0.title == "Transformations"
+                || $0.submenu?.items.contains(where: { $0.action == #selector(NSResponder.uppercaseWord(_:)) }) == true
+        }) {
+            baseMenu.items[existingIdx].title = "Transformations"
+            baseMenu.items[existingIdx].submenu = transformMenu
+        } else {
+            let item = NSMenuItem(title: "Transformations", action: nil, keyEquivalent: "")
+            item.submenu = transformMenu
+            baseMenu.insertItem(item, at: 0)
+            baseMenu.insertItem(.separator(), at: 1)
+        }
+        return baseMenu
+    }
+
+    private func buildTelegramTransformationsMenu() -> NSMenu {
+        let sub = NSMenu(title: "Transformations")
+        sub.autoenablesItems = false
+
+        func addFormatItem(
+            _ title: String,
+            action: Selector,
+            key: String,
+            modifiers: NSEvent.ModifierFlags
+        ) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            item.target = self
+            item.isEnabled = isEditable
+            sub.addItem(item)
+        }
+
+        addFormatItem("Bold", action: #selector(menuBold(_:)), key: "b", modifiers: [.command])
+        addFormatItem("Italic", action: #selector(menuItalic(_:)), key: "i", modifiers: [.command])
+        addFormatItem("Underline", action: #selector(menuUnderline(_:)), key: "u", modifiers: [.command])
+        addFormatItem("Strikethrough", action: #selector(menuStrikethrough(_:)), key: "x", modifiers: [.command, .shift])
+        sub.addItem(.separator())
+        addFormatItem("Monospace", action: #selector(menuMonospace(_:)), key: "m", modifiers: [.command, .shift])
+        addFormatItem("Code Block", action: #selector(menuCodeBlock(_:)), key: "c", modifiers: [.command, .option])
+        addFormatItem("Quote", action: #selector(menuQuote(_:)), key: "q", modifiers: [.command, .shift])
+        addFormatItem("Spoiler", action: #selector(menuSpoiler(_:)), key: "p", modifiers: [.command, .shift])
+        sub.addItem(.separator())
+        addFormatItem("Add Link…", action: #selector(menuAddLink(_:)), key: "k", modifiers: [.command, .shift])
+        addFormatItem("Clear Formatting", action: #selector(menuClearFormatting(_:)), key: "\\", modifiers: [.command])
+        sub.addItem(.separator())
+
+        let upper = NSMenuItem(title: "Make Upper Case", action: #selector(NSResponder.uppercaseWord(_:)), keyEquivalent: "")
+        upper.isEnabled = isEditable && selectedRange().length > 0
+        sub.addItem(upper)
+        let lower = NSMenuItem(title: "Make Lower Case", action: #selector(NSResponder.lowercaseWord(_:)), keyEquivalent: "")
+        lower.isEnabled = isEditable && selectedRange().length > 0
+        sub.addItem(lower)
+        let cap = NSMenuItem(title: "Capitalize", action: #selector(NSResponder.capitalizeWord(_:)), keyEquivalent: "")
+        cap.isEnabled = isEditable && selectedRange().length > 0
+        sub.addItem(cap)
+
+        return sub
+    }
+
+    @objc private func menuBold(_ sender: Any?) { applyTransform(.bold) }
+    @objc private func menuItalic(_ sender: Any?) { applyTransform(.italic) }
+    @objc private func menuUnderline(_ sender: Any?) { applyTransform(.underline) }
+    @objc private func menuStrikethrough(_ sender: Any?) { applyTransform(.strikethrough) }
+    @objc private func menuMonospace(_ sender: Any?) { applyTransform(.monospace) }
+    @objc private func menuCodeBlock(_ sender: Any?) { applyTransform(.codeBlock) }
+    @objc private func menuQuote(_ sender: Any?) { applyTransform(.quote) }
+    @objc private func menuSpoiler(_ sender: Any?) { applyTransform(.spoiler) }
+    @objc private func menuAddLink(_ sender: Any?) { promptAndInsertLink() }
+    @objc private func menuClearFormatting(_ sender: Any?) { applyTransform(.clearFormatting) }
+
+    func applyTransform(_ transform: ComposerTextTransform) {
+        guard isEditable else { return }
+        let range = selectedRange()
+        let nsText = string as NSString
+        guard range.location != NSNotFound, NSMaxRange(range) <= nsText.length else { return }
+        let selected = nsText.substring(with: range)
+        let result = ComposerFormatting.transform(selectedText: selected, transform: transform)
+        if shouldChangeText(in: range, replacementString: result.replacement) {
+            textStorage?.replaceCharacters(in: range, with: result.replacement)
+            didChangeText()
+            let newRange = NSRange(
+                location: range.location + result.relativeSelection.location,
+                length: result.relativeSelection.length
+            )
+            setSelectedRange(newRange)
+        }
+    }
+
+    func insertTextAtCaret(_ insertion: String) {
+        guard isEditable else { return }
+        let range = selectedRange()
+        let nsLen = (string as NSString).length
+        let safeRange: NSRange = (range.location != NSNotFound && NSMaxRange(range) <= nsLen)
+            ? range
+            : NSRange(location: nsLen, length: 0)
+        if shouldChangeText(in: safeRange, replacementString: insertion) {
+            textStorage?.replaceCharacters(in: safeRange, with: insertion)
+            didChangeText()
+            let caret = safeRange.location + (insertion as NSString).length
+            setSelectedRange(NSRange(location: caret, length: 0))
+        }
+    }
+
+    private func promptAndInsertLink() {
+        let alert = NSAlert()
+        alert.messageText = "Add Link"
+        alert.informativeText = "Enter the destination URL (https:// or mailto:)."
+        alert.addButton(withTitle: "Add Link")
+        alert.addButton(withTitle: "Cancel")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        input.placeholderString = "https://alkem.io"
+        // Pre-fill if clipboard already holds an http(s) URL.
+        if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           clip.hasPrefix("https://") || clip.hasPrefix("http://")
+        {
+            input.stringValue = clip
+        }
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let url = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { return }
+        let normalized = (url.hasPrefix("https://") || url.hasPrefix("http://") || url.hasPrefix("mailto:"))
+            ? url
+            : "https://\(url)"
+        applyTransform(.link(url: normalized))
+    }
+
+    /// Extracts pasted file URLs or clipboard images (PNG/TIFF/NSImage) into temporary PNG files
+    /// ready for staging/upload. Returns `nil` for plain text clipboards.
+    private func extractClipboardAttachments(from pasteboard: NSPasteboard) -> [URL]? {
+        // 1. Check copied Finder files first (excluding directories).
+        if let urls = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty {
+            let fileURLs = urls.filter { url in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+            }
+            if !fileURLs.isEmpty {
+                return fileURLs
+            }
+        }
+
+        // 2. Check raw PNG/TIFF image data (screenshots, Preview, browser "Copy Image").
+        //    Skip only if clipboard carries rich-text documents (`.rtf`/`.rtfd`) alongside text,
+        //    so browser "Copy Image" (which often includes a fallback URL string or `<img ...>` HTML)
+        //    still pastes the image cleanly while rich-text copies paste plain text.
+        let types = pasteboard.types ?? []
+        let isRichTextDocument = types.contains(.rtf) || types.contains(.rtfd)
+        if !isRichTextDocument {
+            if let pngData = pasteboard.data(forType: .png),
+               let tempURL = writeClipboardPNG(pngData)
+            {
+                return [tempURL]
+            }
+            if let tiffData = pasteboard.data(forType: .tiff),
+               let rep = NSBitmapImageRep(data: tiffData),
+               let pngData = rep.representation(using: .png, properties: [:]),
+               let tempURL = writeClipboardPNG(pngData)
+            {
+                return [tempURL]
+            }
+        }
+        return nil
+    }
+
+    private func writeClipboardPNG(_ pngData: Data) -> URL? {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-clipboard", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: Date())
+        let fileURL = dir.appendingPathComponent("image-\(stamp)-\(UUID().uuidString.prefix(6)).png")
+        do {
+            try pngData.write(to: fileURL, options: .atomic)
+            return fileURL
+        } catch {
+            return nil
+        }
+    }
 }
 
 private struct MacComposerTextView: NSViewRepresentable {
@@ -228,7 +674,9 @@ private struct MacComposerTextView: NSViewRepresentable {
     let sendKeyBehavior: SendKeyBehavior
     let maxLines: Int
     let fontSize: CGFloat
+    let insertionRequest: ComposerInsertionRequest?
     let onTextChanged: ((String) -> Void)?
+    let onPasteAttachments: (([URL]) -> Void)?
     let onSend: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -277,6 +725,7 @@ private struct MacComposerTextView: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.sendKeyBehavior = sendKeyBehavior
         textView.onSend = onSend
+        textView.onPasteAttachments = onPasteAttachments
         textView.string = text
 
         scrollView.documentView = textView
@@ -290,6 +739,7 @@ private struct MacComposerTextView: NSViewRepresentable {
         }
         textView.sendKeyBehavior = sendKeyBehavior
         textView.onSend = onSend
+        textView.onPasteAttachments = onPasteAttachments
         let desiredFont = NSFont.systemFont(ofSize: fontSize)
         if textView.font != desiredFont {
             textView.font = desiredFont
@@ -311,6 +761,10 @@ private struct MacComposerTextView: NSViewRepresentable {
             context.coordinator.lastSyncedText = text
             context.coordinator.lastContextID = contextID
             scrollView.invalidateIntrinsicContentSize()
+        }
+        if let req = insertionRequest, req.id != context.coordinator.lastInsertionID {
+            context.coordinator.lastInsertionID = req.id
+            textView.insertTextAtCaret(req.text)
         }
     }
 
@@ -354,6 +808,7 @@ private struct MacComposerTextView: NSViewRepresentable {
         var parent: MacComposerTextView
         var lastSyncedText: String
         var lastContextID: String
+        var lastInsertionID: UUID?
         /// Per-composer undo manager so resetting undo history when switching threads never
         /// wipes the main chat composer's window undo stack (and vice versa).
         let undoManager = UndoManager()

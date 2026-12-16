@@ -37,6 +37,11 @@ public struct MessengerShellView: View {
         .sheet(isPresented: $store.showActorProfileSheet) {
             ActorProfileSheet(store: store)
         }
+        .sheet(item: $store.lightboxMedia) { media in
+            MediaLightboxView(media: media, store: store) {
+                store.lightboxMedia = nil
+            }
+        }
     }
 
     private var workspaceLayout: some View {
