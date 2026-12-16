@@ -188,6 +188,15 @@ public struct InspectorView: View {
                         showThreadEmojiPicker = false
                     }
                 }
+                .onDisappear {
+                    showThreadEmojiPicker = false
+                }
+                .onChange(of: store.selectedRoomId) { _, _ in
+                    showThreadEmojiPicker = false
+                }
+                .onChange(of: rootId) { _, _ in
+                    showThreadEmojiPicker = false
+                }
 
                 ComposerTextInput(
                     placeholder: threadStaged.isEmpty ? "Reply in thread…" : "Add a caption…",

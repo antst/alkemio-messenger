@@ -600,9 +600,11 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.composerText, "")
 
         await store.toggleReaction(on: msg, emoji: "👍")
-        XCTAssertEqual(mockClient.redactedEvents.last?.targetId, "react-existing")
+        XCTAssertEqual(mockClient.toggledReactions.last?.targetId, "msg-1")
+        XCTAssertEqual(mockClient.toggledReactions.last?.emoji, "👍")
         await store.toggleReaction(on: msg, emoji: "🔥")
-        XCTAssertEqual(mockClient.sentReactions.last?.emoji, "🔥")
+        XCTAssertEqual(mockClient.toggledReactions.last?.targetId, "msg-1")
+        XCTAssertEqual(mockClient.toggledReactions.last?.emoji, "🔥")
 
         store.openThread(rootMessageId: "msg-1")
         XCTAssertEqual(store.inspectorMode, .thread(rootMessageId: "msg-1"))
@@ -2167,8 +2169,38 @@ final class MessengerStoreTests: XCTestCase {
     func testExplicitPastedOwnershipAtomicSaveAsThreadStagingSpoilerPreviewReactionToggleAndCrossRoomCaptionPreservation() async throws {
         let mockClient = MockAlkemioClient()
         mockClient.rooms = [
-            makeRoom(id: "room-a", title: "Room A"),
-            makeRoom(id: "room-b", title: "Room B"),
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!room-a:alkem.io",
+                kind: .group,
+                title: "Room A",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+            FfiRoomSummary(
+                id: "room-b",
+                matrixRoomId: "!room-b:alkem.io",
+                kind: .group,
+                title: "Room B",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
         ]
 
         let tempRoot = FileManager.default.temporaryDirectory
@@ -2304,6 +2336,198 @@ final class MessengerStoreTests: XCTestCase {
         store.selectRoom("room-a")
         XCTAssertEqual(store.composerText, "Do not lose this caption!")
         XCTAssertEqual(store.currentStagedAttachments.count, 1)
+
+        await store.signOut()
+    }
+
+    func testThreadAttachmentDoesNotInheritOrClearMainComposerReplyMode() async throws {
+        let mockClient = MockAlkemioClient()
+        let room = FfiRoomSummary(
+            id: "room-a",
+            matrixRoomId: "!room-a:alkem.io",
+            kind: .group,
+            title: "Room A",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        let replyTarget = FfiTimelineItem(
+            id: "msg-main-reply",
+            matrixEventId: "$evt-main-reply",
+            roomId: "room-a",
+            senderId: "actor-2",
+            senderName: "Bob",
+            timestampMs: 1_700_000_000_000,
+            bodyPlain: "Main timeline message",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Main timeline message")])],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.rooms = [room]
+        mockClient.timelines["room-a"] = [replyTarget]
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thread-att-\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-thread-reply-iso-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-a")
+
+        // Put the MAIN composer into `.reply(target: replyTarget)`
+        store.beginReply(to: replyTarget)
+        XCTAssertEqual(store.composerMode, .reply(target: replyTarget))
+
+        // Now send a staged attachment inside a thread in the inspector
+        store.openThread(rootMessageId: "root-1")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: tempFile, isTemporary: false)],
+            targetRoomId: "room-a",
+            threadRootId: "root-1"
+        )
+        store.onThreadComposerTextChanged("Thread file caption")
+        await store.sendThreadReply()
+
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].threadRootUuid, "root-1")
+        XCTAssertNil(
+            mockClient.sentMediaRequests[0].replyToUuid,
+            "thread attachment must never inherit main composer reply target"
+        )
+        XCTAssertEqual(mockClient.sentMediaRequests[0].captionPlain, "Thread file caption")
+        XCTAssertEqual(
+            store.composerMode,
+            .reply(target: replyTarget),
+            "sending a thread attachment must not clear main composer reply mode"
+        )
+
+        await store.signOut()
+    }
+
+    func testFailedAttachmentSendWithNewerDraftPreservesOriginalCaptionOnRetry() async throws {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!room-a:alkem.io",
+                kind: .group,
+                title: "Room A",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("retry-cap-\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-retry-cap-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-a")
+
+        // 1. Start sending attachment + original caption while gated & configured to fail
+        let gate = AsyncGate()
+        mockClient.sendMediaGate = gate
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.stagePastedAttachments([PastedAttachment(url: tempFile, isTemporary: false)])
+        store.onComposerTextChanged("Original photo caption")
+        let failedSend = Task { await store.submitComposerMessage() }
+        await gate.waitUntilEntered()
+
+        // 2. User types a brand-new draft while the attachment send is still in flight
+        store.onComposerTextChanged("Brand new message draft")
+        await gate.release()
+        await failedSend.value
+
+        // Newer draft must remain intact, and the requeued attachment must carry the original caption
+        XCTAssertEqual(store.composerText, "Brand new message draft")
+        XCTAssertEqual(store.currentStagedAttachments.count, 1)
+        XCTAssertEqual(store.currentStagedAttachments[0].preservedCaption, "Original photo caption")
+
+        // 3. Retry send: must send attachment with original caption WITHOUT consuming/clobbering newer draft
+        mockClient.sendMediaGate = nil
+        mockClient.sendMediaError = nil
+        await store.submitComposerMessage()
+
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].captionPlain, "Original photo caption")
+        XCTAssertTrue(store.currentStagedAttachments.isEmpty)
+        XCTAssertEqual(
+            store.composerText,
+            "Brand new message draft",
+            "retrying preserved-caption attachment must leave the user's newer draft untouched"
+        )
+
+        // 4. Same check for thread composer!
+        let threadGate = AsyncGate()
+        mockClient.sendMediaGate = threadGate
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        store.openThread(rootMessageId: "root-1")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: tempFile, isTemporary: false)],
+            targetRoomId: "room-a",
+            threadRootId: "root-1"
+        )
+        store.onThreadComposerTextChanged("Original thread caption")
+        let failedThreadSend = Task { await store.sendThreadReply() }
+        await threadGate.waitUntilEntered()
+        store.onThreadComposerTextChanged("Newer thread draft")
+        await threadGate.release()
+        await failedThreadSend.value
+
+        XCTAssertEqual(store.threadComposerText, "Newer thread draft")
+        XCTAssertEqual(store.currentThreadStagedAttachments(rootId: "root-1").count, 1)
+        XCTAssertEqual(
+            store.currentThreadStagedAttachments(rootId: "root-1")[0].preservedCaption,
+            "Original thread caption"
+        )
+
+        mockClient.sendMediaGate = nil
+        mockClient.sendMediaError = nil
+        await store.sendThreadReply()
+
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 2)
+        XCTAssertEqual(mockClient.sentMediaRequests[1].threadRootUuid, "root-1")
+        XCTAssertEqual(mockClient.sentMediaRequests[1].captionPlain, "Original thread caption")
+        XCTAssertTrue(store.currentThreadStagedAttachments(rootId: "root-1").isEmpty)
+        XCTAssertEqual(store.threadComposerText, "Newer thread draft")
 
         await store.signOut()
     }

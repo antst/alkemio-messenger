@@ -30,6 +30,10 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
     public let filename: String
     public let mimeType: String
     public let isTemporaryClipboardFile: Bool
+    /// Original caption carried forward when an attachment+caption send fails after the user
+    /// already typed a newer draft in the composer, so retrying sends the original caption
+    /// without consuming or clobbering the newer draft.
+    public let preservedCaption: String?
 
     public var isImage: Bool {
         mimeType.hasPrefix("image/")
@@ -40,13 +44,26 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         fileURL: URL,
         filename: String,
         mimeType: String,
-        isTemporaryClipboardFile: Bool = false
+        isTemporaryClipboardFile: Bool = false,
+        preservedCaption: String? = nil
     ) {
         self.id = id
         self.fileURL = fileURL
         self.filename = filename
         self.mimeType = mimeType
         self.isTemporaryClipboardFile = isTemporaryClipboardFile
+        self.preservedCaption = preservedCaption
+    }
+
+    public func withPreservedCaption(_ caption: String?) -> StagedAttachment {
+        StagedAttachment(
+            id: id,
+            fileURL: fileURL,
+            filename: filename,
+            mimeType: mimeType,
+            isTemporaryClipboardFile: isTemporaryClipboardFile,
+            preservedCaption: caption
+        )
     }
 }
 
@@ -1086,6 +1103,39 @@ public final class MessengerStore {
         let currentMode = composerMode
         draftSaveTask?.cancel()
         draftSaveTask = nil
+        let hasPreservedCaption = staged.contains(where: { $0.preservedCaption != nil })
+        if !staged.isEmpty && hasPreservedCaption {
+            // Retry of previously failed attachment(s) carrying their own preserved caption:
+            // never consume or clobber the user's newer composer draft or mode!
+            var remaining = staged
+            for att in staged {
+                let ok = await sendAttachment(
+                    fileURL: att.fileURL,
+                    targetRoomId: roomId,
+                    expectedSessionEpoch: capturedEpoch,
+                    threadRootId: nil,
+                    replyToOverride: nil,
+                    captionPlain: att.preservedCaption,
+                    filenameOverride: att.filename,
+                    inheritMainComposerMode: false
+                )
+                if ok {
+                    remaining.removeFirst()
+                    cleanupTempAttachmentIfNeeded(att)
+                } else {
+                    if self.sessionEpoch == capturedEpoch {
+                        var merged = remaining
+                        if let newer = stagedAttachmentsByRoom[scopeKey] {
+                            merged.append(contentsOf: newer)
+                        }
+                        stagedAttachmentsByRoom[scopeKey] = merged
+                    }
+                    break
+                }
+            }
+            return
+        }
+
         composerText = ""
         composerMode = .normal
         persistDraft(roomId: roomId, text: "", mode: .normal)
@@ -1119,14 +1169,19 @@ public final class MessengerStore {
                     cleanupTempAttachmentIfNeeded(att)
                 } else {
                     if self.sessionEpoch == capturedEpoch {
+                        let draftUnchanged = (roomDraftRevisions[roomId] ?? 0) == postClearRevision
+                        if index == 0 && !text.isEmpty && !draftUnchanged && !remaining.isEmpty {
+                            // User already typed a newer draft while this send was in flight:
+                            // attach the original caption to the requeued attachment so retry
+                            // preserves it without overwriting or consuming the newer draft.
+                            remaining[0] = remaining[0].withPreservedCaption(text)
+                        }
                         var merged = remaining
                         if let newer = stagedAttachmentsByRoom[scopeKey] {
                             merged.append(contentsOf: newer)
                         }
                         stagedAttachmentsByRoom[scopeKey] = merged
-                        if index == 0 && !text.isEmpty
-                            && (roomDraftRevisions[roomId] ?? 0) == postClearRevision
-                        {
+                        if index == 0 && !text.isEmpty && draftUnchanged {
                             persistDraft(roomId: roomId, text: text, mode: currentMode)
                             if self.selectedRoomId == roomId && composerText.isEmpty {
                                 composerText = text
@@ -1197,7 +1252,8 @@ public final class MessengerStore {
         threadRootId: String? = nil,
         replyToOverride: String? = nil,
         captionPlain: String? = nil,
-        filenameOverride: String? = nil
+        filenameOverride: String? = nil,
+        inheritMainComposerMode: Bool = true
     ) async -> Bool {
         if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
             return false
@@ -1205,6 +1261,7 @@ public final class MessengerStore {
         guard let client, let roomId = targetRoomId ?? selectedRoomId else { return false }
         let capturedEpoch = sessionEpoch
         let replyTo: String? = replyToOverride ?? {
+            guard threadRootId == nil && inheritMainComposerMode else { return nil }
             if roomId == selectedRoomId, case .reply(let target) = composerMode { return target.id }
             return nil
         }()
@@ -1233,7 +1290,9 @@ public final class MessengerStore {
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else {
                 return true
             }
-            composerMode = .normal
+            if threadRootId == nil && inheritMainComposerMode {
+                composerMode = .normal
+            }
             refreshCachedTimeline(for: roomId)
             if let threadRootId, case .thread(let openRoot) = inspectorMode, openRoot == threadRootId {
                 refreshCachedThread(roomId: roomId, rootId: threadRootId)
@@ -1409,6 +1468,37 @@ public final class MessengerStore {
         let staged = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
         guard !text.isEmpty || !staged.isEmpty else { return }
 
+        let hasPreservedCaption = staged.contains(where: { $0.preservedCaption != nil })
+        if !staged.isEmpty && hasPreservedCaption {
+            var remaining = staged
+            for att in staged {
+                let ok = await sendAttachment(
+                    fileURL: att.fileURL,
+                    targetRoomId: roomId,
+                    expectedSessionEpoch: capturedEpoch,
+                    threadRootId: rootId,
+                    replyToOverride: nil,
+                    captionPlain: att.preservedCaption,
+                    filenameOverride: att.filename,
+                    inheritMainComposerMode: false
+                )
+                if ok {
+                    remaining.removeFirst()
+                    cleanupTempAttachmentIfNeeded(att)
+                } else {
+                    if self.sessionEpoch == capturedEpoch {
+                        var merged = remaining
+                        if let newer = stagedAttachmentsByRoom[scopeKey] {
+                            merged.append(contentsOf: newer)
+                        }
+                        stagedAttachmentsByRoom[scopeKey] = merged
+                    }
+                    break
+                }
+            }
+            return
+        }
+
         threadComposerText = ""
         saveThreadDraft(roomId: roomId, rootId: rootId, text: "")
         let postClearRevision = threadDraftRevisions[draftKey] ?? 0
@@ -1431,14 +1521,16 @@ public final class MessengerStore {
                     cleanupTempAttachmentIfNeeded(att)
                 } else {
                     if self.sessionEpoch == capturedEpoch {
+                        let draftUnchanged = (threadDraftRevisions[draftKey] ?? 0) == postClearRevision
+                        if index == 0 && !text.isEmpty && !draftUnchanged && !remaining.isEmpty {
+                            remaining[0] = remaining[0].withPreservedCaption(text)
+                        }
                         var merged = remaining
                         if let newer = stagedAttachmentsByRoom[scopeKey] {
                             merged.append(contentsOf: newer)
                         }
                         stagedAttachmentsByRoom[scopeKey] = merged
-                        if index == 0 && !text.isEmpty
-                            && (threadDraftRevisions[draftKey] ?? 0) == postClearRevision
-                        {
+                        if index == 0 && !text.isEmpty && draftUnchanged {
                             saveThreadDraft(roomId: roomId, rootId: rootId, text: text)
                             if self.selectedRoomId == roomId,
                                case .thread(let activeRoot) = inspectorMode,

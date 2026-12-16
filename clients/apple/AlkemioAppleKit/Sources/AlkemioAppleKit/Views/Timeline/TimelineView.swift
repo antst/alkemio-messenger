@@ -132,8 +132,40 @@ public struct TimelineView: View {
         .background(.bar)
     }
 
+    private struct TimelineRowModel: Identifiable {
+        let item: FfiTimelineItem
+        let showSenderHeader: Bool
+        let showDateDivider: Bool
+        let replyTarget: FfiTimelineItem?
+        var id: String { item.id }
+    }
+
+    private func buildTimelineRows(from items: [FfiTimelineItem]) -> [TimelineRowModel] {
+        var itemsById: [String: FfiTimelineItem] = Dictionary(minimumCapacity: items.count)
+        for item in items {
+            itemsById[item.id] = item
+        }
+        var rows: [TimelineRowModel] = []
+        rows.reserveCapacity(items.count)
+        var previous: FfiTimelineItem?
+        for item in items {
+            let replyTarget = item.replyToId.flatMap { itemsById[$0] }
+            rows.append(
+                TimelineRowModel(
+                    item: item,
+                    showSenderHeader: shouldShowSenderHeader(item: item, previous: previous),
+                    showDateDivider: shouldShowDateDivider(item: item, previous: previous),
+                    replyTarget: replyTarget
+                )
+            )
+            previous = item
+        }
+        return rows
+    }
+
     private func messageList(room: FfiRoomSummary) -> some View {
-        ScrollViewReader { proxy in
+        let rows = buildTimelineRows(from: store.timeline)
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if store.historyNextBatch != nil {
@@ -161,25 +193,19 @@ public struct TimelineView: View {
                         .padding(.vertical, 8)
                     }
 
-                    ForEach(Array(store.timeline.enumerated()), id: \.element.id) { index, item in
-                        let previous = index > 0 ? store.timeline[index - 1] : nil
-                        let showSenderHeader = shouldShowSenderHeader(item: item, previous: previous)
-                        let showDateDivider = shouldShowDateDivider(item: item, previous: previous)
-
-                        if showDateDivider {
-                            datePill(timestampMs: item.timestampMs)
+                    ForEach(rows) { row in
+                        if row.showDateDivider {
+                            datePill(timestampMs: row.item.timestampMs)
                         }
 
                         MessageRowView(
-                            item: item,
-                            showSenderHeader: showSenderHeader,
-                            isHighlighted: store.scrollToMessageId == item.id,
-                            replyTarget: item.replyToId.flatMap { targetId in
-                                store.timeline.first(where: { $0.id == targetId })
-                            },
+                            item: row.item,
+                            showSenderHeader: row.showSenderHeader,
+                            isHighlighted: store.scrollToMessageId == row.item.id,
+                            replyTarget: row.replyTarget,
                             store: store
                         )
-                        .id(item.id)
+                        .id(row.id)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -301,6 +327,12 @@ public struct TimelineView: View {
                         composerInsertion = ComposerInsertionRequest(text: emoji)
                         showComposerEmojiPicker = false
                     }
+                }
+                .onDisappear {
+                    showComposerEmojiPicker = false
+                }
+                .onChange(of: store.selectedRoomId) { _, _ in
+                    showComposerEmojiPicker = false
                 }
 
                 ComposerTextInput(
@@ -458,39 +490,49 @@ struct StagedAttachmentChipView: View {
     let onRemove: () -> Void
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            if attachment.isImage, let img = loadPlatformImage(from: attachment.fileURL) {
-                img
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 68, height: 68)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-                    )
-            } else {
-                HStack(spacing: 6) {
-                    Image(systemName: "doc.fill")
-                        .foregroundStyle(Color.accentColor)
-                    Text(attachment.filename)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .frame(maxWidth: 140, alignment: .leading)
+        VStack(alignment: .leading, spacing: 3) {
+            ZStack(alignment: .topTrailing) {
+                if attachment.isImage, let img = loadPlatformImage(from: attachment.fileURL) {
+                    img
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 68, height: 68)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                        )
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text(attachment.filename)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .frame(maxWidth: 140, alignment: .leading)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            }
 
-            Button(action: onRemove) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.white, Color.black.opacity(0.65))
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white, Color.black.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 5, y: -5)
+                .help("Remove attachment")
             }
-            .buttonStyle(.plain)
-            .offset(x: 5, y: -5)
-            .help("Remove attachment")
+            if let preserved = attachment.preservedCaption, !preserved.isEmpty {
+                Text(preserved)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: attachment.isImage ? 76 : 156, alignment: .leading)
+                    .help("Pending caption: \(preserved)")
+            }
         }
         .padding(.top, 4)
         .padding(.trailing, 4)
@@ -688,10 +730,37 @@ struct MessageRowView: View {
                 : (isHovered ? Color.primary.opacity(0.03) : Color.clear),
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
+        .background(alignment: .topTrailing) {
+            // Permanently mounted popover anchor so AppKit never detaches the child NSPopover
+            // window when `hoverActionBar` unmounts on hover exit or scroll recycling.
+            Color.clear
+                .frame(width: 24, height: 22)
+                .offset(x: -56, y: -12)
+                .allowsHitTesting(false)
+                .popover(isPresented: $showReactionPicker, arrowEdge: .bottom) {
+                    EmojiPickerView { emoji in
+                        showReactionPicker = false
+                        Task { await store.toggleReaction(on: item, emoji: emoji) }
+                    }
+                }
+        }
         .overlay(alignment: .topTrailing) {
             if !item.isRedacted && (isHovered || showReactionPicker) {
                 hoverActionBar
                     .offset(x: -4, y: -12)
+            }
+        }
+        .onDisappear {
+            showReactionPicker = false
+            isHovered = false
+        }
+        .onChange(of: store.selectedRoomId) { _, _ in
+            showReactionPicker = false
+            isHovered = false
+        }
+        .onChange(of: item.isRedacted) { _, redacted in
+            if redacted {
+                showReactionPicker = false
             }
         }
         .contentShape(Rectangle())
@@ -758,12 +827,6 @@ struct MessageRowView: View {
             }
             .buttonStyle(.plain)
             .help("More reactions")
-            .popover(isPresented: $showReactionPicker, arrowEdge: .bottom) {
-                EmojiPickerView { emoji in
-                    showReactionPicker = false
-                    Task { await store.toggleReaction(on: item, emoji: emoji) }
-                }
-            }
 
             Divider()
                 .frame(height: 14)
