@@ -55,6 +55,8 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
 
     var startedSync = false
     var didShutdown = false
+    var didForceShutdown = false
+    var shutdownErrors: [Error] = []
     var loggedOut = false
     var completeLoginDelayNs: UInt64 = 0
     var completeLoginCancelledByLogout = false
@@ -224,8 +226,15 @@ private final class MockAmsgClient: AmsgClientProtocol, @unchecked Sendable {
     func startSync() async throws { startedSync = true }
     func stopSync() async { startedSync = false }
     func shutdown() async throws {
+        if !shutdownErrors.isEmpty {
+            throw shutdownErrors.removeFirst()
+        }
         startedSync = false
         didShutdown = true
+    }
+    func forceShutdown() async {
+        startedSync = false
+        didForceShutdown = true
     }
     func subscribeEvents(listener: FfiEventListener) async -> FfiSubscription {
         let sub = FakeSubscription()
@@ -428,9 +437,31 @@ final class MessengerStoreTests: XCTestCase {
         await store.sendThreadReply()
         XCTAssertEqual(mockClient.sentMessages.last?.threadRoot, "msg-1")
 
-        // Graceful termination flushes pending drafts and drains Rust credential persistence
-        await store.shutdown()
+        // Graceful termination: failure prompts user (Cancel keeps app live; Retry succeeds; Quit Anyway forces close)
+        mockClient.shutdownErrors = [FfiError.Storage(message: "Keychain locked")]
+        let cancelledQuit = await store.handleTerminationRequest { _ in .cancel }
+        XCTAssertFalse(cancelledQuit)
+        XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertFalse(mockClient.didShutdown)
+        XCTAssertFalse(mockClient.didForceShutdown)
+
+        mockClient.shutdownErrors = [FfiError.Storage(message: "Keychain still locked")]
+        var retryPrompts = 0
+        let retriedQuit = await store.handleTerminationRequest { _ in
+            retryPrompts += 1
+            return .retry
+        }
+        XCTAssertTrue(retriedQuit)
+        XCTAssertEqual(retryPrompts, 1)
         XCTAssertTrue(mockClient.didShutdown)
+        XCTAssertFalse(mockClient.didForceShutdown)
+
+        mockClient.didShutdown = false
+        mockClient.shutdownErrors = [FfiError.Storage(message: "Keychain broken")]
+        let forcedQuit = await store.handleTerminationRequest { _ in .quitAnyway }
+        XCTAssertTrue(forcedQuit)
+        XCTAssertTrue(mockClient.didForceShutdown)
+        mockClient.didForceShutdown = false
 
         // Local Keychain delete failure during signOut must keep session signedIn
         mockClient.logoutError = FfiError.Storage(message: "Keychain locked")

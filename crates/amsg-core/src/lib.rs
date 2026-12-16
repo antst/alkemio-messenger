@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -444,10 +444,12 @@ pub struct MessengerEngine {
     active_store: Arc<StdRwLock<Option<Arc<LocalStore>>>>,
     runtime: Arc<RwLock<Option<Arc<ActiveRuntime>>>>,
     pending_auth: Arc<RwLock<Option<(AuthMetadata, AuthorizationRequest, u64)>>>,
-    /// Monotonic counter incremented by `begin_login()` and `logout()` (atomically with
-    /// `pending_auth`) so a stalled discovery or in-flight code exchange can never overwrite
-    /// a newer flow or commit credentials after sign-out.
+    /// Monotonic counter incremented by `begin_login()`, `logout()`, and terminal `shutdown()`
+    /// (atomically with `pending_auth`) so a stalled discovery or in-flight code exchange can
+    /// never overwrite a newer flow or commit credentials after sign-out or shutdown.
     auth_seq: Arc<AtomicU64>,
+    /// Set atomically once terminal `shutdown()` / `force_shutdown()` commits.
+    shut_down: Arc<AtomicBool>,
     sync_worker: Arc<RwLock<Option<WorkerHandle>>>,
     outbox_notify: Arc<Notify>,
     outbox_worker: Arc<RwLock<Option<WorkerHandle>>>,
@@ -484,7 +486,7 @@ pub struct MessengerEngine {
 impl MessengerEngine {
     pub fn new(config: EngineConfig, secure_store: Arc<dyn SecureStore>) -> DomainResult<Self> {
         let http = reqwest::Client::new();
-        let oidc = OidcClient::new(http.clone());
+        let oidc = OidcClient::hardened()?;
         let tokens = Arc::new(TokenManager::new(
             oidc.clone(),
             config.oidc.clone(),
@@ -506,6 +508,7 @@ impl MessengerEngine {
             runtime: Arc::new(RwLock::new(None)),
             pending_auth: Arc::new(RwLock::new(None)),
             auth_seq: Arc::new(AtomicU64::new(0)),
+            shut_down: Arc::new(AtomicBool::new(false)),
             sync_worker: Arc::new(RwLock::new(None)),
             outbox_notify: Arc::new(Notify::new()),
             outbox_worker: Arc::new(RwLock::new(None)),
@@ -529,7 +532,13 @@ impl MessengerEngine {
 
     pub async fn begin_login(&self) -> DomainResult<AuthorizationRequest> {
         let attempt_seq = {
-            let _guard = self.pending_auth.write().await;
+            let mut guard = self.pending_auth.write().await;
+            if self.shut_down.load(Ordering::Acquire) {
+                return Err(DomainError::Unavailable("engine is shut down".into()));
+            }
+            // Atomically clear any previous pending flow when advancing `auth_seq` so a
+            // callback for the older attempt cannot exchange a code while discovery runs.
+            *guard = None;
             self.auth_seq.fetch_add(1, Ordering::AcqRel) + 1
         };
         let metadata = self.oidc.discover(&self.config.homeserver_url).await?;
@@ -539,9 +548,11 @@ impl MessengerEngine {
             .build_authorization_request(&metadata, &self.config.oidc, device_id)?;
 
         // Check-and-publish under `pending_auth`'s write lock so a stalled discovery can never
-        // overwrite a newer `begin_login()` or a concurrent `logout()`. Discovery metadata stays
-        // bound to `pending_auth` and is only published into `TokenManager` atomically at commit.
+        // overwrite a newer `begin_login()`, `logout()`, or terminal `shutdown()`.
         let mut guard = self.pending_auth.write().await;
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(DomainError::Unavailable("engine is shut down".into()));
+        }
         if self.auth_seq.load(Ordering::Acquire) != attempt_seq {
             return Err(DomainError::Unauthenticated(
                 "login flow superseded by logout or newer login".into(),
@@ -559,13 +570,22 @@ impl MessengerEngine {
         code: &str,
         returned_state: &str,
     ) -> DomainResult<AuthSession> {
-        // Validate `returned_state` BEFORE removing `pending_auth` so a stale callback never
-        // consumes a newer pending login flow.
+        // Validate shutdown, sequence, and `returned_state` BEFORE removing `pending_auth`
+        // or calling `exchange_code` (which activates a live Matrix device on `server-go`).
         let (metadata, pending, attempt_seq) = {
             let mut guard = self.pending_auth.write().await;
+            if self.shut_down.load(Ordering::Acquire) {
+                return Err(DomainError::Unavailable("engine is shut down".into()));
+            }
             match guard.as_ref() {
                 None => {
                     return Err(DomainError::Unauthenticated("no pending login flow".into()));
+                }
+                Some((_, _, seq)) if *seq != self.auth_seq.load(Ordering::Acquire) => {
+                    *guard = None;
+                    return Err(DomainError::Unauthenticated(
+                        "login flow superseded by logout or newer login".into(),
+                    ));
                 }
                 Some((_, p, _)) if p.state != returned_state => {
                     return Err(DomainError::Unauthenticated("OAuth state mismatch".into()));
@@ -586,6 +606,17 @@ impl MessengerEngine {
             self.config.homeserver_url.clone(),
             token_resp.access_token.clone(),
         );
+
+        if self.shut_down.load(Ordering::Acquire) {
+            revoke_guard.revoke_now().await;
+            return Err(DomainError::Unavailable("engine is shut down".into()));
+        }
+        if self.auth_seq.load(Ordering::Acquire) != attempt_seq {
+            revoke_guard.revoke_now().await;
+            return Err(DomainError::Unauthenticated(
+                "login flow superseded by logout or newer login".into(),
+            ));
+        }
 
         let codec = match MatrixIdCodec::new(&self.config.server_name) {
             Ok(c) => c,
@@ -654,6 +685,9 @@ impl MessengerEngine {
 
     pub async fn restore_session(&self) -> DomainResult<Option<AuthSession>> {
         let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(DomainError::Unavailable("engine is shut down".into()));
+        }
         // If a session is already active in memory, return it directly without re-reading
         // an older SecureStore snapshot or bumping generation (preserving any in-flight
         // Hydra refresh-token rotation).
@@ -669,6 +703,12 @@ impl MessengerEngine {
             .activate_session_locked(lifecycle_guard, session, false, None)
             .await?;
         Ok(Some(activated))
+    }
+
+    /// Forces an OAuth refresh on the currently active session without reinstalling any
+    /// previous credential snapshot (used by live verification harnesses).
+    pub async fn force_refresh(&self) -> DomainResult<AuthSession> {
+        self.tokens.force_refresh_current().await
     }
 
     async fn activate_session(&self, session: AuthSession) -> DomainResult<()> {
@@ -687,9 +727,12 @@ impl MessengerEngine {
         mut login_ctx: Option<LoginCommitContext>,
     ) -> DomainResult<AuthSession> {
         // 1. Perform ALL fallible setup BEFORE mutating credentials or stopping the active
-        //    session's workers: enforce exact deployment match against `EngineConfig`, open
-        //    the deployment+actor-scoped account store, and validate the Matrix store.
+        //    session's workers: reject terminal shutdown, enforce exact deployment match against
+        //    `EngineConfig`, open the deployment+actor-scoped account store, and validate Matrix.
         let prep: DomainResult<(Arc<LocalStore>, PathBuf, MatrixIdCodec)> = async {
+            if self.shut_down.load(Ordering::Acquire) {
+                return Err(DomainError::Unavailable("engine is shut down".into()));
+            }
             if session.homeserver_url != self.config.homeserver_url
                 || session.graphql_url != self.config.graphql_url
                 || session.server_name != self.config.server_name
@@ -741,6 +784,7 @@ impl MessengerEngine {
         let tokens = self.tokens.clone();
         let pending_auth = self.pending_auth.clone();
         let auth_seq = self.auth_seq.clone();
+        let shut_down = self.shut_down.clone();
         let sync_worker = self.sync_worker.clone();
         let outbox_worker = self.outbox_worker.clone();
         let outbox_notify = self.outbox_notify.clone();
@@ -761,13 +805,15 @@ impl MessengerEngine {
         let commit_task = tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
 
-            // Fence `auth_seq` check and atomic `(session, metadata)` commit under
-            // `pending_auth.write()` so a concurrent `begin_login()` or `logout()` cannot
-            // interleave between sequence check and credential commit.
+            // Fence `shut_down`, `auth_seq` check, and atomic `(session, metadata)` commit under
+            // `pending_auth.write()` so a concurrent `begin_login()`, `logout()`, or terminal
+            // `shutdown()` cannot interleave between checks and credential commit.
             let (committed_session, generation, displaced_auth) = if let Some(mut ctx) = login_ctx {
                 let commit_res = {
                     let _auth_guard = pending_auth.write().await;
-                    if auth_seq.load(Ordering::Acquire) != ctx.attempt_seq {
+                    if shut_down.load(Ordering::Acquire) {
+                        Err(DomainError::Unavailable("engine is shut down".into()))
+                    } else if auth_seq.load(Ordering::Acquire) != ctx.attempt_seq {
                         Err(DomainError::Unauthenticated(
                             "login cancelled by concurrent logout or newer login".into(),
                         ))
@@ -1016,6 +1062,9 @@ impl MessengerEngine {
 
     pub async fn start_sync(&self) -> DomainResult<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(DomainError::Unavailable("engine is shut down".into()));
+        }
         let rt = self.require_runtime().await?;
         if self.sync_worker.read().await.is_some() {
             return Ok(());
@@ -1084,14 +1133,79 @@ impl MessengerEngine {
         self.stop_sync_locked().await;
     }
 
-    /// Gracefully stops background sync/outbox workers and drains any detached in-flight
-    /// OAuth token refresh so rotated refresh tokens are guaranteed to persist to `SecureStore`
-    /// before process or runtime shutdown. Surfaces any `SecureStore` persistence failure from
-    /// an accepted token rotation.
+    /// Reversible admission-fenced shutdown:
+    /// 1. Acquires `lifecycle_lock` and closes `TokenManager` refresh admission, draining any
+    ///    in-flight rotation and retrying dirty `SecureStore` persistence BEFORE stopping
+    ///    workers. If persistence fails or this future is cancelled before commit, workers
+    ///    remain running and the engine stays fully usable.
+    /// 2. Once `TokenManager` commits terminal closure, runs the irreversible worker/call/auth
+    ///    teardown in a cancel-safe detached task owning `lifecycle_lock`.
     pub async fn shutdown(&self) -> DomainResult<()> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        stop_workers(&self.sync_worker, &self.outbox_worker, &self.outbox_notify).await;
-        self.tokens.drain_inflight_refresh().await
+        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+        if self.shut_down.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.tokens.shutdown_and_drain().await?;
+        // Synchronous spawn with ZERO `.await` after `shutdown_and_drain()` commits `closed = true`,
+        // so cancellation after commit still runs terminal teardown to completion.
+        let teardown = self.spawn_terminal_teardown(lifecycle_guard);
+        let _ = teardown.await;
+        Ok(())
+    }
+
+    /// Explicit forced terminal shutdown ("Quit Anyway"): drains any active refresh, makes a
+    /// best-effort persistence attempt, closes `TokenManager`, and stops all workers/heartbeats
+    /// even if `SecureStore` is unavailable.
+    pub async fn force_shutdown(&self) {
+        let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
+        if self.shut_down.load(Ordering::Acquire) {
+            return;
+        }
+        self.tokens.force_shutdown().await;
+        let teardown = self.spawn_terminal_teardown(lifecycle_guard);
+        let _ = teardown.await;
+    }
+
+    fn spawn_terminal_teardown(&self, lifecycle_guard: OwnedMutexGuard<()>) -> JoinHandle<()> {
+        let shut_down = self.shut_down.clone();
+        let pending_auth = self.pending_auth.clone();
+        let auth_seq = self.auth_seq.clone();
+        let runtime = self.runtime.clone();
+        let active_store = self.active_store.clone();
+        let active_calls = self.active_calls.clone();
+        let sync_worker = self.sync_worker.clone();
+        let outbox_worker = self.outbox_worker.clone();
+        let outbox_notify = self.outbox_notify.clone();
+
+        tokio::spawn(async move {
+            let _lifecycle = lifecycle_guard;
+            {
+                let mut pending = pending_auth.write().await;
+                shut_down.store(true, Ordering::Release);
+                auth_seq.fetch_add(1, Ordering::AcqRel);
+                *pending = None;
+            }
+            let drained_calls = {
+                let mut rt_guard = runtime.write().await;
+                let _ = rt_guard.take();
+                active_calls
+                    .write()
+                    .await
+                    .drain()
+                    .map(|(_, c)| c)
+                    .collect::<Vec<_>>()
+            };
+            if let Ok(mut guard) = active_store.write() {
+                *guard = None;
+            }
+            stop_workers(&sync_worker, &outbox_worker, &outbox_notify).await;
+            for mut call in drained_calls {
+                if let Some(hb) = call.heartbeat.take() {
+                    let _ = hb.stop_tx.send(true);
+                    let _ = hb.join.await;
+                }
+            }
+        })
     }
 
     /// Manually reconciles any rooms marked dirty (exposed for integration tests and

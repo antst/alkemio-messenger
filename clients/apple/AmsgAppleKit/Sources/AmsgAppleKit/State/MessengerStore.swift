@@ -308,17 +308,12 @@ public final class MessengerStore {
 
     /// Performs clean sign-out (Matrix device revocation, push unsubscribe, local Keychain wipe).
     ///
-    /// Distinguishes local Keychain delete failures (`FfiError.Storage`) from remote revocation
-    /// errors: if local credentials could NOT be removed from Keychain, stays `.signedIn` and
-    /// surfaces the error so the user cannot switch servers while old credentials remain stored.
-    /// Performs clean sign-out (Matrix device revocation, push unsubscribe, local Keychain wipe).
-    ///
     /// Local UI teardown runs immediately when Rust emits `SessionChanged(false)` (as soon as
     /// local credentials and cache are wiped, before slow remote revocation completes). Once
     /// `client.logout()` finishes, any remaining teardown or remote-revocation warning is strictly
     /// scoped to `logoutEpoch` so a newer `signIn()` started in the meantime is never clobbered.
     /// If local Keychain deletion itself fails (`FfiError.Storage`), stays `.signedIn` and surfaces
-    /// the storage error.
+    /// the storage error so the user cannot switch servers while old credentials remain stored.
     public func signOut() async {
         let logoutEpoch = sessionEpoch
         draftSaveTask?.cancel()
@@ -357,12 +352,49 @@ public final class MessengerStore {
         }
     }
 
-    /// Gracefully stops Rust workers and flushes any rotated OAuth credentials to Keychain
-    /// before app termination.
-    public func shutdown() async {
+    /// User choice when graceful termination encounters a Keychain persistence failure.
+    public enum TerminationDecision: Sendable, Equatable {
+        case retry
+        case cancel
+        case quitAnyway
+    }
+
+    /// Reversible admission-fenced shutdown: flushes pending drafts and drains/persists
+    /// rotated OAuth credentials before stopping Rust workers. Propagates storage errors
+    /// so macOS can let the user retry, cancel, or explicitly quit anyway.
+    public func shutdown() async throws {
         flushPendingDraftNow()
-        if let client {
-            try? await client.shutdown()
+        try await client?.shutdown()
+    }
+
+    /// Explicit forced terminal shutdown ("Quit Anyway") allowing credential persistence loss.
+    public func forceShutdown() async {
+        flushPendingDraftNow()
+        await client?.forceShutdown()
+    }
+
+    /// Coordinates macOS deferred termination (`NSApplication.TerminateReply.terminateLater`).
+    /// Returns `true` when the app should terminate, or `false` if the user cancelled quit
+    /// (leaving the active session, subscription, and workers running intact).
+    public func handleTerminationRequest(
+        promptOnFailure: @MainActor (Error) -> TerminationDecision
+    ) async -> Bool {
+        while true {
+            do {
+                try await shutdown()
+                return true
+            } catch {
+                errorBanner = describeError(error)
+                switch promptOnFailure(error) {
+                case .retry:
+                    continue
+                case .cancel:
+                    return false
+                case .quitAnyway:
+                    await forceShutdown()
+                    return true
+                }
+            }
         }
     }
 

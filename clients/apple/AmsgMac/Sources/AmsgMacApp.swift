@@ -6,20 +6,48 @@ import SwiftUI
 
 @MainActor
 final class AmsgMacAppDelegate: NSObject, NSApplicationDelegate {
-    var onTerminate: (() async -> Void)?
+    /// Bound synchronously in `AmsgMacApp.init()` so even an early quit before any window
+    /// `.task` runs still invokes the graceful Keychain-persistence shutdown flow.
+    static var sharedStore: MessengerStore?
     private var isTerminating: Bool = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isTerminating {
             return .terminateLater
         }
-        guard let onTerminate else { return .terminateNow }
+        guard let store = Self.sharedStore else { return .terminateNow }
         isTerminating = true
         Task { @MainActor in
-            await onTerminate()
-            sender.reply(toApplicationShouldTerminate: true)
+            let shouldQuit = await store.handleTerminationRequest { error in
+                Self.presentPersistenceFailureAlert(error: error)
+            }
+            if !shouldQuit {
+                self.isTerminating = false
+            }
+            sender.reply(toApplicationShouldTerminate: shouldQuit)
         }
         return .terminateLater
+    }
+
+    private static func presentPersistenceFailureAlert(
+        error: Error
+    ) -> MessengerStore.TerminationDecision {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Couldn’t save your sign-in"
+        alert.informativeText =
+            "Your updated credentials could not be saved to Keychain (\(error.localizedDescription)). Quitting now may require you to sign in again."
+        alert.addButton(withTitle: "Retry")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Quit Anyway")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return .retry
+        case .alertThirdButtonReturn:
+            return .quitAnyway
+        default:
+            return .cancel
+        }
     }
 }
 
@@ -39,6 +67,7 @@ struct AmsgMacApp: App {
             featureFlags: .mvp
         )
         store.onConfigCommitted = Self.persistConfig
+        AmsgMacAppDelegate.sharedStore = store
         self._store = State(initialValue: store)
     }
 
@@ -47,9 +76,6 @@ struct AmsgMacApp: App {
             MessengerShellView(store: store)
                 .frame(minWidth: 820, minHeight: 540)
                 .task {
-                    appDelegate.onTerminate = { [store] in
-                        await store.shutdown()
-                    }
                     await store.bootstrap()
                 }
         }

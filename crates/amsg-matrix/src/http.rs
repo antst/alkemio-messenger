@@ -212,9 +212,8 @@ impl MatrixHttp {
             .await
             .map_err(|e| DomainError::Network(format!("matrix request failed: {e}")))?;
 
-        if resp.status() == StatusCode::UNAUTHORIZED
-            && let Ok(refreshed) = self.tokens.refresh_rejected(&token).await
-        {
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            let refreshed = self.tokens.refresh_rejected(&token).await?;
             let retry = build(&self.http, url, &refreshed)
                 .send()
                 .await

@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use amsg_auth::TokenProvider;
 use amsg_domain::{
-    ActorId, AuthSession, DeviceId, DomainResult, MatrixIdCodec, MediaAttachment, MediaVariant,
-    Mentions, MessageBody, MessageId, RoomId, SyncStatus,
+    ActorId, AuthSession, DeviceId, DomainError, DomainResult, MatrixIdCodec, MediaAttachment,
+    MediaVariant, Mentions, MessageBody, MessageId, RoomId, SyncStatus,
 };
 use amsg_matrix::MatrixAdapter;
 use amsg_matrix::calls::CallOps;
@@ -752,4 +752,44 @@ async fn sliding_sync_renews_bearer_from_token_provider_after_401() {
         .unwrap();
 
     assert!(saw_rotated.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn send_authed_propagates_retryable_refresh_failure_instead_of_unauthenticated() {
+    struct UnavailableRefreshToken;
+
+    #[async_trait]
+    impl TokenProvider for UnavailableRefreshToken {
+        async fn access_token(&self) -> DomainResult<String> {
+            Ok("stale-token".into())
+        }
+        async fn refresh_rejected(&self, _rejected_token: &str) -> DomainResult<String> {
+            Err(DomainError::Unavailable(
+                "token manager shutting down".into(),
+            ))
+        }
+    }
+
+    let (base, _) = spawn_mock_server(|_req| {
+        (
+            401,
+            "application/json",
+            b"{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}".to_vec(),
+        )
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(UnavailableRefreshToken),
+    );
+    let err = http
+        .get_json::<Value>("/_matrix/client/v3/account/whoami")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::Unavailable(ref msg) if msg.contains("shutting down")),
+        "expected Unavailable refresh error to propagate, got {err:?}"
+    );
 }

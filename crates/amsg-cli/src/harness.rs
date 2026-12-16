@@ -383,15 +383,9 @@ async fn run_authenticated_steps(
     });
 
     // 8. Verify rotating OAuth refresh via TokenManager + GraphQL + Matrix on rotated token.
-    let mut expired_session = session.clone();
-    expired_session.expires_at_unix_secs = Some(1);
-    engine.login_with_session(expired_session).await?;
+    let rotated = engine.force_refresh().await?;
     let viewer_after_refresh = engine.viewer().await?;
     let _users_after_refresh = engine.search_users("admin", 5).await?;
-    let rotated = engine
-        .restore_session()
-        .await?
-        .ok_or_else(|| DomainError::Storage("missing session after refresh".into()))?;
     if rotated.access_token == session.access_token {
         return Err(DomainError::Protocol(
             "expected rotated access_token after refresh".into(),

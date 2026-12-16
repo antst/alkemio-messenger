@@ -777,11 +777,17 @@ impl AmsgClient {
         self.engine.stop_sync().await;
     }
 
-    /// Gracefully stops background sync/outbox workers and drains/retries any rotated
-    /// OAuth credential persistence before app termination.
+    /// Reversible admission-fenced shutdown: drains in-flight OAuth rotations and retries
+    /// dirty credential persistence before stopping workers. If persistence fails, workers
+    /// remain live and the error propagates to the native app so the user can retry or cancel.
     pub async fn shutdown(&self) -> Result<(), FfiError> {
         self.engine.shutdown().await?;
         Ok(())
+    }
+
+    /// Explicit forced terminal shutdown ("Quit Anyway") allowing credential persistence loss.
+    pub async fn force_shutdown(&self) {
+        self.engine.force_shutdown().await;
     }
 
     // ---- Instant Local-First Reads ----

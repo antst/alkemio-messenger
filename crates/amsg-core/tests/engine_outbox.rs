@@ -5962,3 +5962,267 @@ async fn logout_during_inflight_complete_login_prevents_session_commit() {
         "expected dropped complete_login bearer to be revoked via POST /_matrix/client/v3/logout",
     );
 }
+
+#[tokio::test]
+async fn shutdown_is_reversible_on_storage_failure_and_terminal_shutdown_fences_late_login() {
+    use std::sync::atomic::AtomicU8;
+
+    struct FlakyStore {
+        inner: InMemorySecureStore,
+        fail_mode: AtomicU8, // 0 = ok, 1 = fail rotated writes
+    }
+
+    impl SecureStore for FlakyStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            if self.fail_mode.load(Ordering::SeqCst) == 1 && value.contains("shut-rotated-at") {
+                return Err(DomainError::Storage("keychain locked".into()));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let matrix_user = codec.format_user(actor);
+    let room_id = RoomId(Uuid::new_v4());
+    let confirmed_event = codec.format_event(MessageId(Uuid::now_v7()));
+
+    let pause_discover = Arc::new(AtomicBool::new(false));
+    let pause_discover_srv = pause_discover.clone();
+    let discover_started = Arc::new(tokio::sync::Notify::new());
+    let discover_started_srv = discover_started.clone();
+    let release_discover = Arc::new(tokio::sync::Notify::new());
+    let release_discover_srv = release_discover.clone();
+
+    let pause_token = Arc::new(AtomicBool::new(false));
+    let pause_token_srv = pause_token.clone();
+    let token_started = Arc::new(tokio::sync::Notify::new());
+    let token_started_srv = token_started.clone();
+    let release_token = Arc::new(tokio::sync::Notify::new());
+    let release_token_srv = release_token.clone();
+
+    let send_count = Arc::new(AtomicUsize::new(0));
+    let send_count_srv = send_count.clone();
+    let logout_bearers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logout_bearers_srv = logout_bearers.clone();
+    let token_seq = Arc::new(AtomicUsize::new(0));
+    let token_seq_srv = token_seq.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_str.clone();
+            let confirmed_event = confirmed_event.clone();
+            let pause_disc = pause_discover_srv.clone();
+            let disc_started = discover_started_srv.clone();
+            let disc_release = release_discover_srv.clone();
+            let pause_tok = pause_token_srv.clone();
+            let tok_started = token_started_srv.clone();
+            let tok_release = release_token_srv.clone();
+            let sends = send_count_srv.clone();
+            let logouts = logout_bearers_srv.clone();
+            let seq = token_seq_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let auth = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if method == "GET"
+                    && path == "/_matrix/client/v1/auth_metadata"
+                {
+                    if pause_disc.load(Ordering::SeqCst) {
+                        disc_started.notify_waiters();
+                        disc_release.notified().await;
+                    }
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/oauth2/auth","token_endpoint":"{base_url}/oauth2/token"}}"#
+                        ),
+                    )
+                } else if method == "POST" && path == "/oauth2/token" {
+                    let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    if pause_tok.load(Ordering::SeqCst) {
+                        tok_started.notify_waiters();
+                        tok_release.notified().await;
+                    }
+                    let (at, rt) = if n == 1 {
+                        ("shut-rotated-at", "shut-rotated-rt")
+                    } else {
+                        ("late-post-shutdown-at", "late-post-shutdown-rt")
+                    };
+                    (
+                        200,
+                        format!(
+                            r#"{{"access_token":"{at}","token_type":"Bearer","expires_in":600,"refresh_token":"{rt}"}}"#
+                        ),
+                    )
+                } else if method == "PUT" && path.contains("/send/m.room.message/") {
+                    sends.fetch_add(1, Ordering::SeqCst);
+                    (200, format!(r#"{{"event_id":"{confirmed_event}"}}"#))
+                } else if method == "POST" && path == "/_matrix/client/v3/logout" {
+                    logouts.lock().unwrap().push(auth);
+                    (200, "{}".to_string())
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let secure_store = Arc::new(FlakyStore {
+        inner: InMemorySecureStore::default(),
+        fail_mode: AtomicU8::new(0),
+    });
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            secure_store.clone(),
+        )
+        .unwrap(),
+    );
+
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: matrix_user,
+            device_id: DeviceId("dev-shut".into()),
+            access_token: "expired-at".into(),
+            refresh_token: Some("initial-rt".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // 1. Trigger a dirty rotation whose final persistence fails, then attempt `shutdown()`.
+    secure_store.fail_mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        engine.force_refresh().await,
+        Err(DomainError::Storage(_))
+    ));
+    let shut_err = engine.shutdown().await.unwrap_err();
+    assert!(matches!(shut_err, DomainError::Storage(_)));
+
+    // 2. Because `shutdown()` failed cleanly before closing, the engine and outbox worker MUST
+    //    still be fully alive! Once storage recovers, sending a message via outbox succeeds.
+    secure_store.fail_mode.store(0, Ordering::SeqCst);
+    engine
+        .enqueue_text_message(
+            room_id,
+            MessageBody {
+                plain: "still alive after cancelled quit".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if send_count.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("outbox worker must remain alive after failed shutdown()");
+
+    // 3. `begin_login()` immediately invalidates a prior `pending_auth` while discovery is in flight.
+    let req_old = engine.begin_login().await.unwrap();
+    pause_discover.store(true, Ordering::SeqCst);
+    let eng_b = engine.clone();
+    let new_begin = tokio::spawn(async move { eng_b.begin_login().await });
+    discover_started.notified().await;
+    assert!(matches!(
+        engine.complete_login("stale-code", &req_old.state).await,
+        Err(DomainError::Unauthenticated(_))
+    ));
+    release_discover.notify_waiters();
+    pause_discover.store(false, Ordering::SeqCst);
+    let req_active = new_begin.await.unwrap().unwrap();
+
+    // 4. Start `complete_login()` paused during token exchange, then execute terminal `shutdown()`.
+    //    `shutdown()` MUST succeed, persist the rotated session, fence all future lifecycle calls
+    //    with `Unavailable`, and the late `complete_login()` MUST revoke its exchanged bearer!
+    pause_token.store(true, Ordering::SeqCst);
+    let eng_late = engine.clone();
+    let state_active = req_active.state.clone();
+    let late_login = tokio::spawn(async move {
+        eng_late
+            .complete_login("code-after-shut", &state_active)
+            .await
+    });
+    token_started.notified().await;
+
+    engine.shutdown().await.unwrap();
+    release_token.notify_waiters();
+
+    let late_err = late_login.await.unwrap().unwrap_err();
+    assert!(
+        matches!(late_err, DomainError::Unavailable(_)),
+        "expected Unavailable for post-shutdown complete_login, got {late_err:?}"
+    );
+    assert!(
+        logout_bearers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "Bearer late-post-shutdown-at"),
+        "late post-shutdown login bearer must be revoked via POST /_matrix/client/v3/logout"
+    );
+    assert!(matches!(
+        engine.begin_login().await,
+        Err(DomainError::Unavailable(_))
+    ));
+    assert!(matches!(
+        engine.restore_session().await,
+        Err(DomainError::Unavailable(_))
+    ));
+    assert!(matches!(
+        engine.start_sync().await,
+        Err(DomainError::Unavailable(_))
+    ));
+}

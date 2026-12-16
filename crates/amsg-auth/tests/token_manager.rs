@@ -961,11 +961,12 @@ async fn drain_inflight_refresh_waits_for_detached_rotation_to_persist() {
 async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task_finishes() {
     use amsg_auth::SecureStore;
     use amsg_domain::DomainResult;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU8;
 
+    // 0 = allow all writes, 1 = fail all writes (WAL failure), 2 = fail only rotated-session write
     struct FlakySecureStore {
         inner: InMemorySecureStore,
-        fail_writes: AtomicBool,
+        fail_mode: AtomicU8,
     }
 
     impl SecureStore for FlakySecureStore {
@@ -973,7 +974,8 @@ async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task
             self.inner.get(key)
         }
         fn set(&self, key: &str, value: &str) -> DomainResult<()> {
-            if self.fail_writes.load(Ordering::SeqCst) {
+            let mode = self.fail_mode.load(Ordering::SeqCst);
+            if mode == 1 || (mode == 2 && value.contains("rotated-unpersisted")) {
                 return Err(DomainError::Storage("disk full".into()));
             }
             self.inner.set(key, value)
@@ -983,17 +985,20 @@ async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task
         }
     }
 
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits_srv = token_hits.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base = Url::parse(&format!("http://{addr}")).unwrap();
     let base_srv = base.clone();
 
     tokio::spawn(async move {
-        for _ in 0..4 {
+        for _ in 0..8 {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let base_srv = base_srv.clone();
+            let hits = token_hits_srv.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -1009,6 +1014,7 @@ async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task
                         ),
                     )
                 } else {
+                    hits.fetch_add(1, Ordering::SeqCst);
                     (
                         "200 OK",
                         r#"{"access_token":"rotated-unpersisted","token_type":"Bearer","expires_in":600,"refresh_token":"next-rt"}"#.to_string(),
@@ -1026,10 +1032,10 @@ async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task
 
     let store = Arc::new(FlakySecureStore {
         inner: InMemorySecureStore::default(),
-        fail_writes: AtomicBool::new(false),
+        fail_mode: AtomicU8::new(0),
     });
     let mgr = Arc::new(TokenManager::new(
-        OidcClient::new(reqwest::Client::new()),
+        OidcClient::hardened().unwrap(),
         OidcConfig::default(),
         store.clone(),
     ));
@@ -1048,13 +1054,38 @@ async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task
         })
         .await
         .unwrap();
-
-    // Fail SecureStore writes during the refresh rotation so Hydra accepts the rotation
-    // but persisting the replacement fails.
-    store.fail_writes.store(true, Ordering::SeqCst);
     let provider = mgr.scoped_provider(g);
+
+    // Phase 1: WAL write failure (mode 1) MUST send ZERO HTTP token requests, retain `spent-rt`
+    // in RAM, and surface the storage error on drain.
+    store.fail_mode.store(1, Ordering::SeqCst);
+    let wal_err = provider.access_token().await.unwrap_err();
+    assert!(matches!(wal_err, DomainError::Storage(msg) if msg.contains("disk full")));
+    assert_eq!(
+        token_hits.load(Ordering::SeqCst),
+        0,
+        "WAL write failure must never dispatch POST /oauth2/token"
+    );
+    let retained_before_dispatch = mgr.current_session().await.unwrap();
+    assert_eq!(retained_before_dispatch.access_token, "old-at");
+    assert_eq!(
+        retained_before_dispatch.refresh_token.as_deref(),
+        Some("spent-rt")
+    );
+
+    // Phase 2: Allow the WAL write (`refresh_token: None`), then fail ONLY the rotated-session
+    // persistence (mode 2).
+    store.fail_mode.store(2, Ordering::SeqCst);
     let err = provider.access_token().await.unwrap_err();
     assert!(matches!(err, DomainError::Storage(_)));
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+    // On disk, WAL has durably erased `spent-rt` (`None`) so a crash can NEVER replay it.
+    let on_disk = mgr.read_stored_session().unwrap().unwrap();
+    assert!(
+        on_disk.refresh_token.is_none(),
+        "disk session must have WAL-erased refresh_token=None after dispatch"
+    );
 
     // Even AFTER the detached refresh task has already finished and cleared `inflight_refresh`,
     // `drain_inflight_refresh()` MUST still surface the persistence failure AND the rotated
@@ -1067,11 +1098,12 @@ async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task
     assert_eq!(retained.refresh_token.as_deref(), Some("next-rt"));
 
     // Once storage recovers, `drain_inflight_refresh()` persists the retained rotated credentials!
-    store.fail_writes.store(false, Ordering::SeqCst);
+    store.fail_mode.store(0, Ordering::SeqCst);
     mgr.drain_inflight_refresh().await.unwrap();
     let stored = mgr.read_stored_session().unwrap().unwrap();
     assert_eq!(stored.access_token, "rotated-unpersisted");
     assert_eq!(stored.refresh_token.as_deref(), Some("next-rt"));
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1318,91 +1350,12 @@ async fn queued_refresh_uses_generation_bound_metadata_not_replacement_endpoint(
     ));
 
     // Displaced gen-1 logout provider MUST refresh via gen-1's `/token-v1` (NEVER gen-2's `/token-v2`)!
+    // (The pre-WAL and post-WAL bound-metadata replacement cases are verified deterministically via
+    // oneshot barriers in `token::tests::deterministic_pre_wal_and_post_wal_bound_metadata_replacement`.)
     let (_, displaced_provider) = displaced.expect("expected displaced logout provider");
     let tok = displaced_provider.access_token().await.unwrap();
     assert_eq!(tok, "v1-at");
     assert_eq!(ep1_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(ep2_hits.load(Ordering::SeqCst), 0);
-
-    // Complementary case: session ALREADY has `meta_v1` bound, a refresh is queued on an
-    // unaccepted listener (before server accepts/receives the request), and replacement with
-    // `meta_v2` commits immediately — the queued refresh MUST hit `/token-v1`, NEVER `/token-v2`!
-    let ep1_bound_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ep1_bound_addr = ep1_bound_listener.local_addr().unwrap();
-    let ep1_bound_base = Url::parse(&format!("http://{ep1_bound_addr}")).unwrap();
-    let meta_v1_bound = amsg_auth::AuthMetadata {
-        issuer: base.to_string(),
-        authorization_endpoint: ep1_bound_base.join("/auth-v1").unwrap().to_string(),
-        token_endpoint: ep1_bound_base.join("/token-v1").unwrap().to_string(),
-        revocation_endpoint: None,
-        registration_endpoint: None,
-        account_management_uri: None,
-    };
-    let meta_v2_again = amsg_auth::AuthMetadata {
-        issuer: base.to_string(),
-        authorization_endpoint: base.join("/auth-v2").unwrap().to_string(),
-        token_endpoint: base.join("/token-v2").unwrap().to_string(),
-        revocation_endpoint: None,
-        registration_endpoint: None,
-        account_management_uri: None,
-    };
-    let g_bound = mgr
-        .set_session_with_metadata(
-            AuthSession {
-                homeserver_url: base.clone(),
-                graphql_url: base.join("/graphql").unwrap(),
-                server_name: "alkem.io".into(),
-                actor_id: actor,
-                matrix_user_id: format!("@{}:alkem.io", actor.0),
-                device_id: DeviceId("dev-bound-1".into()),
-                access_token: "expired-bound".into(),
-                refresh_token: Some("rt-bound-1".into()),
-                expires_at_unix_secs: Some(1),
-            },
-            Some(meta_v1_bound),
-        )
-        .await
-        .unwrap();
-    let p_bound = mgr.scoped_provider(g_bound);
-    let queued = tokio::spawn(async move { p_bound.access_token().await });
-    // Yield once so `queued` reserves `inflight_refresh` while `ep1_bound_listener` has NOT yet accepted!
-    tokio::task::yield_now().await;
-    let _ = mgr
-        .replace_session_with_metadata(
-            AuthSession {
-                homeserver_url: base.clone(),
-                graphql_url: base.join("/graphql").unwrap(),
-                server_name: "alkem.io".into(),
-                actor_id: actor,
-                matrix_user_id: format!("@{}:alkem.io", actor.0),
-                device_id: DeviceId("dev-bound-2".into()),
-                access_token: "fresh-bound-2".into(),
-                refresh_token: Some("rt-bound-2".into()),
-                expires_at_unix_secs: Some(9_999_999_999),
-            },
-            Some(meta_v2_again),
-        )
-        .await
-        .unwrap();
-    // Accept the single request on `ep1_bound_listener` and verify it hit `/token-v1` (NOT `/token-v2`).
-    let (mut sock, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        ep1_bound_listener.accept(),
-    )
-    .await
-    .expect("expected queued bound-metadata refresh to connect to ep1")
-    .unwrap();
-    let mut buf = vec![0u8; 4096];
-    let n = sock.read(&mut buf).await.unwrap();
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    assert!(req_str.starts_with("POST /token-v1"));
-    let ok_body = r#"{"access_token":"bound-at","token_type":"Bearer","expires_in":600,"refresh_token":"bound-rt-2"}"#;
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
-        ok_body.len()
-    );
-    let _ = sock.write_all(resp.as_bytes()).await;
-    let _ = queued.await;
     assert_eq!(ep2_hits.load(Ordering::SeqCst), 0);
 }
 
@@ -1525,4 +1478,293 @@ async fn logout_during_cold_discovery_restores_unspent_refresh_token_and_preserv
     assert_eq!(discover_hits.load(Ordering::SeqCst), 1);
     assert_eq!(v1_hits.load(Ordering::SeqCst), 2);
     assert_eq!(v2_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn missing_or_identical_rotated_refresh_token_never_resurrects_spent_rt() {
+    let case = Arc::new(AtomicUsize::new(0));
+    let case_srv = case.clone();
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits_srv = token_hits.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let c = case_srv.clone();
+            let hits = token_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                let body = match c.load(Ordering::SeqCst) {
+                    0 => r#"{"access_token":"at-no-rt","token_type":"Bearer","expires_in":600}"#,
+                    _ => {
+                        r#"{"access_token":"at-same-rt","token_type":"Bearer","expires_in":600,"refresh_token":"spent-rt"}"#
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let meta = amsg_auth::AuthMetadata {
+        issuer: base.to_string(),
+        authorization_endpoint: base.join("/auth").unwrap().to_string(),
+        token_endpoint: base.join("/token").unwrap().to_string(),
+        revocation_endpoint: None,
+        registration_endpoint: None,
+        account_management_uri: None,
+    };
+
+    for (idx, expected_at) in [(0usize, "at-no-rt"), (1usize, "at-same-rt")] {
+        case.store(idx, Ordering::SeqCst);
+        let mgr = Arc::new(TokenManager::new(
+            OidcClient::hardened().unwrap(),
+            OidcConfig::default(),
+            Arc::new(InMemorySecureStore::default()),
+        ));
+        let actor = ActorId(Uuid::new_v4());
+        let g = mgr
+            .set_session_with_metadata(
+                AuthSession {
+                    homeserver_url: base.clone(),
+                    graphql_url: base.join("/graphql").unwrap(),
+                    server_name: "alkem.io".into(),
+                    actor_id: actor,
+                    matrix_user_id: format!("@{}:alkem.io", actor.0),
+                    device_id: DeviceId(format!("dev-no-resurrect-{idx}")),
+                    access_token: "old-at".into(),
+                    refresh_token: Some("spent-rt".into()),
+                    expires_at_unix_secs: Some(1),
+                },
+                Some(meta.clone()),
+            )
+            .await
+            .unwrap();
+        let p = mgr.scoped_provider(g);
+        assert_eq!(p.access_token().await.unwrap(), expected_at);
+        assert!(mgr.current_session().await.unwrap().refresh_token.is_none());
+        assert!(
+            mgr.read_stored_session()
+                .unwrap()
+                .unwrap()
+                .refresh_token
+                .is_none()
+        );
+        // Rejecting the new access token MUST fail Unauthenticated rather than replaying `spent-rt`.
+        assert!(matches!(
+            p.refresh_rejected(expected_at).await,
+            Err(DomainError::Unauthenticated(_))
+        ));
+    }
+    assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn dirty_retry_cold_restore_and_reversible_shutdown_invariants() {
+    use amsg_auth::SecureStore;
+    use amsg_domain::DomainResult;
+    use std::sync::atomic::AtomicU8;
+
+    struct ControllableStore {
+        inner: InMemorySecureStore,
+        fail_mode: AtomicU8, // 0 = ok, 1 = fail rotated writes
+    }
+
+    impl SecureStore for ControllableStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            if self.fail_mode.load(Ordering::SeqCst) == 1 && value.contains("rot-at-1") {
+                return Err(DomainError::Storage("keychain locked".into()));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits_srv = token_hits.clone();
+    let pause_second = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause_second_srv = pause_second.clone();
+    let second_started = Arc::new(tokio::sync::Notify::new());
+    let second_started_srv = second_started.clone();
+    let release_second = Arc::new(tokio::sync::Notify::new());
+    let release_second_srv = release_second.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = token_hits_srv.clone();
+            let p2 = pause_second_srv.clone();
+            let s2 = second_started_srv.clone();
+            let r2 = release_second_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= 2 && p2.load(Ordering::SeqCst) {
+                    s2.notify_waiters();
+                    r2.notified().await;
+                }
+                let body = format!(
+                    r#"{{"access_token":"rot-at-{n}","token_type":"Bearer","expires_in":600,"refresh_token":"rot-rt-{n}"}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let meta = amsg_auth::AuthMetadata {
+        issuer: base.to_string(),
+        authorization_endpoint: base.join("/auth").unwrap().to_string(),
+        token_endpoint: base.join("/token").unwrap().to_string(),
+        revocation_endpoint: None,
+        registration_endpoint: None,
+        account_management_uri: None,
+    };
+    let store = Arc::new(ControllableStore {
+        inner: InMemorySecureStore::default(),
+        fail_mode: AtomicU8::new(0),
+    });
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        store.clone(),
+    ));
+    let actor = ActorId(Uuid::new_v4());
+    let g1 = mgr
+        .set_session_with_metadata(
+            AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: format!("@{}:alkem.io", actor.0),
+                device_id: DeviceId("dev-dirty".into()),
+                access_token: "old-at".into(),
+                refresh_token: Some("rt-0".into()),
+                expires_at_unix_secs: Some(1),
+            },
+            Some(meta.clone()),
+        )
+        .await
+        .unwrap();
+    let p1 = mgr.scoped_provider(g1);
+
+    // 1. Trigger a rotation whose persistence fails -> `rot-at-1`/`rot-rt-1` stays dirty in RAM.
+    store.fail_mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        p1.access_token().await,
+        Err(DomainError::Storage(_))
+    ));
+
+    // 2. Cold `restore_session` while RAM is active/dirty MUST NOT overwrite live RAM state with
+    //    the stale disk session (which has `refresh_token: None`).
+    let (restored, restored_gen) = mgr.restore_session().await.unwrap().unwrap();
+    assert_eq!(restored_gen, g1);
+    assert_eq!(restored.access_token, "rot-at-1");
+    assert_eq!(restored.refresh_token.as_deref(), Some("rot-rt-1"));
+
+    // 3. Reversible `shutdown_and_drain()` fails on dirty persistence WITHOUT closing the manager!
+    let shut_err = mgr.shutdown_and_drain().await.unwrap_err();
+    assert!(matches!(shut_err, DomainError::Storage(_)));
+
+    // 4. Manager is still live: once storage recovers, a second `shutdown_and_drain()` persists
+    //    `rot-at-1`/`rot-rt-1` and transitions to closed!
+    //    First test that while an inflight refresh is running, `shutdown_and_drain` holds
+    //    `admission` so a late 401 refresh is queued behind shutdown and rejected once closed.
+    store.fail_mode.store(0, Ordering::SeqCst);
+    assert_eq!(p1.access_token().await.unwrap(), "rot-at-1");
+    pause_second.store(true, Ordering::SeqCst);
+
+    let p1_inflight = p1.clone();
+    let inflight_call = tokio::spawn(async move { p1_inflight.refresh_rejected("rot-at-1").await });
+    second_started.notified().await;
+
+    let mgr_shut = mgr.clone();
+    let shut_task = tokio::spawn(async move { mgr_shut.shutdown_and_drain().await });
+    tokio::task::yield_now().await;
+
+    // Late 401 arriving while `shutdown_and_drain` holds `admission`:
+    let p1_late = p1.clone();
+    let late_401 = tokio::spawn(async move { p1_late.refresh_rejected("rot-at-2").await });
+    tokio::task::yield_now().await;
+
+    // Release the inflight refresh -> shutdown persists `rot-at-2` and closes; late 401 is rejected!
+    release_second.notify_waiters();
+    shut_task.await.unwrap().unwrap();
+    let inflight_res = inflight_call.await.unwrap();
+    assert!(
+        matches!(inflight_res, Ok(ref t) if t == "rot-at-2")
+            || matches!(inflight_res, Err(DomainError::Unavailable(_))),
+        "expected inflight caller to observe rot-at-2 or Unavailable after shutdown, got {inflight_res:?}"
+    );
+    assert!(matches!(
+        late_401.await.unwrap(),
+        Err(DomainError::Unavailable(_))
+    ));
+    let stored = mgr.read_stored_session().unwrap().unwrap();
+    assert_eq!(stored.access_token, "rot-at-2");
+    assert_eq!(stored.refresh_token.as_deref(), Some("rot-rt-2"));
+    assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+
+    // 5. Also verify `force_shutdown()` closes cleanly even when dirty persistence keeps failing.
+    let store2 = Arc::new(ControllableStore {
+        inner: InMemorySecureStore::default(),
+        fail_mode: AtomicU8::new(0),
+    });
+    let mgr2 = Arc::new(TokenManager::new(
+        OidcClient::hardened().unwrap(),
+        OidcConfig::default(),
+        store2.clone(),
+    ));
+    let g_force = mgr2
+        .set_session_with_metadata(
+            AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: format!("@{}:alkem.io", actor.0),
+                device_id: DeviceId("dev-force".into()),
+                access_token: "old-at".into(),
+                refresh_token: Some("rt-force".into()),
+                expires_at_unix_secs: Some(1),
+            },
+            Some(meta),
+        )
+        .await
+        .unwrap();
+    store2.fail_mode.store(1, Ordering::SeqCst);
+    pause_second.store(false, Ordering::SeqCst);
+    let _ = mgr2.scoped_provider(g_force).access_token().await;
+    mgr2.force_shutdown().await;
+    assert!(matches!(
+        mgr2.scoped_provider(g_force).access_token().await,
+        Err(DomainError::Unavailable(_))
+    ));
 }

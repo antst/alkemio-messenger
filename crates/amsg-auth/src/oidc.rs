@@ -67,6 +67,18 @@ impl OidcClient {
         Self { http }
     }
 
+    /// Builds a dedicated OIDC HTTP client with redirects and automatic protocol retries
+    /// disabled so single-use PKCE codes and rotating Hydra refresh tokens are never silently
+    /// replayed or redirected to another origin.
+    pub fn hardened() -> DomainResult<Self> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|e| DomainError::InvalidConfig(format!("build OIDC HTTP client: {e}")))?;
+        Ok(Self { http })
+    }
+
     /// Discovers Matrix OIDC metadata from `alkem-io/server-go`.
     pub async fn discover(&self, homeserver_url: &Url) -> DomainResult<AuthMetadata> {
         let endpoint = homeserver_url
