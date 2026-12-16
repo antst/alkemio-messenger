@@ -944,7 +944,7 @@ async fn drain_inflight_refresh_waits_for_detached_rotation_to_persist() {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         rel.notify_waiters();
     });
-    mgr.drain_inflight_refresh().await;
+    mgr.drain_inflight_refresh().await.unwrap();
 
     // Fresh TokenManager reading the same SecureStore MUST see the persisted rotated refresh token.
     let mgr2 = TokenManager::new(
@@ -955,4 +955,109 @@ async fn drain_inflight_refresh_waits_for_detached_rotation_to_persist() {
     let (restored, _) = mgr2.restore_session().await.unwrap().unwrap();
     assert_eq!(restored.access_token, "drained-at");
     assert_eq!(restored.refresh_token.as_deref(), Some("drained-rt"));
+}
+
+#[tokio::test]
+async fn drain_inflight_refresh_surfaces_persisted_storage_error_even_after_task_finishes() {
+    use amsg_auth::SecureStore;
+    use amsg_domain::DomainResult;
+    use std::sync::atomic::AtomicBool;
+
+    struct FlakySecureStore {
+        inner: InMemorySecureStore,
+        fail_writes: AtomicBool,
+    }
+
+    impl SecureStore for FlakySecureStore {
+        fn get(&self, key: &str) -> DomainResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(DomainError::Storage("disk full".into()));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> DomainResult<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_srv = base.clone();
+
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_srv = base_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line
+                    .starts_with("GET /_matrix/client/v1/auth_metadata")
+                {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"issuer":"{base_srv}","authorization_endpoint":"{base_srv}oauth2/auth","token_endpoint":"{base_srv}oauth2/token"}}"#
+                        ),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"access_token":"rotated-unpersisted","token_type":"Bearer","expires_in":600,"refresh_token":"next-rt"}"#.to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let store = Arc::new(FlakySecureStore {
+        inner: InMemorySecureStore::default(),
+        fail_writes: AtomicBool::new(false),
+    });
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        store.clone(),
+    ));
+    let actor = ActorId(Uuid::new_v4());
+    let g = mgr
+        .set_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:alkem.io", actor.0),
+            device_id: DeviceId("dev-persist-err".into()),
+            access_token: "old-at".into(),
+            refresh_token: Some("spent-rt".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // Fail SecureStore writes during the refresh rotation so Hydra accepts the rotation
+    // but persisting the replacement fails.
+    store.fail_writes.store(true, Ordering::SeqCst);
+    let provider = mgr.scoped_provider(g);
+    let err = provider.access_token().await.unwrap_err();
+    assert!(matches!(err, DomainError::Storage(_)));
+
+    // Even AFTER the detached refresh task has already finished and cleared `inflight_refresh`,
+    // `drain_inflight_refresh()` MUST still surface the persistence failure!
+    let drain_err = mgr.drain_inflight_refresh().await.unwrap_err();
+    assert!(matches!(drain_err, DomainError::Storage(msg) if msg.contains("disk full")));
 }

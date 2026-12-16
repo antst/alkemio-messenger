@@ -862,11 +862,12 @@ impl MessengerEngine {
 
     /// Gracefully stops background sync/outbox workers and drains any detached in-flight
     /// OAuth token refresh so rotated refresh tokens are guaranteed to persist to `SecureStore`
-    /// before process or runtime shutdown.
-    pub async fn shutdown(&self) {
+    /// before process or runtime shutdown. Surfaces any `SecureStore` persistence failure from
+    /// an accepted token rotation.
+    pub async fn shutdown(&self) -> DomainResult<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         stop_workers(&self.sync_worker, &self.outbox_worker, &self.outbox_notify).await;
-        self.tokens.drain_inflight_refresh().await;
+        self.tokens.drain_inflight_refresh().await
     }
 
     /// Manually reconciles any rooms marked dirty (exposed for integration tests and

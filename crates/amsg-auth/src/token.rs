@@ -191,6 +191,10 @@ struct TokenState {
     generation: u64,
     session: Option<AuthSession>,
     inflight_refresh: Option<InflightRefresh>,
+    /// Records any `SecureStore` persistence failure after a rotated token was accepted by Hydra
+    /// so `drain_inflight_refresh()` surfaces the error even if the refresh task finished before
+    /// shutdown began.
+    last_persist_error: Option<DomainError>,
 }
 
 struct TokenManagerInner {
@@ -263,6 +267,7 @@ impl TokenManager {
         let mut st = self.inner.state.write().await;
         st.generation += 1;
         st.session = Some(session);
+        st.last_persist_error = None;
         if let Some(old) = st.inflight_refresh.take() {
             let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
                 "session switched".into(),
@@ -289,6 +294,7 @@ impl TokenManager {
             st.generation += 1;
             let new_gen = st.generation;
             let prev = st.session.replace(session);
+            st.last_persist_error = None;
             let raw_rx = st.inflight_refresh.take().map(|old| {
                 let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
                     "session switched".into(),
@@ -397,6 +403,7 @@ impl TokenManager {
         let mut st = self.inner.state.write().await;
         st.generation += 1;
         st.session = Some(latest.clone());
+        st.last_persist_error = None;
         if let Some(old) = st.inflight_refresh.take() {
             let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
                 "session restored".into(),
@@ -428,6 +435,7 @@ impl TokenManager {
             self.inner.store.delete(SESSION_STORE_KEY)?;
             let mut st = self.inner.state.write().await;
             st.generation += 1;
+            st.last_persist_error = None;
             let session = st.session.take();
             let raw_rx = st.inflight_refresh.take().map(|old| {
                 let _ = old.caller_tx.send(Some(Err(DomainError::Unauthenticated(
@@ -567,7 +575,11 @@ impl TokenManager {
 
     /// Waits for any detached in-flight token refresh to settle and persist its rotated
     /// refresh token to `SecureStore` before process/runtime shutdown.
-    pub async fn drain_inflight_refresh(&self) {
+    ///
+    /// Returns an error if persisting an accepted rotated token failed (whether during this
+    /// drain or on a rotation that completed just before shutdown began) so callers never
+    /// exit silently with a spent refresh token still on disk.
+    pub async fn drain_inflight_refresh(&self) -> DomainResult<()> {
         let rx = {
             let st = self.inner.state.read().await;
             st.inflight_refresh.as_ref().map(|r| r.caller_rx.clone())
@@ -575,6 +587,10 @@ impl TokenManager {
         if let Some(rx) = rx {
             let _ = wait_caller_refresh(rx).await;
         }
+        if let Some(err) = self.inner.state.read().await.last_persist_error.clone() {
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn is_expiring(expires_at_unix_secs: Option<i64>) -> bool {
@@ -678,12 +694,15 @@ async fn run_detached_refresh(
         Ok(s) => s,
         Err(e) => {
             let err = DomainError::Storage(format!("serialize session: {e}"));
+            st.last_persist_error = Some(err.clone());
             return (Err(err), Ok(rotated));
         }
     };
     if let Err(err) = inner.store.set(SESSION_STORE_KEY, &serialized) {
+        st.last_persist_error = Some(err.clone());
         return (Err(err), Ok(rotated));
     }
+    st.last_persist_error = None;
     st.session = Some(session);
 
     (Ok(rotated.access_token.clone()), Ok(rotated))
