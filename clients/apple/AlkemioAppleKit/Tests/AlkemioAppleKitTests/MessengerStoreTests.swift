@@ -3604,6 +3604,61 @@ final class MessengerStoreTests: XCTestCase {
         await olderAckTask.value
         XCTAssertNil(store.unreadDividerBeforeEventId)
 
+        // 6. Round 4 Finding 1: delayed sync tick leaves unreadCount > 0 while fullyReadEventId == evt-4
+        //    AND a late older ack completes -> computeUnreadDividerEventId returns nil and divider stays nil!
+        XCTAssertNil(
+            MessengerStore.computeUnreadDividerEventId(
+                unreadCount: 1,
+                fullyReadEventId: "evt-4",
+                timeline: [msg1, msg2, msg3, msg4]
+            )
+        )
+        let staleSyncGate = AsyncGate()
+        mockClient.markReadGatesByEventId["evt-3"] = staleSyncGate
+        mockClient.timelines["room-race"] = [msg1, msg2, msg3]
+        mockClient.rooms[0].unreadCount = 1
+        mockClient.rooms[0].fullyReadEventId = "evt-2"
+        store.refreshCachedTimeline(for: "room-race")
+        store.refreshCachedRooms()
+
+        let staleAckTask = Task { @MainActor in
+            await store.markCurrentRoomReadIfNeeded()
+        }
+        await staleSyncGate.waitUntilEntered()
+
+        // Room is read through evt-4, but a stale sync snapshot still reports unreadCount == 1
+        // alongside fullyReadEventId == evt-4.
+        mockClient.timelines["room-race"] = [msg1, msg2, msg3, msg4]
+        mockClient.rooms[0].fullyReadEventId = "evt-4"
+        mockClient.rooms[0].unreadCount = 1
+        store.refreshCachedTimeline(for: "room-race")
+        store.refreshCachedRooms()
+
+        await staleSyncGate.release()
+        await staleAckTask.value
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+
+        // 7. Round 4 Finding 2: deferred background reconciliation (roomsUpdated) brings unreadCount to 0
+        //    and fullyReadEventId to latest -> clears active divider & notifications WITHOUT a second markRead!
+        mockClient.markReadGatesByEventId.removeAll()
+        mockClient.rooms[0].unreadCount = 1
+        mockClient.rooms[0].fullyReadEventId = "evt-3"
+        store.refreshCachedRooms()
+        store.selectRoom("room-other-tmp")
+        mockClient.timelines["room-race"] = [msg1, msg2, msg3, msg4]
+        store.selectRoom("room-race")
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-4")
+
+        let markReadCountBefore = mockClient.markedReadCalls.count
+        clearedNotificationsForRooms.removeAll()
+        mockClient.rooms[0].unreadCount = 0
+        mockClient.rooms[0].fullyReadEventId = "evt-4"
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+        XCTAssertEqual(clearedNotificationsForRooms, ["room-race"])
+        XCTAssertEqual(mockClient.markedReadCalls.count, markReadCountBefore)
+
         await store.signOut()
     }
 }

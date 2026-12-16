@@ -384,9 +384,12 @@ public final class MessengerStore {
     ) -> String? {
         guard unreadCount > 0, !timeline.isEmpty else { return nil }
         if let fullyReadEventId,
-           let idx = timeline.firstIndex(where: { $0.id == fullyReadEventId }),
-           idx + 1 < timeline.count
+           let idx = timeline.firstIndex(where: { $0.id == fullyReadEventId })
         {
+            guard idx + 1 < timeline.count else {
+                // `fullyReadEventId` already covers the latest item in the timeline.
+                return nil
+            }
             return timeline[idx + 1].id
         }
         let count = min(Int(unreadCount), timeline.count)
@@ -962,6 +965,10 @@ public final class MessengerStore {
     }
 
     public func refreshCachedRooms() {
+        refreshCachedRooms(reconcileActiveRoomReadState: true)
+    }
+
+    private func refreshCachedRooms(reconcileActiveRoomReadState: Bool) {
         guard let client else { return }
         do {
             let loaded = try client.cachedConversations(
@@ -978,8 +985,29 @@ public final class MessengerStore {
                 )) ?? loaded
             }
             processRoomNotificationsAndBadge(for: allNonArchivedRooms)
+            if reconcileActiveRoomReadState {
+                reconcileActiveRoomReadStateFromRoomsSnapshot()
+            }
         } catch {
             errorBanner = describeError(error)
+        }
+    }
+
+    /// Clears the active room's unread divider and delivered notifications when background
+    /// sync or deferred pending-receipt reconciliation brings `unreadCount` to 0 without
+    /// requiring a second `markRead` call.
+    private func reconcileActiveRoomReadStateFromRoomsSnapshot() {
+        guard let roomId = selectedRoomId,
+              let room = selectedRoom,
+              unreadDividerBeforeEventId != nil || (pendingUnreadOpenState?.unreadCount ?? 0) > 0
+        else { return }
+        let latestSentId = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
+        if room.unreadCount == 0
+            && (latestSentId == nil || room.fullyReadEventId == nil || room.fullyReadEventId == latestSentId)
+        {
+            unreadDividerBeforeEventId = nil
+            pendingUnreadOpenState = nil
+            onRoomMarkedRead?(roomId)
         }
     }
 
@@ -1170,26 +1198,32 @@ public final class MessengerStore {
     }
 
     private func reconcileReadStateAfterMarkRead(roomId: String, ackedEventId: String) {
-        refreshCachedRooms()
+        refreshCachedRooms(reconcileActiveRoomReadState: false)
         let refreshedRoom = selectedRoom
         let latestSentId = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
         let latestUnreadCount = refreshedRoom?.unreadCount ?? 0
         let effectiveFullyReadId = refreshedRoom?.fullyReadEventId ?? ackedEventId
+        let fullyReadCoversLatest = (latestSentId == nil || effectiveFullyReadId == latestSentId)
 
-        if latestUnreadCount == 0 && (latestSentId == nil || effectiveFullyReadId == latestSentId) {
+        if fullyReadCoversLatest && (latestUnreadCount == 0 || refreshedRoom?.fullyReadEventId != nil) {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
             onRoomMarkedRead?(roomId)
         } else if latestUnreadCount > 0 {
-            unreadDividerBeforeEventId = Self.computeUnreadDividerEventId(
+            if let dividerId = Self.computeUnreadDividerEventId(
                 unreadCount: latestUnreadCount,
                 fullyReadEventId: effectiveFullyReadId,
                 timeline: timeline
-            )
-            pendingUnreadOpenState = (
-                unreadCount: latestUnreadCount,
-                fullyReadEventId: effectiveFullyReadId
-            )
+            ) {
+                unreadDividerBeforeEventId = dividerId
+                pendingUnreadOpenState = (
+                    unreadCount: latestUnreadCount,
+                    fullyReadEventId: effectiveFullyReadId
+                )
+            } else {
+                unreadDividerBeforeEventId = nil
+                pendingUnreadOpenState = nil
+            }
         }
     }
 
