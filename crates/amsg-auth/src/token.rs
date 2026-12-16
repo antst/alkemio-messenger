@@ -70,9 +70,25 @@ impl TokenProvider for StaticTokenProvider {
     }
 }
 
+#[derive(Clone)]
+enum RawRefreshOutcome {
+    /// Refresh succeeded with rotated tokens + the exact `AuthMetadata` used for that provider.
+    Rotated(TokenResponse, AuthMetadata),
+    /// Refresh stopped BEFORE dispatching the refresh token (e.g., discovery failed or session
+    /// changed before dispatch); the unspent `refresh_token` and any discovered `metadata` may
+    /// be safely restored onto `LogoutTokenProvider`'s isolated ephemeral session.
+    NotDispatched {
+        refresh_token: String,
+        metadata: Option<AuthMetadata>,
+    },
+    /// Refresh failed AFTER (or potentially after) dispatching the refresh token; the spent
+    /// single-use refresh token MUST NOT be replayed.
+    Failed(DomainError),
+}
+
 type CallerRefreshTx = watch::Sender<Option<DomainResult<String>>>;
 type CallerRefreshRx = watch::Receiver<Option<DomainResult<String>>>;
-type RawRefreshRx = watch::Receiver<Option<DomainResult<TokenResponse>>>;
+type RawRefreshRx = watch::Receiver<Option<RawRefreshOutcome>>;
 
 #[derive(Clone)]
 struct InflightRefresh {
@@ -128,27 +144,45 @@ impl LogoutTokenProvider {
         let Some(rx) = guard.clone() else {
             return Ok(None);
         };
-        let rotated = match wait_raw_refresh(rx).await {
-            Ok(rotated) => rotated,
-            Err(err) => {
+        match wait_raw_refresh(rx).await {
+            RawRefreshOutcome::Rotated(rotated, metadata) => {
+                let now = now_secs();
+                if let Some(mut sess) = self.ephemeral.current_session().await {
+                    sess.access_token = rotated.access_token.clone();
+                    if let Some(next_rt) = rotated.refresh_token {
+                        sess.refresh_token = Some(next_rt);
+                    }
+                    sess.expires_at_unix_secs = rotated.expires_in.map(|s| now + s as i64);
+                    // Update ephemeral session + bound metadata IN PLACE without changing `ephemeral_gen`.
+                    let _store_guard = self.ephemeral.inner.store_lock.lock().await;
+                    let mut st = self.ephemeral.inner.state.write().await;
+                    st.session = Some(sess);
+                    st.metadata = Some(metadata);
+                }
                 *guard = None;
-                return Err(err);
+                Ok(Some(rotated.access_token))
             }
-        };
-        let now = now_secs();
-        if let Some(mut sess) = self.ephemeral.current_session().await {
-            sess.access_token = rotated.access_token.clone();
-            if let Some(next_rt) = rotated.refresh_token {
-                sess.refresh_token = Some(next_rt);
+            RawRefreshOutcome::NotDispatched {
+                refresh_token,
+                metadata,
+            } => {
+                if let Some(mut sess) = self.ephemeral.current_session().await {
+                    sess.refresh_token = Some(refresh_token);
+                    let _store_guard = self.ephemeral.inner.store_lock.lock().await;
+                    let mut st = self.ephemeral.inner.state.write().await;
+                    st.session = Some(sess);
+                    if let Some(meta) = metadata {
+                        st.metadata = Some(meta);
+                    }
+                }
+                *guard = None;
+                Ok(None)
             }
-            sess.expires_at_unix_secs = rotated.expires_in.map(|s| now + s as i64);
-            // Update the ephemeral session IN PLACE without changing `ephemeral_gen`.
-            let _store_guard = self.ephemeral.inner.store_lock.lock().await;
-            let mut st = self.ephemeral.inner.state.write().await;
-            st.session = Some(sess);
+            RawRefreshOutcome::Failed(err) => {
+                *guard = None;
+                Err(err)
+            }
         }
-        *guard = None;
-        Ok(Some(rotated.access_token))
     }
 }
 
@@ -590,26 +624,44 @@ impl TokenManager {
     }
 }
 
+enum FetchRotatedError {
+    /// Failed or aborted BEFORE dispatching the refresh token (safe to restore on logout).
+    BeforeDispatch {
+        err: DomainError,
+        metadata: Option<AuthMetadata>,
+    },
+    /// Failed AFTER dispatching the refresh token (must NEVER replay single-use token).
+    AfterDispatch(DomainError),
+}
+
 async fn fetch_rotated_tokens(
     inner: &TokenManagerInner,
     expected_gen: u64,
     homeserver_url: &Url,
     bound_metadata: Option<AuthMetadata>,
     refresh_token: &str,
-) -> DomainResult<(TokenResponse, Option<AuthMetadata>)> {
+) -> Result<(TokenResponse, AuthMetadata, Option<AuthMetadata>), FetchRotatedError> {
     let (metadata, newly_discovered) = match bound_metadata {
         Some(m) => (m, None),
         None => {
             // Do NOT cache discovered metadata yet — cache only after verifying
             // `st.generation == expected_gen` so a superseded session's discovery
             // can never pollute a newer session's metadata.
-            let discovered = inner.oidc.discover(homeserver_url).await?;
+            let discovered = inner.oidc.discover(homeserver_url).await.map_err(|err| {
+                FetchRotatedError::BeforeDispatch {
+                    err,
+                    metadata: None,
+                }
+            })?;
             // Recheck generation BEFORE dispatching the refresh token so a superseded
             // session never sends its refresh token after a replacement session took over.
             if inner.state.read().await.generation != expected_gen {
-                return Err(DomainError::Unauthenticated(
-                    "session changed before refresh dispatch".into(),
-                ));
+                return Err(FetchRotatedError::BeforeDispatch {
+                    err: DomainError::Unauthenticated(
+                        "session changed before refresh dispatch".into(),
+                    ),
+                    metadata: Some(discovered),
+                });
             }
             (discovered.clone(), Some(discovered))
         }
@@ -618,22 +670,24 @@ async fn fetch_rotated_tokens(
     let rotated = inner
         .oidc
         .refresh(&metadata, &inner.config, refresh_token)
-        .await?;
-    Ok((rotated, newly_discovered))
+        .await
+        .map_err(FetchRotatedError::AfterDispatch)?;
+    Ok((rotated, metadata, newly_discovered))
 }
 
 /// Runs the Hydra refresh-token exchange in a detached task so cancelling any waiting caller
 /// never discards a rotated refresh token before persistence, while verifying `expected_gen`
 /// under `store_lock` so a superseded session never overwrites a newer account's credentials
 /// or discovery metadata. Returns `(caller_outcome, raw_outcome)` so `LogoutTokenProvider`
-/// can still adopt the rotated bearer if logout occurred while the refresh was in flight.
+/// can either adopt rotated tokens+metadata OR recover an unspent refresh token if stopped
+/// prior to dispatch.
 async fn run_detached_refresh(
     inner: Arc<TokenManagerInner>,
     expected_gen: u64,
     homeserver_url: Url,
     bound_metadata: Option<AuthMetadata>,
     refresh_token: String,
-) -> (DomainResult<String>, DomainResult<TokenResponse>) {
+) -> (DomainResult<String>, RawRefreshOutcome) {
     let fetch_res = fetch_rotated_tokens(
         &inner,
         expected_gen,
@@ -646,13 +700,25 @@ async fn run_detached_refresh(
     let _store_guard = inner.store_lock.lock().await;
     let mut st = inner.state.write().await;
 
-    let (rotated, newly_discovered) = match fetch_res {
-        Ok(pair) => pair,
-        Err(err) => {
+    let (rotated, used_metadata, newly_discovered) = match fetch_res {
+        Ok(triple) => triple,
+        Err(FetchRotatedError::BeforeDispatch { err, metadata }) => {
             if st.generation == expected_gen {
                 st.inflight_refresh = None;
             }
-            return (Err(err.clone()), Err(err));
+            return (
+                Err(err),
+                RawRefreshOutcome::NotDispatched {
+                    refresh_token,
+                    metadata,
+                },
+            );
+        }
+        Err(FetchRotatedError::AfterDispatch(err)) => {
+            if st.generation == expected_gen {
+                st.inflight_refresh = None;
+            }
+            return (Err(err.clone()), RawRefreshOutcome::Failed(err));
         }
     };
 
@@ -661,7 +727,7 @@ async fn run_detached_refresh(
             Err(DomainError::Unauthenticated(
                 "session changed during refresh".into(),
             )),
-            Ok(rotated),
+            RawRefreshOutcome::Rotated(rotated, used_metadata),
         );
     }
     st.inflight_refresh = None;
@@ -673,7 +739,7 @@ async fn run_detached_refresh(
     let Some(mut session) = st.session.clone() else {
         return (
             Err(DomainError::Unauthenticated("no active session".into())),
-            Ok(rotated),
+            RawRefreshOutcome::Rotated(rotated, used_metadata),
         );
     };
 
@@ -689,17 +755,20 @@ async fn run_detached_refresh(
         Err(e) => {
             let err = DomainError::Storage(format!("serialize session: {e}"));
             st.last_persist_error = Some(err.clone());
-            return (Err(err), Ok(rotated));
+            return (Err(err), RawRefreshOutcome::Rotated(rotated, used_metadata));
         }
     };
     if let Err(err) = inner.store.set(SESSION_STORE_KEY, &serialized) {
         st.last_persist_error = Some(err.clone());
-        return (Err(err), Ok(rotated));
+        return (Err(err), RawRefreshOutcome::Rotated(rotated, used_metadata));
     }
     st.last_persist_error = None;
     st.session = Some(session);
 
-    (Ok(rotated.access_token.clone()), Ok(rotated))
+    (
+        Ok(rotated.access_token.clone()),
+        RawRefreshOutcome::Rotated(rotated, used_metadata),
+    )
 }
 
 async fn wait_caller_refresh(mut rx: CallerRefreshRx) -> DomainResult<String> {
@@ -715,13 +784,13 @@ async fn wait_caller_refresh(mut rx: CallerRefreshRx) -> DomainResult<String> {
     }
 }
 
-async fn wait_raw_refresh(mut rx: RawRefreshRx) -> DomainResult<TokenResponse> {
+async fn wait_raw_refresh(mut rx: RawRefreshRx) -> RawRefreshOutcome {
     loop {
         if let Some(res) = rx.borrow_and_update().clone() {
             return res;
         }
         if rx.changed().await.is_err() {
-            return Err(DomainError::Unavailable(
+            return RawRefreshOutcome::Failed(DomainError::Unavailable(
                 "token refresh task terminated".into(),
             ));
         }

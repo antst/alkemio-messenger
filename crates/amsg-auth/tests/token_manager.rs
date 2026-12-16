@@ -1100,8 +1100,12 @@ async fn restore_matching_session_rejects_changed_graphql_url() {
 async fn queued_refresh_uses_generation_bound_metadata_not_replacement_endpoint() {
     let ep1_hits = Arc::new(AtomicUsize::new(0));
     let ep2_hits = Arc::new(AtomicUsize::new(0));
+    let ep1_started = Arc::new(tokio::sync::Notify::new());
+    let ep1_release = Arc::new(tokio::sync::Notify::new());
     let ep1_hits_srv = ep1_hits.clone();
     let ep2_hits_srv = ep2_hits.clone();
+    let ep1_started_srv = ep1_started.clone();
+    let ep1_release_srv = ep1_release.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1114,6 +1118,8 @@ async fn queued_refresh_uses_generation_bound_metadata_not_replacement_endpoint(
             };
             let ep1 = ep1_hits_srv.clone();
             let ep2 = ep2_hits_srv.clone();
+            let started = ep1_started_srv.clone();
+            let release = ep1_release_srv.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -1121,6 +1127,8 @@ async fn queued_refresh_uses_generation_bound_metadata_not_replacement_endpoint(
                 let first = req.lines().next().unwrap_or("");
                 let (status, body) = if first.starts_with("POST /token-v1") {
                     ep1.fetch_add(1, Ordering::SeqCst);
+                    started.notify_waiters();
+                    release.notified().await;
                     (
                         200,
                         r#"{"access_token":"v1-at","token_type":"Bearer","expires_in":600,"refresh_token":"v1-rt-2"}"#,
@@ -1183,8 +1191,9 @@ async fn queued_refresh_uses_generation_bound_metadata_not_replacement_endpoint(
         .unwrap();
     let p1 = mgr.scoped_provider(g1);
 
-    // Start gen-1 refresh and immediately replace session on the SAME homeserver with meta_v2.
+    // Ensure gen-1 actually enters its refresh request on `/token-v1` BEFORE replacing with meta_v2.
     let refresh_task = tokio::spawn(async move { p1.access_token().await });
+    ep1_started.notified().await;
     let mut sess2 = sess1;
     sess2.device_id = DeviceId("dev-v2".into());
     sess2.access_token = "fresh-v2".into();
@@ -1194,10 +1203,134 @@ async fn queued_refresh_uses_generation_bound_metadata_not_replacement_endpoint(
         .replace_session_with_metadata(sess2, Some(meta_v2))
         .await
         .unwrap();
-    let _ = refresh_task.await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    ep1_release.notify_waiters();
+    assert!(matches!(
+        refresh_task.await.unwrap(),
+        Err(DomainError::Unauthenticated(_))
+    ));
 
-    // Gen-1's refresh token MUST NEVER be sent to gen-2's `/token-v2` endpoint!
+    // Gen-1 hit its bound `/token-v1` exactly once and NEVER hit gen-2's `/token-v2`!
+    assert_eq!(ep1_hits.load(Ordering::SeqCst), 1);
     assert_eq!(ep2_hits.load(Ordering::SeqCst), 0);
-    assert!(ep1_hits.load(Ordering::SeqCst) <= 1);
+}
+
+#[tokio::test]
+async fn logout_during_cold_discovery_restores_unspent_refresh_token_and_preserves_metadata() {
+    let discover_started = Arc::new(tokio::sync::Notify::new());
+    let discover_release = Arc::new(tokio::sync::Notify::new());
+    let discover_hits = Arc::new(AtomicUsize::new(0));
+    let v1_hits = Arc::new(AtomicUsize::new(0));
+    let v2_hits = Arc::new(AtomicUsize::new(0));
+    let discover_started_srv = discover_started.clone();
+    let discover_release_srv = discover_release.clone();
+    let discover_hits_srv = discover_hits.clone();
+    let v1_hits_srv = v1_hits.clone();
+    let v2_hits_srv = v2_hits.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base_str = format!("http://{addr}");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_str.clone();
+            let started = discover_started_srv.clone();
+            let release = discover_release_srv.clone();
+            let d_hits = discover_hits_srv.clone();
+            let h1 = v1_hits_srv.clone();
+            let h2 = v2_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("GET /_matrix/client/v1/auth_metadata") {
+                    let n = d_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        started.notify_waiters();
+                        release.notified().await;
+                        (
+                            200,
+                            format!(
+                                r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/auth","token_endpoint":"{base_url}/token-v1"}}"#
+                            ),
+                        )
+                    } else {
+                        // A second rediscovery would point somewhere else — must NOT be used!
+                        (
+                            200,
+                            format!(
+                                r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/auth","token_endpoint":"{base_url}/token-v2"}}"#
+                            ),
+                        )
+                    }
+                } else if first.starts_with("POST /token-v1") {
+                    let c = h1.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        200,
+                        format!(
+                            r#"{{"access_token":"logout-at-{c}","token_type":"Bearer","expires_in":600,"refresh_token":"logout-rt-{c}"}}"#
+                        ),
+                    )
+                } else if first.starts_with("POST /token-v2") {
+                    h2.fetch_add(1, Ordering::SeqCst);
+                    (500, "{}".to_string())
+                } else {
+                    (404, "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mgr = Arc::new(TokenManager::new(
+        OidcClient::new(reqwest::Client::new()),
+        OidcConfig::default(),
+        Arc::new(InMemorySecureStore::default()),
+    ));
+    let actor = ActorId(Uuid::new_v4());
+    let g = mgr
+        .set_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:alkem.io", actor.0),
+            device_id: DeviceId("dev-cold".into()),
+            access_token: "expired-cold-at".into(),
+            refresh_token: Some("unspent-cold-rt".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    let provider = mgr.scoped_provider(g);
+
+    // Start cold-restore refresh (blocks inside discovery), then log out BEFORE discovery returns!
+    let pending = tokio::spawn(async move { provider.access_token().await });
+    discover_started.notified().await;
+    let (_, logout_provider) = mgr.take_session_for_logout().await.unwrap().unwrap();
+    discover_release.notify_waiters();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(DomainError::Unauthenticated(_))
+    ));
+
+    // `LogoutTokenProvider` recovers the unspent refresh token AND the discovered `/token-v1`
+    // metadata, refreshes cleanly on `/token-v1`, and even a follow-up `refresh_rejected` keeps
+    // using `/token-v1` without rediscovering `/token-v2`!
+    let tok1 = logout_provider.access_token().await.unwrap();
+    assert_eq!(tok1, "logout-at-1");
+    let tok2 = logout_provider.refresh_rejected(&tok1).await.unwrap();
+    assert_eq!(tok2, "logout-at-2");
+    assert_eq!(discover_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(v1_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(v2_hits.load(Ordering::SeqCst), 0);
 }
