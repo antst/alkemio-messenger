@@ -849,7 +849,8 @@ public final class MessengerStore {
                 beforeTsMs: nil,
                 limit: timelineWindowLimit
             )
-            let merged = mergeTimelineItems(existing: page.items, incoming: cached)
+            let mainPageItems = page.items.filter { $0.threadRootId == nil }
+            let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             timeline = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
         } catch {
             guard self.sessionEpoch == capturedEpoch,

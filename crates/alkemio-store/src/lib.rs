@@ -1162,8 +1162,10 @@ impl LocalStore {
         let mut sanitized = Vec::with_capacity(items.len());
         let mut preview_cleared = false;
         for item in items {
-            let (clean, cleared) = upsert_message_on(&tx, item)?;
-            sanitized.push(clean);
+            let (stored, cleared) = upsert_message_on(&tx, item)?;
+            if let Some(clean) = stored {
+                sanitized.push(clean);
+            }
             preview_cleared |= cleared;
         }
         tx.commit().map_err(sql_err)?;
@@ -1959,12 +1961,16 @@ fn clear_room_preview_if_matching_on(
     Ok(false)
 }
 
-fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<(TimelineItem, bool)> {
+fn upsert_message_on(
+    conn: &Connection,
+    item: &TimelineItem,
+) -> DomainResult<(Option<TimelineItem>, bool)> {
     let room_key = item.room_id.0.to_string();
     let event_key = item.id.0.to_string();
     let mut effective_item = item.clone();
     let mut preview_cleared = false;
-    if effective_item.content == MessageContent::Redacted {
+    let wire_redacted = effective_item.content == MessageContent::Redacted;
+    if wire_redacted {
         conn.execute(
             "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
             params![room_key, event_key],
@@ -1979,9 +1985,15 @@ fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<(Ti
         preview_cleared =
             clear_room_preview_if_matching_on(conn, &room_key, effective_item.id, now_ms())?;
     }
-    // `server-go` strips `m.relates_to` from redacted events; preserve any cached
-    // `thread_root_id` so redacting a thread reply never moves it into the main timeline.
-    if effective_item.content == MessageContent::Redacted && effective_item.thread_root_id.is_none()
+    // `server-go` strips `m.relates_to` from redacted events (`content: {}`) and filters
+    // redacted replies out of `/relations`. For wire-redacted server events with no
+    // `thread_root_id`, preserve any existing cached row's `thread_root_id` — and if the
+    // event was NEVER cached before redaction, its thread placement is unresolved (it may
+    // be a redacted thread reply or redacted edit), so keep the tombstone & cleared preview
+    // without inserting it into the main timeline.
+    if wire_redacted
+        && effective_item.send_state == SendState::Sent
+        && effective_item.thread_root_id.is_none()
     {
         let existing_root: Option<Option<String>> = conn
             .query_row(
@@ -1991,10 +2003,14 @@ fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<(Ti
             )
             .optional()
             .map_err(sql_err)?;
-        if let Some(root_str) = existing_root.flatten()
-            && let Ok(root_uuid) = Uuid::parse_str(&root_str)
-        {
-            effective_item.thread_root_id = Some(MessageId(root_uuid));
+        match existing_root {
+            Some(Some(root_str)) => {
+                if let Ok(root_uuid) = Uuid::parse_str(&root_str) {
+                    effective_item.thread_root_id = Some(MessageId(root_uuid));
+                }
+            }
+            Some(None) => {}
+            None => return Ok((None, preview_cleared)),
         }
     }
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
@@ -2032,7 +2048,7 @@ fn upsert_message_on(conn: &Connection, item: &TimelineItem) -> DomainResult<(Ti
             .map_err(sql_err)?;
         }
     }
-    Ok((effective_item, preview_cleared))
+    Ok((Some(effective_item), preview_cleared))
 }
 
 fn update_message_send_state(

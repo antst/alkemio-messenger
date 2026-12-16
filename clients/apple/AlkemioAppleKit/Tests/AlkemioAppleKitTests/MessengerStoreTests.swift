@@ -1847,4 +1847,87 @@ final class MessengerStoreTests: XCTestCase {
         await store.signOut()
         XCTAssertEqual(store.threadComposerText, "")
     }
+
+    func testHydrateRoomHistoryFiltersThreadRepliesFromMainTimeline() async {
+        let mockClient = MockAlkemioClient()
+        let room = FfiRoomSummary(
+            id: "room-hist",
+            matrixRoomId: "!room-hist:alkem.io",
+            kind: .group,
+            title: "History Room",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        mockClient.rooms = [room]
+        let rootItem = FfiTimelineItem(
+            id: "root-1",
+            roomId: "room-hist",
+            senderId: "actor-1",
+            senderName: "Alice",
+            timestampMs: 1000,
+            bodyPlain: "Root message",
+            bodyHtml: nil,
+            richBlocks: [],
+            isEdited: false,
+            isRedacted: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 1,
+            reactions: [],
+            mediaMxcUri: nil,
+            mediaFilename: nil,
+            mediaMimeType: nil,
+            isVoiceNote: false,
+            sendState: .sent
+        )
+        let threadReplyItem = FfiTimelineItem(
+            id: "reply-1",
+            roomId: "room-hist",
+            senderId: "actor-1",
+            senderName: "Alice",
+            timestampMs: 2000,
+            bodyPlain: "",
+            bodyHtml: nil,
+            richBlocks: [],
+            isEdited: false,
+            isRedacted: true,
+            replyToId: nil,
+            threadRootId: "root-1",
+            threadReplyCount: 0,
+            reactions: [],
+            mediaMxcUri: nil,
+            mediaFilename: nil,
+            mediaMimeType: nil,
+            isVoiceNote: false,
+            sendState: .sent
+        )
+        mockClient.timelines["room-hist"] = [rootItem]
+        mockClient.historyPages["room-hist"] = [
+            nil: FfiTimelinePage(
+                items: [rootItem, threadReplyItem],
+                nextBatch: nil
+            )
+        ]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-hist-filter-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-hist")
+        await store.hydrateRoomHistory(roomId: "room-hist", paginateOlder: false)
+
+        XCTAssertEqual(store.timeline.map(\.id), ["root-1"])
+        await store.signOut()
+    }
 }
