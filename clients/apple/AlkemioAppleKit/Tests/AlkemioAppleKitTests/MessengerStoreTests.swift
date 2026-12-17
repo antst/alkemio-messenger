@@ -4310,6 +4310,64 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockClient.sentMentions.count, 3)
         XCTAssertTrue(mockClient.sentMentions[2].mentionRoom)
 
+        // Round 4 Finding #1: In `@room @room`, select only the first occurrence via autocomplete,
+        // then delete it and the following space (`0..<6`) in one edit — the surviving literal
+        // `@room` MUST NOT inherit the broadcast flag!
+        store.onComposerTextChanged("@ro")
+        let dupQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: dupQ)
+        XCTAssertEqual(store.composerText, "@room ")
+        store.onComposerTextChanged(
+            "@room @room",
+            edit: TextEditRange(replacedRange: 6..<6, replacementLength: 5)
+        )
+        store.onComposerTextChanged(
+            "@room",
+            edit: TextEditRange(replacedRange: 0..<6, replacementLength: 0)
+        )
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 4)
+        XCTAssertFalse(mockClient.sentMentions[3].mentionRoom)
+
+        // Round 4 Finding #2: Trimming BOTH leading and trailing whitespace (`"  @room "`)
+        // MUST translate selection offsets using the retained trim range and keep `@room`!
+        store.onComposerTextChanged("  @ro")
+        let trimQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: trimQ)
+        XCTAssertEqual(store.composerText, "  @room ")
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 5)
+        XCTAssertTrue(mockClient.sentMentions[4].mentionRoom)
+
+        // Round 4 Finding #3: Failed attachment batches must preserve resolved mention recipients
+        // (`mentionRoom` + `mentionUserIds`) across retry even when user types a newer draft.
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("round4-mention-\(UUID().uuidString).txt")
+        try Data("hello".utf8).write(to: tmpFile)
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+
+        store.stagePastedAttachments([
+            PastedAttachment(url: tmpFile, isTemporary: false)
+        ])
+        store.onComposerTextChanged("@ro")
+        let attRoomQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: attRoomQ)
+        store.onComposerTextChanged(store.composerText + "see attached")
+
+        mockClient.sendMediaError = FfiError.Network(message: "503 transient")
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 0)
+
+        // User types a completely new draft before retrying the failed attachment.
+        store.onComposerTextChanged("New unrelated draft")
+        mockClient.sendMediaError = nil
+        await store.submitComposerMessage()
+
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].captionPlain, "@room see attached")
+        XCTAssertTrue(mockClient.sentMediaRequests[0].mentionRoom)
+        XCTAssertEqual(store.composerText, "New unrelated draft")
+
         await store.signOut()
     }
 

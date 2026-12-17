@@ -7,6 +7,19 @@ public struct MentionQuery: Equatable, Sendable {
     public let range: Range<String.Index>
 }
 
+/// Exact character-offset edit reported by the text editor (`NSTextViewDelegate`), allowing
+/// mention selection reconciliation to distinguish deleting an identical occurrence from editing
+/// a neighboring one (e.g. deleting the selected first `@room ` in `@room @room`).
+public struct TextEditRange: Equatable, Sendable {
+    public let replacedRange: Range<Int>
+    public let replacementLength: Int
+
+    public init(replacedRange: Range<Int>, replacementLength: Int) {
+        self.replacedRange = replacedRange
+        self.replacementLength = replacementLength
+    }
+}
+
 /// A single mention explicitly picked from autocomplete, bound to its exact character offset
 /// in the composer text so unrelated edits shift its span while edits overlapping or removing
 /// that occurrence invalidate it.
@@ -132,39 +145,55 @@ public enum MentionParser {
 
     /// Reconciles occurrence-bound mention selections across a composer text edit (`oldText` -> `newText`).
     ///
-    /// Selections strictly before the edited span keep their offset; selections strictly after shift
-    /// by the net length delta; any selection overlapped by the edit (or whose token/boundaries no
-    /// longer match at its reconciled offset) is invalidated and removed.
+    /// When `edit` (the editor's actual replaced character range and replacement length) is supplied,
+    /// reconciliation uses that exact edit span so deleting a selected `@room ` in `@room @room`
+    /// invalidates the deleted occurrence instead of transferring it to the surviving literal.
     public static func reconcileSelections(
         _ selections: [SelectedMention],
         from oldText: String,
-        to newText: String
+        to newText: String,
+        edit: TextEditRange? = nil
     ) -> [SelectedMention] {
         guard !selections.isEmpty else { return [] }
-        if oldText == newText { return selections }
+        if oldText == newText && edit == nil { return selections }
         guard !newText.isEmpty else { return [] }
 
         let oldChars = Array(oldText)
         let newChars = Array(newText)
 
-        var prefixLen = 0
-        let minLen = min(oldChars.count, newChars.count)
-        while prefixLen < minLen && oldChars[prefixLen] == newChars[prefixLen] {
-            prefixLen += 1
-        }
+        let oldEditStart: Int
+        let oldEditEnd: Int
+        let delta: Int
 
-        var suffixLen = 0
-        let maxSuffix = min(oldChars.count - prefixLen, newChars.count - prefixLen)
-        while suffixLen < maxSuffix
-            && oldChars[oldChars.count - 1 - suffixLen] == newChars[newChars.count - 1 - suffixLen]
+        if let edit,
+           edit.replacedRange.lowerBound >= 0,
+           edit.replacedRange.upperBound <= oldChars.count,
+           edit.replacementLength >= 0,
+           oldChars.count - (edit.replacedRange.upperBound - edit.replacedRange.lowerBound) + edit.replacementLength == newChars.count
         {
-            suffixLen += 1
-        }
+            oldEditStart = edit.replacedRange.lowerBound
+            oldEditEnd = edit.replacedRange.upperBound
+            delta = edit.replacementLength - (oldEditEnd - oldEditStart)
+        } else {
+            var prefixLen = 0
+            let minLen = min(oldChars.count, newChars.count)
+            while prefixLen < minLen && oldChars[prefixLen] == newChars[prefixLen] {
+                prefixLen += 1
+            }
 
-        let oldEditStart = prefixLen
-        let oldEditEnd = oldChars.count - suffixLen
-        let newEditEnd = newChars.count - suffixLen
-        let delta = newEditEnd - oldEditEnd
+            var suffixLen = 0
+            let maxSuffix = min(oldChars.count - prefixLen, newChars.count - prefixLen)
+            while suffixLen < maxSuffix
+                && oldChars[oldChars.count - 1 - suffixLen] == newChars[newChars.count - 1 - suffixLen]
+            {
+                suffixLen += 1
+            }
+
+            oldEditStart = prefixLen
+            oldEditEnd = oldChars.count - suffixLen
+            let newEditEnd = newChars.count - suffixLen
+            delta = newEditEnd - oldEditEnd
+        }
 
         var reconciled: [SelectedMention] = []
         reconciled.reserveCapacity(selections.count)
@@ -185,6 +214,43 @@ public enum MentionParser {
             }
         }
         return reconciled
+    }
+
+    /// Translates occurrence-bound selections across leading/trailing whitespace trimming using
+    /// the retained trim range (so trimming both ends of `"  @room "` preserves `@room` at offset 0).
+    public static func translateSelectionsForTrim(
+        _ selections: [SelectedMention],
+        in rawText: String
+    ) -> (trimmedText: String, selections: [SelectedMention]) {
+        let rawChars = Array(rawText)
+        let leadingTrim = rawChars.prefix(while: { $0.isWhitespace || $0.isNewline }).count
+        guard leadingTrim < rawChars.count else {
+            return ("", [])
+        }
+        let trailingTrim = rawChars.reversed().prefix(while: { $0.isWhitespace || $0.isNewline }).count
+        let trimmedEnd = rawChars.count - trailingTrim
+        guard leadingTrim < trimmedEnd else {
+            return ("", [])
+        }
+        let trimmedChars = Array(rawChars[leadingTrim..<trimmedEnd])
+        let trimmedText = String(trimmedChars)
+        guard !selections.isEmpty else {
+            return (trimmedText, [])
+        }
+        var translated: [SelectedMention] = []
+        translated.reserveCapacity(selections.count)
+        for sel in selections {
+            let newLoc = sel.location - leadingTrim
+            if newLoc >= 0,
+               newLoc + sel.length <= trimmedChars.count,
+               isValidOccurrence(token: sel.token, at: newLoc, in: trimmedChars)
+            {
+                translated.append(
+                    SelectedMention(target: sel.target, token: sel.token, location: newLoc)
+                )
+            }
+        }
+        return (trimmedText, translated)
     }
 
     private static func isValidOccurrence(

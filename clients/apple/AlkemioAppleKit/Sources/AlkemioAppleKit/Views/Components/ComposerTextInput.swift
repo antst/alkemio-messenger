@@ -337,6 +337,7 @@ public struct ComposerTextInput: View {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onTextChanged: ((String) -> Void)?
+    let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
     let onUpArrowInEmptyComposer: (() -> Bool)?
     let onEscape: (() -> Bool)?
@@ -354,6 +355,7 @@ public struct ComposerTextInput: View {
         fontSize: CGFloat = 14,
         insertionRequest: ComposerInsertionRequest? = nil,
         onTextChanged: ((String) -> Void)? = nil,
+        onTextEdited: ((String, TextEditRange?) -> Void)? = nil,
         onPasteAttachments: (([PastedAttachment]) -> Void)? = nil,
         onUpArrowInEmptyComposer: (() -> Bool)? = nil,
         onEscape: (() -> Bool)? = nil,
@@ -367,6 +369,7 @@ public struct ComposerTextInput: View {
         self.fontSize = fontSize
         self.insertionRequest = insertionRequest
         self.onTextChanged = onTextChanged
+        self.onTextEdited = onTextEdited
         self.onPasteAttachments = onPasteAttachments
         self.onUpArrowInEmptyComposer = onUpArrowInEmptyComposer
         self.onEscape = onEscape
@@ -395,6 +398,7 @@ public struct ComposerTextInput: View {
                 fontSize: fontSize,
                 insertionRequest: insertionRequest,
                 onTextChanged: onTextChanged,
+                onTextEdited: onTextEdited,
                 onPasteAttachments: onPasteAttachments,
                 onUpArrowInEmptyComposer: onUpArrowInEmptyComposer,
                 onEscape: onEscape,
@@ -820,6 +824,7 @@ private struct MacComposerTextView: NSViewRepresentable {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onTextChanged: ((String) -> Void)?
+    let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
     let onUpArrowInEmptyComposer: (() -> Bool)?
     let onEscape: (() -> Bool)?
@@ -945,6 +950,8 @@ private struct MacComposerTextView: NSViewRepresentable {
         var lastSyncedText: String
         var lastContextID: String
         var lastInsertionID: UUID?
+        /// Exact character-offset edit captured in `shouldChangeTextIn` before `textDidChange`.
+        var pendingEditRange: TextEditRange?
         /// Per-composer undo manager so resetting undo history when switching threads never
         /// wipes the main chat composer's window undo stack (and vice versa).
         let undoManager = UndoManager()
@@ -965,12 +972,37 @@ private struct MacComposerTextView: NSViewRepresentable {
             undoManager
         }
 
+        func textView(
+            _ textView: NSTextView,
+            shouldChangeTextIn affectedCharRange: NSRange,
+            replacementString: String?
+        ) -> Bool {
+            let current = textView.string
+            if let range = Range(affectedCharRange, in: current) {
+                let start = current.distance(from: current.startIndex, to: range.lowerBound)
+                let end = current.distance(from: current.startIndex, to: range.upperBound)
+                pendingEditRange = TextEditRange(
+                    replacedRange: start..<end,
+                    replacementLength: (replacementString ?? "").count
+                )
+            } else {
+                pendingEditRange = nil
+            }
+            return true
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             let newValue = textView.string
+            let edit = pendingEditRange
+            pendingEditRange = nil
             lastSyncedText = newValue
-            parent.text = newValue
-            parent.onTextChanged?(newValue)
+            if let onTextEdited = parent.onTextEdited {
+                onTextEdited(newValue, edit)
+            } else {
+                parent.text = newValue
+                parent.onTextChanged?(newValue)
+            }
             (textView.enclosingScrollView as? AlkemioComposerScrollView)?.syncDocumentWidthAndHeight()
         }
     }

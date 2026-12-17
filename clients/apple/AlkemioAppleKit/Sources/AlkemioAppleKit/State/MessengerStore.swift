@@ -38,6 +38,10 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
     public let preservedReplyToId: String?
     /// Original thread root carried forward when a failed reply-with-attachment is requeued.
     public let preservedThreadRootId: String?
+    /// Resolved `m.mentions` user IDs carried forward with `preservedCaption` on retry.
+    public let preservedMentionUserIds: [String]
+    /// Resolved `m.mentions` room flag carried forward with `preservedCaption` on retry.
+    public let preservedMentionRoom: Bool
     /// Marks items belonging to a previously failed send batch so retrying that batch never
     /// sweeps up newer files staged for the current composer draft.
     public let isFailedRetry: Bool
@@ -59,6 +63,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         preservedCaption: String? = nil,
         preservedReplyToId: String? = nil,
         preservedThreadRootId: String? = nil,
+        preservedMentionUserIds: [String] = [],
+        preservedMentionRoom: Bool = false,
         isFailedRetry: Bool = false
     ) {
         self.id = id
@@ -69,6 +75,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         self.preservedCaption = preservedCaption
         self.preservedReplyToId = preservedReplyToId
         self.preservedThreadRootId = preservedThreadRootId
+        self.preservedMentionUserIds = preservedMentionUserIds
+        self.preservedMentionRoom = preservedMentionRoom
         self.isFailedRetry = isFailedRetry
     }
 
@@ -76,6 +84,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         caption: String?,
         replyToId: String? = nil,
         threadRootId: String? = nil,
+        mentionUserIds: [String] = [],
+        mentionRoom: Bool = false,
         isFailedRetry: Bool = true
     ) -> StagedAttachment {
         StagedAttachment(
@@ -87,6 +97,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
             preservedCaption: caption,
             preservedReplyToId: replyToId,
             preservedThreadRootId: threadRootId,
+            preservedMentionUserIds: mentionUserIds,
+            preservedMentionRoom: mentionRoom,
             isFailedRetry: isFailedRetry
         )
     }
@@ -1391,13 +1403,18 @@ public final class MessengerStore {
 
     // MARK: - Composer, Drafts & Messaging
 
-    public func onComposerTextChanged(_ newText: String) {
+    public func onComposerTextChanged(_ newText: String, edit: TextEditRange? = nil) {
         let oldText = composerText
         composerText = newText
         guard let roomId = selectedRoomId else { return }
         let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
         if let existing = pendingMentionsByScope[scopeKey], !existing.isEmpty {
-            let reconciled = MentionParser.reconcileSelections(existing, from: oldText, to: newText)
+            let reconciled = MentionParser.reconcileSelections(
+                existing,
+                from: oldText,
+                to: newText,
+                edit: edit
+            )
             if reconciled.isEmpty {
                 pendingMentionsByScope.removeValue(forKey: scopeKey)
             } else {
@@ -1692,7 +1709,9 @@ public final class MessengerStore {
             let restoredRev = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
             let consumeRestoredDraft = draftAttachments.isEmpty && restoredRev != nil && restoredRev == currentRev
             var postClearRetryRev: UInt64?
+            var consumedRetrySelections: [SelectedMention] = []
             if consumeRestoredDraft {
+                consumedRetrySelections = pendingMentionsByScope.removeValue(forKey: scopeKey) ?? []
                 draftSaveTask?.cancel()
                 draftSaveTask = nil
                 composerText = ""
@@ -1712,7 +1731,11 @@ public final class MessengerStore {
                     replyToOverride: att.preservedReplyToId,
                     captionPlain: att.preservedCaption,
                     filenameOverride: att.filename,
-                    inheritMainComposerMode: false
+                    inheritMainComposerMode: false,
+                    mentionOverrides: (
+                        userIds: att.preservedMentionUserIds,
+                        mentionRoom: att.preservedMentionRoom
+                    )
                 )
                 if ok {
                     remaining.removeFirst()
@@ -1737,6 +1760,9 @@ public final class MessengerStore {
                                 composerText = restoredText
                                 composerMode = currentMode
                             }
+                            if !consumedRetrySelections.isEmpty {
+                                pendingMentionsByScope[scopeKey] = consumedRetrySelections
+                            }
                             restoredFailedDraftRevisionByScope[scopeKey] = roomDraftRevisions[roomId] ?? 0
                         }
                     }
@@ -1749,10 +1775,9 @@ public final class MessengerStore {
         // Consume occurrence-bound mention selections atomically with the submitted draft so a
         // later send acknowledgment can never erase mentions selected for a newer draft.
         let rawSubmittedSelections = pendingMentionsByScope.removeValue(forKey: scopeKey) ?? []
-        let submittedSelections = MentionParser.reconcileSelections(
+        let (_, submittedSelections) = MentionParser.translateSelectionsForTrim(
             rawSubmittedSelections,
-            from: rawComposerText,
-            to: text
+            in: rawComposerText
         )
         let mentions = resolveMentions(in: text, roomId: roomId, selections: submittedSelections)
 
@@ -1802,10 +1827,14 @@ public final class MessengerStore {
                             // so files staged later for a new draft never join this failed retry.
                             let preservedCap = (index == 0 && !text.isEmpty) ? text : nil
                             let preservedReply = index == 0 ? replyTo : nil
+                            let preservedMentionUsers = (index == 0 && !text.isEmpty) ? mentions.userIds : []
+                            let preservedMentionRm = (index == 0 && !text.isEmpty) ? mentions.mentionRoom : false
                             remaining[0] = remaining[0].withPreservedContext(
                                 caption: preservedCap,
                                 replyToId: preservedReply,
                                 threadRootId: threadRoot,
+                                mentionUserIds: preservedMentionUsers,
+                                mentionRoom: preservedMentionRm,
                                 isFailedRetry: true
                             )
                             if remaining.count > 1 {
@@ -1814,6 +1843,8 @@ public final class MessengerStore {
                                         caption: remaining[j].preservedCaption,
                                         replyToId: remaining[j].preservedReplyToId,
                                         threadRootId: threadRoot,
+                                        mentionUserIds: remaining[j].preservedMentionUserIds,
+                                        mentionRoom: remaining[j].preservedMentionRoom,
                                         isFailedRetry: true
                                     )
                                 }
@@ -2044,13 +2075,18 @@ public final class MessengerStore {
         threadDraftRevisions[key, default: 0] &+= 1
     }
 
-    public func onThreadComposerTextChanged(_ text: String) {
+    public func onThreadComposerTextChanged(_ text: String, edit: TextEditRange? = nil) {
         let oldText = threadComposerText
         threadComposerText = text
         if let roomId = selectedRoomId, case .thread(let rootId) = inspectorMode {
             let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: rootId)
             if let existing = pendingMentionsByScope[scopeKey], !existing.isEmpty {
-                let reconciled = MentionParser.reconcileSelections(existing, from: oldText, to: text)
+                let reconciled = MentionParser.reconcileSelections(
+                    existing,
+                    from: oldText,
+                    to: text,
+                    edit: edit
+                )
                 if reconciled.isEmpty {
                     pendingMentionsByScope.removeValue(forKey: scopeKey)
                 } else {
@@ -2135,7 +2171,8 @@ public final class MessengerStore {
         else { return }
         let capturedEpoch = sessionEpoch
 
-        let text = threadComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawThreadText = threadComposerText
+        let text = rawThreadText.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftKey = threadDraftKey(roomId: roomId, rootId: rootId)
         let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: rootId)
         let staged = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
@@ -2152,7 +2189,9 @@ public final class MessengerStore {
             let restoredRev = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
             let consumeRestoredDraft = draftAttachments.isEmpty && restoredRev != nil && restoredRev == currentRev
             var postClearRetryRev: UInt64?
+            var consumedRetrySelections: [SelectedMention] = []
             if consumeRestoredDraft {
+                consumedRetrySelections = pendingMentionsByScope.removeValue(forKey: scopeKey) ?? []
                 threadComposerText = ""
                 saveThreadDraft(roomId: roomId, rootId: rootId, text: "")
                 postClearRetryRev = threadDraftRevisions[draftKey] ?? 0
@@ -2167,7 +2206,11 @@ public final class MessengerStore {
                     replyToOverride: nil,
                     captionPlain: att.preservedCaption,
                     filenameOverride: att.filename,
-                    inheritMainComposerMode: false
+                    inheritMainComposerMode: false,
+                    mentionOverrides: (
+                        userIds: att.preservedMentionUserIds,
+                        mentionRoom: att.preservedMentionRoom
+                    )
                 )
                 if ok {
                     remaining.removeFirst()
@@ -2194,6 +2237,9 @@ public final class MessengerStore {
                             {
                                 threadComposerText = restoredText
                             }
+                            if !consumedRetrySelections.isEmpty {
+                                pendingMentionsByScope[scopeKey] = consumedRetrySelections
+                            }
                             restoredFailedDraftRevisionByScope[scopeKey] = threadDraftRevisions[draftKey] ?? 0
                         }
                     }
@@ -2204,10 +2250,9 @@ public final class MessengerStore {
         }
 
         let rawSubmittedSelections = pendingMentionsByScope.removeValue(forKey: scopeKey) ?? []
-        let submittedSelections = MentionParser.reconcileSelections(
+        let (_, submittedSelections) = MentionParser.translateSelectionsForTrim(
             rawSubmittedSelections,
-            from: threadComposerText,
-            to: text
+            in: rawThreadText
         )
         let threadMentions = resolveMentions(in: text, roomId: roomId, selections: submittedSelections)
 
@@ -2240,14 +2285,20 @@ public final class MessengerStore {
                             index == 0 && !text.isEmpty && draftUnchanged && !hasNewerStaged
                         if !remaining.isEmpty {
                             let preservedCap = (index == 0 && !text.isEmpty) ? text : nil
+                            let preservedMentionUsers = (index == 0 && !text.isEmpty) ? threadMentions.userIds : []
+                            let preservedMentionRm = (index == 0 && !text.isEmpty) ? threadMentions.mentionRoom : false
                             remaining[0] = remaining[0].withPreservedContext(
                                 caption: preservedCap,
+                                mentionUserIds: preservedMentionUsers,
+                                mentionRoom: preservedMentionRm,
                                 isFailedRetry: true
                             )
                             if remaining.count > 1 {
                                 for j in 1..<remaining.count {
                                     remaining[j] = remaining[j].withPreservedContext(
                                         caption: remaining[j].preservedCaption,
+                                        mentionUserIds: remaining[j].preservedMentionUserIds,
+                                        mentionRoom: remaining[j].preservedMentionRoom,
                                         isFailedRetry: true
                                     )
                                 }
@@ -2318,8 +2369,16 @@ public final class MessengerStore {
     public func applyMention(_ candidate: MentionCandidate, query: MentionQuery) {
         guard let roomId = selectedRoomId else { return }
         let tokenOffset = composerText.distance(from: composerText.startIndex, to: query.range.lowerBound)
+        let queryEndOffset = composerText.distance(from: composerText.startIndex, to: query.range.upperBound)
+        let replacement = "@\(candidate.insertLabel) "
         let updated = MentionParser.applyingMention(candidate, to: composerText, query: query)
-        onComposerTextChanged(updated)
+        onComposerTextChanged(
+            updated,
+            edit: TextEditRange(
+                replacedRange: tokenOffset..<queryEndOffset,
+                replacementLength: replacement.count
+            )
+        )
         let target: SelectedMention.Target
         switch candidate {
         case .room:

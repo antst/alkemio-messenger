@@ -184,6 +184,9 @@ public struct InspectorView: View {
                         maxLines: 4,
                         fontSize: 13,
                         insertionRequest: threadInsertion,
+                        onTextEdited: { newValue, edit in
+                            store.onThreadComposerTextChanged(newValue, edit: edit)
+                        },
                         onPasteAttachments: { pasted in
                             guard let roomId = store.selectedRoomId else { return }
                             store.stagePastedAttachments(

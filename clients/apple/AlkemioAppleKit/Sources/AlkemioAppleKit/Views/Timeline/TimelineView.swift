@@ -556,6 +556,9 @@ public struct TimelineView: View {
                         maxLines: 10,
                         fontSize: 14,
                         insertionRequest: composerInsertion,
+                        onTextEdited: { newValue, edit in
+                            store.onComposerTextChanged(newValue, edit: edit)
+                        },
                         onPasteAttachments: { pasted in
                             store.stagePastedAttachments(pasted)
                         },
