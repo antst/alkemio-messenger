@@ -971,6 +971,15 @@ pub struct LogoutHandle {
 struct ActiveCall {
     creds: LiveKitJoinCredentials,
     heartbeat: Option<WorkerHandle>,
+    /// Signalled (`true`) on hangup, rejoin, room leave, logout, or shutdown to abort any
+    /// in-flight `send_call_notify` immediately without holding `call_lock`.
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        let _ = self.cancel_tx.send(true);
+    }
 }
 
 /// Platform-independent Alkemio core ("TDLib in Rust").
@@ -2247,6 +2256,20 @@ impl MessengerEngine {
                                 let _ = events_inner.send(CoreEvent::RoomsUpdated(cached));
                             }
                             for mut call in batch.incoming_calls {
+                                // Only emit an incoming ring when the caller still holds an
+                                // active `org.matrix.msc3401.call.member` entry in this same
+                                // sync batch; if the caller hung up before/within this batch,
+                                // drop the already-ended ring.
+                                let caller_still_active = batch
+                                    .rooms
+                                    .iter()
+                                    .find(|r| r.id == call.room_id)
+                                    .is_some_and(|r| {
+                                        r.active_call_participants.contains(&call.caller_id)
+                                    });
+                                if !caller_still_active {
+                                    continue;
+                                }
                                 if call.caller_name.is_none()
                                     && let Ok(profiles) =
                                         store_inner.get_actor_profiles(&[call.caller_id])
@@ -3895,12 +3918,18 @@ impl MessengerEngine {
         room_id: RoomId,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
+        // Capture pre-reset replay cutoff BEFORE issuing GraphQL `resetConversation` so any
+        // message created AFTER the server commits reset is never suppressed by `reset_cutoff_ts_ms`.
+        let pre_reset_cutoff_ts = rt.store.room_latest_cached_ts(room_id)?;
         rt.graphql.reset_conversation(room_id).await?;
         let staged_paths = {
             let _reset_guard = rt.room_reset_lock.lock().await;
             rt.matrix.mark_room_reset(room_id).await;
             if self.ensure_same_runtime(&rt).await.is_ok() {
-                Some(rt.store.reset_room_conversation_cache(room_id)?)
+                Some(
+                    rt.store
+                        .reset_room_conversation_cache(room_id, pre_reset_cutoff_ts)?,
+                )
             } else {
                 None
             }
@@ -3909,6 +3938,10 @@ impl MessengerEngine {
             for p in staged_paths {
                 rt.store.remove_staged_outbox_media(&p);
             }
+            // Schedule an authoritative post-reset reconciliation so any fresh message created
+            // after the server committed reset (and before our local clear ran) is restored.
+            let _ = rt.store.mark_rooms_dirty(&[room_id]);
+            self.reconcile_notify.notify_one();
             let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
             let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
             if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
@@ -3983,6 +4016,7 @@ impl MessengerEngine {
         let (old_heartbeat, unguarded_prev) = {
             let mut calls = self.active_calls.write().await;
             if let Some(entry) = calls.get_mut(&room_id) {
+                let _ = entry.cancel_tx.send(true);
                 let hb = entry.heartbeat.take();
                 entry.creds.delayed_leave_id = None;
                 (hb, Some(entry.creds.clone()))
@@ -4056,6 +4090,7 @@ impl MessengerEngine {
                     ActiveCall {
                         creds: creds.clone(),
                         heartbeat,
+                        cancel_tx: watch::channel(false).0,
                     },
                 );
                 None
@@ -4119,6 +4154,7 @@ impl MessengerEngine {
             let Some(call) = calls.remove(&room_id) else {
                 return Ok(());
             };
+            let _ = call.cancel_tx.send(true);
             (rt, call)
         };
         if let Some(hb) = call.heartbeat.take() {
@@ -4147,9 +4183,10 @@ impl MessengerEngine {
     }
 
     /// Sends an MSC4075 call ring notification strictly bound to the active call attempt
-    /// identified by `(room_id, call_id, join_token)`. Rejects stale/inactive attempts so a
-    /// delayed ring can never be paired with a replacement call's membership event or sent
-    /// after leaving the call.
+    /// identified by `(room_id, call_id, join_token)`. Does NOT hold `call_lock` across HTTP
+    /// I/O so hangup and local sign-out never block on a stalled ring request; instead,
+    /// hangup/rejoin/logout/shutdown immediately cancel the in-flight request via `cancel_tx`
+    /// and a bounded 10-second timeout.
     pub async fn send_call_notify(
         &self,
         room_id: RoomId,
@@ -4157,11 +4194,8 @@ impl MessengerEngine {
         join_token: &str,
         is_video: bool,
     ) -> DomainResult<MessageId> {
-        // Hold `call_lock` across validation and notification dispatch so hangup (`leave_call`,
-        // `leave_call_attempt`, `leave_room`) cannot clear membership while a ring is in flight.
-        let _call_guard = self.call_lock.lock().await;
         let rt = self.require_runtime().await?;
-        let member_event_id = {
+        let (member_event_id, mut call_cancel) = {
             let rt_guard = self.runtime.read().await;
             if !rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
                 return Err(DomainError::Unauthenticated(
@@ -4179,11 +4213,28 @@ impl MessengerEngine {
                     "call join attempt superseded; skipping stale ring notification".into(),
                 ));
             }
-            entry.creds.member_event_id.clone()
+            (
+                entry.creds.member_event_id.clone(),
+                entry.cancel_tx.subscribe(),
+            )
         };
-        rt.matrix
-            .send_call_notify(room_id, call_id, is_video, member_event_id.as_deref())
-            .await
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        tokio::select! {
+            res = rt.matrix.send_call_notify(room_id, call_id, is_video, member_event_id.as_deref()) => res,
+            _ = call_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable("call notify cancelled by hangup or rejoin".into()))
+            }
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable("call notify cancelled by session change".into()))
+            }
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                Err(DomainError::Unavailable("call notify cancelled by shutdown".into()))
+            }
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                Err(DomainError::Unavailable("call notify request timed out".into()))
+            }
+        }
     }
 
     pub async fn decline_call(

@@ -2374,16 +2374,23 @@ impl LocalStore {
         Ok(staged_paths)
     }
 
-    /// Atomically clears cached messages, outbox items, sync markers, and summary preview/unread
-    /// state after `resetConversation` succeeds on `server-go`, bumping `membership_gen` so any
-    /// concurrent pre-reset history/reconcile response cannot write deleted messages back.
-    /// Returns staged outbox media paths to clean up on disk.
-    pub fn reset_room_conversation_cache(&self, room_id: RoomId) -> DomainResult<Vec<String>> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(sql_err)?;
+    /// Returns the highest cached timestamp (ms) known locally for `room_id` across both
+    /// `rooms.last_message_ts_ms` and `messages.timestamp_ms`. Captured BEFORE issuing a
+    /// GraphQL `resetConversation` request so messages created AFTER the server commits
+    /// reset are never included in `reset_cutoff_ts_ms`.
+    pub fn room_latest_cached_ts(&self, room_id: RoomId) -> DomainResult<Option<i64>> {
+        let conn = self.lock()?;
         let room_key = room_id.0.to_string();
-        let staged_paths = collect_room_outbox_media_paths_on(&tx, &room_key)?;
-        let max_msg_ts: Option<i64> = tx
+        let room_ts: Option<i64> = conn
+            .query_row(
+                "SELECT last_message_ts_ms FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .flatten();
+        let max_msg_ts: Option<i64> = conn
             .query_row(
                 "SELECT MAX(timestamp_ms) FROM messages WHERE room_id = ?1",
                 params![room_key],
@@ -2392,6 +2399,36 @@ impl LocalStore {
             .optional()
             .map_err(sql_err)?
             .flatten();
+        let prev_cutoff: Option<i64> = conn
+            .query_row(
+                "SELECT reset_cutoff_ts_ms FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .flatten();
+        Ok([room_ts, max_msg_ts, prev_cutoff]
+            .into_iter()
+            .flatten()
+            .max())
+    }
+
+    /// Atomically clears cached messages, outbox items, sync markers, and summary preview/unread
+    /// state after `resetConversation` succeeds on `server-go`, bumping `membership_gen` so any
+    /// concurrent pre-reset history/reconcile response cannot write deleted messages back.
+    /// `pre_reset_cutoff_ts` MUST be captured BEFORE issuing the GraphQL reset request so any
+    /// fresh message sent after server reset is never suppressed by `reset_cutoff_ts_ms`.
+    /// Returns staged outbox media paths to clean up on disk.
+    pub fn reset_room_conversation_cache(
+        &self,
+        room_id: RoomId,
+        pre_reset_cutoff_ts: Option<i64>,
+    ) -> DomainResult<Vec<String>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let staged_paths = collect_room_outbox_media_paths_on(&tx, &room_key)?;
         tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
             .map_err(sql_err)?;
         tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
@@ -2428,7 +2465,7 @@ impl LocalStore {
             .map_err(sql_err)?
         {
             let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
-            let reset_cutoff_ts = [room.last_message_ts_ms, max_msg_ts, prev_cutoff]
+            let reset_cutoff_ts = [pre_reset_cutoff_ts, prev_cutoff]
                 .into_iter()
                 .flatten()
                 .max();
@@ -10023,9 +10060,12 @@ mod tests {
         assert!(after.is_virtual_contributor);
         assert!(after.capabilities.can_reset_conversation);
 
-        // Capture a read fence BEFORE resetting the conversation.
+        // Capture a read fence and pre-reset cutoff BEFORE resetting the conversation.
         let pre_reset_fence = store.snapshot_room_read_fence(dm_id).unwrap();
-        store.reset_room_conversation_cache(dm_id).unwrap();
+        let pre_reset_cutoff = store.room_latest_cached_ts(dm_id).unwrap();
+        store
+            .reset_room_conversation_cache(dm_id, pre_reset_cutoff)
+            .unwrap();
 
         // Cached timeline and summary preview/unread must be wiped.
         assert!(store.list_timeline(dm_id, None, 20).unwrap().is_empty());
