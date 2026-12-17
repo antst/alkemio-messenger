@@ -2577,17 +2577,6 @@ impl MessengerEngine {
         let _ = rt
             .store
             .record_relation_targets(&[(room_id, edit_id, target)]);
-        let _ = rt.store.record_known_edits(
-            room_id,
-            None,
-            &[StoredMessageEdit {
-                target_id: target,
-                sender_id: rt.actor_id,
-                edit_event_id: edit_id,
-                edit_ts_ms: now_ms(),
-                content: MessageContent::Text(new_body),
-            }],
-        );
         Ok(edit_id)
     }
 
@@ -4597,19 +4586,23 @@ async fn reconcile_single_room(
         alkemio_store::FullyReadRecheckOutcome::NotRequested
     };
 
-    let summary_updated = match store.complete_room_reconcile(alkemio_store::RoomReconcileCommit {
-        room_id,
-        items: &collected,
-        event_timestamps: &fetched_event_timestamps,
-        missing_events: &missing_events,
-        rechecked_fully_read: initial_recheck_outcome,
-        relation_links: &backfill_links,
-        redacted_reactions: &discovered_redacted_reactions,
-        newest_event_id,
-        expected_fence: Some((snapshot.membership_gen, snapshot.dirty_rev)),
-        max_event_write_seq: Some(snapshot.event_write_seq),
-        cleared_targets: &snapshot.dirty_targets,
-    }) {
+    let summary_updated = match store.complete_room_reconcile_with_edits(
+        alkemio_store::RoomReconcileCommit {
+            room_id,
+            items: &collected,
+            event_timestamps: &fetched_event_timestamps,
+            missing_events: &missing_events,
+            rechecked_fully_read: initial_recheck_outcome,
+            relation_links: &backfill_links,
+            redacted_reactions: &discovered_redacted_reactions,
+            newest_event_id,
+            expected_fence: Some((snapshot.membership_gen, snapshot.dirty_rev)),
+            max_event_write_seq: Some(snapshot.event_write_seq),
+            cleared_targets: &snapshot.dirty_targets,
+        },
+        &backfill_stored_edits,
+        &authoritative_edits,
+    ) {
         Ok(ReconcileCommitOutcome::Committed { summary_updated }) => summary_updated,
         Ok(ReconcileCommitOutcome::RejectedStaleGeneration) => {
             debug!(
@@ -4624,16 +4617,6 @@ async fn reconcile_single_room(
             return RoomReconcileStatus::Failed;
         }
     };
-    let _ = store.record_known_edits(
-        room_id,
-        Some(snapshot.membership_gen),
-        &backfill_stored_edits,
-    );
-    let _ = store.reconcile_authoritative_edits(
-        room_id,
-        Some(snapshot.membership_gen),
-        &authoritative_edits,
-    );
     if summary_updated && let Ok(cached) = store.list_conversations(&ChatFilter::All, false) {
         let _ = events.send(CoreEvent::RoomsUpdated(cached));
     }

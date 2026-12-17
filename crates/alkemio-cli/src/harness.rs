@@ -636,6 +636,7 @@ async fn verify_party_logout_revoked(
     party: &SignedInParty,
     homeserver_url: &Url,
     client_id: &str,
+    timeout: Duration,
 ) -> DomainResult<()> {
     if let Err(err) = logout_with_retry(&party.engine).await {
         return Err(DomainError::Unavailable(format!(
@@ -648,7 +649,10 @@ async fn verify_party_logout_revoked(
             "{label}: restore_session returned Some after logout"
         )));
     }
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| DomainError::Network(format!("{label} build post-logout http client: {e}")))?;
     let whoami_url = homeserver_url
         .join("/_matrix/client/v3/account/whoami")
         .map_err(|e| DomainError::InvalidConfig(format!("whoami url: {e}")))?;
@@ -736,17 +740,23 @@ pub async fn run_live_two_party_e2e(cfg: LiveTwoPartyE2eConfig) -> DomainResult<
 
     let mut leave_errors: Vec<String> = Vec::new();
     if let Some(room_id) = temp_room_id {
-        if let Err(err) = bob.engine.leave_room(room_id).await {
+        let (bob_leave, alice_leave) = tokio::join!(
+            bob.engine.leave_room(room_id),
+            alice.engine.leave_room(room_id)
+        );
+        if let Err(err) = bob_leave {
             leave_errors.push(format!("bob leave_room({}): {err}", room_id.0));
         }
-        if let Err(err) = alice.engine.leave_room(room_id).await {
+        if let Err(err) = alice_leave {
             leave_errors.push(format!("alice leave_room({}): {err}", room_id.0));
         }
     }
 
     if let Err(primary_err) = body_res {
-        let bob_logout = logout_with_retry(&bob.engine).await;
-        let alice_logout = logout_with_retry(&alice.engine).await;
+        let (alice_logout, bob_logout) = tokio::join!(
+            logout_with_retry(&alice.engine),
+            logout_with_retry(&bob.engine)
+        );
         return Err(combine_failure_with_two_party_cleanup(
             primary_err,
             &leave_errors,
@@ -755,10 +765,22 @@ pub async fn run_live_two_party_e2e(cfg: LiveTwoPartyE2eConfig) -> DomainResult<
         ));
     }
 
-    let alice_logout_res =
-        verify_party_logout_revoked("alice", &alice, &cfg.homeserver_url, &cfg.client_id).await;
-    let bob_logout_res =
-        verify_party_logout_revoked("bob", &bob, &cfg.homeserver_url, &cfg.client_id).await;
+    let (alice_logout_res, bob_logout_res) = tokio::join!(
+        verify_party_logout_revoked(
+            "alice",
+            &alice,
+            &cfg.homeserver_url,
+            &cfg.client_id,
+            cfg.timeout,
+        ),
+        verify_party_logout_revoked(
+            "bob",
+            &bob,
+            &cfg.homeserver_url,
+            &cfg.client_id,
+            cfg.timeout,
+        ),
+    );
     finalize_two_party_cleanup(&leave_errors, alice_logout_res, bob_logout_res)?;
 
     steps.push(StepReport {
@@ -1440,5 +1462,81 @@ mod tests {
         assert!(primary_combo.contains("remote logout cleanup"));
         assert!(primary_combo.contains("dev-a"));
         assert!(primary_combo.contains("dev-b"));
+    }
+
+    #[tokio::test]
+    async fn verify_party_logout_revoked_bounds_stalled_post_logout_whoami() {
+        use alkemio_auth::InMemorySecureStore;
+        use alkemio_domain::{ActorId, DeviceId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                if i == 0 {
+                    // Logout succeeds immediately.
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    // Post-logout whoami stalls forever; client timeout MUST fire promptly.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("alkemio-cli-stall-{}", uuid::Uuid::new_v4()));
+        let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let graphql = base.join("/graphql").unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                graphql.clone(),
+                format!("127.0.0.1:{port}"),
+                dir.clone(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap();
+        let actor_id = ActorId(uuid::Uuid::new_v4());
+        let session = AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: graphql,
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", actor_id.0),
+            device_id: DeviceId("dev-stall".into()),
+            access_token: "live-at".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        };
+        engine.login_with_session(session.clone()).await.unwrap();
+        let party = SignedInParty {
+            engine,
+            session,
+            device_id: "dev-stall".into(),
+        };
+
+        let started = Instant::now();
+        let err = verify_party_logout_revoked(
+            "alice",
+            &party,
+            &base,
+            "alkemio-messenger",
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "post-logout check must respect timeout instead of hanging: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

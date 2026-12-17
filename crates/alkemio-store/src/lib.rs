@@ -482,31 +482,7 @@ impl LocalStore {
             if !joined_ids.contains(id) {
                 tx.execute("DELETE FROM rooms WHERE id = ?1", params![id])
                     .map_err(sql_err)?;
-                tx.execute(
-                    "DELETE FROM room_sync_state WHERE room_id = ?1",
-                    params![id],
-                )
-                .map_err(sql_err)?;
-                tx.execute(
-                    "DELETE FROM room_dirty_targets WHERE room_id = ?1",
-                    params![id],
-                )
-                .map_err(sql_err)?;
-                tx.execute(
-                    "DELETE FROM room_relation_targets WHERE room_id = ?1",
-                    params![id],
-                )
-                .map_err(sql_err)?;
-                tx.execute(
-                    "DELETE FROM room_my_reactions WHERE room_id = ?1",
-                    params![id],
-                )
-                .map_err(sql_err)?;
-                tx.execute(
-                    "DELETE FROM room_event_write_revs WHERE room_id = ?1",
-                    params![id],
-                )
-                .map_err(sql_err)?;
+                delete_room_sync_state_on(&tx, id)?;
                 tx.execute(
                     "DELETE FROM room_pending_receipts WHERE room_id = ?1",
                     params![id],
@@ -519,11 +495,6 @@ impl LocalStore {
                 .map_err(sql_err)?;
                 tx.execute(
                     "DELETE FROM room_missing_events WHERE room_id = ?1",
-                    params![id],
-                )
-                .map_err(sql_err)?;
-                tx.execute(
-                    "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
                     params![id],
                 )
                 .map_err(sql_err)?;
@@ -1443,6 +1414,19 @@ impl LocalStore {
         &self,
         commit: RoomReconcileCommit<'_>,
     ) -> DomainResult<ReconcileCommitOutcome> {
+        self.complete_room_reconcile_with_edits(commit, &[], &[])
+    }
+
+    /// Atomic room reconciliation committing timeline items, monotonic `backfill_edits`, and
+    /// write-rev-fenced `authoritative_edits` (from `/event/{id}`) in ONE transaction under the
+    /// same `membership_gen` and `max_event_write_seq` fences so a delayed `/event/{id}` response
+    /// can never overwrite or delete a newer edit recorded while the GET was in flight.
+    pub fn complete_room_reconcile_with_edits(
+        &self,
+        commit: RoomReconcileCommit<'_>,
+        backfill_edits: &[StoredMessageEdit],
+        authoritative_edits: &[(MessageId, Option<StoredMessageEdit>)],
+    ) -> DomainResult<ReconcileCommitOutcome> {
         let RoomReconcileCommit {
             room_id,
             items,
@@ -1504,17 +1488,31 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         }
+        // Capture any targets written by a newer concurrent writer (e.g. foreground
+        // `toggle_reaction` or `fetch_room_history` recording a newer edit) BEFORE this
+        // transaction bumps any `room_event_write_revs`.
+        let mut stale_targets: HashSet<MessageId> = HashSet::new();
+        if let Some(max_seq) = max_event_write_seq {
+            for item in items {
+                let event_key = item.id.0.to_string();
+                if event_write_rev_exceeds(&tx, &room_key, &event_key, max_seq)? {
+                    stale_targets.insert(item.id);
+                }
+            }
+            for (target_id, _) in authoritative_edits {
+                let target_key = target_id.0.to_string();
+                if event_write_rev_exceeds(&tx, &room_key, &target_key, max_seq)? {
+                    stale_targets.insert(*target_id);
+                }
+            }
+        }
         let mut preview_cleared = false;
         for item in items {
             let event_key = item.id.0.to_string();
-            // Symmetric freshness check: if another writer (foreground `toggle_reaction` or a
-            // newer reconcile) updated this message AFTER `max_event_write_seq`, skip overwriting
-            // it with an older non-redacted snapshot; otherwise write and bump `write_rev` so a
-            // stalled foreground `/event` refresh cannot overwrite this newer reconciliation.
-            if let Some(max_seq) = max_event_write_seq
-                && item.content != MessageContent::Redacted
-                && event_write_rev_exceeds(&tx, &room_key, &event_key, max_seq)?
-            {
+            // Symmetric freshness check: if another writer updated this message AFTER
+            // `max_event_write_seq`, skip overwriting it with an older non-redacted snapshot;
+            // otherwise write and bump `write_rev`.
+            if item.content != MessageContent::Redacted && stale_targets.contains(&item.id) {
                 continue;
             }
             let (stored, cleared) = upsert_message_on(&tx, item)?;
@@ -1522,6 +1520,61 @@ impl LocalStore {
                 let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
             }
             preview_cleared |= cleared;
+        }
+        for edit in backfill_edits {
+            record_known_edit_on(&tx, &room_key, edit)?;
+        }
+        for (target_id, edit_opt) in authoritative_edits {
+            if stale_targets.contains(target_id) {
+                continue;
+            }
+            let target_key = target_id.0.to_string();
+            match edit_opt {
+                Some(edit) => {
+                    let edit_key = edit.edit_event_id.0.to_string();
+                    if is_event_redacted_on(&tx, &room_key, &target_key)?
+                        || is_event_redacted_on(&tx, &room_key, &edit_key)?
+                    {
+                        tx.execute(
+                            "DELETE FROM room_known_edits WHERE room_id = ?1 AND target_event_id = ?2",
+                            params![room_key, target_key],
+                        )
+                        .map_err(sql_err)?;
+                        let _ = bump_event_write_rev_on(&tx, &room_key, &target_key)?;
+                        continue;
+                    }
+                    let content_json = serde_json::to_string(&edit.content).map_err(ser_err)?;
+                    tx.execute(
+                        r#"
+                        INSERT INTO room_known_edits (room_id, target_event_id, sender_id, edit_event_id, edit_ts_ms, content_json)
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                        ON CONFLICT(room_id, target_event_id) DO UPDATE SET
+                            sender_id = excluded.sender_id,
+                            edit_event_id = excluded.edit_event_id,
+                            edit_ts_ms = excluded.edit_ts_ms,
+                            content_json = excluded.content_json
+                        "#,
+                        params![
+                            room_key,
+                            target_key,
+                            edit.sender_id.0.to_string(),
+                            edit_key,
+                            edit.edit_ts_ms,
+                            content_json,
+                        ],
+                    )
+                    .map_err(sql_err)?;
+                    let _ = bump_event_write_rev_on(&tx, &room_key, &target_key)?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM room_known_edits WHERE room_id = ?1 AND target_event_id = ?2",
+                        params![room_key, target_key],
+                    )
+                    .map_err(sql_err)?;
+                    let _ = bump_event_write_rev_on(&tx, &room_key, &target_key)?;
+                }
+            }
         }
         // Persist fetched event timestamps independently of `TimelineItem` so non-message
         // timeline events (such as `m.reaction` targets of `m.fully_read`) resolve cleanly.
@@ -2278,79 +2331,10 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Authoritatively sets or clears `room_known_edits` entries for messages refreshed directly
-    /// via `GET /event/{id}` (`server-go`'s bundled `render.timeline`), ensuring a redacted edit
-    /// is cleared rather than resurrected from an earlier unbundled chunk.
-    pub fn reconcile_authoritative_edits(
-        &self,
-        room_id: RoomId,
-        expected_membership_gen: Option<i64>,
-        authoritative: &[(MessageId, Option<StoredMessageEdit>)],
-    ) -> DomainResult<()> {
-        if authoritative.is_empty() {
-            return Ok(());
-        }
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(sql_err)?;
-        let room_key = room_id.0.to_string();
-        if let Some(expected_gen) = expected_membership_gen
-            && !room_membership_gen_matches_on(&tx, &room_key, expected_gen)?
-        {
-            return Ok(());
-        }
-        for (target_id, edit_opt) in authoritative {
-            let target_key = target_id.0.to_string();
-            match edit_opt {
-                Some(edit) => {
-                    let edit_key = edit.edit_event_id.0.to_string();
-                    if is_event_redacted_on(&tx, &room_key, &target_key)?
-                        || is_event_redacted_on(&tx, &room_key, &edit_key)?
-                    {
-                        tx.execute(
-                            "DELETE FROM room_known_edits WHERE room_id = ?1 AND target_event_id = ?2",
-                            params![room_key, target_key],
-                        )
-                        .map_err(sql_err)?;
-                        continue;
-                    }
-                    let content_json = serde_json::to_string(&edit.content).map_err(ser_err)?;
-                    tx.execute(
-                        r#"
-                        INSERT INTO room_known_edits (room_id, target_event_id, sender_id, edit_event_id, edit_ts_ms, content_json)
-                        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                        ON CONFLICT(room_id, target_event_id) DO UPDATE SET
-                            sender_id = excluded.sender_id,
-                            edit_event_id = excluded.edit_event_id,
-                            edit_ts_ms = excluded.edit_ts_ms,
-                            content_json = excluded.content_json
-                        "#,
-                        params![
-                            room_key,
-                            target_key,
-                            edit.sender_id.0.to_string(),
-                            edit_key,
-                            edit.edit_ts_ms,
-                            content_json,
-                        ],
-                    )
-                    .map_err(sql_err)?;
-                }
-                None => {
-                    tx.execute(
-                        "DELETE FROM room_known_edits WHERE room_id = ?1 AND target_event_id = ?2",
-                        params![room_key, target_key],
-                    )
-                    .map_err(sql_err)?;
-                }
-            }
-        }
-        tx.commit().map_err(sql_err)?;
-        Ok(())
-    }
-
-    /// Applies the freshest persisted edit from `room_known_edits` (falling back to cached
-    /// `messages` for pre-upgrade edited rows) onto non-redacted items in `items` WITHOUT
-    /// mutating the database.
+    /// Applies the freshest persisted edit from `room_known_edits` onto non-redacted items in
+    /// `items` WITHOUT mutating the database. Never falls back to `messages.item_json`, so an
+    /// edit deleted from `room_known_edits` by redaction can never resurrect onto a freshly
+    /// fetched original message.
     pub fn apply_known_edits_readonly(
         &self,
         room_id: RoomId,
@@ -2398,24 +2382,7 @@ impl LocalStore {
                 if stored_is_newer_or_equal {
                     item.content = content;
                     item.is_edited = true;
-                    continue;
                 }
-            }
-            if !item.is_edited
-                && let Some(raw_existing) = conn
-                    .query_row(
-                        "SELECT item_json FROM messages WHERE id = ?1 AND room_id = ?2",
-                        params![event_key, room_key],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-                    .map_err(sql_err)?
-                && let Ok(existing) = serde_json::from_str::<TimelineItem>(&raw_existing)
-                && existing.is_edited
-                && existing.content != MessageContent::Redacted
-            {
-                item.content = existing.content;
-                item.is_edited = true;
             }
         }
         Ok(())
@@ -4018,6 +3985,7 @@ fn record_known_edit_on(
         ],
     )
     .map_err(sql_err)?;
+    let _ = bump_event_write_rev_on(tx, room_key, &target_key)?;
     Ok(())
 }
 
@@ -5786,5 +5754,115 @@ mod tests {
             FullyReadRecheckCommitOutcome::RejectedStale
         );
         assert!(reopened.has_fully_read_recheck_rooms().unwrap());
+    }
+
+    #[test]
+    fn known_edits_respect_redaction_write_rev_fence_and_room_departure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_uuid = Uuid::new_v4();
+        let room_id = RoomId(room_uuid);
+        let msg_id = MessageId(Uuid::new_v4());
+        let edit1_id = MessageId(Uuid::new_v4());
+        let edit2_id = MessageId(Uuid::new_v4());
+
+        let room = sample_room(room_uuid, RoomKind::Direct, false, 1000, 0);
+        store.sync_rooms(std::slice::from_ref(&room)).unwrap();
+        let orig = sample_echo(room_id, msg_id, "original");
+        let sender = orig.sender_id;
+
+        // 1. Record edit1 on message, then redact edit1 -> `room_known_edits` row is deleted,
+        //    and `apply_known_edits_readonly` MUST NOT resurrect edited text from `messages`!
+        let edit1 = StoredMessageEdit {
+            target_id: msg_id,
+            sender_id: sender,
+            edit_event_id: edit1_id,
+            edit_ts_ms: 2000,
+            content: MessageContent::Text(alkemio_domain::MessageBody {
+                plain: "redacted edit body".into(),
+                html: None,
+                mentions: Default::default(),
+            }),
+        };
+        let mut edited_copy = orig.clone();
+        store
+            .merge_known_edits(room_id, std::slice::from_mut(&mut edited_copy), &[edit1])
+            .unwrap();
+        let _ = store.upsert_messages_batch(&[edited_copy]).unwrap();
+        let _ = store.record_redactions(&[(room_id, edit1_id)]).unwrap();
+        let mut freshly_fetched = vec![orig.clone()];
+        store
+            .apply_known_edits_readonly(room_id, &mut freshly_fetched, &[])
+            .unwrap();
+        assert!(
+            !freshly_fetched[0].is_edited,
+            "redacted edit must not resurrect from cached parent messages row"
+        );
+        assert!(matches!(
+            &freshly_fetched[0].content,
+            MessageContent::Text(b) if b.plain == "original"
+        ));
+
+        // 2. Write-rev fence: if history records a newer edit2 AFTER a reconcile snapshot's
+        //    `event_write_seq`, a delayed `complete_room_reconcile_with_edits` carrying an older
+        //    authoritative `/event` (`None` or older edit) MUST NOT overwrite or delete edit2!
+        store.mark_rooms_dirty(&[room_id]).unwrap();
+        let snap = store.snapshot_dirty_room(room_id).unwrap().unwrap();
+        let edit2 = StoredMessageEdit {
+            target_id: msg_id,
+            sender_id: sender,
+            edit_event_id: edit2_id,
+            edit_ts_ms: 3000,
+            content: MessageContent::Text(alkemio_domain::MessageBody {
+                plain: "newer edit 2".into(),
+                html: None,
+                mentions: Default::default(),
+            }),
+        };
+        let mut page_item = vec![orig.clone()];
+        store
+            .merge_known_edits(room_id, &mut page_item, &[edit2])
+            .unwrap();
+        let _ = store
+            .complete_room_reconcile_with_edits(
+                RoomReconcileCommit {
+                    room_id,
+                    items: std::slice::from_ref(&orig),
+                    event_timestamps: &[],
+                    missing_events: &[],
+                    rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
+                    relation_links: &[],
+                    redacted_reactions: &[],
+                    newest_event_id: Some(msg_id),
+                    expected_fence: Some((snap.membership_gen, snap.dirty_rev)),
+                    max_event_write_seq: Some(snap.event_write_seq),
+                    cleared_targets: &snap.dirty_targets,
+                },
+                &[],
+                &[(msg_id, None)],
+            )
+            .unwrap();
+        let mut check = vec![orig.clone()];
+        store
+            .apply_known_edits_readonly(room_id, &mut check, &[])
+            .unwrap();
+        assert!(check[0].is_edited);
+        assert!(
+            matches!(&check[0].content, MessageContent::Text(b) if b.plain == "newer edit 2"),
+            "delayed /event response must not delete newer edit recorded after snapshot"
+        );
+
+        // 3. Normal room departure via `sync_rooms(&[])` MUST delete `room_known_edits` so
+        //    rejoining the room does NOT reapply stale pre-departure edits!
+        store.sync_rooms(&[]).unwrap();
+        store.sync_rooms(&[room]).unwrap();
+        let mut rejoined = vec![orig];
+        store
+            .apply_known_edits_readonly(room_id, &mut rejoined, &[])
+            .unwrap();
+        assert!(
+            !rejoined[0].is_edited,
+            "sync_rooms departure must clear room_known_edits before rejoin"
+        );
     }
 }
