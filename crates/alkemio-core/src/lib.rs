@@ -4418,40 +4418,25 @@ async fn reconcile_single_room(
         return RoomReconcileStatus::Failed;
     }
 
-    let mut probe_failed = false;
-    let rechecked_fully_read = if snapshot.needs_fully_read_recheck
+    let should_recheck_fully_read = snapshot.needs_fully_read_recheck
         || snapshot
             .current_fully_read_event_id
-            .is_some_and(|fr| missing_events.contains(&fr))
-    {
-        match matrix.fetch_fully_read(room_id).await {
-            Ok(server_marker) => alkemio_store::FullyReadRecheckOutcome::Confirmed {
-                expected_prev: snapshot.current_fully_read_event_id,
-                server_marker,
-            },
-            Err(DomainError::NotFound(_)) => alkemio_store::FullyReadRecheckOutcome::Confirmed {
-                expected_prev: snapshot.current_fully_read_event_id,
-                server_marker: None,
-            },
-            Err(err) => {
-                // Commit fetched timeline/relation data anyway so a transient account-data 503
-                // never stalls room history; `FailedRetry` preserves `needs_fully_read_recheck = 1`
-                // so the probe retries on the next pass.
-                warn!(room = %room_id.0, error = %err, "authoritative m.fully_read recheck failed; committing timeline and retrying probe");
-                probe_failed = true;
-                alkemio_store::FullyReadRecheckOutcome::FailedRetry
-            }
-        }
+            .is_some_and(|fr| missing_events.contains(&fr));
+    let initial_recheck_outcome = if should_recheck_fully_read {
+        alkemio_store::FullyReadRecheckOutcome::FailedRetry
     } else {
         alkemio_store::FullyReadRecheckOutcome::NotRequested
     };
 
+    // Commit fetched timeline/relation data and emit `TimelineUpdated` BEFORE awaiting the
+    // optional account-data `m.fully_read` probe so a slow or stalled probe can NEVER delay
+    // newly fetched messages from appearing in the timeline.
     let summary_updated = match store.complete_room_reconcile(alkemio_store::RoomReconcileCommit {
         room_id,
         items: &collected,
         event_timestamps: &fetched_event_timestamps,
         missing_events: &missing_events,
-        rechecked_fully_read,
+        rechecked_fully_read: initial_recheck_outcome,
         relation_links: &backfill_links,
         redacted_reactions: &discovered_redacted_reactions,
         newest_event_id,
@@ -4477,10 +4462,44 @@ async fn reconcile_single_room(
         let _ = events.send(CoreEvent::RoomsUpdated(cached));
     }
     let _ = events.send(CoreEvent::TimelineUpdated { room_id });
-    if probe_failed {
-        RoomReconcileStatus::Failed
-    } else {
-        RoomReconcileStatus::Completed
+
+    if !should_recheck_fully_read {
+        return RoomReconcileStatus::Completed;
+    }
+
+    let probe_outcome = match matrix.fetch_fully_read(room_id).await {
+        Ok(server_marker) => alkemio_store::FullyReadRecheckOutcome::Confirmed {
+            expected_prev: snapshot.current_fully_read_event_id,
+            server_marker,
+        },
+        Err(DomainError::NotFound(_)) => alkemio_store::FullyReadRecheckOutcome::Confirmed {
+            expected_prev: snapshot.current_fully_read_event_id,
+            server_marker: None,
+        },
+        Err(err) => {
+            warn!(room = %room_id.0, error = %err, "authoritative m.fully_read recheck failed; will retry");
+            return RoomReconcileStatus::Failed;
+        }
+    };
+    match store.apply_fully_read_recheck(
+        room_id,
+        snapshot.membership_gen,
+        snapshot.dirty_rev,
+        probe_outcome,
+    ) {
+        Ok(ReconcileCommitOutcome::Committed {
+            summary_updated: probe_updated,
+        }) => {
+            if probe_updated && let Ok(cached) = store.list_conversations(&ChatFilter::All, false) {
+                let _ = events.send(CoreEvent::RoomsUpdated(cached));
+            }
+            RoomReconcileStatus::Completed
+        }
+        Ok(ReconcileCommitOutcome::RejectedStaleGeneration) => RoomReconcileStatus::Skipped,
+        Err(err) => {
+            warn!(room = %room_id.0, error = %err, "failed to persist m.fully_read recheck outcome");
+            RoomReconcileStatus::Failed
+        }
     }
 }
 

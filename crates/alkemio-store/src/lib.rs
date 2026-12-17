@@ -1218,7 +1218,7 @@ impl LocalStore {
             .query_row(
                 r#"
                 SELECT EXISTS(
-                    SELECT 1 FROM room_sync_state WHERE needs_reconcile = 1
+                    SELECT 1 FROM room_sync_state WHERE needs_reconcile = 1 OR needs_fully_read_recheck = 1
                     UNION ALL
                     SELECT 1 FROM room_dirty_targets
                 )
@@ -1561,64 +1561,7 @@ impl LocalStore {
             let prev_fully_read = room.fully_read_event_id;
             let prev_fully_read_ts = room.fully_read_up_to_ts_ms;
 
-            if let FullyReadRecheckOutcome::Confirmed {
-                expected_prev: expected_prev_marker,
-                server_marker: server_marker_opt,
-            } = rechecked_fully_read
-            {
-                match server_marker_opt {
-                    Some(server_marker) => {
-                        if room.fully_read_event_id == expected_prev_marker
-                            && expected_prev_marker != Some(server_marker)
-                        {
-                            // Causally verified fresh `GET .../m.fully_read` issued after the
-                            // missing marker was already committed: advance directly to the
-                            // server's monotonic head.
-                            room.fully_read_event_id = Some(server_marker);
-                            let resolved_ts = message_timestamp_on(&tx, &room_key, server_marker)?;
-                            room.fully_read_up_to_ts_ms = resolved_ts;
-                            if resolved_ts.is_none() {
-                                enqueue_dirty_target_if_not_missing_on(
-                                    &tx,
-                                    &room_key,
-                                    server_marker,
-                                )?;
-                            }
-                            tx.execute(
-                                "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
-                                params![room_key],
-                            )
-                            .map_err(sql_err)?;
-                        } else if room.fully_read_event_id != Some(server_marker) {
-                            // Marker moved concurrently while the recheck GET was in flight; fall
-                            // back safely to verified timestamp comparison.
-                            let merged = merge_fully_read_marker_on(
-                                &tx,
-                                &room_key,
-                                room.fully_read_event_id,
-                                server_marker,
-                            )?;
-                            room.fully_read_event_id = Some(merged);
-                            if let Some(ts) = message_timestamp_on(&tx, &room_key, merged)? {
-                                room.fully_read_up_to_ts_ms =
-                                    Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
-                            }
-                        }
-                    }
-                    None => {
-                        // Empty/404 probe did not confirm any server marker; release the dedupe
-                        // entries for `expected_prev_marker` so seeing the candidate again after
-                        // the account-data endpoint recovers can schedule a fresh probe.
-                        if let Some(prev_m) = expected_prev_marker {
-                            tx.execute(
-                                "DELETE FROM room_rechecked_markers WHERE room_id = ?1 AND missing_event_id = ?2",
-                                params![room_key, prev_m.0.to_string()],
-                            )
-                            .map_err(sql_err)?;
-                        }
-                    }
-                }
-            }
+            apply_fully_read_recheck_to_room_on(&tx, &room_key, &mut room, rechecked_fully_read)?;
 
             if let Some(latest) = latest_sent {
                 let prev_id_purged = prev_id.is_some_and(|pid| {
@@ -1669,6 +1612,83 @@ impl LocalStore {
         summary_updated |= resolve_pending_receipts_on(&tx, room_id)?;
         summary_updated |= preview_cleared;
 
+        tx.commit().map_err(sql_err)?;
+        Ok(ReconcileCommitOutcome::Committed { summary_updated })
+    }
+
+    /// Atomically applies the outcome of a causally fresh `GET .../account_data/m.fully_read`
+    /// probe AFTER timeline reconciliation has already committed and broadcast `TimelineUpdated`,
+    /// fenced by `(expected_membership_gen, expected_dirty_rev)`.
+    pub fn apply_fully_read_recheck(
+        &self,
+        room_id: RoomId,
+        expected_membership_gen: i64,
+        expected_dirty_rev: i64,
+        outcome: FullyReadRecheckOutcome,
+    ) -> DomainResult<ReconcileCommitOutcome> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let current_gen: Option<i64> = tx
+            .query_row(
+                "SELECT membership_gen FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if current_gen != Some(expected_membership_gen) {
+            return Ok(ReconcileCommitOutcome::RejectedStaleGeneration);
+        }
+
+        let recheck_mode: i64 = match outcome {
+            FullyReadRecheckOutcome::NotRequested => 0,
+            FullyReadRecheckOutcome::FailedRetry => 1,
+            FullyReadRecheckOutcome::Confirmed { .. } => 2,
+        };
+        let initial_recheck_flag: i64 = i64::from(recheck_mode == 1);
+        tx.execute(
+            r#"
+            INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev, needs_fully_read_recheck)
+            VALUES (?1, 0, ?2, ?3)
+            ON CONFLICT(room_id) DO UPDATE SET
+                needs_fully_read_recheck = CASE
+                    WHEN ?4 = 1 THEN 1
+                    WHEN ?4 = 2 AND room_sync_state.dirty_rev = ?2 THEN 0
+                    ELSE room_sync_state.needs_fully_read_recheck
+                END
+            "#,
+            params![room_key, expected_dirty_rev, initial_recheck_flag, recheck_mode],
+        )
+        .map_err(sql_err)?;
+
+        let mut summary_updated = false;
+        if let Some(raw_room) = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            && let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_room)
+        {
+            let prev_fully_read = room.fully_read_event_id;
+            let prev_fully_read_ts = room.fully_read_up_to_ts_ms;
+            apply_fully_read_recheck_to_room_on(&tx, &room_key, &mut room, outcome)?;
+            if room.fully_read_event_id != prev_fully_read
+                || room.fully_read_up_to_ts_ms != prev_fully_read_ts
+            {
+                let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+                tx.execute(
+                    "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![updated_json, now_ms(), room_key],
+                )
+                .map_err(sql_err)?;
+                summary_updated = true;
+            }
+        }
+        summary_updated |= resolve_pending_receipts_on(&tx, room_id)?;
         tx.commit().map_err(sql_err)?;
         Ok(ReconcileCommitOutcome::Committed { summary_updated })
     }
@@ -2956,6 +2976,68 @@ fn enqueue_dirty_target_if_not_missing_on(
     Ok(())
 }
 
+fn apply_fully_read_recheck_to_room_on(
+    tx: &rusqlite::Transaction<'_>,
+    room_key: &str,
+    room: &mut RoomSummary,
+    outcome: FullyReadRecheckOutcome,
+) -> DomainResult<()> {
+    let FullyReadRecheckOutcome::Confirmed {
+        expected_prev: expected_prev_marker,
+        server_marker: server_marker_opt,
+    } = outcome
+    else {
+        return Ok(());
+    };
+    match server_marker_opt {
+        Some(server_marker) => {
+            if room.fully_read_event_id == expected_prev_marker
+                && expected_prev_marker != Some(server_marker)
+            {
+                // Causally verified fresh `GET .../m.fully_read` issued after the missing marker
+                // was already committed: advance directly to the server's monotonic head.
+                room.fully_read_event_id = Some(server_marker);
+                let resolved_ts = message_timestamp_on(tx, room_key, server_marker)?;
+                room.fully_read_up_to_ts_ms = resolved_ts;
+                if resolved_ts.is_none() {
+                    enqueue_dirty_target_if_not_missing_on(tx, room_key, server_marker)?;
+                }
+                tx.execute(
+                    "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
+                    params![room_key],
+                )
+                .map_err(sql_err)?;
+            } else if room.fully_read_event_id != Some(server_marker) {
+                // Marker moved concurrently while the recheck GET was in flight; fall back safely
+                // to verified timestamp comparison.
+                let merged = merge_fully_read_marker_on(
+                    tx,
+                    room_key,
+                    room.fully_read_event_id,
+                    server_marker,
+                )?;
+                room.fully_read_event_id = Some(merged);
+                if let Some(ts) = message_timestamp_on(tx, room_key, merged)? {
+                    room.fully_read_up_to_ts_ms =
+                        Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
+                }
+            }
+        }
+        None => {
+            // Empty/404 probe did not confirm any server marker; release the dedupe entries for
+            // `expected_prev_marker` so seeing the candidate again after recovery schedules a fresh probe.
+            if let Some(prev_m) = expected_prev_marker {
+                tx.execute(
+                    "DELETE FROM room_rechecked_markers WHERE room_id = ?1 AND missing_event_id = ?2",
+                    params![room_key, prev_m.0.to_string()],
+                )
+                .map_err(sql_err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn schedule_fully_read_recheck_on(
     tx: &rusqlite::Transaction<'_>,
     room_key: &str,
@@ -3550,6 +3632,11 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
     .map_err(sql_err)?;
     tx.execute(
         "DELETE FROM room_my_reactions WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
         params![room_key],
     )
     .map_err(sql_err)?;
@@ -5098,6 +5185,72 @@ mod tests {
                 .unwrap()
                 .fully_read_event_id,
             Some(both_c)
+        );
+
+        // 6. Probe-only dirty state (`needs_reconcile = 0`, no dirty targets,
+        //    `needs_fully_read_recheck = 1`) MUST report `has_dirty_rooms() == true` so the
+        //    background retry timer never goes to sleep, AND `clear_room_sync_state_if_gen`
+        //    (history 403/404 cleanup) MUST release `room_rechecked_markers` so replaying the
+        //    same candidate after access recovers schedules a fresh probe!
+        let recov_uuid = Uuid::new_v4();
+        let recov_id = RoomId(recov_uuid);
+        let recov_a = MessageId(Uuid::new_v4());
+        let recov_c = MessageId(Uuid::new_v4());
+        let mut recov_room = sample_room(recov_uuid, RoomKind::Direct, false, 8100, 1);
+        recov_room.fully_read_event_id = Some(recov_a);
+        store.sync_rooms(&[recov_room.clone()]).unwrap();
+        let recov_snap = store.snapshot_dirty_room(recov_id).unwrap().unwrap();
+        let _ = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: recov_id,
+                items: &[],
+                event_timestamps: &[],
+                missing_events: &[recov_a],
+                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+                    expected_prev: Some(recov_a),
+                    server_marker: Some(recov_a),
+                },
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((recov_snap.membership_gen, recov_snap.dirty_rev)),
+                max_event_write_seq: Some(recov_snap.event_write_seq),
+                cleared_targets: &recov_snap.dirty_targets,
+            })
+            .unwrap();
+        assert!(!store.has_dirty_rooms().unwrap());
+        let mut recov_room_c = recov_room;
+        recov_room_c.fully_read_event_id = Some(recov_c);
+        store.sync_rooms(&[recov_room_c.clone()]).unwrap();
+        assert!(
+            store.has_dirty_rooms().unwrap(),
+            "probe-only needs_fully_read_recheck=1 must report has_dirty_rooms()==true"
+        );
+        // Simulate history 403/404 cleanup before the probe runs.
+        let before_403 = store.snapshot_dirty_room(recov_id).unwrap().unwrap();
+        assert!(
+            store
+                .clear_room_sync_state_if_gen(
+                    recov_id,
+                    before_403.membership_gen,
+                    before_403.dirty_rev,
+                    &before_403.dirty_targets,
+                )
+                .unwrap()
+        );
+        assert!(!store.has_dirty_rooms().unwrap());
+        // After access recovers, replaying the SAME candidate `recov_c` MUST schedule a probe!
+        store.sync_rooms(&[recov_room_c]).unwrap();
+        assert!(
+            store.has_dirty_rooms().unwrap(),
+            "clear_room_sync_state_if_gen must clear room_rechecked_markers so candidate retries"
+        );
+        assert!(
+            store
+                .snapshot_dirty_room(recov_id)
+                .unwrap()
+                .unwrap()
+                .needs_fully_read_recheck
         );
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.

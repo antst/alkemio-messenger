@@ -12806,6 +12806,12 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
     let server_marker_srv = server_marker.clone();
     let fail_probe_with_503 = Arc::new(AtomicBool::new(false));
     let fail_probe_with_503_srv = fail_probe_with_503.clone();
+    let gate_probe = Arc::new(AtomicBool::new(false));
+    let gate_probe_srv = gate_probe.clone();
+    let probe_entered = Arc::new(tokio::sync::Notify::new());
+    let probe_entered_srv = probe_entered.clone();
+    let release_probe = Arc::new(AtomicBool::new(false));
+    let release_probe_srv = release_probe.clone();
     let ev_fresh_msg = MessageId(Uuid::new_v4());
     let emit_fresh_msg = Arc::new(AtomicBool::new(false));
     let emit_fresh_msg_srv = emit_fresh_msg.clone();
@@ -12831,6 +12837,15 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         }
         if req.method == "GET" && req.path == fully_read_path {
             get_fully_read_hits_srv.fetch_add(1, Ordering::SeqCst);
+            if gate_probe_srv.load(Ordering::SeqCst) {
+                probe_entered_srv.notify_one();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !release_probe_srv.load(Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
             if fail_probe_with_503_srv.load(Ordering::SeqCst) {
                 return (503, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec());
             }
@@ -13014,24 +13029,39 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
     );
 
     // 3. Server advances to `ev_c`, and sync skips `ev_a_404` directly (`B -> C`).
-    //    First probe hits transient HTTP 503 while `/messages` returns `ev_fresh_msg`:
-    //    reconciliation MUST STILL commit `ev_fresh_msg` to the timeline AND retain
-    //    `needs_fully_read_recheck = 1` so the next reconcile retries the probe and advances to `ev_c`!
+    //    Gate the probe request while `/messages` returns `ev_fresh_msg`:
+    //    `ev_fresh_msg` MUST ALREADY be committed in `cached_timeline` BEFORE the gated probe is
+    //    released! Then release the probe with 503 -> `has_dirty_rooms()` MUST stay `true` so
+    //    retry recovers automatically and advances `fully_read_event_id` to `ev_c`!
+    let engine = Arc::new(engine);
     *server_marker.lock().unwrap() = ev_c;
+    gate_probe.store(true, Ordering::SeqCst);
+    release_probe.store(false, Ordering::SeqCst);
     fail_probe_with_503.store(true, Ordering::SeqCst);
     emit_fresh_msg.store(true, Ordering::SeqCst);
     acct_store
         .sync_rooms(&[make_sync_room(Some(ev_c))])
         .unwrap();
-    engine.reconcile_pending_rooms().await.unwrap();
-    assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 3);
+    let eng_bg = engine.clone();
+    let reconcile_task =
+        tokio::spawn(async move { eng_bg.reconcile_pending_rooms().await.unwrap() });
+    probe_entered.notified().await;
+    // BEFORE releasing the stalled probe, `ev_fresh_msg` MUST ALREADY be committed in SQLite!
     assert!(
         engine
             .cached_timeline(room_id, None, 20)
             .unwrap()
             .iter()
             .any(|m| m.id == ev_fresh_msg),
-        "transient 503 on m.fully_read probe must never stall timeline commit"
+        "stalled m.fully_read probe must never hold fetched messages before timeline commit"
+    );
+    release_probe.store(true, Ordering::SeqCst);
+    reconcile_task.await.unwrap();
+    gate_probe.store(false, Ordering::SeqCst);
+    assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 3);
+    assert!(
+        acct_store.has_dirty_rooms().unwrap(),
+        "probe-only failed 503 state must keep has_dirty_rooms()==true so background retry wakes"
     );
     assert!(
         acct_store
@@ -13047,6 +13077,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
     engine.reconcile_pending_rooms().await.unwrap();
     assert_eq!(event_a_hits.load(Ordering::SeqCst), 1);
     assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 4);
+    assert!(!acct_store.has_dirty_rooms().unwrap());
     let final_room = acct_store.get_room(room_id).unwrap().unwrap();
     assert_eq!(final_room.fully_read_event_id, Some(ev_c));
     assert_eq!(final_room.fully_read_up_to_ts_ms, Some(6000));
