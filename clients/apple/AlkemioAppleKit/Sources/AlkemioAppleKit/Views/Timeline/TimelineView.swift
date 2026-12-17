@@ -1,6 +1,9 @@
 import AlkemioFFI
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#endif
 
 /// Unified Telegram-grade Conversation Timeline & Composer canvas.
 public struct TimelineView: View {
@@ -1037,6 +1040,26 @@ struct MessageRowView: View {
                 store.beginReply(to: item)
             }
         }
+        #if os(macOS)
+        .overlay {
+            if !item.isRedacted {
+                MacMessageContextMenuOverlay(
+                    quickEmojis: quickEmojis,
+                    canEdit: isOutgoing,
+                    bodyPlain: item.bodyPlain,
+                    onReact: { emoji in
+                        RecentEmojiStore.shared.record(emoji)
+                        Task { await store.toggleReaction(on: item, emoji: emoji) }
+                    },
+                    onMoreEmojis: { showReactionPicker = true },
+                    onReply: { store.beginReply(to: item) },
+                    onOpenThread: { store.openThread(rootMessageId: item.id) },
+                    onEdit: { store.beginEdit(item: item) },
+                    onDelete: { showDeleteConfirmation = true }
+                )
+            }
+        }
+        #else
         .contextMenu {
             if !item.isRedacted {
                 Menu("React") {
@@ -1057,8 +1080,10 @@ struct MessageRowView: View {
                 Button("Open Thread") {
                     store.openThread(rootMessageId: item.id)
                 }
-                Button("Edit") {
-                    store.beginEdit(item: item)
+                if isOutgoing {
+                    Button("Edit") {
+                        store.beginEdit(item: item)
+                    }
                 }
                 Divider()
                 Button("Delete Message", role: .destructive) {
@@ -1066,6 +1091,7 @@ struct MessageRowView: View {
                 }
             }
         }
+        #endif
     }
 
     private var hoverActionBar: some View {
@@ -1202,3 +1228,166 @@ struct MessageRowView: View {
         }
     }
 }
+
+#if os(macOS)
+/// Intercepts right-click / Control-click anywhere on a message row (including over
+/// `.textSelection(.enabled)` text) so Alkemio's message context menu always appears
+/// without breaking left-click text selection, links, spoilers, or hover controls.
+private struct MacMessageContextMenuOverlay: NSViewRepresentable {
+    let quickEmojis: [String]
+    let canEdit: Bool
+    let bodyPlain: String
+    let onReact: (String) -> Void
+    let onMoreEmojis: () -> Void
+    let onReply: () -> Void
+    let onOpenThread: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+
+    func makeNSView(context: Context) -> RightClickCatcherView {
+        let view = RightClickCatcherView()
+        view.configure(from: self)
+        return view
+    }
+
+    func updateNSView(_ nsView: RightClickCatcherView, context: Context) {
+        nsView.configure(from: self)
+    }
+
+    @MainActor
+    final class RightClickCatcherView: NSView {
+        private var quickEmojis: [String] = []
+        private var canEdit: Bool = false
+        private var bodyPlain: String = ""
+        private var onReact: ((String) -> Void)?
+        private var onMoreEmojis: (() -> Void)?
+        private var onReply: (() -> Void)?
+        private var onOpenThread: (() -> Void)?
+        private var onEdit: (() -> Void)?
+        private var onDelete: (() -> Void)?
+
+        func configure(from parent: MacMessageContextMenuOverlay) {
+            quickEmojis = parent.quickEmojis
+            canEdit = parent.canEdit
+            bodyPlain = parent.bodyPlain
+            onReact = parent.onReact
+            onMoreEmojis = parent.onMoreEmojis
+            onReply = parent.onReply
+            onOpenThread = parent.onOpenThread
+            onEdit = parent.onEdit
+            onDelete = parent.onDelete
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let event = NSApp.currentEvent else { return nil }
+            let isContextClick = event.type == .rightMouseDown
+                || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+            guard isContextClick else { return nil }
+            let local = convert(point, from: superview)
+            return bounds.contains(local) ? self : nil
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            let menu = NSMenu(title: "Message")
+            menu.autoenablesItems = false
+
+            if let textView = window?.firstResponder as? NSTextView {
+                let range = textView.selectedRange()
+                let ns = textView.string as NSString
+                if range.length > 0 && NSMaxRange(range) <= ns.length {
+                    let selected = ns.substring(with: range)
+                    if !selected.isEmpty {
+                        let copySel = NSMenuItem(
+                            title: "Copy Selected Text",
+                            action: #selector(copySelectedText(_:)),
+                            keyEquivalent: ""
+                        )
+                        copySel.target = self
+                        copySel.representedObject = selected
+                        menu.addItem(copySel)
+                    }
+                }
+            }
+
+            if !bodyPlain.isEmpty {
+                let copyMsg = NSMenuItem(
+                    title: "Copy Message",
+                    action: #selector(copyFullMessage(_:)),
+                    keyEquivalent: ""
+                )
+                copyMsg.target = self
+                menu.addItem(copyMsg)
+                menu.addItem(.separator())
+            }
+
+            let reactSub = NSMenu(title: "React")
+            for emoji in quickEmojis {
+                let item = NSMenuItem(
+                    title: emoji,
+                    action: #selector(reactWithEmoji(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = emoji
+                reactSub.addItem(item)
+            }
+            reactSub.addItem(.separator())
+            let moreItem = NSMenuItem(
+                title: "More Emojis…",
+                action: #selector(openMoreEmojis(_:)),
+                keyEquivalent: ""
+            )
+            moreItem.target = self
+            reactSub.addItem(moreItem)
+
+            let reactRoot = NSMenuItem(title: "React", action: nil, keyEquivalent: "")
+            reactRoot.submenu = reactSub
+            menu.addItem(reactRoot)
+
+            let replyItem = NSMenuItem(title: "Reply", action: #selector(triggerReply(_:)), keyEquivalent: "")
+            replyItem.target = self
+            menu.addItem(replyItem)
+
+            let threadItem = NSMenuItem(title: "Open Thread", action: #selector(triggerOpenThread(_:)), keyEquivalent: "")
+            threadItem.target = self
+            menu.addItem(threadItem)
+
+            if canEdit {
+                let editItem = NSMenuItem(title: "Edit", action: #selector(triggerEdit(_:)), keyEquivalent: "")
+                editItem.target = self
+                menu.addItem(editItem)
+            }
+
+            menu.addItem(.separator())
+
+            let deleteItem = NSMenuItem(title: "Delete Message", action: #selector(triggerDelete(_:)), keyEquivalent: "")
+            deleteItem.target = self
+            menu.addItem(deleteItem)
+
+            return menu
+        }
+
+        @objc private func copySelectedText(_ sender: NSMenuItem) {
+            guard let text = sender.representedObject as? String else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+
+        @objc private func copyFullMessage(_ sender: Any?) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(bodyPlain, forType: .string)
+        }
+
+        @objc private func reactWithEmoji(_ sender: NSMenuItem) {
+            guard let emoji = sender.representedObject as? String else { return }
+            onReact?(emoji)
+        }
+
+        @objc private func openMoreEmojis(_ sender: Any?) { onMoreEmojis?() }
+        @objc private func triggerReply(_ sender: Any?) { onReply?() }
+        @objc private func triggerOpenThread(_ sender: Any?) { onOpenThread?() }
+        @objc private func triggerEdit(_ sender: Any?) { onEdit?() }
+        @objc private func triggerDelete(_ sender: Any?) { onDelete?() }
+    }
+}
+#endif
