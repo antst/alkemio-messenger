@@ -1795,7 +1795,6 @@ impl MessengerEngine {
                         &active_unconf_bg,
                         &pending_bg,
                         &completed_bg,
-                        None,
                     )
                     .await;
                     in_flight_guard.finish(&res, res.is_ok());
@@ -1826,7 +1825,6 @@ impl MessengerEngine {
                         &push_locks_bg,
                         &push_subs_bg,
                         &pending_bg,
-                        None,
                     )
                     .await;
                     in_flight_guard.finish(&res, res.is_ok());
@@ -4465,7 +4463,6 @@ impl MessengerEngine {
                         &active_unconf,
                         &pending_push,
                         &completed,
-                        None,
                     )
                     .await;
                     guard.finish(&res, res.is_ok());
@@ -4488,7 +4485,6 @@ impl MessengerEngine {
                         &push_locks,
                         &push_subs,
                         &pending_unconf,
-                        None,
                     )
                     .await;
                     guard.finish(&res, res.is_ok());
@@ -5975,6 +5971,14 @@ async fn execute_pending_matrix_logout(
     }
 }
 
+enum PushCleanupExec {
+    Finished(DomainResult<()>),
+    Deferred {
+        resolved: (String, bool, Option<DomainError>),
+        start_attempt: usize,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_or_coalesce_push_unsubscribe(
     sub_key: PushSubKey,
@@ -6019,34 +6023,38 @@ async fn run_or_coalesce_push_unsubscribe(
                         return Err(err);
                     }
                 };
-                // Decide foreground vs background strictly AT LOCK ACQUISITION (no pre-snapshot
-                // race): if a newer session holds `(actor, endpoint)` lock for a push registration,
-                // hand the claimed `InFlightGuard` off to a background task that preserves the
-                // lock guard and return `Ok(())` immediately to the targeted logout retry.
-                match lock_state.try_lock_for_cleanup(defer_for_session).await {
-                    Some(first_guard) => {
-                        let res = execute_pending_push_unsubscribe_resolved(
-                            sub_key,
-                            item_seq,
-                            &endpoint,
-                            &latest_tokens,
-                            resolved,
-                            &http,
-                            &graphql_url,
-                            &lock_state,
-                            &active_push_subscriptions,
-                            &active_unconfirmed_endpoints,
-                            &pending_push_unsubscribes,
-                            &completed_orphan_unsubscribes,
-                            Some(first_guard),
-                        )
-                        .await;
+                // Decide foreground vs background strictly AT EVERY LOCK ACQUISITION (attempt 0
+                // AND attempt 1 after a 401 refresh): if a newer session holds `(actor, endpoint)`
+                // lock for a push registration, hand the claimed `InFlightGuard` off to a
+                // background task and return `Ok(())` immediately to the targeted logout retry.
+                match execute_pending_push_unsubscribe_resolved(
+                    sub_key,
+                    item_seq,
+                    &endpoint,
+                    &latest_tokens,
+                    resolved,
+                    &http,
+                    &graphql_url,
+                    &lock_state,
+                    &active_push_subscriptions,
+                    &active_unconfirmed_endpoints,
+                    &pending_push_unsubscribes,
+                    &completed_orphan_unsubscribes,
+                    defer_for_session,
+                    0,
+                )
+                .await
+                {
+                    PushCleanupExec::Finished(res) => {
                         guard.finish(&res, res.is_ok());
                         return res;
                     }
-                    None => {
+                    PushCleanupExec::Deferred {
+                        resolved,
+                        start_attempt,
+                    } => {
                         tokio::spawn(async move {
-                            let res = execute_pending_push_unsubscribe_resolved(
+                            let res = match execute_pending_push_unsubscribe_resolved(
                                 sub_key,
                                 item_seq,
                                 &endpoint,
@@ -6060,8 +6068,15 @@ async fn run_or_coalesce_push_unsubscribe(
                                 &pending_push_unsubscribes,
                                 &completed_orphan_unsubscribes,
                                 None,
+                                start_attempt,
                             )
-                            .await;
+                            .await
+                            {
+                                PushCleanupExec::Finished(res) => res,
+                                PushCleanupExec::Deferred { .. } => {
+                                    unreachable!("defer_for_session=None never defers")
+                                }
+                            };
                             guard.finish(&res, res.is_ok());
                         });
                         return Ok(());
@@ -6131,7 +6146,6 @@ async fn execute_pending_push_unsubscribe(
     active_unconfirmed_endpoints: &RwLock<HashMap<PushUnconfirmedKey, UnconfirmedPushSpec>>,
     pending_push_unsubscribes: &Mutex<PendingPushUnsubscribes>,
     completed_orphan_unsubscribes: &Mutex<HashSet<PushSubKey>>,
-    initial_lock_guard: Option<OwnedMutexGuard<()>>,
 ) -> DomainResult<()> {
     let resolved = match resolve_push_cleanup_tokens(tokens).await {
         Ok(ok) => ok,
@@ -6146,7 +6160,7 @@ async fn execute_pending_push_unsubscribe(
         }
     };
     let lock_state = push_lock_for(push_locks, sub_key.0, endpoint);
-    execute_pending_push_unsubscribe_resolved(
+    match execute_pending_push_unsubscribe_resolved(
         sub_key,
         item_seq,
         endpoint,
@@ -6159,9 +6173,14 @@ async fn execute_pending_push_unsubscribe(
         active_unconfirmed_endpoints,
         pending_push_unsubscribes,
         completed_orphan_unsubscribes,
-        initial_lock_guard,
+        None,
+        0,
     )
     .await
+    {
+        PushCleanupExec::Finished(res) => res,
+        PushCleanupExec::Deferred { .. } => unreachable!("defer_for_session=None never defers"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6178,16 +6197,19 @@ async fn execute_pending_push_unsubscribe_resolved(
     active_unconfirmed_endpoints: &RwLock<HashMap<PushUnconfirmedKey, UnconfirmedPushSpec>>,
     pending_push_unsubscribes: &Mutex<PendingPushUnsubscribes>,
     completed_orphan_unsubscribes: &Mutex<HashSet<PushSubKey>>,
-    mut initial_lock_guard: Option<OwnedMutexGuard<()>>,
-) -> DomainResult<()> {
+    defer_for_session: Option<Uuid>,
+    start_attempt: usize,
+) -> PushCleanupExec {
     let (mut bearer, can_refresh_on_401, fallback_refresh_err) = resolved;
     let sub_id_str = sub_key.1.to_string();
 
-    for attempt in 0..2 {
+    for attempt in start_attempt..2 {
         let outcome = {
-            let _push_guard = match initial_lock_guard.take() {
-                Some(g) => g,
-                None => lock_state.lock.clone().lock_owned().await,
+            let Some(_push_guard) = lock_state.try_lock_for_cleanup(defer_for_session).await else {
+                return PushCleanupExec::Deferred {
+                    resolved: (bearer, can_refresh_on_401, fallback_refresh_err),
+                    start_attempt: attempt,
+                };
             };
             let (should_run, active_unconfirmed_tags) = {
                 let active_subs = active_push_subscriptions.read().await;
@@ -6213,7 +6235,7 @@ async fn execute_pending_push_unsubscribe_resolved(
                 }
             };
             if !should_run {
-                return Ok(());
+                return PushCleanupExec::Finished(Ok(()));
             }
             let cleanup_gql = AlkemioGraphqlClient::new(
                 http.clone(),
@@ -6224,6 +6246,9 @@ async fn execute_pending_push_unsubscribe_resolved(
             // same `(actor, endpoint)`, resolve it via read-only `viewer.pushSubscriptions`
             // matching its `[alkemio-reg:<uuid>]` tag BEFORE deleting `sub_key.1` (`server-go`
             // reuses `sub_key.1` on endpoint re-registration, `push.sql:16`).
+            // Reserve `NotFound` success strictly for `unsubscribe_push` itself so a `NotFound`
+            // error from `list_push_subscriptions` is treated as a retryable failure and never
+            // marks the still-queued unsubscribe complete.
             let superseded_by_unconfirmed = if !active_unconfirmed_tags.is_empty() {
                 match cleanup_gql.list_push_subscriptions().await {
                     Ok(subs) => Ok(subs.into_iter().any(|sub| {
@@ -6243,23 +6268,23 @@ async fn execute_pending_push_unsubscribe_resolved(
                     if pending.get(&sub_key).is_some_and(|e| e.seq == item_seq) {
                         pending.remove(&sub_key);
                     }
-                    Ok(true)
+                    Ok(())
                 }
-                Ok(false) => {
-                    let res = cleanup_gql.unsubscribe_push(sub_key.1).await;
-                    if matches!(res, Ok(_) | Err(DomainError::NotFound(_))) {
+                Ok(false) => match cleanup_gql.unsubscribe_push(sub_key.1).await {
+                    Ok(_) | Err(DomainError::NotFound(_)) => {
                         let mut pending = pending_push_unsubscribes.lock().await;
                         if pending.get(&sub_key).is_some_and(|e| e.seq == item_seq) {
                             pending.remove(&sub_key);
                         }
+                        Ok(())
                     }
-                    res
-                }
+                    Err(err) => Err(err),
+                },
                 Err(err) => Err(err),
             }
         };
         match outcome {
-            Ok(_) | Err(DomainError::NotFound(_)) => return Ok(()),
+            Ok(()) => return PushCleanupExec::Finished(Ok(())),
             Err(DomainError::Unauthenticated(_)) if attempt == 0 && can_refresh_on_401 => {
                 if let PushCleanupTokens::Logout(provider) = tokens {
                     match provider.refresh_rejected(&bearer).await {
@@ -6271,11 +6296,13 @@ async fn execute_pending_push_unsubscribe_resolved(
                                 error = %err,
                                 "remote push unsubscribe 401 refresh failed; retained for retry"
                             );
-                            return Err(err);
+                            return PushCleanupExec::Finished(Err(err));
                         }
                     }
                 } else {
-                    return Err(DomainError::Unauthenticated("static token rejected".into()));
+                    return PushCleanupExec::Finished(Err(DomainError::Unauthenticated(
+                        "static token rejected".into(),
+                    )));
                 }
             }
             Err(DomainError::Unauthenticated(_)) if fallback_refresh_err.is_some() => {
@@ -6286,7 +6313,7 @@ async fn execute_pending_push_unsubscribe_resolved(
                     error = %err,
                     "remote push unsubscribe fallback bearer rejected; retained for retry"
                 );
-                return Err(err);
+                return PushCleanupExec::Finished(Err(err));
             }
             Err(err) => {
                 warn!(
@@ -6295,11 +6322,11 @@ async fn execute_pending_push_unsubscribe_resolved(
                     error = %err,
                     "remote push unsubscribe failed; retained for retry"
                 );
-                return Err(err);
+                return PushCleanupExec::Finished(Err(err));
             }
         }
     }
-    Ok(())
+    PushCleanupExec::Finished(Ok(()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6338,28 +6365,32 @@ async fn run_or_coalesce_unconfirmed_push_cleanup(
                         return Err(err);
                     }
                 };
-                match lock_state.try_lock_for_cleanup(defer_for_session).await {
-                    Some(first_guard) => {
-                        let res = execute_pending_unconfirmed_push_cleanup_resolved(
-                            unconf_key,
-                            item_seq,
-                            &spec,
-                            &latest_tokens,
-                            resolved,
-                            &http,
-                            &graphql_url,
-                            &lock_state,
-                            &active_push_subscriptions,
-                            &pending_unconfirmed_push_cleanups,
-                            Some(first_guard),
-                        )
-                        .await;
+                match execute_pending_unconfirmed_push_cleanup_resolved(
+                    unconf_key,
+                    item_seq,
+                    &spec,
+                    &latest_tokens,
+                    resolved,
+                    &http,
+                    &graphql_url,
+                    &lock_state,
+                    &active_push_subscriptions,
+                    &pending_unconfirmed_push_cleanups,
+                    defer_for_session,
+                    0,
+                )
+                .await
+                {
+                    PushCleanupExec::Finished(res) => {
                         guard.finish(&res, res.is_ok());
                         return res;
                     }
-                    None => {
+                    PushCleanupExec::Deferred {
+                        resolved,
+                        start_attempt,
+                    } => {
                         tokio::spawn(async move {
-                            let res = execute_pending_unconfirmed_push_cleanup_resolved(
+                            let res = match execute_pending_unconfirmed_push_cleanup_resolved(
                                 unconf_key,
                                 item_seq,
                                 &spec,
@@ -6371,8 +6402,15 @@ async fn run_or_coalesce_unconfirmed_push_cleanup(
                                 &active_push_subscriptions,
                                 &pending_unconfirmed_push_cleanups,
                                 None,
+                                start_attempt,
                             )
-                            .await;
+                            .await
+                            {
+                                PushCleanupExec::Finished(res) => res,
+                                PushCleanupExec::Deferred { .. } => {
+                                    unreachable!("defer_for_session=None never defers")
+                                }
+                            };
                             guard.finish(&res, res.is_ok());
                         });
                         return Ok(());
@@ -6430,11 +6468,10 @@ async fn execute_pending_unconfirmed_push_cleanup(
     push_locks: &PushLocks,
     active_push_subscriptions: &RwLock<ActivePushSubscriptions>,
     pending_unconfirmed_push_cleanups: &Mutex<PendingUnconfirmedPushCleanups>,
-    initial_lock_guard: Option<OwnedMutexGuard<()>>,
 ) -> DomainResult<()> {
     let resolved = resolve_push_cleanup_tokens(tokens).await?;
     let lock_state = push_lock_for(push_locks, unconf_key.0, &spec.endpoint);
-    execute_pending_unconfirmed_push_cleanup_resolved(
+    match execute_pending_unconfirmed_push_cleanup_resolved(
         unconf_key,
         item_seq,
         spec,
@@ -6445,9 +6482,14 @@ async fn execute_pending_unconfirmed_push_cleanup(
         &lock_state,
         active_push_subscriptions,
         pending_unconfirmed_push_cleanups,
-        initial_lock_guard,
+        None,
+        0,
     )
     .await
+    {
+        PushCleanupExec::Finished(res) => res,
+        PushCleanupExec::Deferred { .. } => unreachable!("defer_for_session=None never defers"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6462,15 +6504,19 @@ async fn execute_pending_unconfirmed_push_cleanup_resolved(
     lock_state: &Arc<PushEndpointLockState>,
     active_push_subscriptions: &RwLock<ActivePushSubscriptions>,
     pending_unconfirmed_push_cleanups: &Mutex<PendingUnconfirmedPushCleanups>,
-    mut initial_lock_guard: Option<OwnedMutexGuard<()>>,
-) -> DomainResult<()> {
+    defer_for_session: Option<Uuid>,
+    start_attempt: usize,
+) -> PushCleanupExec {
     let (mut bearer, can_refresh_on_401, fallback_refresh_err) = resolved;
 
-    for attempt in 0..2 {
+    for attempt in start_attempt..2 {
         let outcome = {
-            let _actor_guard = match initial_lock_guard.take() {
-                Some(g) => g,
-                None => lock_state.lock.clone().lock_owned().await,
+            let Some(_actor_guard) = lock_state.try_lock_for_cleanup(defer_for_session).await
+            else {
+                return PushCleanupExec::Deferred {
+                    resolved: (bearer, can_refresh_on_401, fallback_refresh_err),
+                    start_attempt: attempt,
+                };
             };
             let still_pending = pending_unconfirmed_push_cleanups
                 .lock()
@@ -6478,7 +6524,7 @@ async fn execute_pending_unconfirmed_push_cleanup_resolved(
                 .get(&unconf_key)
                 .is_some_and(|e| e.seq == item_seq);
             if !still_pending {
-                return Ok(());
+                return PushCleanupExec::Finished(Ok(()));
             }
             let cleanup_gql = AlkemioGraphqlClient::new(
                 http.clone(),
@@ -6524,21 +6570,26 @@ async fn execute_pending_unconfirmed_push_cleanup_resolved(
             res
         };
         match outcome {
-            Ok(()) => return Ok(()),
+            Ok(()) => return PushCleanupExec::Finished(Ok(())),
             Err(DomainError::Unauthenticated(_)) if attempt == 0 && can_refresh_on_401 => {
                 if let PushCleanupTokens::Logout(provider) = tokens {
-                    bearer = provider.refresh_rejected(&bearer).await?;
+                    match provider.refresh_rejected(&bearer).await {
+                        Ok(next_tok) => bearer = next_tok,
+                        Err(err) => return PushCleanupExec::Finished(Err(err)),
+                    }
                 } else {
-                    return Err(DomainError::Unauthenticated("static token rejected".into()));
+                    return PushCleanupExec::Finished(Err(DomainError::Unauthenticated(
+                        "static token rejected".into(),
+                    )));
                 }
             }
             Err(DomainError::Unauthenticated(_)) if fallback_refresh_err.is_some() => {
-                return Err(fallback_refresh_err.unwrap());
+                return PushCleanupExec::Finished(Err(fallback_refresh_err.unwrap()));
             }
-            Err(err) => return Err(err),
+            Err(err) => return PushCleanupExec::Finished(Err(err)),
         }
     }
-    Ok(())
+    PushCleanupExec::Finished(Ok(()))
 }
 
 fn now_ms() -> i64 {

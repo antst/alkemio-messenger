@@ -15975,3 +15975,472 @@ async fn logout_handle_defers_at_lock_acquisition_on_opposite_order_and_preserve
     srv.abort();
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn logout_handle_defers_on_attempt1_after_graphql_401_refresh() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    let base_srv = base.to_string();
+
+    let sub_id = Uuid::new_v4();
+    let a_refresh_started = Arc::new(tokio::sync::Notify::new());
+    let a_refresh_release = Arc::new(tokio::sync::Notify::new());
+    let b_sub_started = Arc::new(tokio::sync::Notify::new());
+    let b_sub_release = Arc::new(tokio::sync::Notify::new());
+    let unsub_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let a_ref_started_srv = a_refresh_started.clone();
+    let a_ref_release_srv = a_refresh_release.clone();
+    let b_started_srv = b_sub_started.clone();
+    let b_release_srv = b_sub_release.clone();
+    let unsub_auths_srv = unsub_auths.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_srv.trim_end_matches('/').to_string();
+            let a_ref_started = a_ref_started_srv.clone();
+            let a_ref_release = a_ref_release_srv.clone();
+            let b_started = b_started_srv.clone();
+            let b_release = b_release_srv.clone();
+            let unsub_auths = unsub_auths_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp_buf = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = socket.read(&mut tmp_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp_buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                let (status, body) = if path == "/_matrix/client/v1/auth_metadata" {
+                    (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/oauth2/auth","token_endpoint":"{base_url}/oauth2/token"}}"#
+                        ),
+                    )
+                } else if path == "/oauth2/token" {
+                    // Pause between attempt 0's 401 and attempt 1's lock re-acquisition so B can
+                    // start registering the same endpoint while A refreshes!
+                    a_ref_started.notify_one();
+                    a_ref_release.notified().await;
+                    (
+                        200,
+                        r#"{"access_token":"at-a-rot","token_type":"Bearer","expires_in":3600,"refresh_token":"rt-a-rot"}"#.to_string(),
+                    )
+                } else if path == "/_matrix/client/v3/logout" && auth == "Bearer at-a" {
+                    (
+                        401,
+                        r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#.to_string(),
+                    )
+                } else if path == "/_matrix/client/v3/logout" {
+                    (200, "{}".to_string())
+                } else if path == "/graphql" && req_body.contains("unsubscribePush") {
+                    if auth == "Bearer at-a" {
+                        (
+                            401,
+                            r#"{"errors":[{"message":"unauthorized"}]}"#.to_string(),
+                        )
+                    } else {
+                        unsub_auths.lock().unwrap().push(auth);
+                        (200, r#"{"data":{"unsubscribePush":true}}"#.to_string())
+                    }
+                } else if path == "/graphql"
+                    && req_body.contains("subscribePush")
+                    && !req_body.contains("unsubscribePush")
+                {
+                    if auth == "Bearer at-b" {
+                        b_started.notify_one();
+                        b_release.notified().await;
+                    }
+                    (
+                        200,
+                        format!(
+                            r#"{{"data":{{"subscribePush":{{"id":"{sub_id}","transport":"apns","status":"ACTIVE","userAgent":null}}}}}}"#
+                        ),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                format!("127.0.0.1:{port}"),
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+
+    let same_actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-401-a".into()),
+            access_token: "at-a".into(),
+            refresh_token: Some("rt-a".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(alkemio_domain::PushTransport::Apns, "ep-401", Some("a"))
+        .await
+        .unwrap();
+
+    // 1. A begins logout and hits 401 on attempt 0 -> releases endpoint lock and pauses in refresh.
+    let handle_a = engine.begin_logout().await.unwrap();
+    let engine_a = engine.clone();
+    let handle_a_task = handle_a.clone();
+    let a_finish = tokio::spawn(async move { engine_a.finish_logout(&handle_a_task).await });
+    a_refresh_started.notified().await;
+
+    // 2. While A is refreshing after the 401, Session B (same account) signs in and stalls inside
+    //    `register_push_token("ep-401")`, acquiring the endpoint lock before A's attempt 1!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-401-b".into()),
+            access_token: "at-b".into(),
+            refresh_token: Some("rt-b".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    let engine_reg = engine.clone();
+    let reg_b = tokio::spawn(async move {
+        engine_reg
+            .register_push_token(alkemio_domain::PushTransport::Apns, "ep-401", Some("b"))
+            .await
+    });
+    b_sub_started.notified().await;
+
+    // 3. Release A's refresh: attempt 1 MUST defer at lock re-acquisition instead of blocking on B!
+    a_refresh_release.notify_one();
+    let revoked_a = tokio::time::timeout(std::time::Duration::from_secs(3), a_finish)
+        .await
+        .expect("A attempt 1 after 401 refresh must defer instead of stalling on B")
+        .unwrap()
+        .expect("A logout should succeed")
+        .expect("A logout should return rotated session");
+    assert_eq!(revoked_a.access_token, "at-a-rot");
+    assert!(!reg_b.is_finished(), "B must still be stalled");
+
+    // 4. Release B -> B installs `sub_id`, A's deferred attempt 1 never deletes B's active sub.
+    b_sub_release.notify_one();
+    let _ = reg_b.await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        unsub_auths.lock().unwrap().is_empty(),
+        "A's deferred attempt 1 must not delete B's subscription, saw {:?}",
+        *unsub_auths.lock().unwrap()
+    );
+
+    engine.logout().await.unwrap();
+    assert_eq!(
+        *unsub_auths.lock().unwrap(),
+        vec!["Bearer at-b".to_string()]
+    );
+    srv.abort();
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn logout_handle_lookup_not_found_does_not_wedge_shutdown() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let sub_id = Uuid::new_v4();
+    let a_unsub_500 = Arc::new(AtomicBool::new(true));
+    let lookup_not_found = Arc::new(AtomicBool::new(true));
+    let server_sub_ua = Arc::new(std::sync::Mutex::new(String::new()));
+    let unsub_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let a_unsub_srv = a_unsub_500.clone();
+    let lookup_nf_srv = lookup_not_found.clone();
+    let server_ua_srv = server_sub_ua.clone();
+    let unsub_auths_srv = unsub_auths.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let a_unsub = a_unsub_srv.clone();
+            let lookup_nf = lookup_nf_srv.clone();
+            let server_ua = server_ua_srv.clone();
+            let unsub_auths = unsub_auths_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp_buf = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = socket.read(&mut tmp_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp_buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                if path == "/graphql"
+                    && req_body.contains("subscribePush")
+                    && !req_body.contains("unsubscribePush")
+                    && auth == "Bearer at-b"
+                {
+                    // Drop B's registration socket BEFORE committing on the server so B records
+                    // an active unconfirmed registration while `sub_id` still belongs to A.
+                    drop(socket);
+                    return;
+                }
+
+                let (status, body) = if path == "/_matrix/client/v3/logout" {
+                    (200, "{}".to_string())
+                } else if path == "/graphql" && req_body.contains("unsubscribePush") {
+                    if a_unsub.swap(false, Ordering::SeqCst) {
+                        (500, r#"{"error":"transient push"}"#.to_string())
+                    } else {
+                        unsub_auths.lock().unwrap().push(auth);
+                        (200, r#"{"data":{"unsubscribePush":true}}"#.to_string())
+                    }
+                } else if path == "/graphql" && req_body.contains("pushSubscriptions") {
+                    if lookup_nf.swap(false, Ordering::SeqCst) {
+                        (
+                            200,
+                            r#"{"errors":[{"message":"viewer not found","extensions":{"code":"NOT_FOUND"}}]}"#.to_string(),
+                        )
+                    } else {
+                        let cur_ua = server_ua.lock().unwrap().clone();
+                        let payload = serde_json::json!({
+                            "data": {
+                                "viewer": {
+                                    "pushSubscriptions": [{
+                                        "id": sub_id.to_string(),
+                                        "transport": "apns",
+                                        "status": "ACTIVE",
+                                        "userAgent": cur_ua,
+                                    }]
+                                }
+                            }
+                        });
+                        (200, payload.to_string())
+                    }
+                } else if path == "/graphql" && req_body.contains("subscribePush") {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(req_body)
+                        && let Some(ua) = parsed
+                            .get("variables")
+                            .and_then(|v| v.get("userAgent"))
+                            .and_then(|v| v.as_str())
+                    {
+                        *server_ua.lock().unwrap() = ua.to_string();
+                    }
+                    (
+                        200,
+                        format!(
+                            r#"{{"data":{{"subscribePush":{{"id":"{sub_id}","transport":"apns","status":"ACTIVE","userAgent":null}}}}}}"#
+                        ),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            format!("127.0.0.1:{port}"),
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+
+    let same_actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-nf-a".into()),
+            access_token: "at-a".into(),
+            refresh_token: Some("rt-a".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(alkemio_domain::PushTransport::Apns, "ep-nf", Some("a"))
+        .await
+        .unwrap();
+
+    // 1. A logs out with failing `unsubscribePush` (leaving A's pending unsubscribe queued).
+    let handle_a = engine.begin_logout().await.unwrap();
+    assert!(engine.finish_logout(&handle_a).await.is_err());
+
+    // 2. B signs in under the same account and hits a lost-response `subscribePush("ep-nf")`,
+    //    so A's next retry must query `viewer.pushSubscriptions`.
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-nf-b".into()),
+            access_token: "at-b".into(),
+            refresh_token: Some("rt-b".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .register_push_token(alkemio_domain::PushTransport::Apns, "ep-nf", Some("b"))
+            .await
+            .is_err()
+    );
+
+    // 3. First `viewer.pushSubscriptions` lookup returns GraphQL `NOT_FOUND`: A's retry MUST return
+    //    `Err(NotFound)` (NOT mark the queued entry Done(Ok(()))!).
+    let err = engine
+        .finish_logout(&handle_a)
+        .await
+        .expect_err("NOT_FOUND from viewer.pushSubscriptions lookup must be a retryable failure");
+    assert!(
+        matches!(err, alkemio_domain::DomainError::NotFound(_)),
+        "expected NotFound, got {err:?}"
+    );
+
+    // 4. Subsequent graceful `shutdown()` retries the queued unsubscribe (lookup now succeeds,
+    //    `unsubscribePush` succeeds) and exits cleanly without wedging!
+    tokio::time::timeout(std::time::Duration::from_secs(3), engine.shutdown())
+        .await
+        .expect("shutdown must not wedge after a NOT_FOUND lookup error")
+        .expect("shutdown should drain the retried unsubscribe cleanly");
+    assert_eq!(
+        *unsub_auths.lock().unwrap(),
+        vec!["Bearer at-a".to_string()]
+    );
+    srv.abort();
+}
