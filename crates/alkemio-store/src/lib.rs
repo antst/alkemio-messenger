@@ -490,6 +490,7 @@ impl LocalStore {
                         &room_key,
                         prev.fully_read_event_id,
                         inc_id,
+                        true,
                     )?),
                 };
                 // Monotonically preserve peer read receipts (`✓✓` read watermark); if an incoming
@@ -1676,11 +1677,15 @@ impl LocalStore {
         let new_ts = message_timestamp_on(&tx, &room_key, fully_read_event_id)?;
 
         // 1. Advance `m.fully_read` monotonically (completely independent of `m.read` receipts).
+        //    HTTP read-back (`GET .../m.fully_read`) can arrive out of order, so pass
+        //    `allow_replace_missing_prev = false`: a delayed GET must never replace a missing 404
+        //    marker without verified timestamp ordering.
         room.fully_read_event_id = Some(merge_fully_read_marker_on(
             &tx,
             &room_key,
             room.fully_read_event_id,
             fully_read_event_id,
+            false,
         )?);
         if let Some(fr_id) = room.fully_read_event_id {
             let resolved_fr_ts = if fr_id == fully_read_event_id {
@@ -2828,6 +2833,7 @@ fn merge_fully_read_marker_on(
     room_key: &str,
     prev_id: Option<MessageId>,
     inc_id: MessageId,
+    allow_replace_missing_prev: bool,
 ) -> DomainResult<MessageId> {
     let Some(prev_id) = prev_id else {
         return Ok(inc_id);
@@ -2835,12 +2841,17 @@ fn merge_fully_read_marker_on(
     if prev_id == inc_id {
         return Ok(prev_id);
     }
+    let pending_kind = if allow_replace_missing_prev {
+        "sync_fully_read"
+    } else {
+        "fully_read"
+    };
     let inc_ts = message_timestamp_on(tx, room_key, inc_id)?;
     let prev_ts = message_timestamp_on(tx, room_key, prev_id)?;
     match (inc_ts, prev_ts) {
         (Some(it), Some(pt)) if it >= pt => {
             tx.execute(
-                "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = 'fully_read' AND event_id = ?2",
+                "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind IN ('fully_read', 'sync_fully_read') AND event_id = ?2",
                 params![room_key, inc_id.0.to_string()],
             )
             .map_err(sql_err)?;
@@ -2848,19 +2859,25 @@ fn merge_fully_read_marker_on(
         }
         (Some(_), Some(_)) => Ok(prev_id),
         (Some(_), None) if is_event_missing_on(tx, room_key, prev_id)? => {
-            tx.execute(
-                "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = 'fully_read' AND event_id = ?2",
-                params![room_key, inc_id.0.to_string()],
-            )
-            .map_err(sql_err)?;
-            Ok(inc_id)
+            if allow_replace_missing_prev {
+                tx.execute(
+                    "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind IN ('fully_read', 'sync_fully_read') AND event_id = ?2",
+                    params![room_key, inc_id.0.to_string()],
+                )
+                .map_err(sql_err)?;
+                Ok(inc_id)
+            } else {
+                // Delayed out-of-order HTTP GET cannot prove ordering against a 404 marker;
+                // retain `prev_id` without re-queuing the missing event.
+                Ok(prev_id)
+            }
         }
         (None, _) if is_event_missing_on(tx, room_key, inc_id)? => Ok(prev_id),
         _ => {
             tx.execute(
                 "INSERT OR IGNORE INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
-                 VALUES (?1, 'fully_read', ?2, 0)",
-                params![room_key, inc_id.0.to_string()],
+                 VALUES (?1, ?2, ?3, 0)",
+                params![room_key, pending_kind, inc_id.0.to_string()],
             )
             .map_err(sql_err)?;
             if inc_ts.is_none() {
@@ -2989,10 +3006,13 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
                 params![room_key, event_str],
             )
             .map_err(sql_err)?;
-        } else if kind == "fully_read" {
-            // `fully_read` rows are strictly marker-only (even if a pre-upgrade DB carried
-            // `clear_unread = 1`); never promote them into `local_read_receipt_ts_ms` or clear
-            // server unread counts without a verified `kind = 'local_read'` receipt row.
+        } else if kind == "fully_read" || kind == "sync_fully_read" {
+            // `fully_read` / `sync_fully_read` rows are strictly marker-only (even if a
+            // pre-upgrade DB carried `clear_unread = 1`); never promote them into
+            // `local_read_receipt_ts_ms` or clear server unread counts without a verified
+            // `kind = 'local_read'` receipt row. Only a fresher authoritative Sliding Sync
+            // observation (`sync_fully_read`) may replace a permanently missing 404 marker.
+            let from_sync = kind == "sync_fully_read";
             let can_resolve = match room.fully_read_event_id {
                 None => {
                     room.fully_read_event_id = Some(eid);
@@ -3019,13 +3039,16 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
                         }
                         true
                     }
-                    // If `cur_id` permanently 404'd, advance to `eid` immediately instead of
-                    // stranding pending newer markers; otherwise wait until `cur_id` hydrates.
+                    // If `cur_id` permanently 404'd: promote `eid` ONLY if it came from a fresher
+                    // sequential Sliding Sync tick (`sync_fully_read`); otherwise drop the
+                    // unverified delayed HTTP GET row without moving the marker backward!
                     None => {
                         if is_event_missing_on(conn, &room_key, cur_id)? {
-                            room.fully_read_event_id = Some(eid);
-                            room.fully_read_up_to_ts_ms =
-                                Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
+                            if from_sync {
+                                room.fully_read_event_id = Some(eid);
+                                room.fully_read_up_to_ts_ms =
+                                    Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
+                            }
                             true
                         } else {
                             false
@@ -3035,8 +3058,8 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
             };
             if can_resolve {
                 conn.execute(
-                    "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = 'fully_read' AND event_id = ?2",
-                    params![room_key, event_str],
+                    "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = ?2 AND event_id = ?3",
+                    params![room_key, kind, event_str],
                 )
                 .map_err(sql_err)?;
             }
@@ -4735,13 +4758,31 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // Cache `known_b` (ts=4000), then sync reports `fully_read_event_id = Some(known_b)`.
+        // Cache `known_b` (ts=4000). A delayed out-of-order HTTP GET (`set_room_fully_read`)
+        // returning older `known_b` MUST NOT replace the 404 marker `missing_a` without a
+        // fresher authoritative sync observation!
         let (_, _) = store
             .upsert_messages_batch(&[TimelineItem {
                 timestamp_ms: 4000,
                 ..sample_echo(missing_room_id, known_b, "known B")
             }])
             .unwrap();
+        let delayed_get = store
+            .set_room_fully_read(missing_room_id, known_b, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            delayed_get.fully_read_event_id,
+            Some(missing_a),
+            "delayed out-of-order GET must not overwrite 404 marker A without verified ordering"
+        );
+        assert!(
+            store
+                .list_dirty_targets(missing_room_id)
+                .unwrap()
+                .is_empty()
+        );
+        // A fresher sequential Sliding Sync observation reporting `known_b` DOES advance past `missing_a`!
         let mut m_room_b = m_room;
         m_room_b.fully_read_event_id = Some(known_b);
         store.sync_rooms(&[m_room_b]).unwrap();
@@ -4754,6 +4795,49 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "404 marker A must never be re-queued when newer marker B arrives"
+        );
+
+        // Also cover delayed GET deferred BEFORE `missing_a3` returns 404: once `missing_a3`
+        // returns 404, the resolver MUST drop the unverified `fully_read` GET row and keep `missing_a3`!
+        let missing3_uuid = Uuid::new_v4();
+        let missing3_id = RoomId(missing3_uuid);
+        let missing_a3 = MessageId(Uuid::new_v4());
+        let older_b3 = MessageId(Uuid::new_v4());
+        let mut m3 = sample_room(missing3_uuid, RoomKind::Direct, false, 4500, 1);
+        m3.fully_read_event_id = Some(missing_a3);
+        store.sync_rooms(&[m3]).unwrap();
+        let (_, _) = store
+            .upsert_messages_batch(&[TimelineItem {
+                timestamp_ms: 2000,
+                ..sample_echo(missing3_id, older_b3, "older delayed GET B3")
+            }])
+            .unwrap();
+        let _ = store
+            .set_room_fully_read(missing3_id, older_b3, None)
+            .unwrap();
+        let m3_snap = store.snapshot_dirty_room(missing3_id).unwrap().unwrap();
+        let _ = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: missing3_id,
+                items: &[],
+                event_timestamps: &[],
+                missing_events: &[missing_a3],
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((m3_snap.membership_gen, m3_snap.dirty_rev)),
+                max_event_write_seq: Some(m3_snap.event_write_seq),
+                cleared_targets: &m3_snap.dirty_targets,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .get_room(missing3_id)
+                .unwrap()
+                .unwrap()
+                .fully_read_event_id,
+            Some(missing_a3),
+            "pending delayed GET row must not replace 404 marker once 404 settles"
         );
 
         // Also cover reverse ordering: `known_b2` is deferred while `missing_a2` is still
