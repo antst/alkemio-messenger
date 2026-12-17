@@ -315,6 +315,15 @@ impl LocalStore {
             "recheck_rev",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
+        // holding a pending probe (e.g. `recheck_rev = 1`, no `kv_meta` row yet) can never
+        // reuse revision 1 if 403/404 cleanup deletes `room_sync_state` before the first allocation.
+        conn.execute(
+            "INSERT OR IGNORE INTO kv_meta (key, value)
+             VALUES ('recheck_rev_seq', CAST((SELECT COALESCE(MAX(recheck_rev), 0) FROM room_sync_state) AS TEXT))",
+            [],
+        )
+        .map_err(sql_err)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -5412,5 +5421,91 @@ mod tests {
         let expired_url = "https://example.org/expired";
         store.put_cached_url_preview(expired_url, None, 0).unwrap();
         assert_eq!(store.get_cached_url_preview(expired_url).unwrap(), None);
+    }
+
+    #[test]
+    fn upgraded_db_seeds_recheck_rev_seq_before_403_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_uuid = Uuid::new_v4();
+        let room_id = RoomId(room_uuid);
+        let missing_a = MessageId(Uuid::new_v4());
+        let cand_c = MessageId(Uuid::new_v4());
+        let mut room = sample_room(room_uuid, RoomKind::Direct, false, 9000, 1);
+        room.fully_read_event_id = Some(missing_a);
+        store.sync_rooms(&[room.clone()]).unwrap();
+        let snap0 = store.snapshot_dirty_room(room_id).unwrap().unwrap();
+        let _ = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id,
+                items: &[],
+                event_timestamps: &[],
+                missing_events: &[missing_a],
+                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+                    expected_prev: Some(missing_a),
+                    server_marker: Some(missing_a),
+                },
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((snap0.membership_gen, snap0.dirty_rev)),
+                max_event_write_seq: Some(snap0.event_write_seq),
+                cleared_targets: &snap0.dirty_targets,
+            })
+            .unwrap();
+        // Schedule pending probe (`recheck_rev = 1`), then simulate a pre-upgrade DB by removing
+        // `recheck_rev_seq` from `kv_meta` and reopening `LocalStore`!
+        let mut room_c = room;
+        room_c.fully_read_event_id = Some(cand_c);
+        store.sync_rooms(&[room_c.clone()]).unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute("DELETE FROM kv_meta WHERE key = 'recheck_rev_seq'", [])
+                .unwrap();
+        }
+        drop(store);
+
+        let reopened = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let before_403 = reopened.snapshot_dirty_room(room_id).unwrap().unwrap();
+        assert_eq!(before_403.recheck_rev, 1);
+        assert!(before_403.needs_fully_read_recheck);
+
+        // 403/404 cleanup deletes `room_sync_state` before any allocation happens after reopen!
+        assert!(
+            reopened
+                .clear_room_sync_state_if_gen(
+                    room_id,
+                    before_403.membership_gen,
+                    before_403.dirty_rev,
+                    before_403.recheck_rev,
+                    &before_403.dirty_targets,
+                )
+                .unwrap()
+        );
+        assert!(!reopened.has_fully_read_recheck_rooms().unwrap());
+
+        // Replaying `cand_c` after recovery MUST allocate `recheck_rev > 1` (never reusing 1)!
+        reopened.sync_rooms(&[room_c]).unwrap();
+        let after_403 = reopened.snapshot_dirty_room(room_id).unwrap().unwrap();
+        assert!(after_403.needs_fully_read_recheck);
+        assert!(
+            after_403.recheck_rev > before_403.recheck_rev,
+            "upgraded DB must seed recheck_rev_seq on open so cleanup never causes revision reuse"
+        );
+        assert_eq!(
+            reopened
+                .apply_fully_read_recheck(
+                    room_id,
+                    before_403.membership_gen,
+                    before_403.recheck_rev,
+                    FullyReadRecheckOutcome::Confirmed {
+                        expected_prev: Some(missing_a),
+                        server_marker: Some(missing_a),
+                    },
+                )
+                .unwrap(),
+            FullyReadRecheckCommitOutcome::RejectedStale
+        );
+        assert!(reopened.has_fully_read_recheck_rooms().unwrap());
     }
 }
