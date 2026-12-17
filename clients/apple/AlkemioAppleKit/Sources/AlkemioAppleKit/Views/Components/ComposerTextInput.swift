@@ -393,7 +393,9 @@ public struct ComposerTextInput: View {
                 onEscape: onEscape,
                 onSend: onSend
             )
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         #else
         TextField(
             placeholder,
@@ -908,17 +910,17 @@ private struct MacComposerTextView: NSViewRepresentable {
         let currentWidth = scrollView.contentSize.width > 40
             ? scrollView.contentSize.width
             : (scrollView.bounds.width > 40 ? scrollView.bounds.width : 240)
-        let proposedWidth: CGFloat
+        let measureWidth: CGFloat
         if let w = proposal.width, w.isFinite, w > 40 {
-            proposedWidth = w
+            measureWidth = w
         } else {
-            proposedWidth = currentWidth
+            measureWidth = currentWidth
         }
 
         let previousContainerWidth = textContainer.containerSize.width
-        if abs(previousContainerWidth - proposedWidth) > 0.5 {
+        if abs(previousContainerWidth - measureWidth) > 0.5 {
             textContainer.containerSize = NSSize(
-                width: proposedWidth,
+                width: measureWidth,
                 height: CGFloat.greatestFiniteMagnitude
             )
         }
@@ -945,7 +947,13 @@ private struct MacComposerTextView: NSViewRepresentable {
                 height: CGFloat.greatestFiniteMagnitude
             )
         }
-        return CGSize(width: proposedWidth, height: clampedHeight)
+        let returnedWidth: CGFloat
+        if let w = proposal.width {
+            returnedWidth = w.isFinite ? max(w, 40) : w
+        } else {
+            returnedWidth = currentWidth
+        }
+        return CGSize(width: returnedWidth, height: clampedHeight)
     }
 
     @MainActor
