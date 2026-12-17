@@ -162,7 +162,7 @@ private struct ChatListRowView: View {
             AvatarView(
                 title: room.title,
                 seed: room.id,
-                avatarMxc: room.avatarMxc,
+                avatarMxc: store.roomAvatarMxc(for: room),
                 size: 42,
                 store: store
             )

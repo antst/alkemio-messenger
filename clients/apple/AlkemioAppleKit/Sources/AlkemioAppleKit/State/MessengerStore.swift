@@ -2302,6 +2302,26 @@ public final class MessengerStore {
         return nil
     }
 
+    /// Resolves a room's `mxc://` avatar URI. For Direct Messages without an explicit room avatar,
+    /// falls back to the other participant's avatar from cached room members.
+    public func roomAvatarMxc(for room: FfiRoomSummary) -> String? {
+        if let direct = room.avatarMxc, !direct.isEmpty {
+            return direct
+        }
+        guard room.kind == .direct else { return nil }
+        let members = cachedMembersByRoom[room.id]
+            ?? (selectedRoomId == room.id ? roomMembers : nil)
+        guard let members else { return nil }
+        let selfId = myActorId ?? myProfile?.id
+        if let peer = members.first(where: { $0.actorId != selfId }),
+           let avatar = peer.avatarMxc,
+           !avatar.isEmpty
+        {
+            return avatar
+        }
+        return nil
+    }
+
     public func loadMembers(for roomId: String, silent: Bool = false) async {
         guard let client else { return }
         let capturedEpoch = sessionEpoch

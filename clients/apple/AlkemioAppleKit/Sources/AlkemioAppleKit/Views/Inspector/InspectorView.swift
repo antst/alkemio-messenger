@@ -269,7 +269,7 @@ public struct InspectorView: View {
                         AvatarView(
                             title: room.title,
                             seed: room.id,
-                            avatarMxc: room.avatarMxc,
+                            avatarMxc: store.roomAvatarMxc(for: room),
                             size: 64,
                             store: store
                         )

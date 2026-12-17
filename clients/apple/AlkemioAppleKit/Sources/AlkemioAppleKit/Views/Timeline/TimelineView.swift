@@ -84,7 +84,7 @@ public struct TimelineView: View {
             AvatarView(
                 title: room.title,
                 seed: room.id,
-                avatarMxc: room.avatarMxc,
+                avatarMxc: store.roomAvatarMxc(for: room),
                 size: 34,
                 store: store
             )

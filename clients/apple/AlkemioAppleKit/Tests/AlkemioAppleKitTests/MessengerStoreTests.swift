@@ -3864,6 +3864,28 @@ final class MessengerStoreTests: XCTestCase {
             "mxc://alkem.io/polina-member-avatar"
         )
 
+        // DM room without an explicit m.room.avatar resolves to the peer's avatar (not self)
+        let dmWithoutRoomAvatar = FfiRoomSummary(
+            id: "room-dm",
+            matrixRoomId: "!dm:alkem.io",
+            kind: .direct,
+            title: "Polina Boneva",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        XCTAssertEqual(
+            store.roomAvatarMxc(for: dmWithoutRoomAvatar),
+            "mxc://alkem.io/polina-member-avatar"
+        )
+
         await store.signOut()
     }
 
