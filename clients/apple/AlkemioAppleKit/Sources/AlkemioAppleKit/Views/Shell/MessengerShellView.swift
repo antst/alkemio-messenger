@@ -89,6 +89,9 @@ public struct MessengerShellView: View {
                 }
             }
         }
+        .environment(\.openURL, OpenURLAction { url in
+            store.handleInAppURL(url) ? .handled : .systemAction
+        })
     }
 
     @ViewBuilder

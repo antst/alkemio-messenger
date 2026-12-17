@@ -2652,6 +2652,99 @@ public final class MessengerStore {
         }
     }
 
+    /// Parsed in-app Matrix link target (`matrix.to` or `matrix:` URI) for Alkemio mentions and
+    /// room/event permalinks so clicking them stays inside Alkemio instead of launching Element.
+    public enum MatrixLinkTarget: Equatable, Sendable {
+        case user(actorId: String)
+        case room(roomId: String, eventId: String?)
+    }
+
+    /// Parses `https://matrix.to/#/...` and `matrix:` URIs targeting Alkemio canonical UUID
+    /// actors (`@<uuid>:<server>`) or rooms (`!<uuid>:<server>`, optionally with `/$<event_uuid>`).
+    public static func parseMatrixLink(_ url: URL) -> MatrixLinkTarget? {
+        let scheme = url.scheme?.lowercased()
+        if scheme == "https" || scheme == "http" {
+            guard url.host?.lowercased() == "matrix.to" else { return nil }
+            guard let rawFragment = url.fragment, !rawFragment.isEmpty else { return nil }
+            let decoded = rawFragment.removingPercentEncoding ?? rawFragment
+            let pathPart = decoded.split(separator: "?", maxSplits: 1).first.map(String.init) ?? decoded
+            let trimmed = pathPart.hasPrefix("/") ? String(pathPart.dropFirst()) : pathPart
+            let parts = trimmed.split(separator: "/").map(String.init)
+            guard let first = parts.first else { return nil }
+            if first.hasPrefix("@"), let uuid = extractCanonicalMatrixUUID(from: first, sigil: "@") {
+                return .user(actorId: uuid)
+            }
+            if first.hasPrefix("!"), let roomUuid = extractCanonicalMatrixUUID(from: first, sigil: "!") {
+                let eventUuid = parts.dropFirst().first.flatMap {
+                    extractCanonicalMatrixUUID(from: $0, sigil: "$")
+                }
+                return .room(roomId: roomUuid, eventId: eventUuid)
+            }
+            return nil
+        }
+
+        if scheme == "matrix" {
+            let rawPath = url.absoluteString.dropFirst("matrix:".count)
+            let decoded = String(rawPath).removingPercentEncoding ?? String(rawPath)
+            let pathPart = decoded.split(separator: "?", maxSplits: 1).first.map(String.init) ?? decoded
+            let parts = pathPart.split(separator: "/").map(String.init)
+            guard parts.count >= 2 else { return nil }
+            switch parts[0].lowercased() {
+            case "u":
+                if let uuid = extractCanonicalMatrixUUID(from: "@" + parts[1], sigil: "@") {
+                    return .user(actorId: uuid)
+                }
+            case "roomid":
+                if let roomUuid = extractCanonicalMatrixUUID(from: "!" + parts[1], sigil: "!") {
+                    var eventUuid: String?
+                    if parts.count >= 4, parts[2].lowercased() == "e" {
+                        eventUuid = extractCanonicalMatrixUUID(from: "$" + parts[3], sigil: "$")
+                    }
+                    return .room(roomId: roomUuid, eventId: eventUuid)
+                }
+            default:
+                break
+            }
+        }
+        return nil
+    }
+
+    private static func extractCanonicalMatrixUUID(from raw: String, sigil: Character) -> String? {
+        guard raw.first == sigil else { return nil }
+        let body = raw.dropFirst()
+        let localpart: Substring
+        if sigil == "$" {
+            localpart = body
+        } else {
+            guard let colon = body.firstIndex(of: ":") else { return nil }
+            localpart = body[..<colon]
+        }
+        let candidate = String(localpart).lowercased()
+        guard UUID(uuidString: candidate) != nil else { return nil }
+        return candidate
+    }
+
+    /// Handles in-app Matrix mention/room links without invoking external Matrix clients (e.g. ElementX).
+    /// Returns `true` if handled in-app, `false` to fall back to the OS default handler.
+    @discardableResult
+    public func handleInAppURL(_ url: URL) -> Bool {
+        guard let target = Self.parseMatrixLink(url) else { return false }
+        switch target {
+        case .user(let actorId):
+            Task { await self.openActorProfile(actorId: actorId) }
+            return true
+        case .room(let roomId, let eventId):
+            let knownRoom = rooms.contains(where: { $0.id == roomId })
+                || allNonArchivedRooms.contains(where: { $0.id == roomId })
+            guard knownRoom else { return false }
+            selectRoom(roomId)
+            if let eventId {
+                jumpToMessage(id: eventId)
+            }
+            return true
+        }
+    }
+
     public func openActorProfile(actorId: String) async {
         guard sessionState == .signedIn, client != nil else {
             return

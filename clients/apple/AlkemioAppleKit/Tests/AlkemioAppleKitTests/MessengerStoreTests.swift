@@ -3924,6 +3924,92 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testMatrixMentionAndRoomLinksOpenInAppInsteadOfExternalClient() async throws {
+        let actorUuid = "512a4d1b-0000-4000-8000-000000000001"
+        let roomUuid = "8006ca67-0000-4000-8000-000000000002"
+        let eventUuid = "9117db78-0000-4000-8000-000000000003"
+
+        // Pure parser checks for matrix.to (raw + percent-encoded) and matrix: URIs
+        XCTAssertEqual(
+            MessengerStore.parseMatrixLink(
+                try XCTUnwrap(URL(string: "https://matrix.to/#/@\(actorUuid):alkem.io"))
+            ),
+            .user(actorId: actorUuid)
+        )
+        XCTAssertEqual(
+            MessengerStore.parseMatrixLink(
+                try XCTUnwrap(URL(string: "https://matrix.to/#/%40\(actorUuid)%3Aalkem.io"))
+            ),
+            .user(actorId: actorUuid)
+        )
+        XCTAssertEqual(
+            MessengerStore.parseMatrixLink(
+                try XCTUnwrap(URL(string: "matrix:u/\(actorUuid):alkem.io"))
+            ),
+            .user(actorId: actorUuid)
+        )
+        XCTAssertEqual(
+            MessengerStore.parseMatrixLink(
+                try XCTUnwrap(URL(string: "https://matrix.to/#/!\(roomUuid):alkem.io/$\(eventUuid)"))
+            ),
+            .room(roomId: roomUuid, eventId: eventUuid)
+        )
+        XCTAssertNil(
+            MessengerStore.parseMatrixLink(
+                try XCTUnwrap(URL(string: "https://github.com/alkem-io/server-go/pull/295"))
+            )
+        )
+
+        // End-to-end store handling: user mention opens profile sheet in-app, room link selects room
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: roomUuid,
+                matrixRoomId: "!\(roomUuid):alkem.io",
+                kind: .group,
+                title: "Phoenix",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-matrix-links-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+
+        let mentionHandled = store.handleInAppURL(
+            try XCTUnwrap(URL(string: "https://matrix.to/#/@\(actorUuid):alkem.io"))
+        )
+        XCTAssertTrue(mentionHandled)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(store.showActorProfileSheet)
+
+        let roomHandled = store.handleInAppURL(
+            try XCTUnwrap(URL(string: "https://matrix.to/#/!\(roomUuid):alkem.io/$\(eventUuid)"))
+        )
+        XCTAssertTrue(roomHandled)
+        XCTAssertEqual(store.selectedRoomId, roomUuid)
+        XCTAssertEqual(store.scrollToMessageId, eventUuid)
+
+        let externalHandled = store.handleInAppURL(
+            try XCTUnwrap(URL(string: "https://github.com/alkem-io/server-go/pull/295"))
+        )
+        XCTAssertFalse(externalHandled)
+
+        await store.signOut()
+    }
 }
 
 private extension FfiRoomSummary {
