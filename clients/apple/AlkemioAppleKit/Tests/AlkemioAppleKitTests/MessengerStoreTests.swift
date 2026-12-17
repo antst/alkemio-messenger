@@ -4020,6 +4020,50 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov, Polina Boneva, and 2 others"), "EP")
         XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov, Polina Boneva and Carlos Cano"), "EPC")
     }
+
+    func testBeginQuotedReplyFormatsBlockquoteAndSetsReplyMode() async {
+        let mockClient = MockAlkemioClient()
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-quote-reply-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+
+        let target = FfiTimelineItem(
+            id: "evt-quote-1",
+            matrixEventId: "$evt-quote-1",
+            roomId: "room-1",
+            senderId: "actor-peer",
+            senderName: "Polina",
+            timestampMs: 1_000,
+            bodyPlain: "Line one\nLine two\nLine three",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Line one\nLine two\nLine three")])],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+
+        store.beginQuotedReply(to: target, quote: "Line one\nLine two")
+        if case .reply(let replyTarget) = store.composerMode {
+            XCTAssertEqual(replyTarget.id, "evt-quote-1")
+        } else {
+            XCTFail("Expected composerMode to be .reply")
+        }
+        XCTAssertEqual(store.composerText, "> Line one\n> Line two\n\n")
+
+        await store.signOut()
+    }
 }
 
 private extension FfiRoomSummary {

@@ -30,10 +30,10 @@ public struct RichMessageView: View {
                 .textSelection(.enabled)
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                    switch block {
-                    case .paragraph(let spans):
-                        richSpanLine(spans: spans)
+                ForEach(Array(groupedSegments(from: blocks).enumerated()), id: \.offset) { _, segment in
+                    switch segment {
+                    case .prose(let proseBlocks):
+                        richProseView(blocks: proseBlocks)
                     case .quote(let spans):
                         HStack(alignment: .top, spacing: 8) {
                             RoundedRectangle(cornerRadius: 1.5)
@@ -45,37 +45,120 @@ public struct RichMessageView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                    case .bulletList(let items):
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach(Array(items.enumerated()), id: \.offset) { _, itemSpans in
-                                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                    Text("•")
-                                        .font(.system(size: fontSize, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                    richSpanLine(spans: itemSpans)
-                                }
-                            }
-                        }
-                        .padding(.leading, 4)
-                    case .orderedList(let start, let items):
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach(Array(items.enumerated()), id: \.offset) { idx, itemSpans in
-                                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                    Text("\(Int(start) + idx).")
-                                        .font(.system(size: fontSize, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                    richSpanLine(spans: itemSpans)
-                                }
-                            }
-                        }
-                        .padding(.leading, 4)
                     case .codeBlock(let language, let code):
                         CodeBlockCardView(language: language, code: code)
                     }
                 }
             }
         }
+    }
+
+    private enum RichSegment {
+        case prose([FfiRichBlock])
+        case quote([FfiInlineSpan])
+        case codeBlock(language: String?, code: String)
+    }
+
+    /// Combines consecutive paragraphs, bullet lists, and ordered lists into a single
+    /// `Text(AttributedString)` so macOS users can drag-select across multiple paragraphs and list
+    /// items in one smooth gesture while keeping quotes and code blocks styled as rich cards.
+    private func groupedSegments(from blocks: [FfiRichBlock]) -> [RichSegment] {
+        var result: [RichSegment] = []
+        var pendingProse: [FfiRichBlock] = []
+
+        func flushProse() {
+            if !pendingProse.isEmpty {
+                result.append(.prose(pendingProse))
+                pendingProse.removeAll()
+            }
+        }
+
+        for block in blocks {
+            switch block {
+            case .paragraph, .bulletList, .orderedList:
+                pendingProse.append(block)
+            case .quote(let spans):
+                flushProse()
+                result.append(.quote(spans))
+            case .codeBlock(let language, let code):
+                flushProse()
+                result.append(.codeBlock(language: language, code: code))
+            }
+        }
+        flushProse()
+        return result
+    }
+
+    @ViewBuilder
+    private func richProseView(blocks: [FfiRichBlock]) -> some View {
+        let hasSpoiler = blocks.contains { block in
+            switch block {
+            case .paragraph(let spans), .quote(let spans):
+                return spans.contains { if case .spoiler = $0 { return true }; return false }
+            case .bulletList(let items), .orderedList(_, let items):
+                return items.contains { itemSpans in
+                    itemSpans.contains { if case .spoiler = $0 { return true }; return false }
+                }
+            case .codeBlock:
+                return false
+            }
+        }
+        let textView = Text(attributedProse(blocks: blocks, revealSpoilers: spoilersRevealed))
+            .font(.system(size: fontSize))
+            .foregroundStyle(.primary)
+            .textSelection(.enabled)
+
+        if hasSpoiler && !spoilersRevealed {
+            textView
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        spoilersRevealed = true
+                    }
+                }
+                .help("Click to reveal spoiler")
+        } else {
+            textView
+        }
+    }
+
+    private func attributedProse(
+        blocks: [FfiRichBlock],
+        revealSpoilers: Bool
+    ) -> AttributedString {
+        var result = AttributedString()
+        for (blockIndex, block) in blocks.enumerated() {
+            if blockIndex > 0 {
+                result += AttributedString("\n\n")
+            }
+            switch block {
+            case .paragraph(let spans):
+                result += attributedSpans(spans: spans, revealSpoilers: revealSpoilers)
+            case .bulletList(let items):
+                for (idx, itemSpans) in items.enumerated() {
+                    if idx > 0 { result += AttributedString("\n") }
+                    var bullet = AttributedString("• ")
+                    bullet.font = .system(size: fontSize, weight: .semibold)
+                    bullet.foregroundColor = .secondary
+                    result += bullet
+                    result += attributedSpans(spans: itemSpans, revealSpoilers: revealSpoilers)
+                }
+            case .orderedList(let start, let items):
+                for (idx, itemSpans) in items.enumerated() {
+                    if idx > 0 { result += AttributedString("\n") }
+                    var prefix = AttributedString("\(Int(start) + idx). ")
+                    prefix.font = .system(size: fontSize, weight: .medium).monospacedDigit()
+                    prefix.foregroundColor = .secondary
+                    result += prefix
+                    result += attributedSpans(spans: itemSpans, revealSpoilers: revealSpoilers)
+                }
+            case .quote(let spans):
+                result += attributedSpans(spans: spans, revealSpoilers: revealSpoilers)
+            case .codeBlock(_, let code):
+                result += AttributedString(code)
+            }
+        }
+        return result
     }
 
     @ViewBuilder
@@ -151,7 +234,7 @@ public struct RichMessageView: View {
                 attr.underlineStyle = .single
                 if let url = URL(string: urlString),
                    let scheme = url.scheme?.lowercased(),
-                   scheme == "https" || scheme == "http" || scheme == "mailto"
+                   scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "matrix"
                 {
                     attr.link = url
                 }

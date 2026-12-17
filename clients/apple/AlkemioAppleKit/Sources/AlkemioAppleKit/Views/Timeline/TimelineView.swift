@@ -1053,6 +1053,7 @@ struct MessageRowView: View {
                     },
                     onMoreEmojis: { showReactionPicker = true },
                     onReply: { store.beginReply(to: item) },
+                    onQuoteReply: { snippet in store.beginQuotedReply(to: item, quote: snippet) },
                     onOpenThread: { store.openThread(rootMessageId: item.id) },
                     onEdit: { store.beginEdit(item: item) },
                     onDelete: { showDeleteConfirmation = true }
@@ -1240,6 +1241,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     let onReact: (String) -> Void
     let onMoreEmojis: () -> Void
     let onReply: () -> Void
+    let onQuoteReply: (String) -> Void
     let onOpenThread: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
@@ -1262,6 +1264,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         private var onReact: ((String) -> Void)?
         private var onMoreEmojis: (() -> Void)?
         private var onReply: (() -> Void)?
+        private var onQuoteReply: ((String) -> Void)?
         private var onOpenThread: (() -> Void)?
         private var onEdit: (() -> Void)?
         private var onDelete: (() -> Void)?
@@ -1273,6 +1276,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             onReact = parent.onReact
             onMoreEmojis = parent.onMoreEmojis
             onReply = parent.onReply
+            onQuoteReply = parent.onQuoteReply
             onOpenThread = parent.onOpenThread
             onEdit = parent.onEdit
             onDelete = parent.onDelete
@@ -1297,6 +1301,15 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
                 if range.length > 0 && NSMaxRange(range) <= ns.length {
                     let selected = ns.substring(with: range)
                     if !selected.isEmpty {
+                        let quoteReply = NSMenuItem(
+                            title: "Quote & Reply",
+                            action: #selector(triggerQuoteReply(_:)),
+                            keyEquivalent: ""
+                        )
+                        quoteReply.target = self
+                        quoteReply.representedObject = selected
+                        menu.addItem(quoteReply)
+
                         let copySel = NSMenuItem(
                             title: "Copy Selected Text",
                             action: #selector(copySelectedText(_:)),
@@ -1381,6 +1394,11 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         @objc private func reactWithEmoji(_ sender: NSMenuItem) {
             guard let emoji = sender.representedObject as? String else { return }
             onReact?(emoji)
+        }
+
+        @objc private func triggerQuoteReply(_ sender: NSMenuItem) {
+            guard let snippet = sender.representedObject as? String else { return }
+            onQuoteReply?(snippet)
         }
 
         @objc private func openMoreEmojis(_ sender: Any?) { onMoreEmojis?() }

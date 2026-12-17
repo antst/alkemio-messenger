@@ -1417,6 +1417,21 @@ public final class MessengerStore {
         }
     }
 
+    /// Starts a Matrix `m.in_reply_to` reply pre-filled with a Markdown blockquote of a selected
+    /// snippet from `item` (Telegram-style partial quote reply).
+    public func beginQuotedReply(to item: FfiTimelineItem, quote: String) {
+        beginReply(to: item)
+        let trimmed = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let quotedBlock = trimmed
+            .components(separatedBy: .newlines)
+            .map { line in line.isEmpty ? ">" : "> \(line)" }
+            .joined(separator: "\n")
+        let existing = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let updated = existing.isEmpty ? "\(quotedBlock)\n\n" : "\(quotedBlock)\n\n\(composerText)"
+        onComposerTextChanged(updated)
+    }
+
     public func beginEdit(item: FfiTimelineItem) {
         composerMode = .edit(target: item)
         composerText = item.bodyPlain
