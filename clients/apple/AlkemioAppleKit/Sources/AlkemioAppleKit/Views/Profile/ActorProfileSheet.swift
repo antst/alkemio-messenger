@@ -94,8 +94,8 @@ public struct ActorProfileSheet: View {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 14) {
                     AvatarView(
-                        title: profile.displayName ?? profile.handle ?? profile.id,
-                        seed: profile.id,
+                        monogram: profile.avatarMonogram,
+                        colorIndex: profile.avatarColorIndex,
                         avatarMxc: profile.avatarMxcUri,
                         size: 64,
                         store: store

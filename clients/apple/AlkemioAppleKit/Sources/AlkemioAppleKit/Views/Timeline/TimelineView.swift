@@ -85,8 +85,8 @@ public struct TimelineView: View {
     private func roomHeader(_ room: FfiRoomSummary) -> some View {
         HStack(spacing: 12) {
             AvatarView(
-                title: room.title,
-                seed: room.id,
+                monogram: room.avatarMonogram,
+                colorIndex: room.avatarColorIndex,
                 avatarMxc: store.roomAvatarMxc(for: room),
                 size: 34,
                 store: store
@@ -192,7 +192,7 @@ public struct TimelineView: View {
                 TimelineRowModel(
                     item: item,
                     senderDisplayName: store.displayName(for: item.senderId, fallback: item.senderName),
-                    senderAvatarMxc: store.avatarMxc(for: item.senderId),
+                    senderAvatarMxc: item.senderAvatarMxc ?? store.avatarMxc(for: item.senderId),
                     showSenderHeader: shouldShowSenderHeader(item: item, previous: previous),
                     showDateDivider: shouldShowDateDivider(item: item, previous: previous),
                     showUnreadDividerBefore: dividerEventId == item.id,
@@ -502,6 +502,30 @@ public struct TimelineView: View {
                 Divider()
             }
 
+            // Inline `@mention` autocomplete (room members + `@room`)
+            if let mentionQuery = MentionParser.trailingMentionQuery(in: store.composerText) {
+                let suggestions = MentionParser.candidates(
+                    for: mentionQuery.query,
+                    members: store.roomMembers,
+                    myActorId: store.myActorId,
+                    allowRoomMention: store.selectedRoom?.kind != .direct
+                )
+                MentionAutocompleteBarView(suggestions: suggestions, store: store) { candidate in
+                    if case .member(let member) = candidate {
+                        store.recordPendingMention(
+                            label: candidate.insertLabel,
+                            actorId: member.actorId
+                        )
+                    }
+                    let updated = MentionParser.applyingMention(
+                        candidate,
+                        to: store.composerText,
+                        query: mentionQuery
+                    )
+                    store.onComposerTextChanged(updated)
+                }
+            }
+
             // Inline `:shortcode` emoji autocomplete
             if let shortcode = EmojiCatalog.trailingShortcodeQuery(in: store.composerText) {
                 EmojiShortcodeBarView(
@@ -784,9 +808,20 @@ struct MessageRowView: View {
 
     @State private var isHovered: Bool = false
     @State private var showReactionPicker: Bool = false
+    @State private var showReactionSenders: Bool = false
+    @State private var reactionSenders: [FfiReactionSender] = []
+    @State private var isLoadingReactionSenders: Bool = false
     @State private var showDeleteConfirmation: Bool = false
 
     private let quickEmojis = EmojiCatalog.defaultQuickEmojis
+
+    private var mentionsCurrentUser: Bool {
+        if item.mentionsRoom { return true }
+        if let myId = store.myActorId {
+            return item.mentionedUserIds.contains(myId)
+        }
+        return false
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -795,8 +830,8 @@ struct MessageRowView: View {
                     Task { await store.openActorProfile(actorId: item.senderId) }
                 } label: {
                     AvatarView(
-                        title: senderDisplayName,
-                        seed: item.senderId,
+                        monogram: item.senderAvatarMonogram,
+                        colorIndex: item.senderAvatarColorIndex,
                         avatarMxc: senderAvatarMxc,
                         size: 32,
                         store: store
@@ -943,6 +978,19 @@ struct MessageRowView: View {
                             }
                             .buttonStyle(.plain)
                             .help("Add reaction")
+
+                            Button {
+                                openReactionSenders()
+                            } label: {
+                                Image(systemName: "person.2")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 5)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("See who reacted")
                         }
 
                         if item.threadReplyCount > 0 {
@@ -980,22 +1028,31 @@ struct MessageRowView: View {
         .background(
             isHighlighted
                 ? Color.accentColor.opacity(0.14)
-                : (isHovered ? Color.primary.opacity(0.03) : Color.clear),
+                : (mentionsCurrentUser
+                    ? Color.accentColor.opacity(0.08)
+                    : (isHovered ? Color.primary.opacity(0.03) : Color.clear)),
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .background(alignment: .topTrailing) {
-            // Permanently mounted popover anchor so AppKit never detaches the child NSPopover
-            // window when `hoverActionBar` unmounts on hover exit or scroll recycling.
-            Color.clear
-                .frame(width: 24, height: 22)
-                .offset(x: -56, y: -12)
-                .allowsHitTesting(false)
-                .popover(isPresented: $showReactionPicker, arrowEdge: .bottom) {
-                    EmojiPickerView { emoji in
-                        showReactionPicker = false
-                        Task { await store.toggleReaction(on: item, emoji: emoji) }
+            // Permanently mounted popover anchors so AppKit never detaches child NSPopover
+            // windows when `hoverActionBar` unmounts on hover exit or scroll recycling.
+            HStack(spacing: 4) {
+                Color.clear
+                    .frame(width: 24, height: 22)
+                    .popover(isPresented: $showReactionPicker, arrowEdge: .bottom) {
+                        EmojiPickerView { emoji in
+                            showReactionPicker = false
+                            Task { await store.toggleReaction(on: item, emoji: emoji) }
+                        }
                     }
-                }
+                Color.clear
+                    .frame(width: 24, height: 22)
+                    .popover(isPresented: $showReactionSenders, arrowEdge: .bottom) {
+                        reactionSendersPopover
+                    }
+            }
+            .offset(x: -56, y: -12)
+            .allowsHitTesting(false)
         }
         .overlay(alignment: .topTrailing) {
             if !item.isRedacted && (isHovered || showReactionPicker) {
@@ -1005,17 +1062,20 @@ struct MessageRowView: View {
         }
         .onDisappear {
             showReactionPicker = false
+            showReactionSenders = false
             showDeleteConfirmation = false
             isHovered = false
         }
         .onChange(of: store.selectedRoomId) { _, _ in
             showReactionPicker = false
+            showReactionSenders = false
             showDeleteConfirmation = false
             isHovered = false
         }
         .onChange(of: item.isRedacted) { _, redacted in
             if redacted {
                 showReactionPicker = false
+                showReactionSenders = false
                 showDeleteConfirmation = false
             }
         }
@@ -1046,12 +1106,14 @@ struct MessageRowView: View {
                 MacMessageContextMenuOverlay(
                     quickEmojis: quickEmojis,
                     canEdit: isOutgoing,
+                    hasReactions: !item.reactions.isEmpty,
                     bodyPlain: item.bodyPlain,
                     onReact: { emoji in
                         RecentEmojiStore.shared.record(emoji)
                         Task { await store.toggleReaction(on: item, emoji: emoji) }
                     },
                     onMoreEmojis: { showReactionPicker = true },
+                    onWhoReacted: { openReactionSenders() },
                     onReply: { store.beginReply(to: item) },
                     onQuoteReply: { snippet in store.beginQuotedReply(to: item, quote: snippet) },
                     onOpenThread: { store.openThread(rootMessageId: item.id) },
@@ -1153,6 +1215,73 @@ struct MessageRowView: View {
         .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
     }
 
+    private func openReactionSenders() {
+        showReactionSenders = true
+        isLoadingReactionSenders = true
+        let roomId = item.roomId
+        let eventId = item.id
+        Task {
+            let loaded = await store.loadMessageReactions(roomId: roomId, targetEventId: eventId)
+            reactionSenders = loaded
+            isLoadingReactionSenders = false
+        }
+    }
+
+    @ViewBuilder
+    private var reactionSendersPopover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Reactions")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            if isLoadingReactionSenders {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 10)
+            } else if reactionSenders.isEmpty {
+                Text("No reactions yet")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(reactionSenders, id: \.eventId) { sender in
+                            Button {
+                                showReactionSenders = false
+                                Task { await store.openActorProfile(actorId: sender.actorId) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    AvatarView(
+                                        monogram: sender.avatarMonogram,
+                                        colorIndex: sender.avatarColorIndex,
+                                        avatarMxc: sender.avatarMxc,
+                                        size: 24,
+                                        store: store
+                                    )
+                                    Text(
+                                        sender.displayName
+                                            ?? store.displayName(for: sender.actorId, fallback: nil)
+                                    )
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    Text(sender.emojiKey)
+                                        .font(.system(size: 15))
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+        }
+        .padding(12)
+        .frame(width: 240)
+    }
+
     private func reactionTooltip(_ reaction: FfiReactionGroup) -> String {
         let countLabel = reaction.count == 1 ? "1 reaction" : "\(reaction.count) reactions"
         let actionHint = reaction.reactedByMe ? "Click to remove your reaction" : "Click to react"
@@ -1237,9 +1366,11 @@ struct MessageRowView: View {
 private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     let quickEmojis: [String]
     let canEdit: Bool
+    let hasReactions: Bool
     let bodyPlain: String
     let onReact: (String) -> Void
     let onMoreEmojis: () -> Void
+    let onWhoReacted: () -> Void
     let onReply: () -> Void
     let onQuoteReply: (String) -> Void
     let onOpenThread: () -> Void
@@ -1260,9 +1391,11 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     final class RightClickCatcherView: NSView {
         private var quickEmojis: [String] = []
         private var canEdit: Bool = false
+        private var hasReactions: Bool = false
         private var bodyPlain: String = ""
         private var onReact: ((String) -> Void)?
         private var onMoreEmojis: (() -> Void)?
+        private var onWhoReacted: (() -> Void)?
         private var onReply: (() -> Void)?
         private var onQuoteReply: ((String) -> Void)?
         private var onOpenThread: (() -> Void)?
@@ -1272,9 +1405,11 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         func configure(from parent: MacMessageContextMenuOverlay) {
             quickEmojis = parent.quickEmojis
             canEdit = parent.canEdit
+            hasReactions = parent.hasReactions
             bodyPlain = parent.bodyPlain
             onReact = parent.onReact
             onMoreEmojis = parent.onMoreEmojis
+            onWhoReacted = parent.onWhoReacted
             onReply = parent.onReply
             onQuoteReply = parent.onQuoteReply
             onOpenThread = parent.onOpenThread
@@ -1357,6 +1492,16 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             reactRoot.submenu = reactSub
             menu.addItem(reactRoot)
 
+            if hasReactions {
+                let whoReactedItem = NSMenuItem(
+                    title: "Who Reacted…",
+                    action: #selector(triggerWhoReacted(_:)),
+                    keyEquivalent: ""
+                )
+                whoReactedItem.target = self
+                menu.addItem(whoReactedItem)
+            }
+
             let replyItem = NSMenuItem(title: "Reply", action: #selector(triggerReply(_:)), keyEquivalent: "")
             replyItem.target = self
             menu.addItem(replyItem)
@@ -1402,6 +1547,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         }
 
         @objc private func openMoreEmojis(_ sender: Any?) { onMoreEmojis?() }
+        @objc private func triggerWhoReacted(_ sender: Any?) { onWhoReacted?() }
         @objc private func triggerReply(_ sender: Any?) { onReply?() }
         @objc private func triggerOpenThread(_ sender: Any?) { onOpenThread?() }
         @objc private func triggerEdit(_ sender: Any?) { onEdit?() }

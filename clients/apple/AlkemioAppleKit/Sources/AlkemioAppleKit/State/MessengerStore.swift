@@ -150,6 +150,7 @@ public final class MessengerStore {
     public var threadComposerText: String = ""
     public var roomMembers: [FfiRoomMember] = []
     private var cachedMembersByRoom: [String: [FfiRoomMember]] = [:]
+    private var pendingMentionsByScope: [String: [String: String]] = [:]
 
     public var hierarchyScope: FfiHierarchyScope?
     public var activeCallRoomIds: Set<String> = []
@@ -904,6 +905,7 @@ public final class MessengerStore {
         roomDraftRevisions.removeAll()
         roomMembers = []
         cachedMembersByRoom.removeAll()
+        pendingMentionsByScope.removeAll()
         inspectorMode = .none
         composerText = ""
         composerMode = .normal
@@ -1809,6 +1811,7 @@ public final class MessengerStore {
             return
         }
 
+        let mentions = resolveMentions(in: text, roomId: roomId, threadRootId: nil)
         do {
             switch currentMode {
             case .normal:
@@ -1817,7 +1820,9 @@ public final class MessengerStore {
                     plain: text,
                     html: nil,
                     replyToUuid: nil,
-                    threadRootUuid: nil
+                    threadRootUuid: nil,
+                    mentionUserIds: mentions.userIds,
+                    mentionRoom: mentions.mentionRoom
                 )
             case .reply(let target):
                 _ = try await client.sendTextMessage(
@@ -1825,16 +1830,21 @@ public final class MessengerStore {
                     plain: text,
                     html: nil,
                     replyToUuid: target.id,
-                    threadRootUuid: target.threadRootId
+                    threadRootUuid: target.threadRootId,
+                    mentionUserIds: mentions.userIds,
+                    mentionRoom: mentions.mentionRoom
                 )
             case .edit(let target):
                 _ = try await client.editMessage(
                     roomUuid: roomId,
                     targetUuid: target.id,
                     plain: text,
-                    html: nil
+                    html: nil,
+                    mentionUserIds: mentions.userIds,
+                    mentionRoom: mentions.mentionRoom
                 )
             }
+            pendingMentionsByScope.removeValue(forKey: stagingScopeKey(roomId: roomId, threadRootId: nil))
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else { return }
             refreshCachedTimeline(for: roomId)
         } catch {
@@ -1888,6 +1898,10 @@ public final class MessengerStore {
         let filename = filenameOverride ?? fileURL.lastPathComponent
         let mimeType = guessMimeType(for: fileURL)
 
+        let captionMentions = captionPlain.map {
+            resolveMentions(in: $0, roomId: roomId, threadRootId: threadRootId)
+        } ?? (userIds: [], mentionRoom: false)
+
         do {
             _ = try await client.sendMediaFile(
                 req: FfiSendMediaRequest(
@@ -1898,8 +1912,13 @@ public final class MessengerStore {
                     captionPlain: captionPlain,
                     isVoiceNote: false,
                     replyToUuid: replyTo,
-                    threadRootUuid: threadRootId
+                    threadRootUuid: threadRootId,
+                    mentionUserIds: captionMentions.userIds,
+                    mentionRoom: captionMentions.mentionRoom
                 )
+            )
+            pendingMentionsByScope.removeValue(
+                forKey: stagingScopeKey(roomId: roomId, threadRootId: threadRootId)
             )
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else {
                 return true
@@ -2207,14 +2226,18 @@ public final class MessengerStore {
             return
         }
 
+        let threadMentions = resolveMentions(in: text, roomId: roomId, threadRootId: rootId)
         do {
             _ = try await client.sendTextMessage(
                 roomUuid: roomId,
                 plain: text,
                 html: nil,
                 replyToUuid: nil,
-                threadRootUuid: rootId
+                threadRootUuid: rootId,
+                mentionUserIds: threadMentions.userIds,
+                mentionRoom: threadMentions.mentionRoom
             )
+            pendingMentionsByScope.removeValue(forKey: stagingScopeKey(roomId: roomId, threadRootId: rootId))
             guard self.sessionEpoch == capturedEpoch,
                   self.selectedRoomId == roomId,
                   case .thread(let activeRoot) = inspectorMode,
@@ -2234,6 +2257,51 @@ public final class MessengerStore {
                 }
             }
             errorBanner = describeError(error)
+        }
+    }
+
+    /// Records an `@` mention picked from the autocomplete bar for the active composer scope.
+    public func recordPendingMention(
+        label: String,
+        actorId: String,
+        roomId: String? = nil,
+        threadRootId: String? = nil
+    ) {
+        guard let targetRoomId = roomId ?? selectedRoomId else { return }
+        let scope = stagingScopeKey(roomId: targetRoomId, threadRootId: threadRootId)
+        pendingMentionsByScope[scope, default: [:]][label] = actorId
+    }
+
+    /// Extracts canonical `m.mentions` (`user_ids` + `room`) for an outgoing message or edit.
+    public func resolveMentions(
+        in text: String,
+        roomId: String,
+        threadRootId: String?
+    ) -> (userIds: [String], mentionRoom: Bool) {
+        let scope = stagingScopeKey(roomId: roomId, threadRootId: threadRootId)
+        let recorded = pendingMentionsByScope[scope] ?? [:]
+        let members = cachedMembersByRoom[roomId] ?? (selectedRoomId == roomId ? roomMembers : [])
+        let room = rooms.first(where: { $0.id == roomId })
+            ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+        let allowRoomMention = (room?.kind != .direct)
+        return MentionParser.extractMentions(
+            in: text,
+            members: members,
+            recorded: recorded,
+            allowRoomMention: allowRoomMention
+        )
+    }
+
+    /// Loads per-reaction sender attribution (who reacted to a message) on demand from Rust core.
+    public func loadMessageReactions(roomId: String, targetEventId: String) async -> [FfiReactionSender] {
+        guard let client else { return [] }
+        do {
+            return try await client.listMessageReactions(
+                roomUuid: roomId,
+                targetUuid: targetEventId
+            )
+        } catch {
+            return []
         }
     }
 

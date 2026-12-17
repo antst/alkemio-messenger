@@ -58,8 +58,8 @@ public struct QuickSwitcherView: View {
                         } label: {
                             HStack(spacing: 10) {
                                 AvatarView(
-                                    title: room.title,
-                                    seed: room.id,
+                                    monogram: room.avatarMonogram,
+                                    colorIndex: room.avatarColorIndex,
                                     avatarMxc: store.roomAvatarMxc(for: room),
                                     size: 28,
                                     store: store

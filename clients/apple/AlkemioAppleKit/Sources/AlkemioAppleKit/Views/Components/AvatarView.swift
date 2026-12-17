@@ -6,10 +6,11 @@ import AppKit
 import UIKit
 #endif
 
-/// Deterministic Telegram-style gradient monogram avatar with optional cached `mxc://` photo.
+/// Thin native avatar view driven entirely by Rust core (`avatarMxc`, `avatarMonogram`,
+/// `avatarColorIndex`) per ADR-0011 ("Avatars always come from Rust core").
 public struct AvatarView: View {
-    public let title: String
-    public let seed: String
+    public let monogram: String
+    public let colorIndex: UInt8
     public let avatarMxc: String?
     public let size: CGFloat
     public let store: MessengerStore?
@@ -17,14 +18,14 @@ public struct AvatarView: View {
     @State private var localImageURL: URL?
 
     public init(
-        title: String,
-        seed: String,
+        monogram: String,
+        colorIndex: UInt8,
         avatarMxc: String? = nil,
         size: CGFloat = 40,
         store: MessengerStore? = nil
     ) {
-        self.title = title
-        self.seed = seed
+        self.monogram = monogram
+        self.colorIndex = colorIndex
         self.avatarMxc = avatarMxc
         self.size = size
         self.store = store
@@ -47,15 +48,15 @@ public struct AvatarView: View {
                     .scaledToFill()
             } else {
                 LinearGradient(
-                    colors: gradientColors(for: seed),
+                    colors: Self.gradientColors(for: colorIndex),
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                let text = Self.initials(from: title)
-                Text(text)
+                let label = monogram.isEmpty ? "?" : monogram
+                Text(label)
                     .font(
                         .system(
-                            size: size * (text.count >= 3 ? 0.34 : 0.4),
+                            size: size * (label.count >= 3 ? 0.34 : 0.4),
                             weight: .semibold,
                             design: .rounded
                         )
@@ -86,53 +87,8 @@ public struct AvatarView: View {
         }
     }
 
-    /// Computes avatar monogram initials.
-    /// For comma-separated dynamic Matrix group names (e.g. `"Evgeni Dimitrov, Polina Boneva"`),
-    /// takes the first letter of each participant's first name (up to 3 letters, e.g. `"EP"` or
-    /// `"ASB"`) instead of duplicating the first person's `"First Last"` initials.
-    public static func initials(from title: String) -> String {
-        if title.contains(",") {
-            let rawSegments = title
-                .split(separator: ",")
-                .flatMap { segment -> [String] in
-                    let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let range = trimmed.range(of: " and ", options: .caseInsensitive) {
-                        let left = String(trimmed[..<range.lowerBound])
-                        let right = String(trimmed[range.upperBound...])
-                        return [left, right]
-                    }
-                    return [trimmed]
-                }
-            var letters: [Character] = []
-            for segment in rawSegments {
-                var cleaned = segment.trimmingCharacters(in: .whitespacesAndNewlines)
-                if cleaned.lowercased().hasPrefix("and ") {
-                    cleaned = String(cleaned.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                // Skip Matrix summary tails like "2 others" / "3 other"
-                if let firstChar = cleaned.first, firstChar.isNumber {
-                    continue
-                }
-                if let firstLetter = cleaned.first(where: { $0.isLetter || $0.isNumber }) {
-                    letters.append(firstLetter)
-                    if letters.count == 3 { break }
-                }
-            }
-            if !letters.isEmpty {
-                return String(letters).uppercased()
-            }
-        }
-        let words = title.split(whereSeparator: { $0.isWhitespace })
-        if words.count >= 2, let first = words[0].first, let second = words[1].first {
-            return String([first, second]).uppercased()
-        }
-        if let first = title.trimmingCharacters(in: .whitespacesAndNewlines).first {
-            return String(first).uppercased()
-        }
-        return "?"
-    }
-
-    private func gradientColors(for seed: String) -> [Color] {
+    /// 8 deterministic Telegram-style gradient palettes indexed by Rust's `avatarColorIndex` (`0..<8`).
+    private static func gradientColors(for colorIndex: UInt8) -> [Color] {
         let palettes: [[Color]] = [
             [Color(red: 0.22, green: 0.56, blue: 0.96), Color(red: 0.14, green: 0.40, blue: 0.85)],
             [Color(red: 0.19, green: 0.72, blue: 0.54), Color(red: 0.10, green: 0.55, blue: 0.44)],
@@ -140,12 +96,10 @@ public struct AvatarView: View {
             [Color(red: 0.58, green: 0.42, blue: 0.92), Color(red: 0.41, green: 0.26, blue: 0.78)],
             [Color(red: 0.16, green: 0.67, blue: 0.82), Color(red: 0.12, green: 0.49, blue: 0.68)],
             [Color(red: 0.87, green: 0.38, blue: 0.62), Color(red: 0.71, green: 0.23, blue: 0.47)],
+            [Color(red: 0.88, green: 0.62, blue: 0.18), Color(red: 0.74, green: 0.45, blue: 0.10)],
+            [Color(red: 0.36, green: 0.50, blue: 0.88), Color(red: 0.24, green: 0.34, blue: 0.72)],
         ]
-        var hash = 5381
-        for scalar in seed.unicodeScalars {
-            hash = ((hash << 5) &+ hash) &+ Int(scalar.value)
-        }
-        return palettes[abs(hash) % palettes.count]
+        return palettes[Int(colorIndex) % palettes.count]
     }
 }
 

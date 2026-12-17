@@ -267,8 +267,8 @@ public struct InspectorView: View {
                 if let room = store.selectedRoom {
                     VStack(spacing: 8) {
                         AvatarView(
-                            title: room.title,
-                            seed: room.id,
+                            monogram: room.avatarMonogram,
+                            colorIndex: room.avatarColorIndex,
                             avatarMxc: store.roomAvatarMxc(for: room),
                             size: 64,
                             store: store
@@ -316,8 +316,8 @@ public struct InspectorView: View {
                                 HStack(spacing: 8) {
                                     ZStack(alignment: .bottomTrailing) {
                                         AvatarView(
-                                            title: member.displayName ?? member.matrixUserId,
-                                            seed: member.actorId,
+                                            monogram: member.avatarMonogram,
+                                            colorIndex: member.avatarColorIndex,
                                             avatarMxc: member.avatarMxc,
                                             size: 30,
                                             store: store

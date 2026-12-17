@@ -198,8 +198,18 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         createdGroups.append((name: name, topic: topic, inviteeUuids: inviteeUuids))
         return "group-\(name ?? "unnamed")"
     }
-    func editMessage(roomUuid: String, targetUuid: String, plain: String, html: String?) async throws -> String {
+    var sentMentions: [(userIds: [String], mentionRoom: Bool)] = []
+    var reactionSenders: [FfiReactionSender] = []
+    func editMessage(
+        roomUuid: String,
+        targetUuid: String,
+        plain: String,
+        html: String?,
+        mentionUserIds: [String],
+        mentionRoom: Bool
+    ) async throws -> String {
         editedMessages.append((roomUuid, targetUuid, plain))
+        sentMentions.append((mentionUserIds, mentionRoom))
         return "edit-evt-1"
     }
     func fetchMediaPath(mxcUri: String, thumbWidth: UInt32?, thumbHeight: UInt32?) async throws -> String {
@@ -315,6 +325,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func leaveCall(roomUuid: String) async throws {}
     func leaveRoom(roomUuid: String) async throws {}
     func listMembers(roomUuid: String) async throws -> [FfiRoomMember] { members }
+    func listMessageReactions(roomUuid: String, targetUuid: String) async throws -> [FfiReactionSender] {
+        reactionSenders
+    }
     func loadHierarchyScope(scopeUuid: String?) throws -> FfiHierarchyScope {
         FfiHierarchyScope(current: nil, breadcrumb: [], directRooms: [], childSubspaces: [], childForums: [])
     }
@@ -399,7 +412,15 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         toggledReactions.append((roomUuid, targetUuid, emojiKey))
         return toggleReactionResult
     }
-    func sendTextMessage(roomUuid: String, plain: String, html: String?, replyToUuid: String?, threadRootUuid: String?) async throws -> FfiOutboxReceipt {
+    func sendTextMessage(
+        roomUuid: String,
+        plain: String,
+        html: String?,
+        replyToUuid: String?,
+        threadRootUuid: String?,
+        mentionUserIds: [String],
+        mentionRoom: Bool
+    ) async throws -> FfiOutboxReceipt {
         if let sendGate {
             await sendGate.enterAndWait()
         }
@@ -410,6 +431,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
             throw sendError
         }
         sentMessages.append((roomUuid, plain, replyToUuid, threadRootUuid))
+        sentMentions.append((mentionUserIds, mentionRoom))
         return FfiOutboxReceipt(txnId: "txn-1", localEchoId: "echo-1")
     }
     func setMemberRole(roomUuid: String, actorUuid: String, role: FfiMemberRole) async throws {}
@@ -4011,14 +4033,102 @@ final class MessengerStoreTests: XCTestCase {
         await store.signOut()
     }
 
-    func testDynamicGroupAvatarInitialsUseParticipantFirstLetters() {
-        XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov"), "ED")
-        XCTAssertEqual(AvatarView.initials(from: "Dev Chat"), "DC")
-        XCTAssertEqual(AvatarView.initials(from: "Phoenix"), "P")
-        XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov, Polina Boneva"), "EP")
-        XCTAssertEqual(AvatarView.initials(from: "Anton Starikov, Svetoslav Petkov, Borislav Kolev"), "ASB")
-        XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov, Polina Boneva, and 2 others"), "EP")
-        XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov, Polina Boneva and Carlos Cano"), "EPC")
+    func testMentionAutocompleteExtractionAndReactionSendersAttribution() async {
+        // Pure MentionParser checks
+        XCTAssertNil(MentionParser.trailingMentionQuery(in: "email me at test@alkem.io"))
+        let q = MentionParser.trailingMentionQuery(in: "Hey @pol")
+        XCTAssertEqual(q?.query, "pol")
+
+        let polina = FfiRoomMember(
+            actorId: "512a4d1b-0000-4000-8000-000000000001",
+            matrixUserId: "@512a4d1b-0000-4000-8000-000000000001:alkem.io",
+            displayName: "Polina Boneva",
+            avatarMxc: nil,
+            avatarMonogram: "PB",
+            avatarColorIndex: 2,
+            role: .member,
+            presence: .online
+        )
+        let selfMember = FfiRoomMember(
+            actorId: "56ea0d19-0000-4000-8000-000000000002",
+            matrixUserId: "@56ea0d19-0000-4000-8000-000000000002:alkem.io",
+            displayName: "Anton Starikov",
+            avatarMxc: nil,
+            avatarMonogram: "AS",
+            avatarColorIndex: 1,
+            role: .admin,
+            presence: .online
+        )
+
+        let candidates = MentionParser.candidates(
+            for: "pol",
+            members: [polina, selfMember],
+            myActorId: selfMember.actorId,
+            allowRoomMention: true
+        )
+        XCTAssertEqual(candidates, [.member(polina)])
+
+        let applied = MentionParser.applyingMention(.member(polina), to: "Hey @pol", query: q!)
+        XCTAssertEqual(applied, "Hey @Polina Boneva ")
+
+        // End-to-end store send with @mention + @room + reaction sender loading
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-group-1",
+                matrixRoomId: "!group1:alkem.io",
+                kind: .group,
+                title: "Phoenix",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+        mockClient.members = [polina, selfMember]
+        mockClient.reactionSenders = [
+            FfiReactionSender(
+                emojiKey: "👍",
+                actorId: polina.actorId,
+                displayName: "Polina Boneva",
+                avatarMxc: nil,
+                avatarMonogram: "PB",
+                avatarColorIndex: 2,
+                eventId: "rxn-1",
+                timestampMs: 5_000
+            )
+        ]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-mentions-rxn-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-group-1")
+        try? await Task.sleep(for: .milliseconds(50))
+
+        store.recordPendingMention(label: "Polina Boneva", actorId: polina.actorId)
+        store.onComposerTextChanged("Hey @Polina Boneva and @room please check!")
+        await store.submitComposerMessage()
+
+        XCTAssertEqual(mockClient.sentMentions.count, 1)
+        XCTAssertEqual(mockClient.sentMentions[0].userIds, [polina.actorId])
+        XCTAssertTrue(mockClient.sentMentions[0].mentionRoom)
+
+        let senders = await store.loadMessageReactions(roomId: "room-group-1", targetEventId: "evt-1")
+        XCTAssertEqual(senders.count, 1)
+        XCTAssertEqual(senders[0].emojiKey, "👍")
+        XCTAssertEqual(senders[0].avatarMonogram, "PB")
+
+        await store.signOut()
     }
 
     func testBeginQuotedReplyFormatsBlockquoteAndSetsReplyMode() async {
@@ -4090,6 +4200,8 @@ private extension FfiRoomSummary {
             title: title,
             topic: topic,
             avatarMxc: avatarMxc,
+            avatarMonogram: String(title.prefix(1)).uppercased(),
+            avatarColorIndex: 0,
             unreadCount: unreadCount,
             highlightCount: highlightCount,
             lastMessagePreview: lastMessagePreview,
@@ -4103,6 +4215,191 @@ private extension FfiRoomSummary {
             fullyReadUpToTsMs: nil,
             peerReadEventId: nil,
             peerReadUpToTsMs: nil
+        )
+    }
+
+    init(
+        id: String,
+        matrixRoomId: String,
+        kind: FfiRoomKind,
+        title: String,
+        topic: String?,
+        avatarMxc: String?,
+        unreadCount: UInt32,
+        highlightCount: UInt32,
+        lastMessagePreview: String?,
+        lastMessageTsMs: Int64?,
+        typingActorIds: [String],
+        isPinned: Bool,
+        isMuted: Bool,
+        isArchived: Bool,
+        draftText: String?,
+        fullyReadEventId: String?,
+        fullyReadUpToTsMs: Int64?,
+        peerReadEventId: String?,
+        peerReadUpToTsMs: Int64?
+    ) {
+        self.init(
+            id: id,
+            matrixRoomId: matrixRoomId,
+            kind: kind,
+            title: title,
+            topic: topic,
+            avatarMxc: avatarMxc,
+            avatarMonogram: String(title.prefix(1)).uppercased(),
+            avatarColorIndex: 0,
+            unreadCount: unreadCount,
+            highlightCount: highlightCount,
+            lastMessagePreview: lastMessagePreview,
+            lastMessageTsMs: lastMessageTsMs,
+            typingActorIds: typingActorIds,
+            isPinned: isPinned,
+            isMuted: isMuted,
+            isArchived: isArchived,
+            draftText: draftText,
+            fullyReadEventId: fullyReadEventId,
+            fullyReadUpToTsMs: fullyReadUpToTsMs,
+            peerReadEventId: peerReadEventId,
+            peerReadUpToTsMs: peerReadUpToTsMs
+        )
+    }
+}
+
+private extension FfiRoomMember {
+    init(
+        actorId: String,
+        matrixUserId: String,
+        displayName: String?,
+        avatarMxc: String?,
+        role: FfiMemberRole,
+        presence: FfiPresenceState
+    ) {
+        self.init(
+            actorId: actorId,
+            matrixUserId: matrixUserId,
+            displayName: displayName,
+            avatarMxc: avatarMxc,
+            avatarMonogram: String((displayName ?? actorId).prefix(1)).uppercased(),
+            avatarColorIndex: 0,
+            role: role,
+            presence: presence
+        )
+    }
+}
+
+private extension FfiActorProfile {
+    init(
+        id: String,
+        isSelf: Bool,
+        actorType: String,
+        kind: FfiActorKind,
+        handle: String?,
+        displayName: String?,
+        tagline: String?,
+        description: String?,
+        avatarFileId: String?,
+        avatarMxcUri: String?,
+        locationCity: String?,
+        locationCountry: String?,
+        locationDisplay: String?,
+        firstName: String?,
+        lastName: String?,
+        email: String?,
+        phone: String?,
+        skills: [String],
+        keywords: [String],
+        agentKind: FfiAgentKind?,
+        knowledgeDescription: String?,
+        legalName: String?,
+        domain: String?,
+        website: String?,
+        contactEmail: String?,
+        links: [FfiActorLink],
+        can: FfiActorCapabilities
+    ) {
+        self.init(
+            id: id,
+            isSelf: isSelf,
+            actorType: actorType,
+            kind: kind,
+            handle: handle,
+            displayName: displayName,
+            tagline: tagline,
+            description: description,
+            avatarFileId: avatarFileId,
+            avatarMxcUri: avatarMxcUri,
+            avatarMonogram: String((displayName ?? id).prefix(1)).uppercased(),
+            avatarColorIndex: 0,
+            locationCity: locationCity,
+            locationCountry: locationCountry,
+            locationDisplay: locationDisplay,
+            firstName: firstName,
+            lastName: lastName,
+            email: email,
+            phone: phone,
+            skills: skills,
+            keywords: keywords,
+            agentKind: agentKind,
+            knowledgeDescription: knowledgeDescription,
+            legalName: legalName,
+            domain: domain,
+            website: website,
+            contactEmail: contactEmail,
+            links: links,
+            can: can
+        )
+    }
+}
+
+private extension FfiTimelineItem {
+    init(
+        id: String,
+        matrixEventId: String?,
+        roomId: String,
+        senderId: String,
+        senderName: String?,
+        timestampMs: Int64,
+        bodyPlain: String,
+        bodyHtml: String?,
+        richBlocks: [FfiRichBlock],
+        mediaMxcUri: String?,
+        mediaMimeType: String?,
+        mediaFilename: String?,
+        isVoiceNote: Bool,
+        isRedacted: Bool,
+        isEdited: Bool,
+        replyToId: String?,
+        threadRootId: String?,
+        threadReplyCount: UInt32,
+        reactions: [FfiReactionGroup],
+        sendState: FfiSendState
+    ) {
+        self.init(
+            id: id,
+            matrixEventId: matrixEventId ?? "",
+            roomId: roomId,
+            senderId: senderId,
+            senderName: senderName,
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: String((senderName ?? senderId).prefix(1)).uppercased(),
+            senderAvatarColorIndex: 0,
+            timestampMs: timestampMs,
+            bodyPlain: bodyPlain,
+            bodyHtml: bodyHtml,
+            richBlocks: richBlocks,
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: mediaMxcUri,
+            mediaMimeType: mediaMimeType,
+            mediaFilename: mediaFilename,
+            isVoiceNote: isVoiceNote,
+            isRedacted: isRedacted,
+            isEdited: isEdited,
+            replyToId: replyToId,
+            threadRootId: threadRootId,
+            threadReplyCount: threadReplyCount,
+            reactions: reactions,
+            sendState: sendState
         )
     }
 }

@@ -161,8 +161,8 @@ private struct ChatListRowView: View {
     var body: some View {
         HStack(spacing: 10) {
             AvatarView(
-                title: room.title,
-                seed: room.id,
+                monogram: room.avatarMonogram,
+                colorIndex: room.avatarColorIndex,
                 avatarMxc: store.roomAvatarMxc(for: room),
                 size: 42,
                 store: store

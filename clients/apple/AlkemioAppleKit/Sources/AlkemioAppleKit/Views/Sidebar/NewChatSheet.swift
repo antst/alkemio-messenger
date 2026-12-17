@@ -85,8 +85,8 @@ public struct NewChatSheet: View {
             List(store.userDirectoryResults, id: \.actorId) { entry in
                 HStack(spacing: 10) {
                     AvatarView(
-                        title: entry.displayName ?? entry.matrixUserId,
-                        seed: entry.actorId,
+                        monogram: entry.avatarMonogram,
+                        colorIndex: entry.avatarColorIndex,
                         avatarMxc: entry.avatarMxc,
                         size: 32,
                         store: store
