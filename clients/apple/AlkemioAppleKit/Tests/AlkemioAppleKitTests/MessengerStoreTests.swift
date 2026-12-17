@@ -352,6 +352,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
             callId: callId,
             livekitUrl: "wss://lk.test",
             jwt: "jwt-\(callId)",
+            memberEventId: "member-evt-\(joinedCalls.count)",
             joinToken: token
         )
     }
@@ -4735,7 +4736,9 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockClient.declinedCalls[0].notificationEventUuid, "evt-ring-1")
         XCTAssertEqual(mockClient.declinedCalls[0].callId, "call-ring-1")
 
-        // 2. Incoming call auto-dismisses on `.callDeclined` matching `notificationEventId`.
+        // 2. Group chat `.callDeclined` rules (Finding #7):
+        //    - Another invitee declining in a Group chat MUST NOT dismiss my incoming ring.
+        //    - Caller cancelling (`declinerId == callerId`) DOES dismiss my incoming ring.
         store.handleCoreEvent(
             .incomingCall(
                 roomId: "room-call-1",
@@ -4749,21 +4752,31 @@ final class MessengerStoreTests: XCTestCase {
             )
         )
         XCTAssertNotNil(store.incomingCall)
-        // Mismatched `notificationEventId` must NOT dismiss the ring.
+        // Another invitee declining in a Group chat must NOT dismiss my ring!
         store.handleCoreEvent(
             .callDeclined(
                 roomId: "room-call-1",
-                declinerId: "actor-other",
+                declinerId: "actor-other-invitee",
+                notificationEventId: "evt-ring-2",
+                callId: "call-ring-2"
+            )
+        )
+        XCTAssertNotNil(store.incomingCall)
+        // Mismatched `notificationEventId` from caller must NOT dismiss the ring.
+        store.handleCoreEvent(
+            .callDeclined(
+                roomId: "room-call-1",
+                declinerId: "actor-peer",
                 notificationEventId: "evt-wrong",
                 callId: "call-ring-2"
             )
         )
         XCTAssertNotNil(store.incomingCall)
-        // Matching `notificationEventId` dismisses the ring.
+        // Matching `notificationEventId` from caller dismisses the ring.
         store.handleCoreEvent(
             .callDeclined(
                 roomId: "room-call-1",
-                declinerId: "actor-other",
+                declinerId: "actor-peer",
                 notificationEventId: "evt-ring-2",
                 callId: "call-ring-2"
             )
@@ -4987,7 +5000,7 @@ final class MessengerStoreTests: XCTestCase {
         await store.signOut()
     }
 
-    func testWPM3Round2FixesStaleJoinRollbackRingExpiryScreenShareTabAndSessionScopedRoomActions() async {
+    func testWPM3Round2FixesStaleJoinRollbackRingExpiryScreenShareTabAndSessionScopedRoomActions() async throws {
         let mockClient = MockAlkemioClient()
         let mockTransport = MockCallTransport()
         mockClient.rooms = [
@@ -5139,6 +5152,114 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertFalse(resetStale)
         XCTAssertTrue(mockClient.resetVCRooms.isEmpty)
+
+        // Round 3 Finding #1: Ordinary hangup (`leaveActiveCall`) uses `leaveCallAttempt` with
+        // the active call's exact `joinToken` (never unconditional `leaveCall`).
+        XCTAssertEqual(store.activeCall?.roomId, "room-b")
+        let activeToken = store.activeCall?.joinToken
+        XCTAssertNotNil(activeToken)
+        let leftCallsBeforeHangup = mockClient.leftCalls.count
+        await store.leaveActiveCall()
+        XCTAssertEqual(mockClient.leftCalls.count, leftCallsBeforeHangup)
+        XCTAssertTrue(
+            mockClient.leftCallAttempts.contains(where: { $0.roomId == "room-b" && $0.joinToken == activeToken })
+        )
+
+        // Round 3 Finding #4: VC reset clears `pinnedSearchMessage`, `searchResults`, and
+        // `isLoadingHistory` so a deleted search hit is never reinserted on `refreshCachedTimeline`.
+        store.selectRoom("room-a")
+        let hitMsg = FfiTimelineItem(
+            id: "evt-hit-old",
+            matrixEventId: "$evt-hit-old",
+            roomId: "room-a",
+            senderId: "actor-vc",
+            senderName: "Assistant",
+            timestampMs: 500,
+            bodyPlain: "old secret",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "old secret")])],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        store.selectSearchHit(FfiSearchHit(
+            roomId: "room-a",
+            message: hitMsg,
+            rank: 1.0,
+            eventsBefore: [],
+            eventsAfter: []
+        ))
+        XCTAssertTrue(store.timeline.contains(where: { $0.id == "evt-hit-old" }))
+        store.isLoadingHistory = true
+        let resetOk = await store.resetVirtualContributorConversation(roomId: "room-a")
+        XCTAssertTrue(resetOk)
+        XCTAssertFalse(store.isLoadingHistory)
+        XCTAssertNil(store.searchResults)
+        XCTAssertFalse(store.timeline.contains(where: { $0.id == "evt-hit-old" }))
+
+        // Round 3 Finding #7: Own cross-device decline (`declinerId == myActorId`) dismisses
+        // my incoming Group ring.
+        mockClient.myProfileResult = FfiActorProfile(
+            id: "actor-me",
+            isSelf: true,
+            actorType: "user",
+            kind: .user,
+            handle: "me",
+            displayName: "Me",
+            tagline: nil,
+            description: nil,
+            avatarFileId: nil,
+            avatarMxcUri: nil,
+            locationCity: nil,
+            locationCountry: nil,
+            locationDisplay: nil,
+            firstName: nil,
+            lastName: nil,
+            email: nil,
+            phone: nil,
+            skills: [],
+            keywords: [],
+            agentKind: nil,
+            knowledgeDescription: nil,
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: false)
+        )
+        await store.loadMyProfile(silent: true)
+        let myId = try XCTUnwrap(store.myActorId)
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-a",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-own-decline",
+                isVideo: true,
+                eventId: "evt-own-decline",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-own-decline")
+        store.handleCoreEvent(
+            .callDeclined(
+                roomId: "room-a",
+                declinerId: myId,
+                notificationEventId: "evt-own-decline",
+                callId: "call-own-decline"
+            )
+        )
+        XCTAssertNil(store.incomingCall)
 
         await store.signOut()
     }

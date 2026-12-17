@@ -205,6 +205,7 @@ public struct ActiveCallSession: Equatable, Sendable {
     public let roomId: String
     public let roomTitle: String
     public let callId: String
+    public let joinToken: String?
     public let isVideoInitial: Bool
     public let startedAt: Date
 
@@ -212,12 +213,14 @@ public struct ActiveCallSession: Equatable, Sendable {
         roomId: String,
         roomTitle: String,
         callId: String,
+        joinToken: String? = nil,
         isVideoInitial: Bool,
         startedAt: Date = Date()
     ) {
         self.roomId = roomId
         self.roomTitle = roomTitle
         self.callId = callId
+        self.joinToken = joinToken
         self.isVideoInitial = isVideoInitial
         self.startedAt = startedAt
     }
@@ -281,6 +284,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     public var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
 
     private var room: Room?
+    private var transportGeneration: UInt64 = 0
+    private var screenShareEpoch: UInt64 = 0
     private var connectionState: CallConnectionState = .disconnected
     private var isMicEnabled: Bool = false
     private var isCameraEnabled: Bool = false
@@ -292,27 +297,67 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     public func connect(url: String, token: String, enableVideo: Bool) async throws {
-        await disconnect()
-        connectionState = .connecting
+        // Claim a new transport generation immediately and disown any previous room so a delayed
+        // disconnect or superseded failed connect can NEVER clear our replacement room/state.
+        transportGeneration &+= 1
+        screenShareEpoch &+= 1
+        let gen = transportGeneration
+
+        let oldRoom = self.room
+        let oldPub = self.activeScreenSharePublication
+        self.room = nil
+        self.activeScreenSharePublication = nil
+        self.activeScreenShareSource = nil
+        self.isMicEnabled = false
+        self.isCameraEnabled = false
+        self.connectionState = .connecting
         emitSnapshot()
+
+        if let oldRoom {
+            if let oldPub {
+                try? await oldRoom.localParticipant.unpublish(publication: oldPub)
+            }
+            await oldRoom.disconnect()
+            guard self.transportGeneration == gen else { return }
+        }
 
         let newRoom = Room(delegate: self)
         self.room = newRoom
 
         do {
             try await newRoom.connect(url: url, token: token)
+            guard self.transportGeneration == gen, self.room === newRoom else {
+                await newRoom.disconnect()
+                return
+            }
             connectionState = .connected
             do {
                 _ = try await newRoom.localParticipant.setMicrophone(enabled: true)
+                guard self.transportGeneration == gen, self.room === newRoom else {
+                    await newRoom.disconnect()
+                    return
+                }
                 isMicEnabled = true
             } catch {
+                guard self.transportGeneration == gen, self.room === newRoom else {
+                    await newRoom.disconnect()
+                    return
+                }
                 isMicEnabled = false
             }
             if enableVideo {
                 do {
                     _ = try await newRoom.localParticipant.setCamera(enabled: true)
+                    guard self.transportGeneration == gen, self.room === newRoom else {
+                        await newRoom.disconnect()
+                        return
+                    }
                     isCameraEnabled = true
                 } catch {
+                    guard self.transportGeneration == gen, self.room === newRoom else {
+                        await newRoom.disconnect()
+                        return
+                    }
                     isCameraEnabled = false
                 }
             } else {
@@ -320,6 +365,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             }
             emitSnapshot()
         } catch {
+            guard self.transportGeneration == gen, self.room === newRoom else {
+                await newRoom.disconnect()
+                return
+            }
             connectionState = .failed(error.localizedDescription)
             self.room = nil
             emitSnapshot()
@@ -328,19 +377,24 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     public func disconnect() async {
-        if let pub = activeScreenSharePublication, let room {
-            try? await room.localParticipant.unpublish(publication: pub)
-        }
-        activeScreenSharePublication = nil
-        activeScreenShareSource = nil
-        if let room {
-            await room.disconnect()
-        }
+        transportGeneration &+= 1
+        screenShareEpoch &+= 1
+        let oldRoom = self.room
+        let oldPub = self.activeScreenSharePublication
         self.room = nil
-        isMicEnabled = false
-        isCameraEnabled = false
-        connectionState = .disconnected
+        self.activeScreenSharePublication = nil
+        self.activeScreenShareSource = nil
+        self.isMicEnabled = false
+        self.isCameraEnabled = false
+        self.connectionState = .disconnected
         emitSnapshot()
+
+        if let oldRoom {
+            if let oldPub {
+                try? await oldRoom.localParticipant.unpublish(publication: oldPub)
+            }
+            await oldRoom.disconnect()
+        }
     }
 
     public func setMicrophone(enabled: Bool) async throws {
@@ -362,6 +416,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         options: ScreenShareOptions
     ) async throws {
         guard let room else { return }
+        let gen = transportGeneration
+        screenShareEpoch &+= 1
+        let shareEpoch = screenShareEpoch
+
         let lkOptions = ScreenShareCaptureOptions(
             dimensions: .h1080_169,
             fps: options.optimization.fps,
@@ -376,20 +434,45 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         } else {
             resolvedSource = try await MacOSScreenCapturer.mainDisplaySource()
         }
+        guard self.transportGeneration == gen,
+              self.room === room,
+              self.screenShareEpoch == shareEpoch
+        else { return }
 
         let previousPub = activeScreenSharePublication
         if let previousPub {
             try await room.localParticipant.unpublish(publication: previousPub)
-            if activeScreenSharePublication === previousPub {
+            if self.transportGeneration == gen,
+               self.room === room,
+               activeScreenSharePublication === previousPub
+            {
                 activeScreenSharePublication = nil
             }
         }
+        guard self.transportGeneration == gen,
+              self.room === room,
+              self.screenShareEpoch == shareEpoch
+        else { return }
 
         let track = await LocalVideoTrack.createMacOSScreenShareTrack(
             source: resolvedSource,
             options: lkOptions
         )
+        guard self.transportGeneration == gen,
+              self.room === room,
+              self.screenShareEpoch == shareEpoch
+        else { return }
+
         let pub = try await room.localParticipant.publish(videoTrack: track)
+        guard self.transportGeneration == gen,
+              self.room === room,
+              self.screenShareEpoch == shareEpoch
+        else {
+            // Superseded (e.g. `stopScreenShare()` or a newer switch ran while publishing):
+            // immediately unpublish the late track and leave current state untouched.
+            try? await room.localParticipant.unpublish(publication: pub)
+            return
+        }
         activeScreenSharePublication = pub
         activeScreenShareSource = source ?? ScreenShareSourceDescriptor(
             id: "main-display",
@@ -398,6 +481,15 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         )
         #else
         let pub = try await room.localParticipant.setScreenShare(enabled: true)
+        guard self.transportGeneration == gen,
+              self.room === room,
+              self.screenShareEpoch == shareEpoch
+        else {
+            if let pub {
+                try? await room.localParticipant.unpublish(publication: pub)
+            }
+            return
+        }
         activeScreenSharePublication = pub
         activeScreenShareSource = source ?? ScreenShareSourceDescriptor(
             id: "ios-screen",
@@ -409,6 +501,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     public func stopScreenShare() async throws {
+        screenShareEpoch &+= 1
+        let gen = transportGeneration
         guard let room else {
             activeScreenSharePublication = nil
             activeScreenShareSource = nil
@@ -419,16 +513,23 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             // Do NOT clear tracked publication/source if `unpublish` throws so the UI still
             // reflects the live shared track and allows retrying stop.
             try await room.localParticipant.unpublish(publication: pub)
-            if activeScreenSharePublication === pub {
+            if self.transportGeneration == gen,
+               self.room === room,
+               activeScreenSharePublication === pub
+            {
                 activeScreenSharePublication = nil
                 activeScreenShareSource = nil
             }
         } else {
             _ = try await room.localParticipant.setScreenShare(enabled: false)
-            activeScreenSharePublication = nil
-            activeScreenShareSource = nil
+            if self.transportGeneration == gen, self.room === room {
+                activeScreenSharePublication = nil
+                activeScreenShareSource = nil
+            }
         }
-        emitSnapshot()
+        if self.transportGeneration == gen {
+            emitSnapshot()
+        }
     }
 
     public func selectAudioInput(deviceId: String) async {

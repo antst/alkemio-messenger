@@ -1067,15 +1067,26 @@ public final class MessengerStore {
             )
             incomingCall = ring
             scheduleIncomingCallExpiry(for: ring)
-        case .callDeclined(let roomId, _, let notificationEventId, let callId):
+        case .callDeclined(let roomId, let declinerId, let notificationEventId, let callId):
             if let ring = incomingCall, ring.roomId == roomId {
-                let matches: Bool
+                let matchesTarget: Bool
                 if let notificationEventId {
-                    matches = (ring.eventId == notificationEventId)
+                    matchesTarget = (ring.eventId == notificationEventId)
                 } else {
-                    matches = (ring.callId == callId)
+                    matchesTarget = (ring.callId == callId)
                 }
-                if matches {
+                let room = rooms.first(where: { $0.id == roomId })
+                    ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+                // Dismiss my incoming ring ONLY if:
+                // 1) I declined on another device (`declinerId == myActorId`), OR
+                // 2) the caller cancelled (`declinerId == ring.callerId`), OR
+                // 3) it's a 1:1 Direct chat (`room?.kind == .direct`).
+                // In a Group chat, another invitee's decline MUST NOT dismiss my ring.
+                let shouldDismissForDecliner =
+                    (myActorId != nil && declinerId == myActorId)
+                    || declinerId == ring.callerId
+                    || room?.kind == .direct
+                if matchesTarget && shouldDismissForDecliner {
                     dismissIncomingCall()
                 }
             }
@@ -2805,12 +2816,15 @@ public final class MessengerStore {
         callSessionEpoch &+= 1
         let capturedCallEpoch = callSessionEpoch
 
-        // If already in another call (or disconnecting a previous one), tear it down cleanly first.
+        // If already in another call (or replacing a same-room call), tear down ONLY that
+        // specific attempt's `joinToken` so we never clobber a replacement's membership/heartbeat.
         if let existing = activeCall {
             activeCall = nil
             activeCallRoomIds.remove(existing.roomId)
             await callTransport.disconnect()
-            try? await client.leaveCall(roomUuid: existing.roomId)
+            if let token = existing.joinToken {
+                try? await client.leaveCallAttempt(roomUuid: existing.roomId, joinToken: token)
+            }
             guard self.sessionEpoch == capturedSession,
                   self.callSessionEpoch == capturedCallEpoch
             else { return }
@@ -2824,6 +2838,7 @@ public final class MessengerStore {
             roomId: roomId,
             roomTitle: roomTitle,
             callId: callId,
+            joinToken: nil,
             isVideoInitial: isVideo
         )
         showCallStage = true
@@ -2843,6 +2858,17 @@ public final class MessengerStore {
                 try? await client.leaveCallAttempt(roomUuid: roomId, joinToken: join.joinToken)
                 return
             }
+
+            // Persist `joinToken` on `activeCall` immediately so any subsequent hangup or
+            // replacement teardown rolls back strictly this attempt's token.
+            activeCall = ActiveCallSession(
+                roomId: roomId,
+                roomTitle: roomTitle,
+                callId: callId,
+                joinToken: join.joinToken,
+                isVideoInitial: isVideo,
+                startedAt: activeCall?.startedAt ?? Date()
+            )
 
             try await callTransport.connect(
                 url: join.livekitUrl,
@@ -2918,7 +2944,11 @@ public final class MessengerStore {
 
         await callTransport.disconnect()
         if let client {
-            try? await client.leaveCall(roomUuid: current.roomId)
+            if let token = current.joinToken {
+                try? await client.leaveCallAttempt(roomUuid: current.roomId, joinToken: token)
+            } else {
+                try? await client.leaveCall(roomUuid: current.roomId)
+            }
         }
     }
 
@@ -3198,10 +3228,17 @@ public final class MessengerStore {
         do {
             try await client.resetVirtualContributorConversation(roomUuid: roomId)
             guard self.sessionEpoch == capturedEpoch else { return false }
-            // Bump `roomSelectionEpoch` so any in-flight pre-reset `hydrateRoomHistory` /
-            // `loadOlderMessages` task awaiting MainActor cannot merge deleted messages back.
+            // Bump `roomSelectionEpoch` and clear loading/search/pinned state so neither an
+            // in-flight pre-reset `hydrateRoomHistory` nor a stale `pinnedSearchMessage` can
+            // freeze history loading or reinsert deleted messages into `timeline`.
+            if pinnedSearchMessage?.roomId == roomId {
+                pinnedSearchMessage = nil
+            }
             if selectedRoomId == roomId {
                 roomSelectionEpoch &+= 1
+                isLoadingHistory = false
+                searchResults = nil
+                scrollToMessageId = nil
                 timeline = []
                 historyNextBatch = nil
                 unreadDividerBeforeEventId = nil
