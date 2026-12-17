@@ -106,20 +106,29 @@ public enum MentionParser {
     }
 
     /// Extracts deduplicated mentioned actor UUIDs and `mentionRoom` flag from the final message
-    /// text by matching picked mentions (`recorded` map of `label -> actorId`) and known room members.
+    /// text by claiming matched spans longest-first (`recorded` picks first, then known room
+    /// members) so `@Anna Smith` never double-matches `@Anna` and `@Room Service` never triggers
+    /// `@room`. Room-wide mentions require an explicit `@room` selection (`recordedRoomMention`).
     public static func extractMentions(
         in text: String,
         members: [FfiRoomMember],
         recorded: [String: String],
-        allowRoomMention: Bool
+        allowRoomMention: Bool,
+        recordedRoomMention: Bool = false
     ) -> (userIds: [String], mentionRoom: Bool) {
         var seen = Set<String>()
         var userIds: [String] = []
+        var claimedRanges: [Range<String.Index>] = []
 
-        func containsMentionToken(_ label: String) -> Bool {
+        func isClaimed(_ range: Range<String.Index>) -> Bool {
+            claimedRanges.contains { $0.overlaps(range) }
+        }
+
+        func claimMentionTokens(_ label: String) -> Bool {
             guard !label.isEmpty else { return false }
             let token = "@\(label)"
             var searchRange = text.startIndex..<text.endIndex
+            var matched = false
             while let found = text.range(of: token, options: .caseInsensitive, range: searchRange) {
                 let validLeading: Bool
                 if found.lowerBound == text.startIndex {
@@ -135,28 +144,44 @@ public enum MentionParser {
                     let next = text[found.upperBound]
                     validTrailing = !next.isLetter && !next.isNumber
                 }
-                if validLeading && validTrailing {
-                    return true
+                if validLeading && validTrailing && !isClaimed(found) {
+                    claimedRanges.append(found)
+                    matched = true
                 }
                 searchRange = found.upperBound..<text.endIndex
             }
-            return false
+            return matched
         }
 
-        for (label, actorId) in recorded.sorted(by: { $0.key.count > $1.key.count }) {
-            if containsMentionToken(label), seen.insert(actorId).inserted {
+        // 1. Explicitly picked autocomplete mentions take precedence and claim their exact text
+        // spans longest-first, preserving the selected actor's identity for that span.
+        for (label, actorId) in recorded.sorted(by: {
+            if $0.key.count != $1.key.count { return $0.key.count > $1.key.count }
+            return $0.key < $1.key
+        }) {
+            if claimMentionTokens(label), seen.insert(actorId).inserted {
                 userIds.append(actorId)
             }
         }
-        for member in members {
+
+        // 2. Fallback for hand-typed `@DisplayName` tokens, also longest-first on unclaimed spans.
+        let sortedMembers = members.compactMap { member -> (label: String, actorId: String)? in
             let label = member.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !label.isEmpty else { continue }
-            if containsMentionToken(label), seen.insert(member.actorId).inserted {
-                userIds.append(member.actorId)
+            return label.isEmpty ? nil : (label, member.actorId)
+        }
+        .sorted {
+            if $0.label.count != $1.label.count { return $0.label.count > $1.label.count }
+            return $0.actorId < $1.actorId
+        }
+        for entry in sortedMembers {
+            if claimMentionTokens(entry.label), seen.insert(entry.actorId).inserted {
+                userIds.append(entry.actorId)
             }
         }
 
-        let mentionRoom = allowRoomMention && containsMentionToken("room")
+        // 3. Room-wide mentions require an explicit `@room` selection AND an unclaimed `@room`
+        // token still present in the final message body.
+        let mentionRoom = allowRoomMention && recordedRoomMention && claimMentionTokens("room")
         return (userIds, mentionRoom)
     }
 }

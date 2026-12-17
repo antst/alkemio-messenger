@@ -325,8 +325,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func leaveCall(roomUuid: String) async throws {}
     func leaveRoom(roomUuid: String) async throws {}
     func listMembers(roomUuid: String) async throws -> [FfiRoomMember] { members }
+    var reactionsGate: AsyncGate?
     func listMessageReactions(roomUuid: String, targetUuid: String) async throws -> [FfiReactionSender] {
-        reactionSenders
+        if let reactionsGate {
+            await reactionsGate.enterAndWait()
+        }
+        return reactionSenders
     }
     func loadHierarchyScope(scopeUuid: String?) throws -> FfiHierarchyScope {
         FfiHierarchyScope(current: nil, breadcrumb: [], directRooms: [], childSubspaces: [], childForums: [])
@@ -463,6 +467,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         }
         if let avatarMxcGate {
             await avatarMxcGate.release()
+        }
+        if let reactionsGate {
+            await reactionsGate.release()
         }
         if releaseMediaGateOnShutdown, let mediaFetchGate {
             await mediaFetchGate.release()
@@ -4116,6 +4123,7 @@ final class MessengerStoreTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(50))
 
         store.recordPendingMention(label: "Polina Boneva", actorId: polina.actorId)
+        store.recordPendingRoomMention()
         store.onComposerTextChanged("Hey @Polina Boneva and @room please check!")
         await store.submitComposerMessage()
 
@@ -4123,10 +4131,154 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockClient.sentMentions[0].userIds, [polina.actorId])
         XCTAssertTrue(mockClient.sentMentions[0].mentionRoom)
 
+        // Finding #1 regressions:
+        // 1) Selecting `@Anna Smith` must NOT also match `@Anna` from another room member.
+        // 2) Selecting `@Room Service` must NOT trigger `mentionRoom = true`.
+        // 3) `@room` requires an explicit room mention selection (and unclaimed `@room` token).
+        let anna = FfiRoomMember(
+            actorId: "actor-anna",
+            matrixUserId: "@actor-anna:alkem.io",
+            displayName: "Anna",
+            avatarMxc: nil,
+            role: .member,
+            presence: .offline
+        )
+        let annaSmith = FfiRoomMember(
+            actorId: "actor-anna-smith",
+            matrixUserId: "@actor-anna-smith:alkem.io",
+            displayName: "Anna Smith",
+            avatarMxc: nil,
+            role: .member,
+            presence: .offline
+        )
+        let roomService = FfiRoomMember(
+            actorId: "actor-room-service",
+            matrixUserId: "@actor-room-service:alkem.io",
+            displayName: "Room Service",
+            avatarMxc: nil,
+            role: .member,
+            presence: .offline
+        )
+        let overlappingMembers = [anna, annaSmith, roomService]
+
+        let annaSmithOnly = MentionParser.extractMentions(
+            in: "Hi @Anna Smith, please review",
+            members: overlappingMembers,
+            recorded: ["Anna Smith": annaSmith.actorId],
+            allowRoomMention: true,
+            recordedRoomMention: false
+        )
+        XCTAssertEqual(annaSmithOnly.userIds, [annaSmith.actorId])
+        XCTAssertFalse(annaSmithOnly.mentionRoom)
+
+        let roomServiceOnly = MentionParser.extractMentions(
+            in: "Paging @Room Service right now",
+            members: overlappingMembers,
+            recorded: ["Room Service": roomService.actorId],
+            allowRoomMention: true,
+            recordedRoomMention: false
+        )
+        XCTAssertEqual(roomServiceOnly.userIds, [roomService.actorId])
+        XCTAssertFalse(roomServiceOnly.mentionRoom)
+
+        // Even if `@room` was picked earlier and then deleted leaving `@Room Service`,
+        // `@Room` inside `@Room Service` is claimed and must NOT trigger `mentionRoom`.
+        let deletedRoomLeavingRoomService = MentionParser.extractMentions(
+            in: "Paging @Room Service right now",
+            members: overlappingMembers,
+            recorded: ["Room Service": roomService.actorId],
+            allowRoomMention: true,
+            recordedRoomMention: true
+        )
+        XCTAssertEqual(deletedRoomLeavingRoomService.userIds, [roomService.actorId])
+        XCTAssertFalse(deletedRoomLeavingRoomService.mentionRoom)
+
+        // Unpicked literal `@room` must NOT trigger `mentionRoom`.
+        let implicitRoomText = MentionParser.extractMentions(
+            in: "Meet in @room 42",
+            members: overlappingMembers,
+            recorded: [:],
+            allowRoomMention: true,
+            recordedRoomMention: false
+        )
+        XCTAssertTrue(implicitRoomText.userIds.isEmpty)
+        XCTAssertFalse(implicitRoomText.mentionRoom)
+
         let senders = await store.loadMessageReactions(roomId: "room-group-1", targetEventId: "evt-1")
         XCTAssertEqual(senders.count, 1)
         XCTAssertEqual(senders[0].emojiKey, "👍")
         XCTAssertEqual(senders[0].avatarMonogram, "PB")
+
+        await store.signOut()
+    }
+
+    func testServerSwitchWaitsForReactionLookupToReleaseOldClientBeforeFactory() async {
+        weak var weakFirstClient: MockAlkemioClient?
+        let reactionsGate = AsyncGate()
+
+        var factorySawFirstClientDeallocated = false
+        var createCount = 0
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-reactions-retire-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in
+                createCount += 1
+                if createCount == 1 {
+                    let c = MockAlkemioClient()
+                    c.reactionsGate = reactionsGate
+                    c.reactionSenders = [
+                        FfiReactionSender(
+                            emojiKey: "🔥",
+                            actorId: "actor-polina",
+                            displayName: "Polina",
+                            avatarMxc: nil,
+                            avatarMonogram: "P",
+                            avatarColorIndex: 2,
+                            eventId: "react-evt-1",
+                            timestampMs: 2_000
+                        )
+                    ]
+                    weakFirstClient = c
+                    return c
+                }
+                factorySawFirstClientDeallocated = (weakFirstClient == nil)
+                return MockAlkemioClient()
+            }
+        )
+
+        await store.signIn(with: AppConnectionConfig())
+
+        let lookupTask = Task { @MainActor in
+            await store.loadMessageReactions(roomId: "room-1", targetEventId: "evt-1")
+        }
+        await reactionsGate.waitUntilEntered()
+
+        // Sign out and switch servers while `loadMessageReactions` is stalled inside FFI.
+        // Retirement must shut down `firstClient`, wait for `loadMessageReactions` to unwind
+        // and release `ClientBox`, and only then invoke `clientFactory` for the new server.
+        await store.signOut()
+        let altConfig = AppConnectionConfig(
+            homeserverURL: "https://alt-reactions.alkem.io",
+            graphqlURL: "https://alt-reactions.alkem.io/graphql",
+            serverName: "alt-reactions.alkem.io",
+            oauthClientID: "alkemio-messenger",
+            oauthRedirectURI: "io.alkem.messenger:/callback"
+        )
+        await store.signIn(with: altConfig)
+
+        let staleResult = await lookupTask.value
+        XCTAssertEqual(createCount, 2)
+        XCTAssertEqual(store.sessionState, .signedIn)
+        XCTAssertTrue(
+            factorySawFirstClientDeallocated,
+            "Old client must be fully released before opening replacement engine on server switch"
+        )
+        XCTAssertTrue(
+            staleResult.isEmpty,
+            "Stale reaction lookup from retired session must not return outdated results"
+        )
 
         await store.signOut()
     }
