@@ -42,6 +42,18 @@ public struct MessengerShellView: View {
                 store.lightboxMedia = nil
             }
         }
+        .sheet(isPresented: $store.showScreenSharePicker) {
+            ScreenSharePickerSheet(
+                isSwitching: store.activeScreenShareSource != nil,
+                initialOptions: store.lastScreenShareOptions,
+                onSelect: { source, options in
+                    Task { await store.startScreenShare(source: source, options: options) }
+                },
+                onCancel: {
+                    store.showScreenSharePicker = false
+                }
+            )
+        }
         .task(id: store.sessionState) {
             if store.sessionState == .signedIn && store.myProfile == nil {
                 await store.loadMyProfile(silent: true)
@@ -73,6 +85,16 @@ public struct MessengerShellView: View {
                 Divider()
             }
 
+            if let ring = store.incomingCall {
+                IncomingCallBannerView(ring: ring, store: store)
+                Divider()
+            }
+
+            if let activeSession = store.activeCall {
+                ActiveCallBannerBar(session: activeSession, store: store)
+                Divider()
+            }
+
             HStack(spacing: 0) {
                 NavigationRailView(store: store)
                 Divider()
@@ -80,8 +102,13 @@ public struct MessengerShellView: View {
                 sidebarForCurrentSection
                 Divider()
 
-                TimelineView(store: store)
-                    .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                if store.showCallStage && store.activeCall != nil {
+                    CallStageView(store: store)
+                        .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    TimelineView(store: store)
+                        .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                }
 
                 if store.inspectorMode != .none {
                     Divider()

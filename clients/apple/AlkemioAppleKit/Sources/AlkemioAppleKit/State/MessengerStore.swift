@@ -167,6 +167,24 @@ public final class MessengerStore {
 
     public var hierarchyScope: FfiHierarchyScope?
     public var activeCallRoomIds: Set<String> = []
+    public var activeCall: ActiveCallSession?
+    public var incomingCall: IncomingCallRing?
+    public var showCallStage: Bool = false
+    public var showScreenSharePicker: Bool = false
+    public var callConnectionState: CallConnectionState = .disconnected
+    public var callParticipants: [CallParticipantState] = []
+    public var isCallMicEnabled: Bool = false
+    public var isCallCameraEnabled: Bool = false
+    public var activeScreenShareSource: ScreenShareSourceDescriptor?
+    public var lastScreenShareOptions: ScreenShareOptions = ScreenShareOptions()
+    public var callAudioInputDevices: [CallAudioDevice] = []
+    public var callAudioOutputDevices: [CallAudioDevice] = []
+    public var selectedCallAudioInputId: String?
+    public var selectedCallAudioOutputId: String?
+
+    public var bannedMembers: [FfiUserDirectoryEntry] = []
+    public var isLoadingBannedMembers: Bool = false
+    public var isMutatingRoomInfo: Bool = false
 
     public var composerText: String = ""
     public var composerMode: ComposerMode = .normal
@@ -220,6 +238,8 @@ public final class MessengerStore {
     private let secureStore: FfiSecureStore
     private let oauthAuthorizer: OAuthAuthorizer
     private let clientFactory: ClientFactory
+    private let callTransport: any CallTransport
+    private var callSessionEpoch: UInt64 = 0
 
     private var client: AlkemioClientProtocol?
     private var eventSubscription: FfiSubscriptionProtocol?
@@ -361,6 +381,7 @@ public final class MessengerStore {
         sendKeyBehavior: SendKeyBehavior = .enter,
         linkPreviewsEnabled: Bool = true,
         retireTimeoutMs: UInt64 = 5_000,
+        callTransport: (any CallTransport)? = nil,
         clientFactory: @escaping ClientFactory = { config, store in
             try AlkemioClient(config: config, secureStore: store)
         }
@@ -373,7 +394,11 @@ public final class MessengerStore {
         self.sendKeyBehavior = sendKeyBehavior
         self.linkPreviewsEnabled = linkPreviewsEnabled
         self.retireTimeoutMs = retireTimeoutMs
+        self.callTransport = callTransport ?? LiveKitCallTransport()
         self.clientFactory = clientFactory
+        self.callTransport.onSnapshotChanged = { [weak self] snapshot in
+            self?.applyCallTransportSnapshot(snapshot)
+        }
     }
 
     public func setSendKeyBehavior(_ behavior: SendKeyBehavior) {
@@ -671,6 +696,9 @@ public final class MessengerStore {
         draftSaveTask?.cancel()
         typingResetTask?.cancel()
         errorBanner = nil
+        if activeCall != nil || callConnectionState != .disconnected {
+            await leaveActiveCall()
+        }
 
         var remoteRevocationWarning: String?
         if let logoutTask = startLogoutTask() {
@@ -928,6 +956,25 @@ public final class MessengerStore {
         searchResults = nil
         isSearching = false
         activeCallRoomIds = []
+        if activeCall != nil || callConnectionState != .disconnected {
+            callSessionEpoch &+= 1
+            activeCall = nil
+            showCallStage = false
+            showScreenSharePicker = false
+            callConnectionState = .disconnected
+            callParticipants = []
+            isCallMicEnabled = false
+            isCallCameraEnabled = false
+            activeScreenShareSource = nil
+            let transport = callTransport
+            Task { @MainActor in
+                await transport.disconnect()
+            }
+        }
+        incomingCall = nil
+        bannedMembers = []
+        isLoadingBannedMembers = false
+        isMutatingRoomInfo = false
         cachedMediaPaths = [:]
         myProfile = nil
         inspectedProfile = nil
@@ -978,6 +1025,41 @@ public final class MessengerStore {
                 activeCallRoomIds.insert(roomId)
             } else {
                 activeCallRoomIds.remove(roomId)
+                if incomingCall?.roomId == roomId {
+                    incomingCall = nil
+                }
+            }
+        case .incomingCall(
+            let roomId,
+            let callerId,
+            let callerName,
+            let callId,
+            let isVideo,
+            _,
+            let timestampMs
+        ):
+            // Ignore self-originated rings or rings for a call we are already in.
+            guard callerId != myActorId else { return }
+            if activeCall?.roomId == roomId && activeCall?.callId == callId {
+                return
+            }
+            let roomTitle = rooms.first(where: { $0.id == roomId })?.title
+                ?? allNonArchivedRooms.first(where: { $0.id == roomId })?.title
+                ?? "Conversation"
+            let resolvedCaller = (callerName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+                ?? displayName(for: callerId)
+            incomingCall = IncomingCallRing(
+                roomId: roomId,
+                roomTitle: roomTitle,
+                callerId: callerId,
+                callerName: resolvedCaller,
+                callId: callId,
+                isVideo: isVideo,
+                timestampMs: timestampMs
+            )
+        case .callDeclined(let roomId, _, let callId):
+            if let ring = incomingCall, ring.roomId == roomId && ring.callId == callId {
+                incomingCall = nil
             }
         case .error(let message):
             errorBanner = message
@@ -1014,6 +1096,13 @@ public final class MessengerStore {
             processRoomNotificationsAndBadge(for: allNonArchivedRooms)
             if reconcileActiveRoomReadState {
                 reconcileActiveRoomReadStateFromRoomsSnapshot()
+            }
+            if let ring = incomingCall,
+               let ringRoom = allNonArchivedRooms.first(where: { $0.id == ring.roomId }),
+               ringRoom.activeCallId == nil && ringRoom.activeCallParticipants.isEmpty
+            {
+                // Auto-dismiss ring if the room's call ended while ringing.
+                incomingCall = nil
             }
         } catch {
             errorBanner = describeError(error)
@@ -1192,6 +1281,14 @@ public final class MessengerStore {
 
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
+        bannedMembers = []
+        isLoadingBannedMembers = false
+        if initialRoom?.kind == .direct {
+            Task { [weak self] in
+                guard let self, let client = self.client, self.sessionEpoch == capturedEpoch else { return }
+                _ = try? await client.refreshDirectPeerKind(roomUuid: roomId)
+            }
+        }
         if cachedMembersByRoom[roomId] == nil || inspectorMode == .roomInfo {
             Task {
                 await self.loadMembers(for: roomId, silent: self.inspectorMode != .roomInfo)
@@ -2604,6 +2701,9 @@ public final class MessengerStore {
     public func leaveCurrentRoom() async {
         guard let client, let roomId = selectedRoomId else { return }
         let capturedEpoch = sessionEpoch
+        if activeCall?.roomId == roomId {
+            await leaveActiveCall()
+        }
         do {
             try await client.leaveRoom(roomUuid: roomId)
             guard self.sessionEpoch == capturedEpoch else { return }
@@ -2615,6 +2715,390 @@ public final class MessengerStore {
             refreshCachedRooms()
         } catch {
             errorBanner = describeError(error)
+        }
+    }
+
+    // MARK: - LiveKit Audio/Video Calls & Teams-Style Screen Sharing (WP-M3)
+
+    private func applyCallTransportSnapshot(_ snapshot: CallTransportSnapshot) {
+        callConnectionState = snapshot.connectionState
+        callParticipants = snapshot.participants
+        isCallMicEnabled = snapshot.isMicEnabled
+        isCallCameraEnabled = snapshot.isCameraEnabled
+        activeScreenShareSource = snapshot.activeScreenShareSource
+        callAudioInputDevices = snapshot.audioInputDevices
+        callAudioOutputDevices = snapshot.audioOutputDevices
+        selectedCallAudioInputId = snapshot.selectedAudioInputId
+        selectedCallAudioOutputId = snapshot.selectedAudioOutputId
+    }
+
+    /// Starts a new LiveKit call or joins an existing active call in `roomId`.
+    /// Reuses `room.activeCallId` if a call is already active; otherwise generates a fresh call ID
+    /// and sends a best-effort `m.call.notify` ring (`sendCallNotify`) to room peers.
+    public func startOrJoinCall(roomId: String, isVideo: Bool, explicitCallId: String? = nil) async {
+        guard let client else { return }
+        let capturedSession = sessionEpoch
+        let room = rooms.first(where: { $0.id == roomId })
+            ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+        guard room?.isVirtualContributor != true else { return }
+
+        // If already in another call, leave it cleanly first.
+        if let existing = activeCall, existing.roomId != roomId {
+            await leaveActiveCall()
+            guard self.sessionEpoch == capturedSession else { return }
+        }
+
+        let hadExistingParticipants = !(room?.activeCallParticipants.isEmpty ?? true)
+        let callId = explicitCallId ?? room?.activeCallId ?? UUID().uuidString.lowercased()
+        let roomTitle = room?.title ?? "Conversation"
+
+        callSessionEpoch &+= 1
+        let capturedCallEpoch = callSessionEpoch
+
+        activeCall = ActiveCallSession(
+            roomId: roomId,
+            roomTitle: roomTitle,
+            callId: callId,
+            isVideoInitial: isVideo
+        )
+        showCallStage = true
+        if incomingCall?.roomId == roomId {
+            incomingCall = nil
+        }
+
+        do {
+            let join = try await client.joinCall(roomUuid: roomId, callId: callId)
+            guard self.sessionEpoch == capturedSession,
+                  self.callSessionEpoch == capturedCallEpoch
+            else {
+                try? await client.leaveCall(roomUuid: roomId)
+                return
+            }
+
+            try await callTransport.connect(
+                url: join.livekitUrl,
+                token: join.jwt,
+                enableVideo: isVideo
+            )
+            guard self.sessionEpoch == capturedSession,
+                  self.callSessionEpoch == capturedCallEpoch
+            else {
+                await callTransport.disconnect()
+                try? await client.leaveCall(roomUuid: roomId)
+                return
+            }
+
+            activeCallRoomIds.insert(roomId)
+            if !hadExistingParticipants && explicitCallId == nil {
+                // Best-effort ring notification to peers when starting a fresh call.
+                _ = try? await client.sendCallNotify(
+                    roomUuid: roomId,
+                    callId: callId,
+                    isVideo: isVideo
+                )
+            }
+        } catch {
+            guard self.sessionEpoch == capturedSession,
+                  self.callSessionEpoch == capturedCallEpoch
+            else { return }
+            await callTransport.disconnect()
+            try? await client.leaveCall(roomUuid: roomId)
+            activeCall = nil
+            showCallStage = false
+            showScreenSharePicker = false
+            errorBanner = "Unable to join call: \(describeError(error))"
+        }
+    }
+
+    public func acceptIncomingCall(asVideo: Bool) async {
+        guard let ring = incomingCall else { return }
+        incomingCall = nil
+        selectRoom(ring.roomId)
+        await startOrJoinCall(roomId: ring.roomId, isVideo: asVideo, explicitCallId: ring.callId)
+    }
+
+    public func declineIncomingCall() async {
+        guard let ring = incomingCall else { return }
+        incomingCall = nil
+        guard let client else { return }
+        _ = try? await client.declineCall(roomUuid: ring.roomId, callId: ring.callId)
+    }
+
+    public func leaveActiveCall() async {
+        guard let current = activeCall else {
+            await callTransport.disconnect()
+            return
+        }
+        callSessionEpoch &+= 1
+        activeCall = nil
+        showCallStage = false
+        showScreenSharePicker = false
+        activeCallRoomIds.remove(current.roomId)
+
+        await callTransport.disconnect()
+        if let client {
+            try? await client.leaveCall(roomUuid: current.roomId)
+        }
+    }
+
+    public func toggleCallMic() async {
+        guard activeCall != nil else { return }
+        do {
+            try await callTransport.setMicrophone(enabled: !isCallMicEnabled)
+        } catch {
+            errorBanner = "Microphone error: \(describeError(error))"
+        }
+    }
+
+    public func toggleCallCamera() async {
+        guard activeCall != nil else { return }
+        do {
+            try await callTransport.setCamera(enabled: !isCallCameraEnabled)
+        } catch {
+            errorBanner = "Camera error: \(describeError(error))"
+        }
+    }
+
+    public func startScreenShare(
+        source: ScreenShareSourceDescriptor?,
+        options: ScreenShareOptions
+    ) async {
+        guard activeCall != nil else { return }
+        lastScreenShareOptions = options
+        showScreenSharePicker = false
+        do {
+            try await callTransport.startScreenShare(source: source, options: options)
+        } catch {
+            errorBanner = "Screen share error: \(describeError(error))"
+        }
+    }
+
+    public func stopScreenShare() async {
+        do {
+            try await callTransport.stopScreenShare()
+        } catch {
+            errorBanner = "Failed to stop screen share: \(describeError(error))"
+        }
+    }
+
+    public func selectCallAudioInput(_ deviceId: String) async {
+        await callTransport.selectAudioInput(deviceId: deviceId)
+    }
+
+    public func selectCallAudioOutput(_ deviceId: String) async {
+        await callTransport.selectAudioOutput(deviceId: deviceId)
+    }
+
+    // MARK: - Room Management, Moderation & Virtual Contributor Reset (WP-M3)
+
+    /// Validates group name length (`3...128` trimmed Unicode characters) matching `alkem-io/server-go`.
+    public static func isValidGroupRename(_ name: String) -> Bool {
+        let count = name.trimmingCharacters(in: .whitespacesAndNewlines).count
+        return (3...128).contains(count)
+    }
+
+    @discardableResult
+    public func renameRoom(roomId: String, name: String) async -> Bool {
+        guard let client else { return false }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidGroupRename(trimmed) else {
+            errorBanner = "Group name must be between 3 and 128 characters."
+            return false
+        }
+        let capturedEpoch = sessionEpoch
+        isMutatingRoomInfo = true
+        defer { isMutatingRoomInfo = false }
+        do {
+            try await client.setRoomName(roomUuid: roomId, name: trimmed)
+            guard self.sessionEpoch == capturedEpoch else { return false }
+            refreshCachedRooms()
+            return true
+        } catch {
+            errorBanner = describeError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func setRoomAvatarFromFile(roomId: String, fileURL: URL) async -> Bool {
+        guard let client else { return false }
+        let capturedEpoch = sessionEpoch
+        isMutatingRoomInfo = true
+        defer { isMutatingRoomInfo = false }
+
+        let didAccess = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { fileURL.stopAccessingSecurityScopedResource() }
+        }
+        let filename = fileURL.lastPathComponent
+        let mimeType = guessMimeType(for: fileURL)
+        guard mimeType.hasPrefix("image/") else {
+            errorBanner = "Group avatar must be an image file."
+            return false
+        }
+        do {
+            _ = try await client.setRoomAvatarFromFile(
+                roomUuid: roomId,
+                localPath: fileURL.path,
+                filename: filename,
+                mimeType: mimeType
+            )
+            guard self.sessionEpoch == capturedEpoch else { return false }
+            refreshCachedRooms()
+            return true
+        } catch {
+            errorBanner = describeError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func clearRoomAvatar(roomId: String) async -> Bool {
+        guard let client else { return false }
+        let capturedEpoch = sessionEpoch
+        isMutatingRoomInfo = true
+        defer { isMutatingRoomInfo = false }
+        do {
+            try await client.setRoomAvatar(roomUuid: roomId, mxcUri: nil)
+            guard self.sessionEpoch == capturedEpoch else { return false }
+            refreshCachedRooms()
+            return true
+        } catch {
+            errorBanner = describeError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func inviteMembers(roomId: String, actorIds: [String]) async -> Bool {
+        guard let client, !actorIds.isEmpty else { return false }
+        let capturedEpoch = sessionEpoch
+        isMutatingRoomInfo = true
+        defer { isMutatingRoomInfo = false }
+        do {
+            for actorId in actorIds {
+                try await client.inviteMember(roomUuid: roomId, actorUuid: actorId)
+            }
+            guard self.sessionEpoch == capturedEpoch else { return false }
+            await loadMembers(for: roomId, silent: true)
+            return true
+        } catch {
+            errorBanner = describeError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func setMemberRole(roomId: String, actorId: String, role: FfiMemberRole) async -> Bool {
+        guard let client else { return false }
+        // `alkem-io/server-go` group roles are strictly Admin (100) and Member (0).
+        guard role == .admin || role == .member else { return false }
+        let capturedEpoch = sessionEpoch
+        do {
+            try await client.setMemberRole(roomUuid: roomId, actorUuid: actorId, role: role)
+            guard self.sessionEpoch == capturedEpoch else { return false }
+            await loadMembers(for: roomId, silent: true)
+            return true
+        } catch {
+            errorBanner = describeError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func kickMember(roomId: String, actorId: String, reason: String? = nil) async -> Bool {
+        guard let client else { return false }
+        let capturedEpoch = sessionEpoch
+        do {
+            try await client.kickMember(
+                roomUuid: roomId,
+                actorUuid: actorId,
+                reason: reason?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            )
+            guard self.sessionEpoch == capturedEpoch else { return false }
+            await loadMembers(for: roomId, silent: true)
+            return true
+        } catch {
+            errorBanner = describeError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func banMember(roomId: String, actorId: String, reason: String? = nil) async -> Bool {
+        guard let client else { return false }
+        let capturedEpoch = sessionEpoch
+        do {
+            try await client.banMember(
+                roomUuid: roomId,
+                actorUuid: actorId,
+                reason: reason?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            )
+            guard self.sessionEpoch == capturedEpoch else { return false }
+            await loadMembers(for: roomId, silent: true)
+            await loadBannedMembers(roomId: roomId)
+            return true
+        } catch {
+            errorBanner = describeError(error)
+            return false
+        }
+    }
+
+    public func loadBannedMembers(roomId: String) async {
+        guard let client else { return }
+        let capturedEpoch = sessionEpoch
+        let capturedSelection = roomSelectionEpoch
+        isLoadingBannedMembers = true
+        defer { isLoadingBannedMembers = false }
+        do {
+            let list = try await client.listBannedMembers(roomUuid: roomId)
+            guard self.sessionEpoch == capturedEpoch,
+                  self.roomSelectionEpoch == capturedSelection,
+                  self.selectedRoomId == roomId
+            else { return }
+            bannedMembers = list
+        } catch {
+            if self.sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    @discardableResult
+    public func unbanMember(roomId: String, actorId: String) async -> Bool {
+        guard let client else { return false }
+        let capturedEpoch = sessionEpoch
+        do {
+            try await client.unbanMember(roomUuid: roomId, actorUuid: actorId)
+            guard self.sessionEpoch == capturedEpoch else { return false }
+            bannedMembers.removeAll { $0.actorId == actorId }
+            return true
+        } catch {
+            errorBanner = describeError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func resetVirtualContributorConversation(roomId: String) async -> Bool {
+        guard let client else { return false }
+        let capturedEpoch = sessionEpoch
+        isMutatingRoomInfo = true
+        defer { isMutatingRoomInfo = false }
+        do {
+            try await client.resetVirtualContributorConversation(roomUuid: roomId)
+            guard self.sessionEpoch == capturedEpoch else { return false }
+            if selectedRoomId == roomId {
+                timeline = []
+                unreadDividerBeforeEventId = nil
+                pendingUnreadOpenState = nil
+                refreshCachedTimeline(for: roomId)
+            }
+            refreshCachedRooms()
+            return true
+        } catch {
+            errorBanner = describeError(error)
+            return false
         }
     }
 

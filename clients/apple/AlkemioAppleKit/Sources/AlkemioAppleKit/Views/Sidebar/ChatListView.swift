@@ -114,7 +114,9 @@ public struct ChatListView: View {
                             ChatListRowView(
                                 room: room,
                                 isSelected: store.selectedRoomId == room.id,
-                                hasActiveCall: store.activeCallRoomIds.contains(room.id),
+                                hasActiveCall: !room.activeCallParticipants.isEmpty
+                                    || store.activeCall?.roomId == room.id
+                                    || store.activeCallRoomIds.contains(room.id),
                                 store: store
                             )
                             .onTapGesture {
@@ -179,6 +181,22 @@ private struct ChatListRowView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .lineLimit(1)
                         .foregroundStyle(isSelected ? .white : .primary)
+
+                    if room.isVirtualContributor {
+                        HStack(spacing: 2) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("AI")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundStyle(isSelected ? .white : Color.purple)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            isSelected ? Color.white.opacity(0.22) : Color.purple.opacity(0.14),
+                            in: Capsule()
+                        )
+                    }
 
                     if room.isMuted {
                         Image(systemName: "bell.slash.fill")

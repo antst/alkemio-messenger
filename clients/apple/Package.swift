@@ -17,6 +17,9 @@ let package = Package(
             targets: ["AlkemioMac"]
         ),
     ],
+    dependencies: [
+        .package(url: "https://github.com/livekit/client-sdk-swift.git", from: "2.21.0"),
+    ],
     targets: [
         // Binary XCFramework produced by `scripts/build-apple-xcframework.sh`.
         // Target name MUST match the C module name declared in `alkemio_ffiFFI.modulemap`
@@ -34,7 +37,10 @@ let package = Package(
         // Shared cross-Apple SwiftUI + state + OS shims (macOS, iOS, iPadOS)
         .target(
             name: "AlkemioAppleKit",
-            dependencies: ["AlkemioFFI"],
+            dependencies: [
+                "AlkemioFFI",
+                .product(name: "LiveKit", package: "client-sdk-swift"),
+            ],
             path: "AlkemioAppleKit/Sources/AlkemioAppleKit",
             resources: [
                 .process("Resources"),

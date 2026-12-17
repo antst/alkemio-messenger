@@ -139,7 +139,25 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var issuedSubscriptions: [FakeSubscription] = []
     var latestSubscription: FakeSubscription? { issuedSubscriptions.last }
 
-    func banMember(roomUuid: String, actorUuid: String, reason: String?) async throws {}
+    var renamedRooms: [(roomId: String, name: String)] = []
+    var roomAvatarCalls: [(roomId: String, mxcUri: String?)] = []
+    var roomAvatarFileCalls: [(roomId: String, filename: String, mimeType: String)] = []
+    var invitedCalls: [(roomId: String, actorId: String)] = []
+    var roleChanges: [(roomId: String, actorId: String, role: FfiMemberRole)] = []
+    var kickedCalls: [(roomId: String, actorId: String, reason: String?)] = []
+    var bannedCalls: [(roomId: String, actorId: String, reason: String?)] = []
+    var unbannedCalls: [(roomId: String, actorId: String)] = []
+    var bannedMembersResult: [FfiUserDirectoryEntry] = []
+    var refreshedDirectPeerRooms: [String] = []
+    var joinedCalls: [(roomId: String, callId: String)] = []
+    var leftCalls: [String] = []
+    var callNotifies: [(roomId: String, callId: String, isVideo: Bool)] = []
+    var declinedCalls: [(roomId: String, callId: String)] = []
+    var resetVCRooms: [String] = []
+
+    func banMember(roomUuid: String, actorUuid: String, reason: String?) async throws {
+        bannedCalls.append((roomUuid, actorUuid, reason))
+    }
     func beginLogin() async throws -> FfiLoginRequest { loginRequest }
     func cachedConversations(filter: FfiChatFilter, includeArchived: Bool) throws -> [FfiRoomSummary] {
         rooms.filter { room in
@@ -317,13 +335,23 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         profilesById[current.id] = current
         return current
     }
-    func inviteMember(roomUuid: String, actorUuid: String) async throws {}
-    func joinCall(roomUuid: String, callId: String) async throws -> FfiLiveKitJoin {
-        FfiLiveKitJoin(roomId: roomUuid, callId: callId, livekitUrl: "wss://lk.test", jwt: "jwt")
+    func inviteMember(roomUuid: String, actorUuid: String) async throws {
+        invitedCalls.append((roomUuid, actorUuid))
     }
-    func kickMember(roomUuid: String, actorUuid: String, reason: String?) async throws {}
-    func leaveCall(roomUuid: String) async throws {}
+    func joinCall(roomUuid: String, callId: String) async throws -> FfiLiveKitJoin {
+        joinedCalls.append((roomUuid, callId))
+        return FfiLiveKitJoin(roomId: roomUuid, callId: callId, livekitUrl: "wss://lk.test", jwt: "jwt-\(callId)")
+    }
+    func kickMember(roomUuid: String, actorUuid: String, reason: String?) async throws {
+        kickedCalls.append((roomUuid, actorUuid, reason))
+    }
+    func leaveCall(roomUuid: String) async throws {
+        leftCalls.append(roomUuid)
+    }
     func leaveRoom(roomUuid: String) async throws {}
+    func listBannedMembers(roomUuid: String) async throws -> [FfiUserDirectoryEntry] {
+        bannedMembersResult
+    }
     func listMembers(roomUuid: String) async throws -> [FfiRoomMember] { members }
     var reactionsGate: AsyncGate?
     func listMessageReactions(roomUuid: String, targetUuid: String) async throws -> [FfiReactionSender] {
@@ -388,7 +416,22 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         "sub-1"
     }
     func resetPushBadge() async throws {}
-    func resetVirtualContributorConversation(roomUuid: String) async throws {}
+    func refreshDirectPeerKind(roomUuid: String) async throws -> Bool {
+        refreshedDirectPeerRooms.append(roomUuid)
+        return rooms.first(where: { $0.id == roomUuid })?.isVirtualContributor ?? false
+    }
+    func resetVirtualContributorConversation(roomUuid: String) async throws {
+        resetVCRooms.append(roomUuid)
+        timelines[roomUuid] = []
+    }
+    func sendCallNotify(roomUuid: String, callId: String, isVideo: Bool) async throws -> String {
+        callNotifies.append((roomUuid, callId, isVideo))
+        return "notify-evt-1"
+    }
+    func declineCall(roomUuid: String, callId: String) async throws -> String {
+        declinedCalls.append((roomUuid, callId))
+        return "decline-evt-1"
+    }
     func restoreSession() async throws -> Bool { restoreResult }
     func retryOutboxItem(txnUuid: String) async throws {}
     func saveDraft(roomUuid: String, text: String, replyToUuid: String?, threadRootUuid: String?, editingUuid: String?) throws {
@@ -438,17 +481,42 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         sentMentions.append((mentionUserIds, mentionRoom))
         return FfiOutboxReceipt(txnId: "txn-1", localEchoId: "echo-1")
     }
-    func setMemberRole(roomUuid: String, actorUuid: String, role: FfiMemberRole) async throws {}
+    func setMemberRole(roomUuid: String, actorUuid: String, role: FfiMemberRole) async throws {
+        roleChanges.append((roomUuid, actorUuid, role))
+    }
     func setPresence(presence: FfiPresenceState, statusMsg: String?) async throws {}
     func setRoomArchived(roomUuid: String, archived: Bool) async throws {}
+    func setRoomAvatar(roomUuid: String, mxcUri: String?) async throws {
+        roomAvatarCalls.append((roomUuid, mxcUri))
+        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+            rooms[idx].avatarMxc = mxcUri
+        }
+    }
+    func setRoomAvatarFromFile(roomUuid: String, localPath: String, filename: String, mimeType: String) async throws -> String {
+        roomAvatarFileCalls.append((roomUuid, filename, mimeType))
+        let mxc = "mxc://alkem.io/avatar-\(filename)"
+        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+            rooms[idx].avatarMxc = mxc
+        }
+        return mxc
+    }
     func setRoomMuted(roomUuid: String, muted: Bool) async throws {
         mutedCalls.append((roomUuid, muted))
         if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
             rooms[idx].isMuted = muted
         }
     }
-    func setRoomName(roomUuid: String, name: String) async throws {}
+    func setRoomName(roomUuid: String, name: String) async throws {
+        renamedRooms.append((roomUuid, name))
+        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+            rooms[idx].title = name
+        }
+    }
     func setRoomPinned(roomUuid: String, pinned: Bool) async throws {}
+    func unbanMember(roomUuid: String, actorUuid: String) async throws {
+        unbannedCalls.append((roomUuid, actorUuid))
+        bannedMembersResult.removeAll { $0.actorId == actorUuid }
+    }
     func fetchUrlPreview(url: String) async throws -> FfiUrlPreview? {
         fetchedPreviewUrls.append(url)
         if let fetchUrlPreviewError {
@@ -3517,6 +3585,8 @@ final class MessengerStoreTests: XCTestCase {
             title: "Carol",
             topic: nil,
             avatarMxc: nil,
+            avatarMonogram: "C",
+            avatarColorIndex: 0,
             unreadCount: 1,
             highlightCount: 0,
             lastMessagePreview: "Message 1",
@@ -3529,7 +3599,16 @@ final class MessengerStoreTests: XCTestCase {
             fullyReadEventId: nil,
             fullyReadUpToTsMs: nil,
             peerReadEventId: nil,
-            peerReadUpToTsMs: nil
+            peerReadUpToTsMs: nil,
+            directPeerId: nil,
+            isVirtualContributor: false,
+            canEditInfo: false,
+            canInvite: false,
+            canKickBan: false,
+            canManageRoles: false,
+            canResetConversation: false,
+            activeCallId: nil,
+            activeCallParticipants: []
         )
         let msg1 = FfiTimelineItem(
             id: "evt-1", matrixEventId: "$1", roomId: "room-race",
@@ -4582,6 +4661,352 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testWPM3CallLifecycleRingAcceptDeclineScreenShareSwitchingAndLogoutTeardown() async {
+        let mockClient = MockAlkemioClient()
+        let mockTransport = MockCallTransport()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-call-1",
+                matrixRoomId: "!room-call-1:alkem.io",
+                kind: .group,
+                title: "Engineering",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-wpm3-calls-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            callTransport: mockTransport,
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+
+        // 1. Incoming call ring -> Decline sends `declineCall` and clears banner.
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-call-1",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-ring-1",
+                isVideo: true,
+                eventId: "evt-ring-1",
+                timestampMs: 1_000
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.callId, "call-ring-1")
+        XCTAssertEqual(store.incomingCall?.callerName, "Polina")
+        await store.declineIncomingCall()
+        XCTAssertNil(store.incomingCall)
+        XCTAssertEqual(mockClient.declinedCalls.count, 1)
+        XCTAssertEqual(mockClient.declinedCalls[0].callId, "call-ring-1")
+
+        // 2. Incoming call auto-dismisses on `.callDeclined`.
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-call-1",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-ring-2",
+                isVideo: false,
+                eventId: "evt-ring-2",
+                timestampMs: 2_000
+            )
+        )
+        XCTAssertNotNil(store.incomingCall)
+        store.handleCoreEvent(.callDeclined(roomId: "room-call-1", declinerId: "actor-other", callId: "call-ring-2"))
+        XCTAssertNil(store.incomingCall)
+
+        // 3. Starting a fresh call connects LiveKit, fires `sendCallNotify`, and opens Call Stage.
+        await store.startOrJoinCall(roomId: "room-call-1", isVideo: true)
+        XCTAssertEqual(store.activeCall?.roomId, "room-call-1")
+        XCTAssertTrue(store.showCallStage)
+        XCTAssertEqual(store.callConnectionState, .connected)
+        XCTAssertTrue(store.isCallMicEnabled)
+        XCTAssertTrue(store.isCallCameraEnabled)
+        XCTAssertEqual(mockClient.callNotifies.count, 1)
+        XCTAssertTrue(mockClient.callNotifies[0].isVideo)
+
+        // 4. Mic/Camera toggles + Teams-style screen-share source start, switch, and stop.
+        await store.toggleCallMic()
+        XCTAssertFalse(store.isCallMicEnabled)
+        await store.toggleCallCamera()
+        XCTAssertFalse(store.isCallCameraEnabled)
+
+        let display1 = ScreenShareSourceDescriptor(id: "display-1", kind: .display, title: "Primary Display")
+        let window1 = ScreenShareSourceDescriptor(id: "window-42", kind: .window, title: "Xcode — Alkemio")
+        let sharpOpts = ScreenShareOptions(includeSystemAudio: true, showCursor: true, optimization: .sharpText)
+        await store.startScreenShare(source: display1, options: sharpOpts)
+        XCTAssertEqual(store.activeScreenShareSource?.id, "display-1")
+        XCTAssertEqual(mockTransport.lastScreenShareOptions, sharpOpts)
+
+        let smoothOpts = ScreenShareOptions(includeSystemAudio: false, showCursor: false, optimization: .smoothVideo)
+        await store.startScreenShare(source: window1, options: smoothOpts)
+        XCTAssertEqual(store.activeScreenShareSource?.id, "window-42")
+        XCTAssertEqual(mockTransport.lastScreenShareOptions, smoothOpts)
+
+        await store.stopScreenShare()
+        XCTAssertNil(store.activeScreenShareSource)
+
+        // 5. Logout cleanly disconnects the active LiveKit call.
+        await store.signOut()
+        XCTAssertNil(store.activeCall)
+        XCTAssertFalse(store.showCallStage)
+        XCTAssertEqual(store.callConnectionState, .disconnected)
+        XCTAssertGreaterThanOrEqual(mockTransport.disconnectCount, 1)
+    }
+
+    func testWPM3RoomManagementModerationAndBannedMembers() async throws {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-group-mod",
+                matrixRoomId: "!room-group-mod:alkem.io",
+                kind: .group,
+                title: "Core Team",
+                topic: nil,
+                avatarMxc: nil,
+                avatarMonogram: "CT",
+                avatarColorIndex: 1,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                typingActorIds: [],
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil,
+                fullyReadEventId: nil,
+                fullyReadUpToTsMs: nil,
+                peerReadEventId: nil,
+                peerReadUpToTsMs: nil,
+                directPeerId: nil,
+                isVirtualContributor: false,
+                canEditInfo: true,
+                canInvite: true,
+                canKickBan: true,
+                canManageRoles: true,
+                canResetConversation: false,
+                activeCallId: nil,
+                activeCallParticipants: []
+            )
+        ]
+        mockClient.bannedMembersResult = [
+            FfiUserDirectoryEntry(
+                actorId: "actor-banned-1",
+                matrixUserId: "@actor-banned-1:alkem.io",
+                displayName: "Spam Bot",
+                avatarMxc: nil,
+                avatarMonogram: "SB",
+                avatarColorIndex: 3
+            )
+        ]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-wpm3-mod-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            callTransport: MockCallTransport(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-group-mod")
+
+        // Rename validation: <3 chars rejected locally; valid rename hits `setRoomName`.
+        XCTAssertFalse(MessengerStore.isValidGroupRename("ab"))
+        let badRename = await store.renameRoom(roomId: "room-group-mod", name: "ab")
+        XCTAssertFalse(badRename)
+        XCTAssertTrue(mockClient.renamedRooms.isEmpty)
+
+        let okRename = await store.renameRoom(roomId: "room-group-mod", name: "Alkemio Core")
+        XCTAssertTrue(okRename)
+        XCTAssertEqual(mockClient.renamedRooms.first?.name, "Alkemio Core")
+
+        // Avatar upload & removal.
+        let tmpImg = FileManager.default.temporaryDirectory
+            .appendingPathComponent("group-avatar-\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: tmpImg)
+        defer { try? FileManager.default.removeItem(at: tmpImg) }
+
+        let uploaded = await store.setRoomAvatarFromFile(roomId: "room-group-mod", fileURL: tmpImg)
+        XCTAssertTrue(uploaded)
+        XCTAssertEqual(mockClient.roomAvatarFileCalls.count, 1)
+
+        let cleared = await store.clearRoomAvatar(roomId: "room-group-mod")
+        XCTAssertTrue(cleared)
+        XCTAssertEqual(mockClient.roomAvatarCalls.count, 1)
+        XCTAssertNil(mockClient.roomAvatarCalls[0].mxcUri)
+
+        // Invite, Promote/Demote (rejecting `.moderator` per `server-go`), Kick, Ban, Unban.
+        let invited = await store.inviteMembers(roomId: "room-group-mod", actorIds: ["actor-new-1"])
+        XCTAssertTrue(invited)
+        XCTAssertEqual(mockClient.invitedCalls.count, 1)
+
+        let rejectedMod = await store.setMemberRole(roomId: "room-group-mod", actorId: "actor-new-1", role: .moderator)
+        XCTAssertFalse(rejectedMod)
+        XCTAssertTrue(mockClient.roleChanges.isEmpty)
+
+        let promoted = await store.setMemberRole(roomId: "room-group-mod", actorId: "actor-new-1", role: .admin)
+        XCTAssertTrue(promoted)
+        XCTAssertEqual(mockClient.roleChanges.first?.role, .admin)
+
+        let kicked = await store.kickMember(roomId: "room-group-mod", actorId: "actor-new-1", reason: "cleanup")
+        XCTAssertTrue(kicked)
+        XCTAssertEqual(mockClient.kickedCalls.count, 1)
+
+        let banned = await store.banMember(roomId: "room-group-mod", actorId: "actor-new-1", reason: "spam")
+        XCTAssertTrue(banned)
+        XCTAssertEqual(mockClient.bannedCalls.count, 1)
+        XCTAssertEqual(store.bannedMembers.count, 1)
+
+        let unbanned = await store.unbanMember(roomId: "room-group-mod", actorId: "actor-banned-1")
+        XCTAssertTrue(unbanned)
+        XCTAssertTrue(store.bannedMembers.isEmpty)
+        XCTAssertEqual(mockClient.unbannedCalls.count, 1)
+
+        await store.signOut()
+    }
+
+    func testWPM3VirtualContributorPeerRefreshBadgeAndConversationReset() async {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-vc-1",
+                matrixRoomId: "!room-vc-1:alkem.io",
+                kind: .direct,
+                title: "Alkemio Assistant",
+                topic: nil,
+                avatarMxc: nil,
+                avatarMonogram: "AA",
+                avatarColorIndex: 4,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: "How can I help?",
+                lastMessageTsMs: 1_000,
+                typingActorIds: [],
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil,
+                fullyReadEventId: nil,
+                fullyReadUpToTsMs: nil,
+                peerReadEventId: nil,
+                peerReadUpToTsMs: nil,
+                directPeerId: "actor-vc-1",
+                isVirtualContributor: true,
+                canEditInfo: false,
+                canInvite: false,
+                canKickBan: false,
+                canManageRoles: false,
+                canResetConversation: true,
+                activeCallId: nil,
+                activeCallParticipants: []
+            )
+        ]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-wpm3-vc-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            callTransport: MockCallTransport(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-vc-1")
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertTrue(mockClient.refreshedDirectPeerRooms.contains("room-vc-1"))
+        XCTAssertEqual(store.selectedRoom?.isVirtualContributor, true)
+        XCTAssertEqual(store.selectedRoom?.canResetConversation, true)
+
+        // Calls must be blocked on Virtual Contributor DMs.
+        await store.startOrJoinCall(roomId: "room-vc-1", isVideo: false)
+        XCTAssertNil(store.activeCall)
+        XCTAssertTrue(mockClient.joinedCalls.isEmpty)
+
+        // Reset clears timeline and invokes `resetVirtualContributorConversation`.
+        let resetOk = await store.resetVirtualContributorConversation(roomId: "room-vc-1")
+        XCTAssertTrue(resetOk)
+        XCTAssertEqual(mockClient.resetVCRooms, ["room-vc-1"])
+        XCTAssertTrue(store.timeline.isEmpty)
+
+        await store.signOut()
+    }
+}
+
+@MainActor
+private final class MockCallTransport: CallTransport {
+    var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
+    var connectionState: CallConnectionState = .disconnected
+    var isMicEnabled: Bool = false
+    var isCameraEnabled: Bool = false
+    var activeScreenShareSource: ScreenShareSourceDescriptor?
+    var lastScreenShareOptions: ScreenShareOptions?
+    var disconnectCount: Int = 0
+
+    func connect(url: String, token: String, enableVideo: Bool) async throws {
+        connectionState = .connected
+        isMicEnabled = true
+        isCameraEnabled = enableVideo
+        emit()
+    }
+
+    func disconnect() async {
+        disconnectCount += 1
+        connectionState = .disconnected
+        isMicEnabled = false
+        isCameraEnabled = false
+        activeScreenShareSource = nil
+        emit()
+    }
+
+    func setMicrophone(enabled: Bool) async throws {
+        isMicEnabled = enabled
+        emit()
+    }
+
+    func setCamera(enabled: Bool) async throws {
+        isCameraEnabled = enabled
+        emit()
+    }
+
+    func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws {
+        activeScreenShareSource = source
+        lastScreenShareOptions = options
+        emit()
+    }
+
+    func stopScreenShare() async throws {
+        activeScreenShareSource = nil
+        emit()
+    }
+
+    func selectAudioInput(deviceId: String) async {}
+    func selectAudioOutput(deviceId: String) async {}
+
+    private func emit() {
+        onSnapshotChanged?(
+            CallTransportSnapshot(
+                connectionState: connectionState,
+                participants: [],
+                isMicEnabled: isMicEnabled,
+                isCameraEnabled: isCameraEnabled,
+                activeScreenShareSource: activeScreenShareSource
+            )
+        )
+    }
 }
 
 private extension FfiRoomSummary {
@@ -4622,7 +5047,16 @@ private extension FfiRoomSummary {
             fullyReadEventId: nil,
             fullyReadUpToTsMs: nil,
             peerReadEventId: nil,
-            peerReadUpToTsMs: nil
+            peerReadUpToTsMs: nil,
+            directPeerId: nil,
+            isVirtualContributor: false,
+            canEditInfo: false,
+            canInvite: false,
+            canKickBan: false,
+            canManageRoles: false,
+            canResetConversation: false,
+            activeCallId: nil,
+            activeCallParticipants: []
         )
     }
 
@@ -4668,7 +5102,16 @@ private extension FfiRoomSummary {
             fullyReadEventId: fullyReadEventId,
             fullyReadUpToTsMs: fullyReadUpToTsMs,
             peerReadEventId: peerReadEventId,
-            peerReadUpToTsMs: peerReadUpToTsMs
+            peerReadUpToTsMs: peerReadUpToTsMs,
+            directPeerId: nil,
+            isVirtualContributor: false,
+            canEditInfo: false,
+            canInvite: false,
+            canKickBan: false,
+            canManageRoles: false,
+            canResetConversation: false,
+            activeCallId: nil,
+            activeCallParticipants: []
         )
     }
 }

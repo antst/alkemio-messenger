@@ -10,6 +10,16 @@ public struct InspectorView: View {
     @State private var threadInsertion: ComposerInsertionRequest?
     @State private var showThreadFileImporter: Bool = false
     @State private var pendingThreadPickerTarget: (roomId: String, rootId: String, sessionEpoch: UInt64)?
+    @State private var isEditingRoomName: Bool = false
+    @State private var editedRoomName: String = ""
+    @State private var showAvatarFileImporter: Bool = false
+    @State private var showAddMembersSheet: Bool = false
+    @State private var showBannedSection: Bool = false
+    @State private var pendingKickMember: FfiRoomMember?
+    @State private var pendingBanMember: FfiRoomMember?
+    @State private var banReasonText: String = ""
+    @State private var showLeaveConfirmation: Bool = false
+    @State private var showResetVCConfirmation: Bool = false
 
     public init(store: MessengerStore) {
         self.store = store
@@ -318,8 +328,85 @@ public struct InspectorView: View {
                             size: 64,
                             store: store
                         )
-                        Text(room.title)
-                            .font(.headline)
+
+                        if room.canEditInfo {
+                            HStack(spacing: 8) {
+                                Button("Change Photo…") {
+                                    showAvatarFileImporter = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(store.isMutatingRoomInfo)
+
+                                if room.avatarMxc != nil {
+                                    Button("Remove Photo", role: .destructive) {
+                                        Task { await store.clearRoomAvatar(roomId: room.id) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(store.isMutatingRoomInfo)
+                                }
+                            }
+                        }
+
+                        if isEditingRoomName && room.canEditInfo {
+                            VStack(spacing: 6) {
+                                TextField("Group name (3–128 chars)", text: $editedRoomName)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.subheadline)
+                                HStack(spacing: 8) {
+                                    Button("Cancel") {
+                                        isEditingRoomName = false
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    Button("Save") {
+                                        let next = editedRoomName
+                                        Task {
+                                            if await store.renameRoom(roomId: room.id, name: next) {
+                                                isEditingRoomName = false
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(!MessengerStore.isValidGroupRename(editedRoomName) || store.isMutatingRoomInfo)
+                                }
+                            }
+                            .padding(.top, 2)
+                        } else {
+                            HStack(spacing: 6) {
+                                Text(room.title)
+                                    .font(.headline)
+                                    .multilineTextAlignment(.center)
+                                if room.isVirtualContributor {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                        Text("AI")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .foregroundStyle(.purple)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                                }
+                                if room.canEditInfo {
+                                    Button {
+                                        editedRoomName = room.title
+                                        isEditingRoomName = true
+                                    } label: {
+                                        Image(systemName: "pencil")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Rename group")
+                                }
+                            }
+                        }
+
                         if let topic = room.topic, !topic.isEmpty {
                             Text(topic)
                                 .font(.caption)
@@ -350,53 +437,185 @@ public struct InspectorView: View {
                     Divider()
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("MEMBERS (\(store.roomMembers.count))")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        HStack {
+                            Text("MEMBERS (\(store.roomMembers.count))")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if room.canInvite {
+                                Button {
+                                    showAddMembersSheet = true
+                                } label: {
+                                    Label("Add Members", systemImage: "person.badge.plus")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
 
                         ForEach(store.roomMembers, id: \.actorId) { member in
-                            Button {
-                                Task { await store.openActorProfile(actorId: member.actorId) }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    ZStack(alignment: .bottomTrailing) {
-                                        AvatarView(
-                                            monogram: member.avatarMonogram,
-                                            colorIndex: member.avatarColorIndex,
-                                            avatarMxc: member.avatarMxc,
-                                            size: 30,
-                                            store: store
-                                        )
-                                        if member.presence == .online {
-                                            Circle()
-                                                .fill(Color.green)
-                                                .frame(width: 9, height: 9)
-                                                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                            let isSelf = (member.actorId == store.myActorId)
+                            let canModerateThisMember = !isSelf
+                                && room.kind == .group
+                                && (room.canManageRoles || (room.canKickBan && member.role != .admin))
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task { await store.openActorProfile(actorId: member.actorId) }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        ZStack(alignment: .bottomTrailing) {
+                                            AvatarView(
+                                                monogram: member.avatarMonogram,
+                                                colorIndex: member.avatarColorIndex,
+                                                avatarMxc: member.avatarMxc,
+                                                size: 30,
+                                                store: store
+                                            )
+                                            if member.presence == .online {
+                                                Circle()
+                                                    .fill(Color.green)
+                                                    .frame(width: 9, height: 9)
+                                                    .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                            }
                                         }
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(member.displayName ?? member.actorId)
+                                                .font(.subheadline.weight(.medium))
+                                                .lineLimit(1)
+                                            Text(roleLabel(member.role))
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
                                     }
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(member.displayName ?? member.actorId)
-                                            .font(.subheadline.weight(.medium))
-                                            .lineLimit(1)
-                                        Text(roleLabel(member.role))
-                                            .font(.caption2)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if canModerateThisMember {
+                                    Menu {
+                                        if room.canManageRoles {
+                                            if member.role == .admin {
+                                                Button("Remove Admin") {
+                                                    Task {
+                                                        await store.setMemberRole(
+                                                            roomId: room.id,
+                                                            actorId: member.actorId,
+                                                            role: .member
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                Button("Make Admin") {
+                                                    Task {
+                                                        await store.setMemberRole(
+                                                            roomId: room.id,
+                                                            actorId: member.actorId,
+                                                            role: .admin
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if room.canKickBan && member.role != .admin {
+                                            if room.canManageRoles { Divider() }
+                                            Button("Remove from Group", role: .destructive) {
+                                                pendingKickMember = member
+                                            }
+                                            Button("Ban from Group…", role: .destructive) {
+                                                banReasonText = ""
+                                                pendingBanMember = member
+                                            }
+                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis.circle")
+                                            .font(.subheadline)
                                             .foregroundStyle(.secondary)
+                                            .frame(width: 24, height: 24)
                                     }
-                                    Spacer()
+                                    .menuStyle(.borderlessButton)
+                                    .fixedSize()
+                                } else {
                                     Image(systemName: "chevron.right")
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
                                 }
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
                         }
+                    }
+
+                    if room.canKickBan {
+                        Divider()
+                        DisclosureGroup(isExpanded: $showBannedSection) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if store.isLoadingBannedMembers {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 6)
+                                } else if store.bannedMembers.isEmpty {
+                                    Text("No banned members")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.vertical, 4)
+                                } else {
+                                    ForEach(store.bannedMembers, id: \.actorId) { entry in
+                                        HStack(spacing: 8) {
+                                            AvatarView(
+                                                monogram: entry.avatarMonogram,
+                                                colorIndex: entry.avatarColorIndex,
+                                                avatarMxc: entry.avatarMxc,
+                                                size: 26,
+                                                store: store
+                                            )
+                                            Text(entry.displayName ?? entry.actorId)
+                                                .font(.caption.weight(.medium))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Button("Unban") {
+                                                Task {
+                                                    await store.unbanMember(
+                                                        roomId: room.id,
+                                                        actorId: entry.actorId
+                                                    )
+                                                }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.top, 6)
+                        } label: {
+                            Text("BANNED MEMBERS")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .onChange(of: showBannedSection) { _, expanded in
+                            if expanded {
+                                Task { await store.loadBannedMembers(roomId: room.id) }
+                            }
+                        }
+                    }
+
+                    if room.canResetConversation {
+                        Divider()
+                        Button(role: .destructive) {
+                            showResetVCConfirmation = true
+                        } label: {
+                            Label("Reset Conversation", systemImage: "arrow.counterclockwise")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(store.isMutatingRoomInfo)
                     }
 
                     Divider()
 
                     Button(role: .destructive) {
-                        Task { await store.leaveCurrentRoom() }
+                        showLeaveConfirmation = true
                     } label: {
                         Label("Leave Conversation", systemImage: "rectangle.portrait.and.arrow.right")
                             .frame(maxWidth: .infinity)
@@ -405,6 +624,105 @@ public struct InspectorView: View {
                 }
             }
             .padding(16)
+        }
+        .onChange(of: store.selectedRoomId) { _, _ in
+            isEditingRoomName = false
+            showBannedSection = false
+            pendingKickMember = nil
+            pendingBanMember = nil
+            showLeaveConfirmation = false
+            showResetVCConfirmation = false
+        }
+        .fileImporter(
+            isPresented: $showAvatarFileImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: false
+        ) { result in
+            guard let roomId = store.selectedRoomId,
+                  case .success(let urls) = result,
+                  let url = urls.first
+            else { return }
+            Task { await store.setRoomAvatarFromFile(roomId: roomId, fileURL: url) }
+        }
+        .sheet(isPresented: $showAddMembersSheet) {
+            if let roomId = store.selectedRoomId {
+                AddMembersSheet(roomId: roomId, store: store) {
+                    showAddMembersSheet = false
+                }
+            }
+        }
+        .confirmationDialog(
+            "Remove \(pendingKickMember?.displayName ?? "member") from group?",
+            isPresented: Binding(
+                get: { pendingKickMember != nil },
+                set: { if !$0 { pendingKickMember = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Remove", role: .destructive) {
+                if let member = pendingKickMember, let roomId = store.selectedRoomId {
+                    pendingKickMember = nil
+                    Task { await store.kickMember(roomId: roomId, actorId: member.actorId) }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingKickMember = nil
+            }
+        }
+        .alert(
+            "Ban \(pendingBanMember?.displayName ?? "member")?",
+            isPresented: Binding(
+                get: { pendingBanMember != nil },
+                set: { if !$0 { pendingBanMember = nil } }
+            )
+        ) {
+            TextField("Reason (optional)", text: $banReasonText)
+            Button("Ban", role: .destructive) {
+                if let member = pendingBanMember, let roomId = store.selectedRoomId {
+                    let reason = banReasonText
+                    pendingBanMember = nil
+                    banReasonText = ""
+                    Task {
+                        await store.banMember(
+                            roomId: roomId,
+                            actorId: member.actorId,
+                            reason: reason
+                        )
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingBanMember = nil
+                banReasonText = ""
+            }
+        } message: {
+            Text("Banned members are removed and cannot rejoin until unbanned.")
+        }
+        .confirmationDialog(
+            "Leave this conversation?",
+            isPresented: $showLeaveConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Leave Conversation", role: .destructive) {
+                Task { await store.leaveCurrentRoom() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You will stop receiving messages from this conversation.")
+        }
+        .confirmationDialog(
+            "Reset AI Conversation?",
+            isPresented: $showResetVCConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Reset Conversation", role: .destructive) {
+                if let roomId = store.selectedRoomId {
+                    Task { await store.resetVirtualContributorConversation(roomId: roomId) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears the conversation history and resets the AI assistant's context.")
         }
     }
 
@@ -544,6 +862,114 @@ public struct InspectorView: View {
         case .moderator: return "Moderator"
         case .member: return "Member"
         case .readOnly: return "Read-only"
+        }
+    }
+}
+
+/// Sheet for inviting additional Alkemio users into a group conversation (`room.canInvite`).
+private struct AddMembersSheet: View {
+    let roomId: String
+    @Bindable var store: MessengerStore
+    let onDismiss: () -> Void
+
+    @State private var query: String = ""
+    @State private var selectedIds: Set<String> = []
+    @State private var isInviting: Bool = false
+
+    private var existingMemberIds: Set<String> {
+        Set(store.roomMembers.map(\.actorId))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Add Members")
+                    .font(.headline)
+                Spacer()
+                Button("Cancel") { onDismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(14)
+
+            Divider()
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search people…", text: $query)
+                    .textFieldStyle(.plain)
+                    .onChange(of: query) { _, newValue in
+                        Task { await store.searchUsers(term: newValue) }
+                    }
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            .padding(12)
+
+            List {
+                let candidates = store.userDirectoryResults.filter { !existingMemberIds.contains($0.actorId) }
+                if candidates.isEmpty {
+                    Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                         ? "Type a name to search users."
+                         : "No matching users found.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(candidates, id: \.actorId) { user in
+                        let isSelected = selectedIds.contains(user.actorId)
+                        Button {
+                            if isSelected {
+                                selectedIds.remove(user.actorId)
+                            } else {
+                                selectedIds.insert(user.actorId)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                AvatarView(
+                                    monogram: user.avatarMonogram,
+                                    colorIndex: user.avatarColorIndex,
+                                    avatarMxc: user.avatarMxc,
+                                    size: 28,
+                                    store: store
+                                )
+                                Text(user.displayName ?? user.actorId)
+                                    .font(.subheadline)
+                                Spacer()
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Text(selectedIds.isEmpty ? "Select people to invite" : "\(selectedIds.count) selected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Invite") {
+                    let ids = Array(selectedIds)
+                    isInviting = true
+                    Task {
+                        let ok = await store.inviteMembers(roomId: roomId, actorIds: ids)
+                        isInviting = false
+                        if ok { onDismiss() }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedIds.isEmpty || isInviting)
+            }
+            .padding(14)
+        }
+        .frame(width: 400, height: 420)
+        .onDisappear {
+            store.userDirectoryQuery = ""
+            store.userDirectoryResults = []
         }
     }
 }

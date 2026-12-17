@@ -25,6 +25,7 @@ public struct TimelineView: View {
     @State private var hasCompletedInitialPositioningForRoomId: String?
     @State private var snappedUnreadDividerForRoomId: String?
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
+    @State private var showResetVCConfirmation: Bool = false
 
     private static let unreadDividerAnchorId = "__alkemio_unread_divider__"
     private static let bottomAnchorId = "__alkemio_timeline_bottom__"
@@ -38,6 +39,35 @@ public struct TimelineView: View {
             VStack(spacing: 0) {
                 roomHeader(room)
                 Divider()
+
+                if !room.activeCallParticipants.isEmpty && store.activeCall?.roomId != room.id {
+                    HStack(spacing: 10) {
+                        Image(systemName: "phone.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 22, height: 22)
+                            .background(Color.green, in: Circle())
+                        let count = room.activeCallParticipants.count
+                        Text(count == 1 ? "Call in progress · 1 participant" : "Call in progress · \(count) participants")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Button("Join Audio") {
+                            Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .controlSize(.small)
+                        Button("Join Video") {
+                            Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.green.opacity(0.12))
+                    Divider()
+                }
 
                 ZStack {
                     messageList(room: room)
@@ -94,9 +124,23 @@ public struct TimelineView: View {
             )
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(room.title)
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(room.title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .lineLimit(1)
+                    if room.isVirtualContributor {
+                        HStack(spacing: 3) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("AI")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(.purple)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.14), in: Capsule())
+                    }
+                }
                 if let typing = store.typingIndicatorText(for: room) {
                     Text(typing)
                         .font(.caption.weight(.medium))
@@ -108,7 +152,7 @@ public struct TimelineView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
-                    Text(room.kind == .direct ? "Direct Message" : "Group Chat")
+                    Text(room.isVirtualContributor ? "AI Virtual Contributor" : (room.kind == .direct ? "Direct Message" : "Group Chat"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -117,6 +161,47 @@ public struct TimelineView: View {
             Spacer()
 
             HStack(spacing: 6) {
+                if !room.isVirtualContributor {
+                    Button {
+                        Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
+                    } label: {
+                        Image(systemName: "phone")
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Start Audio Call")
+
+                    Button {
+                        Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
+                    } label: {
+                        Image(systemName: "video")
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Start Video Call")
+                } else if room.canResetConversation {
+                    Button {
+                        showResetVCConfirmation = true
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Reset AI Conversation")
+                    .confirmationDialog(
+                        "Reset AI Conversation?",
+                        isPresented: $showResetVCConfirmation,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Reset Conversation", role: .destructive) {
+                            Task { await store.resetVirtualContributorConversation(roomId: room.id) }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This clears the conversation history and resets the AI assistant's context.")
+                    }
+                }
+
                 Button {
                     store.toggleInspector(.search)
                 } label: {

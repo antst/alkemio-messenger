@@ -1,0 +1,605 @@
+import Foundation
+import LiveKit
+#if os(macOS)
+import AppKit
+import ScreenCaptureKit
+#endif
+
+/// Connection lifecycle of the active LiveKit call session.
+public enum CallConnectionState: Equatable, Sendable {
+    case disconnected
+    case connecting
+    case connected
+    case reconnecting
+    case failed(String)
+}
+
+/// Teams-style screen-share quality preset.
+public enum ScreenShareOptimization: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case sharpText
+    case smoothVideo
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .sharpText: return "Sharp Text (15 fps)"
+        case .smoothVideo: return "Smooth Video (30 fps)"
+        }
+    }
+
+    public var fps: Int {
+        switch self {
+        case .sharpText: return 15
+        case .smoothVideo: return 30
+        }
+    }
+}
+
+/// Teams-style capture options for macOS ScreenCaptureKit / LiveKit screen sharing.
+public struct ScreenShareOptions: Equatable, Sendable {
+    public var includeSystemAudio: Bool
+    public var showCursor: Bool
+    public var optimization: ScreenShareOptimization
+
+    public init(
+        includeSystemAudio: Bool = false,
+        showCursor: Bool = true,
+        optimization: ScreenShareOptimization = .sharpText
+    ) {
+        self.includeSystemAudio = includeSystemAudio
+        self.showCursor = showCursor
+        self.optimization = optimization
+    }
+}
+
+/// Platform-agnostic descriptor for a selectable screen or application window.
+public struct ScreenShareSourceDescriptor: Identifiable, @unchecked Sendable {
+    public enum Kind: String, Equatable, Sendable {
+        case display
+        case window
+    }
+
+    public let id: String
+    public let kind: Kind
+    public let title: String
+    public let subtitle: String?
+    public let appName: String?
+    public let width: Int
+    public let height: Int
+    #if os(macOS)
+    public let captureSource: (any MacOSScreenCaptureSource)?
+    public let thumbnail: NSImage?
+    public let appIcon: NSImage?
+    #endif
+
+    #if os(macOS)
+    public init(
+        id: String,
+        kind: Kind,
+        title: String,
+        subtitle: String? = nil,
+        appName: String? = nil,
+        width: Int = 0,
+        height: Int = 0,
+        captureSource: (any MacOSScreenCaptureSource)? = nil,
+        thumbnail: NSImage? = nil,
+        appIcon: NSImage? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.subtitle = subtitle
+        self.appName = appName
+        self.width = width
+        self.height = height
+        self.captureSource = captureSource
+        self.thumbnail = thumbnail
+        self.appIcon = appIcon
+    }
+    #else
+    public init(
+        id: String,
+        kind: Kind,
+        title: String,
+        subtitle: String? = nil,
+        appName: String? = nil,
+        width: Int = 0,
+        height: Int = 0
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.subtitle = subtitle
+        self.appName = appName
+        self.width = width
+        self.height = height
+    }
+    #endif
+}
+
+/// Audio input/output device descriptor (used for macOS device switching).
+public struct CallAudioDevice: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+/// Renderable participant state for the Call Stage UI.
+public struct CallParticipantState: Identifiable, @unchecked Sendable {
+    public let id: String
+    public let name: String
+    public let isLocal: Bool
+    public let isSpeaking: Bool
+    public let isMuted: Bool
+    public let hasCamera: Bool
+    public let hasScreenShare: Bool
+    public let cameraVideoTrack: (any VideoTrack)?
+    public let screenShareVideoTrack: (any VideoTrack)?
+
+    public init(
+        id: String,
+        name: String,
+        isLocal: Bool,
+        isSpeaking: Bool,
+        isMuted: Bool,
+        hasCamera: Bool,
+        hasScreenShare: Bool,
+        cameraVideoTrack: (any VideoTrack)? = nil,
+        screenShareVideoTrack: (any VideoTrack)? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.isLocal = isLocal
+        self.isSpeaking = isSpeaking
+        self.isMuted = isMuted
+        self.hasCamera = hasCamera
+        self.hasScreenShare = hasScreenShare
+        self.cameraVideoTrack = cameraVideoTrack
+        self.screenShareVideoTrack = screenShareVideoTrack
+    }
+}
+
+/// Incoming call ring notification received via `FfiCoreEvent.incomingCall`.
+public struct IncomingCallRing: Identifiable, Equatable, Sendable {
+    public var id: String { "\(roomId)|\(callId)" }
+    public let roomId: String
+    public let roomTitle: String
+    public let callerId: String
+    public let callerName: String
+    public let callId: String
+    public let isVideo: Bool
+    public let timestampMs: Int64
+
+    public init(
+        roomId: String,
+        roomTitle: String,
+        callerId: String,
+        callerName: String,
+        callId: String,
+        isVideo: Bool,
+        timestampMs: Int64
+    ) {
+        self.roomId = roomId
+        self.roomTitle = roomTitle
+        self.callerId = callerId
+        self.callerName = callerName
+        self.callId = callId
+        self.isVideo = isVideo
+        self.timestampMs = timestampMs
+    }
+}
+
+/// Metadata for the currently active call session owned by `MessengerStore`.
+public struct ActiveCallSession: Equatable, Sendable {
+    public let roomId: String
+    public let roomTitle: String
+    public let callId: String
+    public let isVideoInitial: Bool
+    public let startedAt: Date
+
+    public init(
+        roomId: String,
+        roomTitle: String,
+        callId: String,
+        isVideoInitial: Bool,
+        startedAt: Date = Date()
+    ) {
+        self.roomId = roomId
+        self.roomTitle = roomTitle
+        self.callId = callId
+        self.isVideoInitial = isVideoInitial
+        self.startedAt = startedAt
+    }
+}
+
+/// Snapshot emitted by `CallTransport` whenever connection, participant, track, or screen-share
+/// state changes.
+public struct CallTransportSnapshot: @unchecked Sendable {
+    public let connectionState: CallConnectionState
+    public let participants: [CallParticipantState]
+    public let isMicEnabled: Bool
+    public let isCameraEnabled: Bool
+    public let activeScreenShareSource: ScreenShareSourceDescriptor?
+    public let audioInputDevices: [CallAudioDevice]
+    public let audioOutputDevices: [CallAudioDevice]
+    public let selectedAudioInputId: String?
+    public let selectedAudioOutputId: String?
+
+    public init(
+        connectionState: CallConnectionState = .disconnected,
+        participants: [CallParticipantState] = [],
+        isMicEnabled: Bool = false,
+        isCameraEnabled: Bool = false,
+        activeScreenShareSource: ScreenShareSourceDescriptor? = nil,
+        audioInputDevices: [CallAudioDevice] = [],
+        audioOutputDevices: [CallAudioDevice] = [],
+        selectedAudioInputId: String? = nil,
+        selectedAudioOutputId: String? = nil
+    ) {
+        self.connectionState = connectionState
+        self.participants = participants
+        self.isMicEnabled = isMicEnabled
+        self.isCameraEnabled = isCameraEnabled
+        self.activeScreenShareSource = activeScreenShareSource
+        self.audioInputDevices = audioInputDevices
+        self.audioOutputDevices = audioOutputDevices
+        self.selectedAudioInputId = selectedAudioInputId
+        self.selectedAudioOutputId = selectedAudioOutputId
+    }
+}
+
+/// Protocol abstracting LiveKit room/media transport so `MessengerStore` call lifecycle, ringing,
+/// muting, camera, and Teams-style screen sharing can be unit-tested offline deterministically.
+@MainActor
+public protocol CallTransport: AnyObject {
+    var onSnapshotChanged: ((CallTransportSnapshot) -> Void)? { get set }
+
+    func connect(url: String, token: String, enableVideo: Bool) async throws
+    func disconnect() async
+    func setMicrophone(enabled: Bool) async throws
+    func setCamera(enabled: Bool) async throws
+    func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws
+    func stopScreenShare() async throws
+    func selectAudioInput(deviceId: String) async
+    func selectAudioOutput(deviceId: String) async
+}
+
+/// LiveKit Swift SDK (`2.21+`) implementation of `CallTransport` for macOS 14+ and iOS 17+.
+@MainActor
+public final class LiveKitCallTransport: NSObject, CallTransport {
+    public var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
+
+    private var room: Room?
+    private var connectionState: CallConnectionState = .disconnected
+    private var isMicEnabled: Bool = false
+    private var isCameraEnabled: Bool = false
+    private var activeScreenShareSource: ScreenShareSourceDescriptor?
+    private var activeScreenSharePublication: LocalTrackPublication?
+
+    public override init() {
+        super.init()
+    }
+
+    public func connect(url: String, token: String, enableVideo: Bool) async throws {
+        await disconnect()
+        connectionState = .connecting
+        emitSnapshot()
+
+        let newRoom = Room(delegate: self)
+        self.room = newRoom
+
+        do {
+            try await newRoom.connect(url: url, token: token)
+            connectionState = .connected
+            do {
+                _ = try await newRoom.localParticipant.setMicrophone(enabled: true)
+                isMicEnabled = true
+            } catch {
+                isMicEnabled = false
+            }
+            if enableVideo {
+                do {
+                    _ = try await newRoom.localParticipant.setCamera(enabled: true)
+                    isCameraEnabled = true
+                } catch {
+                    isCameraEnabled = false
+                }
+            } else {
+                isCameraEnabled = false
+            }
+            emitSnapshot()
+        } catch {
+            connectionState = .failed(error.localizedDescription)
+            self.room = nil
+            emitSnapshot()
+            throw error
+        }
+    }
+
+    public func disconnect() async {
+        if let pub = activeScreenSharePublication, let room {
+            try? await room.localParticipant.unpublish(publication: pub)
+        }
+        activeScreenSharePublication = nil
+        activeScreenShareSource = nil
+        if let room {
+            await room.disconnect()
+        }
+        self.room = nil
+        isMicEnabled = false
+        isCameraEnabled = false
+        connectionState = .disconnected
+        emitSnapshot()
+    }
+
+    public func setMicrophone(enabled: Bool) async throws {
+        guard let room else { return }
+        _ = try await room.localParticipant.setMicrophone(enabled: enabled)
+        isMicEnabled = enabled
+        emitSnapshot()
+    }
+
+    public func setCamera(enabled: Bool) async throws {
+        guard let room else { return }
+        _ = try await room.localParticipant.setCamera(enabled: enabled)
+        isCameraEnabled = enabled
+        emitSnapshot()
+    }
+
+    public func startScreenShare(
+        source: ScreenShareSourceDescriptor?,
+        options: ScreenShareOptions
+    ) async throws {
+        guard let room else { return }
+        let lkOptions = ScreenShareCaptureOptions(
+            dimensions: .h1080_169,
+            fps: options.optimization.fps,
+            showCursor: options.showCursor,
+            appAudio: options.includeSystemAudio
+        )
+
+        #if os(macOS)
+        // Stop any existing screen share cleanly before switching sources.
+        if let existingPub = activeScreenSharePublication {
+            try? await room.localParticipant.unpublish(publication: existingPub)
+            activeScreenSharePublication = nil
+        }
+
+        let resolvedSource: any MacOSScreenCaptureSource
+        if let explicit = source?.captureSource {
+            resolvedSource = explicit
+        } else {
+            resolvedSource = try await MacOSScreenCapturer.mainDisplaySource()
+        }
+
+        let track = await LocalVideoTrack.createMacOSScreenShareTrack(
+            source: resolvedSource,
+            options: lkOptions
+        )
+        let pub = try await room.localParticipant.publish(videoTrack: track)
+        activeScreenSharePublication = pub
+        activeScreenShareSource = source ?? ScreenShareSourceDescriptor(
+            id: "main-display",
+            kind: .display,
+            title: "Main Display"
+        )
+        #else
+        let pub = try await room.localParticipant.setScreenShare(enabled: true)
+        activeScreenSharePublication = pub
+        activeScreenShareSource = source ?? ScreenShareSourceDescriptor(
+            id: "ios-screen",
+            kind: .display,
+            title: "Screen"
+        )
+        #endif
+        emitSnapshot()
+    }
+
+    public func stopScreenShare() async throws {
+        guard let room else {
+            activeScreenSharePublication = nil
+            activeScreenShareSource = nil
+            emitSnapshot()
+            return
+        }
+        if let pub = activeScreenSharePublication {
+            try? await room.localParticipant.unpublish(publication: pub)
+        } else {
+            _ = try? await room.localParticipant.setScreenShare(enabled: false)
+        }
+        activeScreenSharePublication = nil
+        activeScreenShareSource = nil
+        emitSnapshot()
+    }
+
+    public func selectAudioInput(deviceId: String) async {
+        #if os(macOS)
+        if let device = AudioManager.shared.inputDevices.first(where: { $0.deviceId == deviceId }) {
+            AudioManager.shared.inputDevice = device
+        }
+        emitSnapshot()
+        #endif
+    }
+
+    public func selectAudioOutput(deviceId: String) async {
+        #if os(macOS)
+        if let device = AudioManager.shared.outputDevices.first(where: { $0.deviceId == deviceId }) {
+            AudioManager.shared.outputDevice = device
+        }
+        emitSnapshot()
+        #endif
+    }
+
+    private func emitSnapshot() {
+        let participants = buildParticipantStates()
+        #if os(macOS)
+        let inputs = AudioManager.shared.inputDevices.map {
+            CallAudioDevice(id: $0.deviceId, name: $0.name)
+        }
+        let outputs = AudioManager.shared.outputDevices.map {
+            CallAudioDevice(id: $0.deviceId, name: $0.name)
+        }
+        let selectedInput = AudioManager.shared.inputDevice.deviceId
+        let selectedOutput = AudioManager.shared.outputDevice.deviceId
+        #else
+        let inputs: [CallAudioDevice] = []
+        let outputs: [CallAudioDevice] = []
+        let selectedInput: String? = nil
+        let selectedOutput: String? = nil
+        #endif
+
+        let snapshot = CallTransportSnapshot(
+            connectionState: connectionState,
+            participants: participants,
+            isMicEnabled: isMicEnabled,
+            isCameraEnabled: isCameraEnabled,
+            activeScreenShareSource: activeScreenShareSource,
+            audioInputDevices: inputs,
+            audioOutputDevices: outputs,
+            selectedAudioInputId: selectedInput,
+            selectedAudioOutputId: selectedOutput
+        )
+        onSnapshotChanged?(snapshot)
+    }
+
+    private func buildParticipantStates() -> [CallParticipantState] {
+        guard let room else { return [] }
+        var result: [CallParticipantState] = []
+
+        let local = room.localParticipant
+        let localCameraTrack = local.videoTracks
+            .first(where: { $0.source == .camera && !$0.isMuted })?
+            .track as? (any VideoTrack)
+        let localScreenTrack = local.videoTracks
+            .first(where: { $0.source == .screenShareVideo && !$0.isMuted })?
+            .track as? (any VideoTrack)
+        let localId = local.identity?.stringValue ?? "local"
+        result.append(
+            CallParticipantState(
+                id: localId,
+                name: local.name ?? "You",
+                isLocal: true,
+                isSpeaking: local.isSpeaking,
+                isMuted: !isMicEnabled,
+                hasCamera: localCameraTrack != nil,
+                hasScreenShare: localScreenTrack != nil || activeScreenShareSource != nil,
+                cameraVideoTrack: localCameraTrack,
+                screenShareVideoTrack: localScreenTrack
+            )
+        )
+
+        let remotes = room.remoteParticipants.values.sorted {
+            ($0.name ?? $0.identity?.stringValue ?? "") < ($1.name ?? $1.identity?.stringValue ?? "")
+        }
+        for remote in remotes {
+            let cameraTrack = remote.videoTracks
+                .first(where: { $0.source == .camera && !$0.isMuted })?
+                .track as? (any VideoTrack)
+            let screenTrack = remote.videoTracks
+                .first(where: { $0.source == .screenShareVideo && !$0.isMuted })?
+                .track as? (any VideoTrack)
+            let micMuted = remote.audioTracks
+                .first(where: { $0.source == .microphone })?
+                .isMuted ?? true
+            let remoteId = remote.identity?.stringValue ?? remote.sid?.stringValue ?? UUID().uuidString
+            result.append(
+                CallParticipantState(
+                    id: remoteId,
+                    name: remote.name ?? remoteId,
+                    isLocal: false,
+                    isSpeaking: remote.isSpeaking,
+                    isMuted: micMuted,
+                    hasCamera: cameraTrack != nil,
+                    hasScreenShare: screenTrack != nil,
+                    cameraVideoTrack: cameraTrack,
+                    screenShareVideoTrack: screenTrack
+                )
+            )
+        }
+        return result
+    }
+}
+
+extension LiveKitCallTransport: RoomDelegate {
+    nonisolated public func room(_ room: Room, didUpdateConnectionState connectionState: ConnectionState, from oldConnectionState: ConnectionState) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            switch connectionState {
+            case .disconnected:
+                self.connectionState = .disconnected
+            case .connecting:
+                self.connectionState = .connecting
+            case .connected:
+                self.connectionState = .connected
+            case .reconnecting, .disconnecting:
+                self.connectionState = .reconnecting
+            }
+            self.emitSnapshot()
+        }
+    }
+
+    nonisolated public func room(_ room: Room, participantDidConnect participant: RemoteParticipant) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            self.emitSnapshot()
+        }
+    }
+
+    nonisolated public func room(_ room: Room, participantDidDisconnect participant: RemoteParticipant) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            self.emitSnapshot()
+        }
+    }
+
+    nonisolated public func room(_ room: Room, didUpdateSpeakingParticipants speakers: [Participant]) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            self.emitSnapshot()
+        }
+    }
+
+    nonisolated public func room(_ room: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            self.emitSnapshot()
+        }
+    }
+
+    nonisolated public func room(_ room: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            self.emitSnapshot()
+        }
+    }
+
+    nonisolated public func room(_ room: Room, participant: Participant, trackPublication: TrackPublication, didUpdateIsMuted isMuted: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            self.emitSnapshot()
+        }
+    }
+
+    nonisolated public func room(_ room: Room, participant: LocalParticipant, didPublishTrack publication: LocalTrackPublication) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            self.emitSnapshot()
+        }
+    }
+
+    nonisolated public func room(_ room: Room, participant: LocalParticipant, didUnpublishTrack publication: LocalTrackPublication) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            if publication.source == .screenShareVideo {
+                self.activeScreenSharePublication = nil
+                self.activeScreenShareSource = nil
+            }
+            self.emitSnapshot()
+        }
+    }
+}

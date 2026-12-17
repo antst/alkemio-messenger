@@ -24,6 +24,12 @@
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Alkemio uses your camera for video calls.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Alkemio uses your microphone for audio and video calls.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Alkemio uses Screen Recording to share your display or app windows during calls.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
