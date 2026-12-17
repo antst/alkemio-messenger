@@ -810,6 +810,7 @@ impl MatrixAdapter {
                     for (&rid, &cur) in &pre_tick_reset_epochs {
                         if last_evicted_reset_epochs.get(&rid).copied().unwrap_or(0) != cur {
                             projected_cache.remove(&rid);
+                            self.latest_preview_by_room.write().await.remove(&rid);
                             last_evicted_reset_epochs.insert(rid, cur);
                         }
                     }
@@ -847,6 +848,27 @@ impl MatrixAdapter {
                                         guard.drain().collect()
                                     };
                                     dirty_projection.extend(receipt_dirty.iter().copied());
+                                    // If a room was reset while `stream.next()` was in flight,
+                                    // the SDK timeline handler for that pre-reset response may
+                                    // have reseeded `latest_preview_by_room`. Clear BOTH
+                                    // `latest_preview_by_room` and `projected_cache` BEFORE
+                                    // projecting so no deleted preview can leak into this tick
+                                    // or the next empty tick.
+                                    {
+                                        let cur_epochs = self.room_reset_epochs.read().await;
+                                        let mut previews =
+                                            self.latest_preview_by_room.write().await;
+                                        for (&rid, &cur) in cur_epochs.iter() {
+                                            if pre_tick_reset_epochs.get(&rid).copied().unwrap_or(0)
+                                                != cur
+                                            {
+                                                previews.remove(&rid);
+                                                projected_cache.remove(&rid);
+                                                dirty_projection.insert(rid);
+                                                last_evicted_reset_epochs.insert(rid, cur);
+                                            }
+                                        }
+                                    }
                                     let (rooms, sdk_rooms_count, mut observed_profiles) = self
                                         .snapshot_rooms_incremental(
                                             &client,
@@ -929,12 +951,12 @@ impl MatrixAdapter {
                                             .filter(|(rid, _, _, _)| joined_set.contains(rid))
                                             .collect()
                                     };
-                                    // Evict any room whose reset epoch advanced mid-tick from
-                                    // `projected_cache` (and record it in `last_evicted_reset_epochs`)
-                                    // so neither this tick nor a subsequent empty tick can replay
-                                    // an older pre-reset projection.
+                                    // Evict any room whose reset epoch advanced during projection
+                                    // from both `projected_cache` and `latest_preview_by_room`.
                                     {
                                         let cur_epochs = self.room_reset_epochs.read().await;
+                                        let mut previews =
+                                            self.latest_preview_by_room.write().await;
                                         for (&rid, &cur) in cur_epochs.iter() {
                                             if last_evicted_reset_epochs
                                                 .get(&rid)
@@ -942,6 +964,7 @@ impl MatrixAdapter {
                                                 .unwrap_or(0)
                                                 != cur
                                             {
+                                                previews.remove(&rid);
                                                 projected_cache.remove(&rid);
                                                 last_evicted_reset_epochs.insert(rid, cur);
                                             }

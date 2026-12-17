@@ -4157,6 +4157,9 @@ impl MessengerEngine {
         join_token: &str,
         is_video: bool,
     ) -> DomainResult<MessageId> {
+        // Hold `call_lock` across validation and notification dispatch so hangup (`leave_call`,
+        // `leave_call_attempt`, `leave_room`) cannot clear membership while a ring is in flight.
+        let _call_guard = self.call_lock.lock().await;
         let rt = self.require_runtime().await?;
         let member_event_id = {
             let rt_guard = self.runtime.read().await;
