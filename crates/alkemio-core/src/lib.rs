@@ -1979,6 +1979,7 @@ impl MessengerEngine {
             let events_status = events.clone();
             let reconcile_notify_cb = reconcile_notify.clone();
             let recheck_notify_cb = recheck_notify.clone();
+            let edit_notify_cb = edit_refresh_notify.clone();
             matrix
                 .run_sliding_sync_loop(
                     stop_rx,
@@ -1990,6 +1991,7 @@ impl MessengerEngine {
                         let events_inner = events.clone();
                         let notify_inner = reconcile_notify_cb.clone();
                         let recheck_notify_inner = recheck_notify_cb.clone();
+                        let edit_notify_inner = edit_notify_cb.clone();
                         async move {
                             // Persist room state, relation links, and dirty markers synchronously
                             // FIRST so aborting reconciliation on shutdown preserves all pending work,
@@ -2043,6 +2045,9 @@ impl MessengerEngine {
                             }
                             if store_inner.has_fully_read_recheck_rooms().unwrap_or(false) {
                                 recheck_notify_inner.notify_one();
+                            }
+                            if store_inner.has_pending_edit_refreshes().unwrap_or(false) {
+                                edit_notify_inner.notify_one();
                             }
                         }
                     },
@@ -2874,6 +2879,7 @@ impl MessengerEngine {
             &to_persist,
             &edit_resolution.applied_edit_ids,
             &edit_resolution.unedited_originals,
+            &edit_resolution.failed_edit_targets,
         )?;
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
             self.edit_refresh_notify.notify_one();
@@ -2898,7 +2904,8 @@ impl MessengerEngine {
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
         let mut page = rt.matrix.fetch_threads(room_id, from_token, limit).await?;
-        // Resolve edits for all non-redacted unedited thread roots (cold AND warm profiles).
+        // Resolve edits for all non-redacted unedited thread roots (cold AND warm profiles);
+        // any timed-out or 503 lookup falls back cleanly and queues a background refresh.
         let edit_resolution = refresh_edited_items_authoritatively(
             &rt.matrix,
             &rt.store,
@@ -2909,6 +2916,12 @@ impl MessengerEngine {
             None,
         )
         .await?;
+        if !edit_resolution.failed_edit_targets.is_empty() {
+            let _ = rt
+                .store
+                .enqueue_pending_edit_refreshes(room_id, &edit_resolution.failed_edit_targets);
+            self.edit_refresh_notify.notify_one();
+        }
         page.items = rt.store.sanitize_timeline_items_with_edits(
             &page.items,
             &edit_resolution.applied_edit_ids,
@@ -2932,8 +2945,8 @@ impl MessengerEngine {
             .await?;
         // `server-go`'s `/relations/{root}/m.thread` (`eventRender.record`) omits `m.replace`.
         // Resolve latest non-redacted edits for ALL non-redacted unedited replies (both cold and
-        // warm profiles) via `/relations/{id}/m.replace` BEFORE persisting, with atomic tombstone
-        // and read-ticket fencing.
+        // warm profiles) via bounded `/relations/{id}/m.replace` BEFORE persisting; any 503 or
+        // stalled edit lookup never discards the page and queues a background edit refresh instead.
         let edit_resolution = refresh_edited_items_authoritatively(
             &rt.matrix,
             &rt.store,
@@ -2950,6 +2963,7 @@ impl MessengerEngine {
             &page.items,
             &edit_resolution.applied_edit_ids,
             &edit_resolution.unedited_originals,
+            &edit_resolution.failed_edit_targets,
         )?;
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
             self.edit_refresh_notify.notify_one();
@@ -4819,13 +4833,24 @@ struct AuthoritativeEditResolution {
     extra_items: Vec<TimelineItem>,
     applied_edit_ids: HashMap<MessageId, MessageId>,
     unedited_originals: HashMap<MessageId, TimelineItem>,
+    failed_edit_targets: Vec<MessageId>,
 }
 
-/// Resolves edits authoritatively via `/relations/{id}/m.replace?dir=b&limit=5` (and
+/// Bounded per-event timeout for inline foreground `/m.replace` enrichment inside
+/// `fetch_room_history`, `fetch_thread_replies`, and `fetch_room_threads`.
+/// Rationale: a stalled or 503 `/m.replace` lookup must NEVER hide or discard an already-fetched
+/// page of replies/history; any timed-out or failed target is returned immediately and queued in
+/// `room_pending_edit_refreshes` for background convergence.
+const INLINE_EDIT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Resolves edits authoritatively via bounded `/relations/{id}/m.replace?dir=b&limit=5` (and
 /// `/event/{id}` for cross-page `extra_edit_targets` absent from `items`).
 /// - When `refresh_all_unedited` is `true` (used by `fetch_thread_replies` & `fetch_room_threads`),
 ///   resolves edits for EVERY non-redacted unedited item in `items` concurrently so cold profiles
 ///   with zero local cache never miss edits on `/m.thread` or `/threads` responses.
+/// - Any transient error (e.g. 503) or timeout degrades gracefully: already-cached edited items
+///   preserve their cached edited text, cold items stay visible immediately, and failed targets
+///   are returned in `failed_edit_targets` so the background edit worker retries them.
 /// - Returns `applied_edit_ids` and `unedited_originals` so `alkemio-store` can atomically check
 ///   `room_redacted_events` for the edit event ID and never persist or expose redacted edit text.
 async fn refresh_edited_items_authoritatively(
@@ -4841,42 +4866,74 @@ async fn refresh_edited_items_authoritatively(
 
     let extra_set: HashSet<MessageId> = extra_edit_targets.iter().copied().collect();
     let item_ids: HashSet<MessageId> = items.iter().map(|it| it.id).collect();
-    let mut in_page_candidates: Vec<(usize, MessageId, ActorId)> = Vec::new();
+    let mut in_page_candidates: Vec<(usize, MessageId, ActorId, Option<TimelineItem>)> = Vec::new();
     let mut unedited_originals: HashMap<MessageId, TimelineItem> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
         if item.content == MessageContent::Redacted || item.is_edited {
             continue;
         }
-        let should_refresh = refresh_all_unedited
-            || extra_set.contains(&item.id)
-            || store
-                .get_message(room_id, item.id)?
-                .is_some_and(|cached| cached.is_edited);
+        let cached_edited = store
+            .get_message(room_id, item.id)?
+            .filter(|cached| cached.is_edited);
+        let should_refresh =
+            refresh_all_unedited || extra_set.contains(&item.id) || cached_edited.is_some();
         if should_refresh {
             unedited_originals.insert(item.id, item.clone());
-            in_page_candidates.push((idx, item.id, item.sender_id));
+            in_page_candidates.push((idx, item.id, item.sender_id, cached_edited));
         }
     }
 
     let mut applied_edit_ids: HashMap<MessageId, MessageId> = HashMap::new();
+    let mut failed_edit_targets: Vec<MessageId> = Vec::new();
     let in_page_results: Vec<_> = stream::iter(in_page_candidates)
-        .map(|(idx, id, sender)| async move {
-            let res = matrix.fetch_latest_replacement(room_id, id, sender).await;
-            (idx, id, res)
+        .map(|(idx, id, sender, cached_edited)| async move {
+            let res = tokio::time::timeout(
+                INLINE_EDIT_LOOKUP_TIMEOUT,
+                matrix.fetch_latest_replacement(room_id, id, sender),
+            )
+            .await;
+            (idx, id, cached_edited, res)
         })
         .buffer_unordered(CONCURRENT_REPLACEMENT_LOOKUPS)
         .collect()
         .await;
-    for (idx, id, res) in in_page_results {
-        if let Some((edit_id, new_content)) = res? {
-            items[idx].content = new_content;
-            items[idx].is_edited = true;
-            applied_edit_ids.insert(id, edit_id);
+    for (idx, id, cached_edited, res) in in_page_results {
+        match res {
+            Ok(Ok(Some((edit_id, new_content)))) => {
+                items[idx].content = new_content;
+                items[idx].is_edited = true;
+                applied_edit_ids.insert(id, edit_id);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    room = %room_id.0,
+                    event = %id.0,
+                    error = %err,
+                    "inline /m.replace lookup failed; returning page and queuing background retry"
+                );
+                if let Some(cached) = cached_edited {
+                    items[idx] = cached;
+                }
+                failed_edit_targets.push(id);
+            }
+            Err(_) => {
+                warn!(
+                    room = %room_id.0,
+                    event = %id.0,
+                    "inline /m.replace lookup timed out; returning page and queuing background retry"
+                );
+                if let Some(cached) = cached_edited {
+                    items[idx] = cached;
+                }
+                failed_edit_targets.push(id);
+            }
         }
     }
 
     // Cross-page `m.replace` targets whose original message is NOT in `items`: fetch via
-    // `fetch_event_authoritative` so SQLite caches them with `is_edited = true` for later pages.
+    // bounded `fetch_event_authoritative` so SQLite caches them with `is_edited = true` for later
+    // pages, degrading to `failed_edit_targets` on 503/timeout rather than discarding the page.
     let mut cross_page_targets: Vec<MessageId> = Vec::new();
     let mut seen_cross: HashSet<MessageId> = HashSet::new();
     for &tid in extra_edit_targets {
@@ -4886,8 +4943,13 @@ async fn refresh_edited_items_authoritatively(
     }
     let mut extra_items: Vec<TimelineItem> = Vec::new();
     for target_id in cross_page_targets {
-        match matrix.fetch_event_authoritative(room_id, target_id).await {
-            Ok(info) => {
+        match tokio::time::timeout(
+            INLINE_EDIT_LOOKUP_TIMEOUT,
+            matrix.fetch_event_authoritative(room_id, target_id),
+        )
+        .await
+        {
+            Ok(Ok(info)) => {
                 let Some(mut authoritative) = info.item else {
                     continue;
                 };
@@ -4902,8 +4964,24 @@ async fn refresh_edited_items_authoritatively(
                 }
                 extra_items.push(authoritative);
             }
-            Err(DomainError::NotFound(_)) => continue,
-            Err(err) => return Err(err),
+            Ok(Err(DomainError::NotFound(_))) => continue,
+            Ok(Err(err)) => {
+                warn!(
+                    room = %room_id.0,
+                    event = %target_id.0,
+                    error = %err,
+                    "inline cross-page edit fetch failed; queuing background retry"
+                );
+                failed_edit_targets.push(target_id);
+            }
+            Err(_) => {
+                warn!(
+                    room = %room_id.0,
+                    event = %target_id.0,
+                    "inline cross-page edit fetch timed out; queuing background retry"
+                );
+                failed_edit_targets.push(target_id);
+            }
         }
     }
 
@@ -4911,6 +4989,7 @@ async fn refresh_edited_items_authoritatively(
         extra_items,
         applied_edit_ids,
         unedited_originals,
+        failed_edit_targets,
     })
 }
 

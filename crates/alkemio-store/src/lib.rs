@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS messages (
     thread_root_id TEXT,
     timestamp_ms INTEGER NOT NULL,
     send_state TEXT NOT NULL,
-    item_json TEXT NOT NULL
+    item_json TEXT NOT NULL,
+    applied_edit_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_room_ts
@@ -248,6 +249,7 @@ pub struct PendingEditRefresh {
     pub membership_gen: i64,
     pub dirty_rev: i64,
     pub event_write_seq: i64,
+    pub history_read_seq: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +358,7 @@ impl LocalStore {
             "read_rev",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        ensure_column(&conn, "messages", "applied_edit_id", "TEXT")?;
         // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
         // holding a pending probe (e.g. `recheck_rev = 1`, no `kv_meta` row yet) can never
         // reuse revision 1 if 403/404 cleanup deletes `room_sync_state` before the first allocation.
@@ -748,6 +751,35 @@ impl LocalStore {
             }
 
             let _ = clear_room_preview_if_matching_on(&tx, &room_key, *event_id, now)?;
+
+            // If `event_id` was an `m.replace` edit currently applied to a cached parent message,
+            // scrub the stale edited row immediately (even after cold thread loads where no prior
+            // `/messages` relation link existed), clear any matching room preview, and queue an
+            // authoritative background edit refresh so the deleted edit body can never be served.
+            let affected_parents: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT id FROM messages WHERE room_id = ?1 AND applied_edit_id = ?2")
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map(params![room_key, event_key], |r| r.get::<_, String>(0))
+                    .map_err(sql_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+            };
+            for parent_key in affected_parents {
+                tx.execute(
+                    "DELETE FROM messages WHERE room_id = ?1 AND id = ?2",
+                    params![room_key, parent_key],
+                )
+                .map_err(sql_err)?;
+                if let Ok(parent_uuid) = Uuid::parse_str(&parent_key) {
+                    let parent_id = MessageId(parent_uuid);
+                    let _ = clear_room_preview_if_matching_on(&tx, &room_key, parent_id, now)?;
+                    enqueue_pending_edit_refresh_on(&tx, &room_key, parent_id)?;
+                }
+                if seen_rooms.insert(*room_id) {
+                    mutated_timeline_rooms.push(*room_id);
+                }
+            }
         }
         tx.commit().map_err(sql_err)?;
         Ok(mutated_timeline_rooms)
@@ -1206,7 +1238,7 @@ impl LocalStore {
         {
             return Ok(false);
         }
-        let _ = upsert_message_on(&tx, item)?;
+        let _ = upsert_message_with_edit_on(&tx, item, applied_edit_id)?;
         let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
         tx.execute(
             "DELETE FROM room_dirty_targets WHERE room_id = ?1 AND event_id = ?2 AND dirty_rev <= ?3",
@@ -1532,7 +1564,8 @@ impl LocalStore {
             {
                 continue;
             }
-            let (stored, cleared) = upsert_message_on(&tx, item)?;
+            let (stored, cleared) =
+                upsert_message_with_edit_on(&tx, item, applied_edit_ids.get(&item.id).copied())?;
             if stored.is_some() {
                 let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
             }
@@ -2280,10 +2313,11 @@ impl LocalStore {
     }
 
     /// Snapshots all pending out-of-lock edit refreshes joined against active `rooms` so
-    /// departed rooms are skipped and each entry carries `(membership_gen, dirty_rev, event_write_seq)`.
+    /// departed rooms are skipped and each entry carries `(membership_gen, dirty_rev, event_write_seq, history_read_seq)`.
     pub fn snapshot_pending_edit_refreshes(&self) -> DomainResult<Vec<PendingEditRefresh>> {
         let conn = self.lock()?;
         let event_write_seq = current_event_write_seq(&conn)?;
+        let history_read_seq = current_history_read_ticket(&conn)?;
         let mut stmt = conn
             .prepare(
                 "SELECT p.room_id, p.event_id, r.membership_gen, p.dirty_rev
@@ -2314,14 +2348,16 @@ impl LocalStore {
                 membership_gen,
                 dirty_rev,
                 event_write_seq,
+                history_read_seq,
             })
         })
         .collect()
     }
 
     /// Atomically commits a single out-of-lock authoritative edit refresh, fenced by
-    /// `(membership_gen, event_write_seq, dirty_rev)` and checking `applied_edit_id` against
-    /// `room_redacted_events` so a redacted edit can never be written back.
+    /// `(membership_gen, event_write_seq, history_read_seq, dirty_rev)` and checking
+    /// `applied_edit_id` against `room_redacted_events` so a redacted edit can never be written
+    /// back and an older worker response can never overwrite a newer foreground read.
     pub fn complete_pending_edit_refresh(
         &self,
         target: PendingEditRefresh,
@@ -2344,9 +2380,16 @@ impl LocalStore {
         let mut summary_updated = false;
         if let Some(it) = item {
             let stale_writer = it.content != MessageContent::Redacted
-                && event_write_rev_exceeds(&tx, &room_key, &event_key, target.event_write_seq)?;
+                && event_read_or_write_rev_exceeds(
+                    &tx,
+                    &room_key,
+                    &event_key,
+                    target.event_write_seq,
+                    target.history_read_seq,
+                )?;
             if !stale_writer {
-                let (stored, preview_cleared) = upsert_message_on(&tx, it)?;
+                let (stored, preview_cleared) =
+                    upsert_message_with_edit_on(&tx, it, applied_edit_id)?;
                 summary_updated |= preview_cleared;
                 if let Some(clean) = stored {
                     let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
@@ -2384,6 +2427,38 @@ impl LocalStore {
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(EditRefreshCommitOutcome::Committed { summary_updated })
+    }
+
+    /// Enqueues out-of-lock `/m.replace` edit refreshes for `room_id` ONLY when `room_id` is
+    /// currently joined in `rooms` (used when inline foreground thread/history lookups fail or
+    /// time out so pages still return immediately and converge in the background).
+    pub fn enqueue_pending_edit_refreshes(
+        &self,
+        room_id: RoomId,
+        event_ids: &[MessageId],
+    ) -> DomainResult<()> {
+        if event_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let joined: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if joined.is_none() {
+            return Ok(());
+        }
+        for &eid in event_ids {
+            enqueue_pending_edit_refresh_on(&tx, &room_key, eid)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
     }
 
     /// Captures `(membership_gen, current_event_write_seq, read_ticket)` atomically before
@@ -2429,18 +2504,23 @@ impl LocalStore {
             items,
             &empty_edits,
             &empty_originals,
+            &[],
         )
     }
 
     /// Fenced variant of [`LocalStore::upsert_messages_batch`] used by `fetch_room_history` and
     /// `fetch_thread_replies`:
-    /// - Enforces `fence.membership_gen` (departed/rejoined rooms receive ZERO SQLite writes).
+    /// - Strictly enforces `fence.membership_gen`: if the room was absent when the read started
+    ///   (`None`) OR departed/rejoined (`current_gen != Some(expected_gen)`), writes ZERO rows to
+    ///   SQLite and returns tombstone-sanitized items in memory.
     /// - Atomically rejects any item whose `applied_edit_ids` entry is already tombstoned in
-    ///   `room_redacted_events`, reverting to its unedited original / cached row and enqueueing
-    ///   a fresh background edit refresh instead of persisting deleted edit text.
+    ///   `room_redacted_events`, reverting to its unedited original and enqueueing a fresh
+    ///   background edit refresh instead of persisting deleted edit text.
     /// - Enforces BOTH `write_rev <= fence.write_seq` (protecting reconciliation / foreground
     ///   mutations) AND `read_rev <= fence.read_ticket` (preventing out-of-order concurrent
     ///   history reads from clobbering newer reads), updating ONLY `read_rev` (never `write_rev`).
+    /// - Atomically enqueues any `failed_edit_targets` (from timed-out or 503 inline `/m.replace`
+    ///   lookups) in `room_pending_edit_refreshes` under the same membership fence.
     pub fn upsert_messages_batch_fenced(
         &self,
         room_id: RoomId,
@@ -2448,6 +2528,7 @@ impl LocalStore {
         items: &[TimelineItem],
         applied_edit_ids: &HashMap<MessageId, MessageId>,
         unedited_originals: &HashMap<MessageId, TimelineItem>,
+        failed_edit_targets: &[MessageId],
     ) -> DomainResult<(Vec<TimelineItem>, bool)> {
         self.upsert_messages_batch_fenced_inner(
             room_id,
@@ -2455,6 +2536,7 @@ impl LocalStore {
             items,
             applied_edit_ids,
             unedited_originals,
+            failed_edit_targets,
         )
     }
 
@@ -2465,18 +2547,24 @@ impl LocalStore {
         items: &[TimelineItem],
         applied_edit_ids: &HashMap<MessageId, MessageId>,
         unedited_originals: &HashMap<MessageId, TimelineItem>,
+        failed_edit_targets: &[MessageId],
     ) -> DomainResult<(Vec<TimelineItem>, bool)> {
-        if items.is_empty() {
+        if items.is_empty() && failed_edit_targets.is_empty() {
             return Ok((Vec::new(), false));
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
-        if let Some(expected_gen) = fence.and_then(|f| f.membership_gen)
-            && !room_membership_gen_matches_on(&tx, &room_key, expected_gen)?
-        {
-            let sanitized = sanitize_slice_on(&tx, items, applied_edit_ids, unedited_originals)?;
-            return Ok((sanitized, false));
+        if let Some(f) = fence {
+            let gen_valid = match f.membership_gen {
+                Some(expected_gen) => room_membership_gen_matches_on(&tx, &room_key, expected_gen)?,
+                None => false,
+            };
+            if !gen_valid {
+                let sanitized =
+                    sanitize_slice_on(&tx, items, applied_edit_ids, unedited_originals)?;
+                return Ok((sanitized, false));
+            }
         }
         let mut sanitized = Vec::with_capacity(items.len());
         let mut preview_cleared = false;
@@ -2484,7 +2572,8 @@ impl LocalStore {
         for item in items {
             let item_room_key = item.room_id.0.to_string();
             let event_key = item.id.0.to_string();
-            if let Some(&edit_id) = applied_edit_ids.get(&item.id)
+            let applied_edit_id = applied_edit_ids.get(&item.id).copied();
+            if let Some(edit_id) = applied_edit_id
                 && is_event_redacted_on(&tx, &item_room_key, &edit_id.0.to_string())?
             {
                 // Stale in-flight edit body whose edit event was tombstoned: NEVER persist or
@@ -2511,15 +2600,18 @@ impl LocalStore {
                     f.read_ticket,
                 )?
             {
-                let cached: Option<String> = tx
+                let cached: Option<(String, Option<String>)> = tx
                     .query_row(
-                        "SELECT item_json FROM messages WHERE id = ?1 AND room_id = ?2",
+                        "SELECT item_json, applied_edit_id FROM messages WHERE id = ?1 AND room_id = ?2",
                         params![event_key, item_room_key],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(sql_err)?;
-                if let Some(raw) = cached
+                if let Some((raw, cached_edit_id)) = cached
+                    && cached_edit_id.as_deref().is_none_or(|eid| {
+                        !is_event_redacted_on(&tx, &item_room_key, eid).unwrap_or(false)
+                    })
                     && let Ok(fresh) = serde_json::from_str::<TimelineItem>(&raw)
                 {
                     sanitized.push(fresh);
@@ -2528,7 +2620,7 @@ impl LocalStore {
                 }
                 continue;
             }
-            let (stored, cleared) = upsert_message_on(&tx, item)?;
+            let (stored, cleared) = upsert_message_with_edit_on(&tx, item, applied_edit_id)?;
             if stored.is_some()
                 && let Some(f) = fence
             {
@@ -2539,6 +2631,9 @@ impl LocalStore {
                 sanitized.push(clean);
             }
             preview_cleared |= cleared;
+        }
+        for &failed_id in failed_edit_targets {
+            enqueue_pending_edit_refresh_on(&tx, &room_key, failed_id)?;
         }
         for rid in touched_rooms {
             preview_cleared |= resolve_pending_receipts_on(&tx, rid)?;
@@ -3726,6 +3821,14 @@ fn upsert_message_on(
     conn: &Connection,
     item: &TimelineItem,
 ) -> DomainResult<(Option<TimelineItem>, bool)> {
+    upsert_message_with_edit_on(conn, item, None)
+}
+
+fn upsert_message_with_edit_on(
+    conn: &Connection,
+    item: &TimelineItem,
+    applied_edit_id: Option<MessageId>,
+) -> DomainResult<(Option<TimelineItem>, bool)> {
     let room_key = item.room_id.0.to_string();
     let event_key = item.id.0.to_string();
     let mut effective_item = item.clone();
@@ -3832,16 +3935,23 @@ fn upsert_message_on(
             }
         }
     }
+    let stored_edit_id =
+        if effective_item.is_edited && effective_item.content != MessageContent::Redacted {
+            applied_edit_id.map(|id| id.0.to_string())
+        } else {
+            None
+        };
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
     conn.execute(
         r#"
-        INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json, applied_edit_id)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
         ON CONFLICT(id) DO UPDATE SET
             thread_root_id = COALESCE(excluded.thread_root_id, messages.thread_root_id),
             timestamp_ms = excluded.timestamp_ms,
             send_state = excluded.send_state,
-            item_json = excluded.item_json
+            item_json = excluded.item_json,
+            applied_edit_id = excluded.applied_edit_id
         "#,
         params![
             event_key,
@@ -3850,9 +3960,22 @@ fn upsert_message_on(
             effective_item.timestamp_ms,
             send_state_key(effective_item.send_state),
             json,
+            stored_edit_id,
         ],
     )
     .map_err(sql_err)?;
+    if let Some(ref edit_key) = stored_edit_id {
+        conn.execute(
+            r#"
+            INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
+                target_event_id = excluded.target_event_id
+            "#,
+            params![room_key, edit_key, event_key],
+        )
+        .map_err(sql_err)?;
+    }
     for rxn in &effective_item.reactions {
         if let Some(rxn_event_id) = rxn.my_reaction_event_id {
             conn.execute(
@@ -4222,8 +4345,8 @@ fn event_read_or_write_rev_exceeds(
     Ok(latest.is_some_and(|(wrev, rrev)| wrev > max_write_rev || rrev > read_ticket))
 }
 
-fn allocate_history_read_ticket_on(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
-    let current: i64 = tx
+fn current_history_read_ticket(conn: &Connection) -> DomainResult<i64> {
+    Ok(conn
         .query_row(
             "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'history_read_ticket_seq'",
             [],
@@ -4231,8 +4354,11 @@ fn allocate_history_read_ticket_on(tx: &rusqlite::Transaction<'_>) -> DomainResu
         )
         .optional()
         .map_err(sql_err)?
-        .unwrap_or(0);
-    let next = current + 1;
+        .unwrap_or(0))
+}
+
+fn allocate_history_read_ticket_on(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
+    let next = current_history_read_ticket(tx)? + 1;
     tx.execute(
         r#"
         INSERT INTO kv_meta (key, value) VALUES ('history_read_ticket_seq', ?1)
@@ -5947,7 +6073,30 @@ mod tests {
         let edit_id = MessageId(Uuid::new_v4());
 
         let room = sample_room(room_uuid, RoomKind::Direct, false, 1000, 0);
+        // 0. Cold read while room is absent from `rooms` (`membership_gen == None`) MUST NOT
+        //    persist rows into SQLite even if the room joins (or joins and leaves) in flight!
+        let cold_absent_fence = store.snapshot_room_read_fence(room_id).unwrap();
+        assert!(cold_absent_fence.membership_gen.is_none());
         store.sync_rooms(std::slice::from_ref(&room)).unwrap();
+        let empty_edits = HashMap::new();
+        let empty_origs = HashMap::new();
+        let cold_item = sample_echo(room_id, MessageId(Uuid::new_v4()), "cold absent read");
+        let (cold_out, _) = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                cold_absent_fence,
+                std::slice::from_ref(&cold_item),
+                &empty_edits,
+                &empty_origs,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(cold_out.len(), 1);
+        assert!(
+            store.get_message(room_id, cold_item.id).unwrap().is_none(),
+            "cold read captured with membership_gen=None must never write into SQLite after room joins"
+        );
+
         let fence1 = store.snapshot_room_read_fence(room_id).unwrap();
         let fence2 = store.snapshot_room_read_fence(room_id).unwrap();
         assert!(fence1.membership_gen.is_some());
@@ -5958,18 +6107,24 @@ mod tests {
         let mut read2_item = sample_echo(room_id, msg_id, "newer read 2 edit");
         read2_item.is_edited = true;
         let stale_read1_item = sample_echo(room_id, msg_id, "older read 1 original");
-        let empty_edits = HashMap::new();
-        let empty_origs = HashMap::new();
+        let edit2_id = MessageId(Uuid::new_v4());
+        let read2_edits = HashMap::from([(msg_id, edit2_id)]);
         let (r2_out, _) = store
             .upsert_messages_batch_fenced(
                 room_id,
                 fence2,
                 std::slice::from_ref(&read2_item),
-                &empty_edits,
+                &read2_edits,
                 &empty_origs,
+                &[],
             )
             .unwrap();
         assert!(r2_out[0].is_edited);
+        assert_eq!(
+            store.resolve_relation_target(room_id, edit2_id).unwrap(),
+            Some(msg_id),
+            "cold thread/history write with edit_id must persist E -> M relation link"
+        );
         let (r1_out, _) = store
             .upsert_messages_batch_fenced(
                 room_id,
@@ -5977,6 +6132,7 @@ mod tests {
                 std::slice::from_ref(&stale_read1_item),
                 &empty_edits,
                 &empty_origs,
+                &[],
             )
             .unwrap();
         assert!(r1_out[0].is_edited);
@@ -5990,9 +6146,60 @@ mod tests {
             MessageContent::Text(b) if b.plain == "newer read 2 edit"
         ));
 
-        // 2. Write-rev fence + non-interference: Read #2 did NOT bump `write_rev`, so an in-flight
-        //    reconcile snapshotted at `write_seq == fence1.write_seq` STILL commits cleanly, and a
-        //    later delayed history read fenced at `fence1` cannot overwrite reconcile's commit.
+        // 1b. Redacting `edit2_id` MUST immediately scrub the cached edited parent row from
+        //     `messages` so neither cached reads nor stale-read fallback can return deleted edit text!
+        let mutated_rooms = store.record_redactions(&[(room_id, edit2_id)]).unwrap();
+        assert_eq!(mutated_rooms, vec![room_id]);
+        assert!(
+            store.get_message(room_id, msg_id).unwrap().is_none(),
+            "redacting applied edit must scrub stale edited parent row from SQLite"
+        );
+        assert!(store.has_pending_edit_refreshes().unwrap());
+        let (fallback_after_redact, _) = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                fence1,
+                std::slice::from_ref(&stale_read1_item),
+                &empty_edits,
+                &empty_origs,
+                &[],
+            )
+            .unwrap();
+        assert!(
+            !fallback_after_redact[0].is_edited
+                && matches!(&fallback_after_redact[0].content, MessageContent::Text(b) if b.plain == "older read 1 original"),
+            "stale-read fallback must not return scrubbed redacted edit text"
+        );
+
+        // 1c. Edit worker vs newer foreground read: if worker snapshots before a foreground read
+        //     commits a newer edit (`read_rev > history_read_seq`), worker MUST NOT overwrite it!
+        let pending_before_fg = store.snapshot_pending_edit_refreshes().unwrap();
+        assert_eq!(pending_before_fg.len(), 1);
+        let fg_fence = store.snapshot_room_read_fence(room_id).unwrap();
+        let mut fg_newer = sample_echo(room_id, msg_id, "newer foreground edit");
+        fg_newer.is_edited = true;
+        let _ = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                fg_fence,
+                std::slice::from_ref(&fg_newer),
+                &empty_edits,
+                &empty_origs,
+                &[],
+            )
+            .unwrap();
+        let worker_older = sample_echo(room_id, msg_id, "older worker snapshot");
+        let _ = store
+            .complete_pending_edit_refresh(pending_before_fg[0], Some(&worker_older), None)
+            .unwrap();
+        let stored_after_worker = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert!(
+            matches!(&stored_after_worker.content, MessageContent::Text(b) if b.plain == "newer foreground edit"),
+            "older edit worker commit must not overwrite a newer foreground history/thread read"
+        );
+
+        // 2. Write-rev fence + non-interference: foreground reads did NOT bump `write_rev`, so an
+        //    in-flight reconcile snapshotted at `write_seq == fence1.write_seq` STILL commits cleanly.
         store.mark_rooms_dirty(&[room_id]).unwrap();
         let snap = store.snapshot_dirty_room(room_id).unwrap().unwrap();
         let mut reconciled = sample_echo(room_id, msg_id, "authoritative reconcile edit");
@@ -6034,6 +6241,7 @@ mod tests {
                 std::slice::from_ref(&stale_redacted_edit),
                 &applied_edits,
                 &originals,
+                &[],
             )
             .unwrap();
         assert!(!r3_out[0].is_edited);
@@ -6073,6 +6281,7 @@ mod tests {
                 std::slice::from_ref(&msg2),
                 &empty_edits,
                 &empty_origs,
+                &[],
             )
             .unwrap();
         assert!(store.get_message(room_id, msg2.id).unwrap().is_none());
@@ -6085,6 +6294,7 @@ mod tests {
                 std::slice::from_ref(&msg2),
                 &empty_edits,
                 &empty_origs,
+                &[],
             )
             .unwrap();
         assert!(

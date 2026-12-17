@@ -13990,5 +13990,23 @@ async fn failing_replace_lookup_does_not_block_timeline_commit_and_retries_out_o
     ));
     assert!(!acct_store.has_pending_edit_refreshes().unwrap());
 
+    // 3. A 503 on `/relations/{msg1}/m.replace` during a foreground `fetch_room_history` /
+    //    `fetch_thread_replies` MUST NOT discard the page, MUST preserve already-cached edited
+    //    text, and MUST queue a background edit refresh for convergence.
+    fail_replace.store(true, Ordering::SeqCst);
+    let hist_during_503 = engine.fetch_room_history(room_id, None, 20).await.unwrap();
+    assert_eq!(hist_during_503.items.len(), 2);
+    let hist_msg1 = hist_during_503
+        .items
+        .iter()
+        .find(|m| m.id == msg1_id)
+        .unwrap();
+    assert!(hist_msg1.is_edited);
+    assert!(matches!(
+        &hist_msg1.content,
+        alkemio_domain::MessageContent::Text(b) if b.plain == "msg1 edited"
+    ));
+    assert!(acct_store.has_pending_edit_refreshes().unwrap());
+
     engine.shutdown().await.unwrap();
 }
