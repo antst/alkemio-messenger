@@ -604,7 +604,7 @@ public struct TimelineView: View {
                             get: { store.composerText },
                             set: { store.onComposerTextChanged($0) }
                         ),
-                        contextID: store.selectedRoomId ?? "",
+                        contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")",
                         sendKeyBehavior: store.sendKeyBehavior,
                         maxLines: 10,
                         fontSize: 14,
@@ -613,6 +613,10 @@ public struct TimelineView: View {
                             if composerInsertion?.id == id {
                                 composerInsertion = nil
                             }
+                        },
+                        isInsertionStillValid: { req in
+                            composerInsertion?.id == req.id
+                                && req.contextID == "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")"
                         },
                         onTextEdited: { newValue, edit in
                             store.onComposerTextChanged(newValue, edit: edit)
@@ -644,7 +648,7 @@ public struct TimelineView: View {
                         EmojiPickerView { emoji in
                             composerInsertion = ComposerInsertionRequest(
                                 text: emoji,
-                                contextID: store.selectedRoomId ?? ""
+                                contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")"
                             )
                             showComposerEmojiPicker = false
                         }

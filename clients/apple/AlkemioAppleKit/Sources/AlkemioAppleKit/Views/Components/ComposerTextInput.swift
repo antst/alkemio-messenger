@@ -342,6 +342,7 @@ public struct ComposerTextInput: View {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onConsumeInsertion: ((UUID) -> Void)?
+    let isInsertionStillValid: ((ComposerInsertionRequest) -> Bool)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
@@ -361,6 +362,7 @@ public struct ComposerTextInput: View {
         fontSize: CGFloat = 14,
         insertionRequest: ComposerInsertionRequest? = nil,
         onConsumeInsertion: ((UUID) -> Void)? = nil,
+        isInsertionStillValid: ((ComposerInsertionRequest) -> Bool)? = nil,
         onTextChanged: ((String) -> Void)? = nil,
         onTextEdited: ((String, TextEditRange?) -> Void)? = nil,
         onPasteAttachments: (([PastedAttachment]) -> Void)? = nil,
@@ -376,6 +378,7 @@ public struct ComposerTextInput: View {
         self.fontSize = fontSize
         self.insertionRequest = insertionRequest
         self.onConsumeInsertion = onConsumeInsertion
+        self.isInsertionStillValid = isInsertionStillValid
         self.onTextChanged = onTextChanged
         self.onTextEdited = onTextEdited
         self.onPasteAttachments = onPasteAttachments
@@ -406,6 +409,7 @@ public struct ComposerTextInput: View {
                 fontSize: fontSize,
                 insertionRequest: insertionRequest,
                 onConsumeInsertion: onConsumeInsertion,
+                isInsertionStillValid: isInsertionStillValid,
                 onTextChanged: onTextChanged,
                 onTextEdited: onTextEdited,
                 onPasteAttachments: onPasteAttachments,
@@ -433,6 +437,7 @@ public struct ComposerTextInput: View {
                 fontSize: fontSize,
                 insertionRequest: insertionRequest,
                 onConsumeInsertion: onConsumeInsertion,
+                isInsertionStillValid: isInsertionStillValid,
                 onTextChanged: onTextChanged,
                 onTextEdited: onTextEdited
             )
@@ -859,6 +864,7 @@ private struct MacComposerTextView: NSViewRepresentable {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onConsumeInsertion: ((UUID) -> Void)?
+    let isInsertionStillValid: ((ComposerInsertionRequest) -> Bool)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
@@ -957,6 +963,10 @@ private struct MacComposerTextView: NSViewRepresentable {
             textView.font = desiredFont
         }
         let contextChanged = contextID != context.coordinator.lastContextID
+        if contextChanged {
+            context.coordinator.pendingInsertionTask?.cancel()
+            context.coordinator.pendingInsertionTask = nil
+        }
         if contextChanged || text != context.coordinator.lastSyncedText {
             if textView.hasMarkedText() {
                 textView.inputContext?.discardMarkedText()
@@ -980,13 +990,26 @@ private struct MacComposerTextView: NSViewRepresentable {
             context.coordinator.lastInsertionID = req.id
             let expectedContextID = contextID
             let coordinator = context.coordinator
-            Task { @MainActor in
-                guard coordinator.lastContextID == expectedContextID else { return }
+            coordinator.pendingInsertionTask?.cancel()
+            coordinator.pendingInsertionTask = Task { @MainActor [weak textView] in
+                guard !Task.isCancelled,
+                      !coordinator.isDismantled,
+                      let textView,
+                      coordinator.lastContextID == expectedContextID,
+                      coordinator.parent.isInsertionStillValid?(req) ?? true
+                else { return }
                 textView.insertTextAtCaret(req.text)
                 coordinator.parent.onConsumeInsertion?(req.id)
+                coordinator.pendingInsertionTask = nil
             }
         }
         scrollView.syncDocumentWidthAndHeight()
+    }
+
+    static func dismantleNSView(_ scrollView: AlkemioComposerScrollView, coordinator: Coordinator) {
+        coordinator.isDismantled = true
+        coordinator.pendingInsertionTask?.cancel()
+        coordinator.pendingInsertionTask = nil
     }
 
     @MainActor
@@ -995,6 +1018,8 @@ private struct MacComposerTextView: NSViewRepresentable {
         var lastSyncedText: String
         var lastContextID: String
         var lastInsertionID: UUID?
+        var pendingInsertionTask: Task<Void, Never>?
+        var isDismantled: Bool = false
         /// Exact character-offset edit captured in `shouldChangeTextIn` before `textDidChange`.
         var pendingEditRange: TextEditRange?
         /// Per-composer undo manager so resetting undo history when switching threads never
@@ -1060,6 +1085,7 @@ private struct IOSComposerTextView: UIViewRepresentable {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onConsumeInsertion: ((UUID) -> Void)?
+    let isInsertionStillValid: ((ComposerInsertionRequest) -> Bool)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
 
@@ -1087,6 +1113,10 @@ private struct IOSComposerTextView: UIViewRepresentable {
             textView.font = desiredFont
         }
         let contextChanged = contextID != context.coordinator.lastContextID
+        if contextChanged {
+            context.coordinator.pendingInsertionTask?.cancel()
+            context.coordinator.pendingInsertionTask = nil
+        }
         if contextChanged || text != context.coordinator.lastSyncedText {
             if textView.text != text {
                 context.coordinator.isProgrammaticChange = true
@@ -1101,43 +1131,56 @@ private struct IOSComposerTextView: UIViewRepresentable {
            req.contextID.isEmpty || req.contextID == contextID
         {
             context.coordinator.lastInsertionID = req.id
-            let current = textView.text ?? ""
-            let targetRange = textView.selectedTextRange
-                ?? textView.textRange(from: textView.endOfDocument, to: textView.endOfDocument)
-            let editRange: TextEditRange
-            if let targetRange {
-                let startUtf16 = textView.offset(from: textView.beginningOfDocument, to: targetRange.start)
-                let endUtf16 = textView.offset(from: textView.beginningOfDocument, to: targetRange.end)
-                let nsRange = NSRange(location: startUtf16, length: max(0, endUtf16 - startUtf16))
-                if let swiftRange = Range(nsRange, in: current) {
-                    let start = current.distance(from: current.startIndex, to: swiftRange.lowerBound)
-                    let end = current.distance(from: current.startIndex, to: swiftRange.upperBound)
-                    editRange = TextEditRange(replacedRange: start..<end, replacementLength: req.text.count)
+            let expectedContextID = contextID
+            let coordinator = context.coordinator
+            coordinator.pendingInsertionTask?.cancel()
+            coordinator.pendingInsertionTask = Task { @MainActor [weak textView] in
+                guard !Task.isCancelled,
+                      !coordinator.isDismantled,
+                      let textView,
+                      coordinator.lastContextID == expectedContextID,
+                      coordinator.parent.isInsertionStillValid?(req) ?? true
+                else { return }
+                let current = textView.text ?? ""
+                let targetRange = textView.selectedTextRange
+                    ?? textView.textRange(from: textView.endOfDocument, to: textView.endOfDocument)
+                let editRange: TextEditRange
+                if let targetRange {
+                    let startUtf16 = textView.offset(from: textView.beginningOfDocument, to: targetRange.start)
+                    let endUtf16 = textView.offset(from: textView.beginningOfDocument, to: targetRange.end)
+                    let nsRange = NSRange(location: startUtf16, length: max(0, endUtf16 - startUtf16))
+                    if let swiftRange = Range(nsRange, in: current) {
+                        let start = current.distance(from: current.startIndex, to: swiftRange.lowerBound)
+                        let end = current.distance(from: current.startIndex, to: swiftRange.upperBound)
+                        editRange = TextEditRange(replacedRange: start..<end, replacementLength: req.text.count)
+                    } else {
+                        let end = current.count
+                        editRange = TextEditRange(replacedRange: end..<end, replacementLength: req.text.count)
+                    }
+                    coordinator.isProgrammaticChange = true
+                    textView.replace(targetRange, withText: req.text)
+                    coordinator.isProgrammaticChange = false
                 } else {
                     let end = current.count
                     editRange = TextEditRange(replacedRange: end..<end, replacementLength: req.text.count)
+                    coordinator.isProgrammaticChange = true
+                    textView.text = current + req.text
+                    coordinator.isProgrammaticChange = false
                 }
-                context.coordinator.isProgrammaticChange = true
-                textView.replace(targetRange, withText: req.text)
-                context.coordinator.isProgrammaticChange = false
-            } else {
-                let end = current.count
-                editRange = TextEditRange(replacedRange: end..<end, replacementLength: req.text.count)
-                context.coordinator.isProgrammaticChange = true
-                textView.text = current + req.text
-                context.coordinator.isProgrammaticChange = false
-            }
-            let updated = textView.text ?? ""
-            context.coordinator.lastSyncedText = updated
-            let expectedContextID = contextID
-            let coordinator = context.coordinator
-            Task { @MainActor in
-                guard coordinator.lastContextID == expectedContextID else { return }
+                let updated = textView.text ?? ""
                 coordinator.commitChange(newValue: updated, edit: editRange)
                 coordinator.parent.onConsumeInsertion?(req.id)
+                textView.invalidateIntrinsicContentSize()
+                coordinator.pendingInsertionTask = nil
             }
         }
         textView.invalidateIntrinsicContentSize()
+    }
+
+    static func dismantleUIView(_ textView: UITextView, coordinator: Coordinator) {
+        coordinator.isDismantled = true
+        coordinator.pendingInsertionTask?.cancel()
+        coordinator.pendingInsertionTask = nil
     }
 
     func sizeThatFits(
@@ -1161,6 +1204,8 @@ private struct IOSComposerTextView: UIViewRepresentable {
         var lastSyncedText: String
         var lastContextID: String
         var lastInsertionID: UUID?
+        var pendingInsertionTask: Task<Void, Never>?
+        var isDismantled: Bool = false
         var pendingEditRange: TextEditRange?
         var isProgrammaticChange: Bool = false
 

@@ -193,7 +193,7 @@ public struct InspectorView: View {
                             get: { store.threadComposerText },
                             set: { store.onThreadComposerTextChanged($0) }
                         ),
-                        contextID: "\(store.selectedRoomId ?? "")|\(rootId)",
+                        contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")|\(rootId)",
                         sendKeyBehavior: store.sendKeyBehavior,
                         maxLines: 4,
                         fontSize: 13,
@@ -202,6 +202,13 @@ public struct InspectorView: View {
                             if threadInsertion?.id == id {
                                 threadInsertion = nil
                             }
+                        },
+                        isInsertionStillValid: { req in
+                            guard threadInsertion?.id == req.id,
+                                  case .thread(let activeRoot) = store.inspectorMode,
+                                  activeRoot == rootId
+                            else { return false }
+                            return req.contextID == "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")|\(rootId)"
                         },
                         onTextEdited: { newValue, edit in
                             store.onThreadComposerTextChanged(newValue, edit: edit)
@@ -232,7 +239,7 @@ public struct InspectorView: View {
                         EmojiPickerView { emoji in
                             threadInsertion = ComposerInsertionRequest(
                                 text: emoji,
-                                contextID: "\(store.selectedRoomId ?? "")|\(rootId)"
+                                contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")|\(rootId)"
                             )
                             showThreadEmojiPicker = false
                         }
