@@ -744,7 +744,7 @@ impl LocalStore {
         let mut mutated_rooms = Vec::new();
         let mut seen = HashSet::new();
         for &(room_id, rxn_id) in reactions {
-            if mark_redacted_reactions_on(&tx, &room_id.0.to_string(), &[rxn_id])?
+            if !mark_redacted_reactions_on(&tx, &room_id.0.to_string(), &[rxn_id], None)?.is_empty()
                 && seen.insert(room_id)
             {
                 mutated_rooms.push(room_id);
@@ -793,13 +793,20 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         }
-        let rxn_mutated = mark_redacted_reactions_on(&tx, &room_key, redacted_reactions)?;
+        let rxn_mutated =
+            !mark_redacted_reactions_on(&tx, &room_key, redacted_reactions, None)?.is_empty();
         let now = now_ms();
-        let (mutated_timeline, preview_cleared) = preapply_wire_redactions_with_mutation_on(
+        // Per-page backfill commit runs BEFORE later pages have delivered their `redacted_reactions`
+        // or `relation_links`: record tombstones and apply exact `applied_edit_id` / `known_target`
+        // suppression immediately, deferring room-wide legacy `applied_edit_id IS NULL` sweeps
+        // until `complete_room_reconcile_with_edit_work` after all pages are collected.
+        let (mutated_timeline, preview_cleared, _) = preapply_wire_redactions_with_mutation_on(
             &tx,
             &room_key,
             wire_redacted_items,
             explicit_redactions,
+            false,
+            None,
             now,
         )?;
         tx.commit().map_err(sql_err)?;
@@ -828,7 +835,8 @@ impl LocalStore {
                 params![room_key, event_key],
             )
             .map_err(sql_err)?;
-            let mut mutated_for_event = clear_cached_my_reaction_on(&tx, &room_key, *event_id)?;
+            let mut mutated_for_event =
+                !clear_cached_my_reaction_on(&tx, &room_key, *event_id, None)?.is_empty();
             let deleted_my_rxn = tx
                 .execute(
                     "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
@@ -883,6 +891,7 @@ impl LocalStore {
                 &room_key,
                 &event_key,
                 deleted_my_rxn,
+                true,
                 now,
             )?;
             if (mutated_for_event || scrubbed_parents) && seen_rooms.insert(*room_id) {
@@ -1225,7 +1234,7 @@ impl LocalStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
-        let _ = mark_redacted_reactions_on(&tx, &room_key, &[reaction_event_id])?;
+        let _ = mark_redacted_reactions_on(&tx, &room_key, &[reaction_event_id], None)?;
         tx.commit().map_err(sql_err)?;
         Ok(())
     }
@@ -1321,12 +1330,17 @@ impl LocalStore {
                 });
             }
         } else if let Some(idx) = item.reactions.iter().position(|g| g.key == emoji_key) {
-            if item.reactions[idx].count <= 1 {
-                item.reactions.remove(idx);
-            } else {
-                item.reactions[idx].count -= 1;
-                item.reactions[idx].reacted_by_me = false;
-                item.reactions[idx].my_reaction_event_id = None;
+            // Only decrement if the cached row still reflects our own reaction; if
+            // `record_reaction_redaction` already cleared `reacted_by_me` and decremented
+            // `count`, do not subtract a second time and remove a peer's reaction!
+            if item.reactions[idx].reacted_by_me {
+                if item.reactions[idx].count <= 1 {
+                    item.reactions.remove(idx);
+                } else {
+                    item.reactions[idx].count -= 1;
+                    item.reactions[idx].reacted_by_me = false;
+                    item.reactions[idx].my_reaction_event_id = None;
+                }
             }
         }
         let updated = serde_json::to_string(&item).map_err(ser_err)?;
@@ -1665,9 +1679,17 @@ impl LocalStore {
         // in the same transaction so removed ownership rows never mis-hydrate another user's
         // remaining reaction with the same emoji key as ours AND unknown-parent redacted
         // reactions carry `is_reaction = 1` before explicit redaction pre-application runs.
-        mark_redacted_reactions_on(&tx, &room_key, redacted_reactions)?;
-        let mut preview_cleared =
-            preapply_wire_redactions_on(&tx, &room_key, items, explicit_redactions, now_ms())?;
+        let _ = mark_redacted_reactions_on(&tx, &room_key, redacted_reactions, None)?;
+        let mut preview_cleared = preapply_wire_redactions_on(
+            &tx,
+            &room_key,
+            items,
+            explicit_redactions,
+            true,
+            None,
+            now_ms(),
+        )?
+        .0;
         for item in items {
             let event_key = item.id.0.to_string();
             // Reject stale in-flight edit bodies whose `m.replace` edit event was already
@@ -2796,11 +2818,23 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         }
-        mark_redacted_reactions_on(&tx, &room_key, redacted_reactions)?;
+        let page_item_ids: HashSet<MessageId> = items.iter().map(|it| it.id).collect();
+        let mut rxn_mutated_ids: HashSet<MessageId> =
+            mark_redacted_reactions_on(&tx, &room_key, redacted_reactions, Some(&page_item_ids))?
+                .into_iter()
+                .collect();
         let failed_set: HashSet<MessageId> = failed_edit_targets.iter().copied().collect();
         let mut sanitized = Vec::with_capacity(items.len());
-        let mut preview_cleared =
-            preapply_wire_redactions_on(&tx, &room_key, items, explicit_redactions, now_ms())?;
+        let (mut preview_cleared, prepass_rxn_mutated) = preapply_wire_redactions_on(
+            &tx,
+            &room_key,
+            items,
+            explicit_redactions,
+            true,
+            Some(&page_item_ids),
+            now_ms(),
+        )?;
+        rxn_mutated_ids.extend(prepass_rxn_mutated);
         let mut touched_rooms: HashSet<RoomId> = HashSet::new();
         for item in items {
             let item_room_key = item.room_id.0.to_string();
@@ -2871,6 +2905,9 @@ impl LocalStore {
                 record_event_read_ticket_on(&tx, &item_room_key, &event_key, f.read_ticket)?;
                 if edit_checked_ids.contains(&item.id) {
                     let _ = bump_fg_edit_commit_rev_on(&tx, &item_room_key, &event_key)?;
+                }
+                if rxn_mutated_ids.contains(&item.id) {
+                    let _ = bump_event_write_rev_on(&tx, &item_room_key, &event_key)?;
                 }
             }
             touched_rooms.insert(item.room_id);
@@ -4110,8 +4147,14 @@ fn upsert_message_with_edit_on(
         let now = now_ms();
         preview_cleared =
             clear_room_preview_if_matching_on(conn, &room_key, effective_item.id, now)?;
-        let (_, parent_preview_cleared) =
-            scrub_parents_for_redacted_edit_on(conn, &room_key, &event_key, deleted_my_rxn, now)?;
+        let (_, parent_preview_cleared) = scrub_parents_for_redacted_edit_on(
+            conn,
+            &room_key,
+            &event_key,
+            deleted_my_rxn,
+            true,
+            now,
+        )?;
         preview_cleared |= parent_preview_cleared;
         effective_item.is_edited = false;
     } else if is_event_redacted_on(conn, &room_key, &event_key)? {
@@ -4465,7 +4508,8 @@ fn clear_cached_my_reaction_on(
     conn: &Connection,
     room_key: &str,
     rxn_id: MessageId,
-) -> DomainResult<bool> {
+    skip_bump_ids: Option<&HashSet<MessageId>>,
+) -> DomainResult<Vec<MessageId>> {
     let rxn_key = rxn_id.0.to_string();
     let known_target: Option<String> = conn
         .query_row(
@@ -4509,7 +4553,7 @@ fn clear_cached_my_reaction_on(
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
     };
 
-    let mut mutated = false;
+    let mut mutated_ids = Vec::new();
     for (msg_key, raw_json) in candidates {
         let Ok(mut item) = serde_json::from_str::<TimelineItem>(&raw_json) else {
             continue;
@@ -4531,21 +4575,32 @@ fn clear_cached_my_reaction_on(
                 params![updated, room_key, msg_key],
             )
             .map_err(sql_err)?;
-            mutated = true;
+            // Advance `write_rev` so a delayed history response started before this redaction
+            // cannot overwrite the decremented reaction count with a stale server aggregate.
+            if !skip_bump_ids.is_some_and(|set| set.contains(&item.id)) {
+                let _ = bump_event_write_rev_on(conn, room_key, &msg_key)?;
+            }
+            mutated_ids.push(item.id);
         }
     }
-    Ok(mutated)
+    Ok(mutated_ids)
 }
 
 fn mark_redacted_reactions_on(
     conn: &Connection,
     room_key: &str,
     redacted_reactions: &[MessageId],
-) -> DomainResult<bool> {
-    let mut mutated = false;
+    skip_bump_ids: Option<&HashSet<MessageId>>,
+) -> DomainResult<Vec<MessageId>> {
+    let mut mutated_ids = Vec::new();
     for &rxn_id in redacted_reactions {
         let rxn_key = rxn_id.0.to_string();
-        mutated |= clear_cached_my_reaction_on(conn, room_key, rxn_id)?;
+        mutated_ids.extend(clear_cached_my_reaction_on(
+            conn,
+            room_key,
+            rxn_id,
+            skip_bump_ids,
+        )?);
         conn.execute(
             "INSERT INTO room_redacted_events (room_id, event_id, is_reaction)
              VALUES (?1, ?2, 1)
@@ -4564,17 +4619,20 @@ fn mark_redacted_reactions_on(
         )
         .map_err(sql_err)?;
     }
-    Ok(mutated)
+    Ok(mutated_ids)
 }
 
 fn apply_single_redaction_on(
     conn: &Connection,
     room_key: &str,
     event_id: MessageId,
+    allow_room_wide_legacy: bool,
+    skip_bump_ids: Option<&HashSet<MessageId>>,
     now: i64,
-) -> DomainResult<(bool, bool)> {
+) -> DomainResult<(bool, bool, Vec<MessageId>)> {
     let event_key = event_id.0.to_string();
-    let mut mutated = clear_cached_my_reaction_on(conn, room_key, event_id)?;
+    let rxn_mutated_ids = clear_cached_my_reaction_on(conn, room_key, event_id, skip_bump_ids)?;
+    let mut mutated = !rxn_mutated_ids.is_empty();
     conn.execute(
         "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
         params![room_key, event_key],
@@ -4622,11 +4680,17 @@ fn apply_single_redaction_on(
         mutated = true;
     }
     let mut preview_cleared = clear_room_preview_if_matching_on(conn, room_key, event_id, now)?;
-    let (scrubbed_parents, parent_preview_cleared) =
-        scrub_parents_for_redacted_edit_on(conn, room_key, &event_key, deleted_my_rxn, now)?;
+    let (scrubbed_parents, parent_preview_cleared) = scrub_parents_for_redacted_edit_on(
+        conn,
+        room_key,
+        &event_key,
+        deleted_my_rxn,
+        allow_room_wide_legacy,
+        now,
+    )?;
     mutated |= scrubbed_parents;
     preview_cleared |= parent_preview_cleared;
-    Ok((mutated, preview_cleared))
+    Ok((mutated, preview_cleared, rxn_mutated_ids))
 }
 
 fn preapply_wire_redactions_with_mutation_on(
@@ -4634,25 +4698,44 @@ fn preapply_wire_redactions_with_mutation_on(
     room_key: &str,
     items: &[TimelineItem],
     explicit_redactions: &[MessageId],
+    allow_room_wide_legacy: bool,
+    skip_bump_ids: Option<&HashSet<MessageId>>,
     now: i64,
-) -> DomainResult<(bool, bool)> {
+) -> DomainResult<(bool, bool, Vec<MessageId>)> {
     let mut mutated_timeline = false;
     let mut preview_cleared = false;
+    let mut rxn_mutated_ids = Vec::new();
     for item in items {
         if item.content != MessageContent::Redacted {
             continue;
         }
         let item_room_key = item.room_id.0.to_string();
-        let (mutated, cleared) = apply_single_redaction_on(conn, &item_room_key, item.id, now)?;
+        let (mutated, cleared, rxn_ids) = apply_single_redaction_on(
+            conn,
+            &item_room_key,
+            item.id,
+            allow_room_wide_legacy,
+            skip_bump_ids,
+            now,
+        )?;
         mutated_timeline |= mutated;
         preview_cleared |= cleared;
+        rxn_mutated_ids.extend(rxn_ids);
     }
     for &redacted_id in explicit_redactions {
-        let (mutated, cleared) = apply_single_redaction_on(conn, room_key, redacted_id, now)?;
+        let (mutated, cleared, rxn_ids) = apply_single_redaction_on(
+            conn,
+            room_key,
+            redacted_id,
+            allow_room_wide_legacy,
+            skip_bump_ids,
+            now,
+        )?;
         mutated_timeline |= mutated;
         preview_cleared |= cleared;
+        rxn_mutated_ids.extend(rxn_ids);
     }
-    Ok((mutated_timeline, preview_cleared))
+    Ok((mutated_timeline, preview_cleared, rxn_mutated_ids))
 }
 
 /// Pre-applies both wire-redacted events AND explicit `m.room.redaction` targets present in a
@@ -4664,12 +4747,20 @@ fn preapply_wire_redactions_on(
     room_key: &str,
     items: &[TimelineItem],
     explicit_redactions: &[MessageId],
+    allow_room_wide_legacy: bool,
+    skip_bump_ids: Option<&HashSet<MessageId>>,
     now: i64,
-) -> DomainResult<bool> {
-    Ok(
-        preapply_wire_redactions_with_mutation_on(conn, room_key, items, explicit_redactions, now)?
-            .1,
-    )
+) -> DomainResult<(bool, Vec<MessageId>)> {
+    let (_, cleared, rxn_ids) = preapply_wire_redactions_with_mutation_on(
+        conn,
+        room_key,
+        items,
+        explicit_redactions,
+        allow_room_wide_legacy,
+        skip_bump_ids,
+        now,
+    )?;
+    Ok((cleared, rxn_ids))
 }
 
 /// Suppresses unverified edit bodies on any cached parent message affected by a redacted event
@@ -4681,6 +4772,7 @@ fn scrub_parents_for_redacted_edit_on(
     room_key: &str,
     redacted_event_key: &str,
     is_known_reaction: bool,
+    allow_room_wide_legacy: bool,
     now: i64,
 ) -> DomainResult<(bool, bool)> {
     let rel_info: Option<(String, i64)> = conn
@@ -4705,7 +4797,9 @@ fn scrub_parents_for_redacted_edit_on(
         || rel_info.as_ref().is_some_and(|(_, is_rxn)| *is_rxn != 0);
     let known_target = rel_info.map(|(target, _)| target);
 
-    let affected_parents: Vec<(String, String)> = if effective_is_reaction {
+    let affected_parents: Vec<(String, String)> = if effective_is_reaction
+        || (!allow_room_wide_legacy && known_target.is_none())
+    {
         let mut stmt = conn
             .prepare(
                 "SELECT id, item_json FROM messages WHERE room_id = ?1 AND applied_edit_id = ?2",
@@ -5124,12 +5218,12 @@ fn record_event_read_ticket_on(
 }
 
 fn bump_event_write_rev_on(
-    tx: &rusqlite::Transaction<'_>,
+    conn: &Connection,
     room_key: &str,
     event_key: &str,
 ) -> DomainResult<i64> {
-    let next = current_event_write_seq(tx)? + 1;
-    tx.execute(
+    let next = current_event_write_seq(conn)? + 1;
+    conn.execute(
         r#"
         INSERT INTO kv_meta (key, value) VALUES ('message_write_rev_seq', ?1)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -5137,7 +5231,7 @@ fn bump_event_write_rev_on(
         params![next.to_string()],
     )
     .map_err(sql_err)?;
-    tx.execute(
+    conn.execute(
         r#"
         INSERT INTO room_event_write_revs (room_id, event_id, write_rev)
         VALUES (?1, ?2, ?3)
@@ -7388,7 +7482,8 @@ mod tests {
 
         // 1c5e. Foreground history redacted `m.reaction` clears stale `reacted_by_me` and
         //       `my_reaction_event_id` on cached parent messages EVEN WHEN the parent is outside
-        //       the fetched `/messages` page (Finding #2)!
+        //       the fetched `/messages` page, AND advances `write_rev` so a delayed history
+        //       response started BEFORE the redaction cannot restore the old reaction count!
         let rxn_parent_id = MessageId(Uuid::new_v4());
         let rxn_keep_peer = MessageId(Uuid::new_v4());
         let rxn_drop_zero = MessageId(Uuid::new_v4());
@@ -7410,6 +7505,7 @@ mod tests {
         let _ = store
             .upsert_messages_batch(std::slice::from_ref(&rxn_parent))
             .unwrap();
+        let delayed_rxn_fence = store.snapshot_room_read_fence(room_id).unwrap();
         let rxn_page_fence = store.snapshot_room_read_fence(room_id).unwrap();
         let _ = store
             .upsert_messages_batch_fenced_with_page_events(
@@ -7431,6 +7527,109 @@ mod tests {
         assert_eq!(rxn_parent_after.reactions[0].count, 1);
         assert!(!rxn_parent_after.reactions[0].reacted_by_me);
         assert_eq!(rxn_parent_after.reactions[0].my_reaction_event_id, None);
+        // Delayed history response started BEFORE the redaction carries stale server aggregate
+        // `count = 2` -> MUST NOT restore `count = 2`!
+        let mut stale_aggregate_parent =
+            sample_echo(room_id, rxn_parent_id, "reacted parent off page");
+        stale_aggregate_parent.reactions = vec![ReactionGroup {
+            key: "👍".into(),
+            count: 2,
+            reacted_by_me: false,
+            my_reaction_event_id: None,
+        }];
+        let (delayed_out, _) = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                delayed_rxn_fence,
+                std::slice::from_ref(&stale_aggregate_parent),
+                &empty_edits,
+                &empty_origs,
+                &empty_checked,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            delayed_out[0].reactions[0].count, 1,
+            "delayed pre-redaction history response must not restore removed reaction count"
+        );
+        assert_eq!(
+            store
+                .get_message(room_id, rxn_parent_id)
+                .unwrap()
+                .unwrap()
+                .reactions[0]
+                .count,
+            1
+        );
+
+        // 1c5f. Unreact + `/event` 503 fallback MUST NOT double-decrement: `record_reaction_redaction`
+        //       followed by `reserve_event_mutation` + `apply_my_reaction_delta(added: None)` leaves
+        //       the peer's reaction (`count == 1`) intact!
+        let unreact_msg_id = MessageId(Uuid::new_v4());
+        let unreact_rxn_id = MessageId(Uuid::new_v4());
+        let mut unreact_msg = sample_echo(room_id, unreact_msg_id, "peer + me reacted");
+        unreact_msg.reactions = vec![ReactionGroup {
+            key: "👍".into(),
+            count: 2,
+            reacted_by_me: true,
+            my_reaction_event_id: Some(unreact_rxn_id),
+        }];
+        let _ = store
+            .upsert_messages_batch(std::slice::from_ref(&unreact_msg))
+            .unwrap();
+        store
+            .record_reaction_redaction(room_id, unreact_rxn_id)
+            .unwrap();
+        let res = store
+            .reserve_event_mutation(room_id, unreact_msg_id)
+            .unwrap();
+        store
+            .apply_my_reaction_delta(room_id, unreact_msg_id, "👍", None, res)
+            .unwrap();
+        let unreact_after = store.get_message(room_id, unreact_msg_id).unwrap().unwrap();
+        assert_eq!(
+            unreact_after.reactions.len(),
+            1,
+            "unreact + 503 fallback must not double-decrement and remove peer's reaction"
+        );
+        assert_eq!(unreact_after.reactions[0].count, 1);
+        assert!(!unreact_after.reactions[0].reacted_by_me);
+        store.delete_message(unreact_msg_id).unwrap();
+
+        // 1c5g. Multi-page backfill split: page 1 carries ONLY an explicit `m.room.redaction`
+        //       targeting `split_peer_rxn` (type not yet known on page 1); page 2 carries the
+        //       redacted `m.reaction` `split_peer_rxn`. Per-page commit MUST NOT blank unrelated
+        //       legacy edited messages before page 2 delivers the reaction type!
+        let split_legacy_id = MessageId(Uuid::new_v4());
+        let mut split_legacy = sample_echo(room_id, split_legacy_id, "SPLIT LEGACY INTACT");
+        split_legacy.is_edited = true;
+        let _ = store
+            .upsert_messages_batch(std::slice::from_ref(&split_legacy))
+            .unwrap();
+        let split_peer_rxn = MessageId(Uuid::new_v4());
+        let split_gen = store
+            .snapshot_room_read_fence(room_id)
+            .unwrap()
+            .membership_gen
+            .unwrap();
+        // Page 1: explicit redaction only (reaction type arrives on page 2).
+        let _ = store
+            .record_backfill_redactions_fenced(room_id, split_gen, &[], &[], &[], &[split_peer_rxn])
+            .unwrap();
+        // Page 2: redacted peer reaction arrives.
+        let _ = store
+            .record_backfill_redactions_fenced(room_id, split_gen, &[], &[split_peer_rxn], &[], &[])
+            .unwrap();
+        let split_after = store
+            .get_message(room_id, split_legacy_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            split_after.is_edited
+                && matches!(&split_after.content, MessageContent::Text(b) if b.plain == "SPLIT LEGACY INTACT"),
+            "page 1 explicit redaction must not blank unrelated legacy edits before page 2 delivers reaction type"
+        );
+        store.delete_message(split_legacy_id).unwrap();
         store.delete_message(rxn_parent_id).unwrap();
 
         // 1c6. Overlapping history reads vs redacted parent (Finding #1):
