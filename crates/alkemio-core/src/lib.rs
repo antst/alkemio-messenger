@@ -608,13 +608,96 @@ struct WorkerHandle {
 
 type PushSubKey = (ActorId, Uuid);
 type PushEndpointKey = (ActorId, String);
-type PushLocks = StdRwLock<HashMap<PushEndpointKey, Arc<Mutex<()>>>>;
+type PushLocks = StdRwLock<HashMap<PushEndpointKey, Arc<PushEndpointLockState>>>;
 type PushEndpointLocks = StdRwLock<HashMap<String, Arc<Mutex<()>>>>;
 type ActivePushSubscriptions = HashMap<PushSubKey, String>;
-type ActivePushRegistrations = StdMutex<Vec<(ActorId, Uuid, String, watch::Receiver<bool>)>>;
+type ActivePushRegistrations = StdMutex<Vec<(ActorId, Uuid, watch::Receiver<bool>)>>;
 type InFlightResultRx = watch::Receiver<Option<DomainResult<()>>>;
 
-fn push_lock_for(locks: &PushLocks, actor_id: ActorId, endpoint: &str) -> Arc<Mutex<()>> {
+/// Per-`(ActorId, endpoint)` lock tracking the owning `session_id` of any active
+/// `register_push_token` call so a targeted logout retry (`target_session_id = Some(sid)`) can
+/// decide race-free AT LOCK ACQUISITION whether to run synchronously or hand off to a background
+/// task when a newer session owns the lock.
+struct PushEndpointLockState {
+    lock: Arc<Mutex<()>>,
+    owner_session: StdMutex<Option<Uuid>>,
+    owner_changed: Notify,
+}
+
+struct PushLockOwnerGuard {
+    state: Arc<PushEndpointLockState>,
+    _lock_guard: OwnedMutexGuard<()>,
+}
+
+impl PushEndpointLockState {
+    fn new() -> Self {
+        Self {
+            lock: Arc::new(Mutex::new(())),
+            owner_session: StdMutex::new(None),
+            owner_changed: Notify::new(),
+        }
+    }
+
+    async fn lock_for_registration(self: &Arc<Self>, session_id: Uuid) -> PushLockOwnerGuard {
+        let lock_guard = self.lock.clone().lock_owned().await;
+        *self.owner_session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session_id);
+        self.owner_changed.notify_waiters();
+        PushLockOwnerGuard {
+            state: self.clone(),
+            _lock_guard: lock_guard,
+        }
+    }
+
+    fn is_owned_by_other_session(&self, sid: Uuid) -> bool {
+        self.owner_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|owner| owner != sid)
+    }
+
+    /// Acquires the `(actor, endpoint)` lock for cleanup. When `defer_for_session` is `Some(sid)`
+    /// and another session currently holds this lock for a push registration, returns `None`
+    /// immediately (race-free via `owner_changed` notification) so the caller can hand off the
+    /// cleanup to a background task without blocking on the newer session's registration.
+    async fn try_lock_for_cleanup(
+        self: &Arc<Self>,
+        defer_for_session: Option<Uuid>,
+    ) -> Option<OwnedMutexGuard<()>> {
+        loop {
+            if let Ok(guard) = self.lock.clone().try_lock_owned() {
+                return Some(guard);
+            }
+            let Some(sid) = defer_for_session else {
+                return Some(self.lock.clone().lock_owned().await);
+            };
+            let notified = self.owner_changed.notified();
+            if self.is_owned_by_other_session(sid) {
+                return None;
+            }
+            tokio::select! {
+                guard = self.lock.clone().lock_owned() => return Some(guard),
+                _ = notified => continue,
+            }
+        }
+    }
+}
+
+impl Drop for PushLockOwnerGuard {
+    fn drop(&mut self) {
+        *self
+            .state
+            .owner_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.state.owner_changed.notify_waiters();
+    }
+}
+
+fn push_lock_for(
+    locks: &PushLocks,
+    actor_id: ActorId,
+    endpoint: &str,
+) -> Arc<PushEndpointLockState> {
     let key = (actor_id, endpoint.to_string());
     if let Ok(guard) = locks.read()
         && let Some(lock) = guard.get(&key)
@@ -624,7 +707,7 @@ fn push_lock_for(locks: &PushLocks, actor_id: ActorId, endpoint: &str) -> Arc<Mu
     let mut guard = locks.write().unwrap_or_else(|e| e.into_inner());
     guard
         .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .or_insert_with(|| Arc::new(PushEndpointLockState::new()))
         .clone()
 }
 
@@ -650,7 +733,7 @@ impl Drop for RegDoneGuard {
     fn drop(&mut self) {
         let _ = self.tx.send(true);
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        reg.retain(|(_, _, _, rx)| !*rx.borrow());
+        reg.retain(|(_, _, rx)| !*rx.borrow());
     }
 }
 
@@ -1694,6 +1777,7 @@ impl MessengerEngine {
             for (sub_key, entry_seq, endpoint_bg, tokens_bg, in_flight_guard) in displaced_pushes {
                 let push_locks_bg = push_locks.clone();
                 let push_subs_bg = active_push_subscriptions.clone();
+                let active_unconf_bg = active_unconfirmed_endpoints.clone();
                 let pending_bg = pending_push_unsubscribes.clone();
                 let completed_bg = completed_orphan_unsubscribes.clone();
                 let http_bg = http.clone();
@@ -1708,8 +1792,10 @@ impl MessengerEngine {
                         &gql_bg,
                         &push_locks_bg,
                         &push_subs_bg,
+                        &active_unconf_bg,
                         &pending_bg,
                         &completed_bg,
+                        None,
                     )
                     .await;
                     in_flight_guard.finish(&res, res.is_ok());
@@ -1740,6 +1826,7 @@ impl MessengerEngine {
                         &push_locks_bg,
                         &push_subs_bg,
                         &pending_bg,
+                        None,
                     )
                     .await;
                     in_flight_guard.finish(&res, res.is_ok());
@@ -2216,7 +2303,7 @@ impl MessengerEngine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .iter()
-                    .any(|(_, _, _, rx)| !*rx.borrow());
+                    .any(|(_, _, rx)| !*rx.borrow());
                 let has_new_cleanups = has_active_push_regs
                     || !self.pending_matrix_logouts.lock().await.is_empty()
                     || !self.pending_push_unsubscribes.lock().await.is_empty()
@@ -3736,7 +3823,7 @@ impl MessengerEngine {
         // while Account B queues behind Account A on `ep-a`) NEVER blocks Account B from
         // registering `ep-b` or running `logout()` cleanup for `ep-b`.
         let actor_push_lock = push_lock_for(&self.push_locks, rt.actor_id, device_token);
-        let actor_push_guard = actor_push_lock.lock_owned().await;
+        let actor_push_guard = actor_push_lock.lock_for_registration(rt.session_id).await;
         if !self
             .runtime
             .read()
@@ -3772,13 +3859,8 @@ impl MessengerEngine {
             if self.is_closing_or_shut_down() {
                 return Err(DomainError::Unavailable("engine is shutting down".into()));
             }
-            reg.retain(|(_, _, _, rx)| !*rx.borrow());
-            reg.push((
-                rt.actor_id,
-                rt.session_id,
-                device_token.to_string(),
-                done_rx,
-            ));
+            reg.retain(|(_, _, rx)| !*rx.borrow());
+            reg.push((rt.actor_id, rt.session_id, done_rx));
         }
         let done_guard = RegDoneGuard {
             tx: done_tx,
@@ -4281,11 +4363,11 @@ impl MessengerEngine {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     reg.iter()
-                        .filter(|(reg_actor, reg_session, _, _)| match target_session_id {
+                        .filter(|(reg_actor, reg_session, _)| match target_session_id {
                             Some(sid) => *reg_session == sid,
                             None => current_actor.is_none() || current_actor == Some(*reg_actor),
                         })
-                        .map(|(_, _, _, rx)| rx.clone())
+                        .map(|(_, _, rx)| rx.clone())
                         .collect()
                 };
                 for mut rx in active_regs {
@@ -4296,22 +4378,6 @@ impl MessengerEngine {
                     }
                 }
             }
-            // Snapshot endpoints currently being registered by OTHER sessions so a targeted
-            // logout retry never stalls on a newer session's `(actor, endpoint)` lock while still
-            // delegating cleanup to a background task that preserves the lock guard against
-            // deleting the newer session's subscription.
-            let other_session_active_endpoints: HashSet<(ActorId, String)> =
-                if let Some(sid) = target_session_id {
-                    self.active_push_registrations
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .filter(|(_, reg_session, _, rx)| *reg_session != sid && !*rx.borrow())
-                        .map(|(reg_actor, _, ep, _)| (*reg_actor, ep.clone()))
-                        .collect()
-                } else {
-                    HashSet::new()
-                };
             let (sync_push, bg_push, sync_unconf, bg_unconf) = {
                 let active_subs = self.active_push_subscriptions.read().await;
                 let mut pending = self.pending_push_unsubscribes.lock().await;
@@ -4323,11 +4389,7 @@ impl MessengerEngine {
                         false
                     } else {
                         let is_target = match target_session_id {
-                            Some(sid) => {
-                                entry.session_id == sid
-                                    && !other_session_active_endpoints
-                                        .contains(&(sub_key.0, entry.endpoint.clone()))
-                            }
+                            Some(sid) => entry.session_id == sid,
                             None => current_actor.is_none() || current_actor == Some(sub_key.0),
                         };
                         if is_target {
@@ -4358,11 +4420,7 @@ impl MessengerEngine {
                 let mut bg_unconf_items = Vec::new();
                 for (unconf_key, entry) in pending_unconf.iter() {
                     let is_target = match target_session_id {
-                        Some(sid) => {
-                            entry.session_id == sid
-                                && !other_session_active_endpoints
-                                    .contains(&(unconf_key.0, entry.spec.endpoint.clone()))
-                        }
+                        Some(sid) => entry.session_id == sid,
                         None => current_actor.is_none() || current_actor == Some(unconf_key.0),
                     };
                     if is_target {
@@ -4391,6 +4449,7 @@ impl MessengerEngine {
                 let gql = self.config.graphql_url.clone();
                 let push_locks = self.push_locks.clone();
                 let push_subs = self.active_push_subscriptions.clone();
+                let active_unconf = self.active_unconfirmed_endpoints.clone();
                 let pending_push = self.pending_push_unsubscribes.clone();
                 let completed = self.completed_orphan_unsubscribes.clone();
                 tokio::spawn(async move {
@@ -4403,8 +4462,10 @@ impl MessengerEngine {
                         &gql,
                         &push_locks,
                         &push_subs,
+                        &active_unconf,
                         &pending_push,
                         &completed,
+                        None,
                     )
                     .await;
                     guard.finish(&res, res.is_ok());
@@ -4427,6 +4488,7 @@ impl MessengerEngine {
                         &push_locks,
                         &push_subs,
                         &pending_unconf,
+                        None,
                     )
                     .await;
                     guard.finish(&res, res.is_ok());
@@ -4438,6 +4500,7 @@ impl MessengerEngine {
                 let gql = self.config.graphql_url.clone();
                 let push_locks = self.push_locks.clone();
                 let push_subs = self.active_push_subscriptions.clone();
+                let active_unconf = self.active_unconfirmed_endpoints.clone();
                 let pending_push = self.pending_push_unsubscribes.clone();
                 let completed = self.completed_orphan_unsubscribes.clone();
                 push_join.spawn(async move {
@@ -4447,10 +4510,12 @@ impl MessengerEngine {
                         endpoint,
                         tokens_for_id,
                         in_flight,
+                        target_session_id,
                         http,
                         gql,
                         push_locks,
                         push_subs,
+                        active_unconf,
                         pending_push,
                         completed,
                     )
@@ -4470,6 +4535,7 @@ impl MessengerEngine {
                         spec,
                         tokens_for_id,
                         in_flight,
+                        target_session_id,
                         http,
                         gql,
                         push_locks,
@@ -5916,13 +5982,16 @@ async fn run_or_coalesce_push_unsubscribe(
     endpoint: String,
     initial_tokens: PushCleanupTokens,
     in_flight: Arc<InFlightSlot>,
+    defer_for_session: Option<Uuid>,
     http: reqwest::Client,
     graphql_url: Url,
     push_locks: Arc<PushLocks>,
     active_push_subscriptions: Arc<RwLock<ActivePushSubscriptions>>,
+    active_unconfirmed_endpoints: Arc<RwLock<HashMap<PushUnconfirmedKey, UnconfirmedPushSpec>>>,
     pending_push_unsubscribes: Arc<Mutex<PendingPushUnsubscribes>>,
     completed_orphan_unsubscribes: Arc<Mutex<HashSet<PushSubKey>>>,
 ) -> DomainResult<()> {
+    let lock_state = push_lock_for(&push_locks, sub_key.0, &endpoint);
     loop {
         match in_flight.try_claim() {
             ClaimOutcome::Claimed(guard) => {
@@ -5937,28 +6006,114 @@ async fn run_or_coalesce_push_unsubscribe(
                     }
                 };
                 let _ = &initial_tokens;
-                let res = execute_pending_push_unsubscribe(
-                    sub_key,
-                    item_seq,
-                    &endpoint,
-                    &latest_tokens,
-                    &http,
-                    &graphql_url,
-                    &push_locks,
-                    &active_push_subscriptions,
-                    &pending_push_unsubscribes,
-                    &completed_orphan_unsubscribes,
-                )
-                .await;
-                guard.finish(&res, res.is_ok());
-                return res;
+                let resolved = match resolve_push_cleanup_tokens(&latest_tokens).await {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        warn!(
+                            actor = %sub_key.0.0,
+                            sub_id = %sub_key.1,
+                            error = %err,
+                            "remote push unsubscribe token resolution failed; retained for retry"
+                        );
+                        guard.finish(&Err(err.clone()), false);
+                        return Err(err);
+                    }
+                };
+                // Decide foreground vs background strictly AT LOCK ACQUISITION (no pre-snapshot
+                // race): if a newer session holds `(actor, endpoint)` lock for a push registration,
+                // hand the claimed `InFlightGuard` off to a background task that preserves the
+                // lock guard and return `Ok(())` immediately to the targeted logout retry.
+                match lock_state.try_lock_for_cleanup(defer_for_session).await {
+                    Some(first_guard) => {
+                        let res = execute_pending_push_unsubscribe_resolved(
+                            sub_key,
+                            item_seq,
+                            &endpoint,
+                            &latest_tokens,
+                            resolved,
+                            &http,
+                            &graphql_url,
+                            &lock_state,
+                            &active_push_subscriptions,
+                            &active_unconfirmed_endpoints,
+                            &pending_push_unsubscribes,
+                            &completed_orphan_unsubscribes,
+                            Some(first_guard),
+                        )
+                        .await;
+                        guard.finish(&res, res.is_ok());
+                        return res;
+                    }
+                    None => {
+                        tokio::spawn(async move {
+                            let res = execute_pending_push_unsubscribe_resolved(
+                                sub_key,
+                                item_seq,
+                                &endpoint,
+                                &latest_tokens,
+                                resolved,
+                                &http,
+                                &graphql_url,
+                                &lock_state,
+                                &active_push_subscriptions,
+                                &active_unconfirmed_endpoints,
+                                &pending_push_unsubscribes,
+                                &completed_orphan_unsubscribes,
+                                None,
+                            )
+                            .await;
+                            guard.finish(&res, res.is_ok());
+                        });
+                        return Ok(());
+                    }
+                }
             }
             ClaimOutcome::Running(rx) => {
-                if let Some(res) = wait_inflight_result(rx).await {
+                if let Some(sid) = defer_for_session {
+                    loop {
+                        let notified = lock_state.owner_changed.notified();
+                        if lock_state.is_owned_by_other_session(sid) {
+                            return Ok(());
+                        }
+                        tokio::select! {
+                            res = wait_inflight_result(rx.clone()) => {
+                                if let Some(res) = res {
+                                    return res;
+                                }
+                                break;
+                            }
+                            _ = notified => continue,
+                        }
+                    }
+                } else if let Some(res) = wait_inflight_result(rx).await {
                     return res;
                 }
             }
             ClaimOutcome::Done(res) => return res,
+        }
+    }
+}
+
+async fn resolve_push_cleanup_tokens(
+    tokens: &PushCleanupTokens,
+) -> DomainResult<(String, bool, Option<DomainError>)> {
+    match tokens {
+        PushCleanupTokens::Static(tok) => Ok((tok.clone(), false, None)),
+        PushCleanupTokens::Logout(provider) => {
+            if let Some(usable) = provider.usable_existing_access_token().await {
+                Ok((usable, true, None))
+            } else {
+                match provider.access_token().await {
+                    Ok(tok) => Ok((tok, true, None)),
+                    Err(err) => {
+                        if let Some(existing) = provider.current_access_token().await {
+                            Ok((existing, false, Some(err)))
+                        } else {
+                            Err(err)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -5973,50 +6128,88 @@ async fn execute_pending_push_unsubscribe(
     graphql_url: &Url,
     push_locks: &PushLocks,
     active_push_subscriptions: &RwLock<ActivePushSubscriptions>,
+    active_unconfirmed_endpoints: &RwLock<HashMap<PushUnconfirmedKey, UnconfirmedPushSpec>>,
     pending_push_unsubscribes: &Mutex<PendingPushUnsubscribes>,
     completed_orphan_unsubscribes: &Mutex<HashSet<PushSubKey>>,
+    initial_lock_guard: Option<OwnedMutexGuard<()>>,
 ) -> DomainResult<()> {
-    let (mut bearer, can_refresh_on_401, fallback_refresh_err) = match tokens {
-        PushCleanupTokens::Static(tok) => (tok.clone(), false, None),
-        PushCleanupTokens::Logout(provider) => {
-            if let Some(usable) = provider.usable_existing_access_token().await {
-                (usable, true, None)
-            } else {
-                match provider.access_token().await {
-                    Ok(tok) => (tok, true, None),
-                    Err(err) => {
-                        if let Some(existing) = provider.current_access_token().await {
-                            (existing, false, Some(err))
-                        } else {
-                            warn!(
-                                actor = %sub_key.0.0,
-                                sub_id = %sub_key.1,
-                                error = %err,
-                                "remote push unsubscribe token resolution failed; retained for retry"
-                            );
-                            return Err(err);
-                        }
-                    }
-                }
-            }
+    let resolved = match resolve_push_cleanup_tokens(tokens).await {
+        Ok(ok) => ok,
+        Err(err) => {
+            warn!(
+                actor = %sub_key.0.0,
+                sub_id = %sub_key.1,
+                error = %err,
+                "remote push unsubscribe token resolution failed; retained for retry"
+            );
+            return Err(err);
         }
     };
+    let lock_state = push_lock_for(push_locks, sub_key.0, endpoint);
+    execute_pending_push_unsubscribe_resolved(
+        sub_key,
+        item_seq,
+        endpoint,
+        tokens,
+        resolved,
+        http,
+        graphql_url,
+        &lock_state,
+        active_push_subscriptions,
+        active_unconfirmed_endpoints,
+        pending_push_unsubscribes,
+        completed_orphan_unsubscribes,
+        initial_lock_guard,
+    )
+    .await
+}
 
-    let actor_push_lock = push_lock_for(push_locks, sub_key.0, endpoint);
+#[allow(clippy::too_many_arguments)]
+async fn execute_pending_push_unsubscribe_resolved(
+    sub_key: PushSubKey,
+    item_seq: u64,
+    endpoint: &str,
+    tokens: &PushCleanupTokens,
+    resolved: (String, bool, Option<DomainError>),
+    http: &reqwest::Client,
+    graphql_url: &Url,
+    lock_state: &Arc<PushEndpointLockState>,
+    active_push_subscriptions: &RwLock<ActivePushSubscriptions>,
+    active_unconfirmed_endpoints: &RwLock<HashMap<PushUnconfirmedKey, UnconfirmedPushSpec>>,
+    pending_push_unsubscribes: &Mutex<PendingPushUnsubscribes>,
+    completed_orphan_unsubscribes: &Mutex<HashSet<PushSubKey>>,
+    mut initial_lock_guard: Option<OwnedMutexGuard<()>>,
+) -> DomainResult<()> {
+    let (mut bearer, can_refresh_on_401, fallback_refresh_err) = resolved;
+    let sub_id_str = sub_key.1.to_string();
+
     for attempt in 0..2 {
         let outcome = {
-            let _push_guard = actor_push_lock.lock().await;
-            let should_run = {
+            let _push_guard = match initial_lock_guard.take() {
+                Some(g) => g,
+                None => lock_state.lock.clone().lock_owned().await,
+            };
+            let (should_run, active_unconfirmed_tags) = {
                 let active_subs = active_push_subscriptions.read().await;
                 let mut pending = pending_push_unsubscribes.lock().await;
                 let mut completed = completed_orphan_unsubscribes.lock().await;
+                let active_unconf = active_unconfirmed_endpoints.read().await;
                 if completed.remove(&sub_key) || active_subs.contains_key(&sub_key) {
                     if pending.get(&sub_key).is_some_and(|e| e.seq == item_seq) {
                         pending.remove(&sub_key);
                     }
-                    false
+                    (false, Vec::new())
+                } else if pending.get(&sub_key).is_some_and(|e| e.seq == item_seq) {
+                    let tags: Vec<String> = active_unconf
+                        .iter()
+                        .filter(|((actor, _), spec)| {
+                            *actor == sub_key.0 && spec.endpoint == endpoint
+                        })
+                        .map(|(_, spec)| spec.reg_tag.clone())
+                        .collect();
+                    (true, tags)
                 } else {
-                    pending.get(&sub_key).is_some_and(|e| e.seq == item_seq)
+                    (false, Vec::new())
                 }
             };
             if !should_run {
@@ -6027,14 +6220,43 @@ async fn execute_pending_push_unsubscribe(
                 graphql_url.clone(),
                 Arc::new(StaticTokenProvider::new(bearer.clone())),
             );
-            let res = cleanup_gql.unsubscribe_push(sub_key.1).await;
-            if matches!(res, Ok(_) | Err(DomainError::NotFound(_))) {
-                let mut pending = pending_push_unsubscribes.lock().await;
-                if pending.get(&sub_key).is_some_and(|e| e.seq == item_seq) {
-                    pending.remove(&sub_key);
+            // If an active session recorded a lost-response (unconfirmed) registration on the
+            // same `(actor, endpoint)`, resolve it via read-only `viewer.pushSubscriptions`
+            // matching its `[alkemio-reg:<uuid>]` tag BEFORE deleting `sub_key.1` (`server-go`
+            // reuses `sub_key.1` on endpoint re-registration, `push.sql:16`).
+            let superseded_by_unconfirmed = if !active_unconfirmed_tags.is_empty() {
+                match cleanup_gql.list_push_subscriptions().await {
+                    Ok(subs) => Ok(subs.into_iter().any(|sub| {
+                        sub.id == sub_id_str
+                            && sub.user_agent.as_deref().is_some_and(|ua| {
+                                active_unconfirmed_tags.iter().any(|tag| ua.contains(tag))
+                            })
+                    })),
+                    Err(err) => Err(err),
                 }
+            } else {
+                Ok(false)
+            };
+            match superseded_by_unconfirmed {
+                Ok(true) => {
+                    let mut pending = pending_push_unsubscribes.lock().await;
+                    if pending.get(&sub_key).is_some_and(|e| e.seq == item_seq) {
+                        pending.remove(&sub_key);
+                    }
+                    Ok(true)
+                }
+                Ok(false) => {
+                    let res = cleanup_gql.unsubscribe_push(sub_key.1).await;
+                    if matches!(res, Ok(_) | Err(DomainError::NotFound(_))) {
+                        let mut pending = pending_push_unsubscribes.lock().await;
+                        if pending.get(&sub_key).is_some_and(|e| e.seq == item_seq) {
+                            pending.remove(&sub_key);
+                        }
+                    }
+                    res
+                }
+                Err(err) => Err(err),
             }
-            res
         };
         match outcome {
             Ok(_) | Err(DomainError::NotFound(_)) => return Ok(()),
@@ -6087,12 +6309,14 @@ async fn run_or_coalesce_unconfirmed_push_cleanup(
     spec: UnconfirmedPushSpec,
     initial_tokens: PushCleanupTokens,
     in_flight: Arc<InFlightSlot>,
+    defer_for_session: Option<Uuid>,
     http: reqwest::Client,
     graphql_url: Url,
     push_locks: Arc<PushLocks>,
     active_push_subscriptions: Arc<RwLock<ActivePushSubscriptions>>,
     pending_unconfirmed_push_cleanups: Arc<Mutex<PendingUnconfirmedPushCleanups>>,
 ) -> DomainResult<()> {
+    let lock_state = push_lock_for(&push_locks, unconf_key.0, &spec.endpoint);
     loop {
         match in_flight.try_claim() {
             ClaimOutcome::Claimed(guard) => {
@@ -6107,23 +6331,72 @@ async fn run_or_coalesce_unconfirmed_push_cleanup(
                     }
                 };
                 let _ = &initial_tokens;
-                let res = execute_pending_unconfirmed_push_cleanup(
-                    unconf_key,
-                    item_seq,
-                    &spec,
-                    &latest_tokens,
-                    &http,
-                    &graphql_url,
-                    &push_locks,
-                    &active_push_subscriptions,
-                    &pending_unconfirmed_push_cleanups,
-                )
-                .await;
-                guard.finish(&res, res.is_ok());
-                return res;
+                let resolved = match resolve_push_cleanup_tokens(&latest_tokens).await {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        guard.finish(&Err(err.clone()), false);
+                        return Err(err);
+                    }
+                };
+                match lock_state.try_lock_for_cleanup(defer_for_session).await {
+                    Some(first_guard) => {
+                        let res = execute_pending_unconfirmed_push_cleanup_resolved(
+                            unconf_key,
+                            item_seq,
+                            &spec,
+                            &latest_tokens,
+                            resolved,
+                            &http,
+                            &graphql_url,
+                            &lock_state,
+                            &active_push_subscriptions,
+                            &pending_unconfirmed_push_cleanups,
+                            Some(first_guard),
+                        )
+                        .await;
+                        guard.finish(&res, res.is_ok());
+                        return res;
+                    }
+                    None => {
+                        tokio::spawn(async move {
+                            let res = execute_pending_unconfirmed_push_cleanup_resolved(
+                                unconf_key,
+                                item_seq,
+                                &spec,
+                                &latest_tokens,
+                                resolved,
+                                &http,
+                                &graphql_url,
+                                &lock_state,
+                                &active_push_subscriptions,
+                                &pending_unconfirmed_push_cleanups,
+                                None,
+                            )
+                            .await;
+                            guard.finish(&res, res.is_ok());
+                        });
+                        return Ok(());
+                    }
+                }
             }
             ClaimOutcome::Running(rx) => {
-                if let Some(res) = wait_inflight_result(rx).await {
+                if let Some(sid) = defer_for_session {
+                    loop {
+                        let notified = lock_state.owner_changed.notified();
+                        if lock_state.is_owned_by_other_session(sid) {
+                            return Ok(());
+                        }
+                        tokio::select! {
+                            res = wait_inflight_result(rx.clone()) => {
+                                if let Some(res) = res {
+                                    return res;
+                                }
+                                break;
+                            }
+                            _ = notified => continue,
+                        }
+                    }
+                } else if let Some(res) = wait_inflight_result(rx).await {
                     return res;
                 }
             }
@@ -6157,31 +6430,48 @@ async fn execute_pending_unconfirmed_push_cleanup(
     push_locks: &PushLocks,
     active_push_subscriptions: &RwLock<ActivePushSubscriptions>,
     pending_unconfirmed_push_cleanups: &Mutex<PendingUnconfirmedPushCleanups>,
+    initial_lock_guard: Option<OwnedMutexGuard<()>>,
 ) -> DomainResult<()> {
-    let (mut bearer, can_refresh_on_401, fallback_refresh_err) = match tokens {
-        PushCleanupTokens::Static(tok) => (tok.clone(), false, None),
-        PushCleanupTokens::Logout(provider) => {
-            if let Some(usable) = provider.usable_existing_access_token().await {
-                (usable, true, None)
-            } else {
-                match provider.access_token().await {
-                    Ok(tok) => (tok, true, None),
-                    Err(err) => {
-                        if let Some(existing) = provider.current_access_token().await {
-                            (existing, false, Some(err))
-                        } else {
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-        }
-    };
+    let resolved = resolve_push_cleanup_tokens(tokens).await?;
+    let lock_state = push_lock_for(push_locks, unconf_key.0, &spec.endpoint);
+    execute_pending_unconfirmed_push_cleanup_resolved(
+        unconf_key,
+        item_seq,
+        spec,
+        tokens,
+        resolved,
+        http,
+        graphql_url,
+        &lock_state,
+        active_push_subscriptions,
+        pending_unconfirmed_push_cleanups,
+        initial_lock_guard,
+    )
+    .await
+}
 
-    let actor_push_lock = push_lock_for(push_locks, unconf_key.0, &spec.endpoint);
+#[allow(clippy::too_many_arguments)]
+async fn execute_pending_unconfirmed_push_cleanup_resolved(
+    unconf_key: PushUnconfirmedKey,
+    item_seq: u64,
+    spec: &UnconfirmedPushSpec,
+    tokens: &PushCleanupTokens,
+    resolved: (String, bool, Option<DomainError>),
+    http: &reqwest::Client,
+    graphql_url: &Url,
+    lock_state: &Arc<PushEndpointLockState>,
+    active_push_subscriptions: &RwLock<ActivePushSubscriptions>,
+    pending_unconfirmed_push_cleanups: &Mutex<PendingUnconfirmedPushCleanups>,
+    mut initial_lock_guard: Option<OwnedMutexGuard<()>>,
+) -> DomainResult<()> {
+    let (mut bearer, can_refresh_on_401, fallback_refresh_err) = resolved;
+
     for attempt in 0..2 {
         let outcome = {
-            let _actor_guard = actor_push_lock.lock().await;
+            let _actor_guard = match initial_lock_guard.take() {
+                Some(g) => g,
+                None => lock_state.lock.clone().lock_owned().await,
+            };
             let still_pending = pending_unconfirmed_push_cleanups
                 .lock()
                 .await

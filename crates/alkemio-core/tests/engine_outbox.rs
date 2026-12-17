@@ -15634,3 +15634,344 @@ async fn logout_handle_retry_with_queued_push_not_blocked_by_stalled_same_endpoi
     srv.abort();
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn logout_handle_defers_at_lock_acquisition_on_opposite_order_and_preserves_lost_response_b_sub()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    let base_srv = base.to_string();
+
+    let sub_id = Uuid::new_v4();
+    let a_refresh_started = Arc::new(tokio::sync::Notify::new());
+    let a_refresh_release = Arc::new(tokio::sync::Notify::new());
+    let b_sub_started = Arc::new(tokio::sync::Notify::new());
+    let b_sub_release = Arc::new(tokio::sync::Notify::new());
+    let a_logout_500 = Arc::new(AtomicBool::new(true));
+    let a_unsub_500 = Arc::new(AtomicBool::new(true));
+    let server_sub_ua = Arc::new(std::sync::Mutex::new(String::new()));
+    let list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unsub_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let a_ref_started_srv = a_refresh_started.clone();
+    let a_ref_release_srv = a_refresh_release.clone();
+    let b_started_srv = b_sub_started.clone();
+    let b_release_srv = b_sub_release.clone();
+    let a_logout_srv = a_logout_500.clone();
+    let a_unsub_srv = a_unsub_500.clone();
+    let server_ua_srv = server_sub_ua.clone();
+    let list_calls_srv = list_calls.clone();
+    let unsub_auths_srv = unsub_auths.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_url = base_srv.trim_end_matches('/').to_string();
+            let a_ref_started = a_ref_started_srv.clone();
+            let a_ref_release = a_ref_release_srv.clone();
+            let b_started = b_started_srv.clone();
+            let b_release = b_release_srv.clone();
+            let a_logout = a_logout_srv.clone();
+            let a_unsub = a_unsub_srv.clone();
+            let server_ua = server_ua_srv.clone();
+            let list_calls = list_calls_srv.clone();
+            let unsub_auths = unsub_auths_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp_buf = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = socket.read(&mut tmp_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp_buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                if path == "/_matrix/client/v1/auth_metadata" {
+                    let body = format!(
+                        r#"{{"issuer":"{base_url}/","authorization_endpoint":"{base_url}/oauth2/auth","token_endpoint":"{base_url}/oauth2/token"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if path == "/oauth2/token" {
+                    // Pause A's token refresh inside `run_or_coalesce_push_unsubscribe` (AFTER
+                    // `drain_pending_logout_cleanups` already took its queue snapshot!) so B can
+                    // start registering BEFORE A reaches `try_lock_for_cleanup`.
+                    a_ref_started.notify_one();
+                    a_ref_release.notified().await;
+                    let body = r#"{"access_token":"at-a-refreshed","token_type":"Bearer","expires_in":3600,"refresh_token":"rt-a-refreshed"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if path == "/graphql"
+                    && req_body.contains("subscribePush")
+                    && !req_body.contains("unsubscribePush")
+                    && auth == "Bearer at-b"
+                {
+                    // Commit B's registration on the server (updating `userAgent` with B's
+                    // `[alkemio-reg:<uuid>]` tag on the REUSED `sub_id`), stall until released,
+                    // then DROP the socket to simulate a lost HTTP response!
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(req_body)
+                        && let Some(ua) = parsed
+                            .get("variables")
+                            .and_then(|v| v.get("userAgent"))
+                            .and_then(|v| v.as_str())
+                    {
+                        *server_ua.lock().unwrap() = ua.to_string();
+                    }
+                    b_started.notify_one();
+                    b_release.notified().await;
+                    drop(socket);
+                    return;
+                }
+
+                let (status, body) = if path == "/_matrix/client/v3/logout"
+                    && (auth == "Bearer at-a" || auth == "Bearer at-a-refreshed")
+                {
+                    if a_logout.swap(false, Ordering::SeqCst) {
+                        (500, r#"{"error":"transient"}"#.to_string())
+                    } else {
+                        (200, "{}".to_string())
+                    }
+                } else if path == "/_matrix/client/v3/logout" {
+                    (200, "{}".to_string())
+                } else if path == "/graphql" && req_body.contains("unsubscribePush") {
+                    unsub_auths.lock().unwrap().push(auth.clone());
+                    if (auth == "Bearer at-a" || auth == "Bearer at-a-refreshed")
+                        && a_unsub.swap(false, Ordering::SeqCst)
+                    {
+                        (500, r#"{"error":"transient push"}"#.to_string())
+                    } else {
+                        (200, r#"{"data":{"unsubscribePush":true}}"#.to_string())
+                    }
+                } else if path == "/graphql" && req_body.contains("pushSubscriptions") {
+                    list_calls.fetch_add(1, Ordering::SeqCst);
+                    let cur_ua = server_ua.lock().unwrap().clone();
+                    let payload = serde_json::json!({
+                        "data": {
+                            "viewer": {
+                                "pushSubscriptions": [{
+                                    "id": sub_id.to_string(),
+                                    "transport": "apns",
+                                    "status": "ACTIVE",
+                                    "userAgent": cur_ua,
+                                }]
+                            }
+                        }
+                    });
+                    (200, payload.to_string())
+                } else if path == "/graphql" && req_body.contains("subscribePush") {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(req_body)
+                        && let Some(ua) = parsed
+                            .get("variables")
+                            .and_then(|v| v.get("userAgent"))
+                            .and_then(|v| v.as_str())
+                    {
+                        *server_ua.lock().unwrap() = ua.to_string();
+                    }
+                    (
+                        200,
+                        format!(
+                            r#"{{"data":{{"subscribePush":{{"id":"{sub_id}","transport":"apns","status":"ACTIVE","userAgent":null}}}}}}"#
+                        ),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                format!("127.0.0.1:{port}"),
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+
+    let same_actor = ActorId(Uuid::new_v4());
+    // 1. Session A registers `ep-lost`, then marks its access token expired so `finish_logout`
+    //    pauses inside `/oauth2/token` AFTER `drain_pending_logout_cleanups` took its queue snapshot.
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-lost-a".into()),
+            access_token: "at-a".into(),
+            refresh_token: Some("rt-a".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(alkemio_domain::PushTransport::Apns, "ep-lost", Some("a"))
+        .await
+        .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-lost-a".into()),
+            access_token: "at-a".into(),
+            refresh_token: Some("rt-a".into()),
+            expires_at_unix_secs: Some(1),
+        })
+        .await
+        .unwrap();
+    let handle_a = engine.begin_logout().await.unwrap();
+
+    // 2. OPPOSITE ORDERING: Start A's `finish_logout(&handle_a)` FIRST (Session B has NOT even
+    //    signed in yet!), and pause A inside `/oauth2/token` AFTER `drain_pending_logout_cleanups`
+    //    already snapshotted `sync_push`.
+    let engine_a = engine.clone();
+    let handle_a_task = handle_a.clone();
+    let a_finish_task = tokio::spawn(async move { engine_a.finish_logout(&handle_a_task).await });
+    a_refresh_started.notified().await;
+
+    // 3. NOW Session B signs in under the same account and stalls inside `register_push_token("ep-lost")`,
+    //    acquiring `(same_actor, "ep-lost")` lock BEFORE A reaches `try_lock_for_cleanup`!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-lost-b".into()),
+            access_token: "at-b".into(),
+            refresh_token: Some("rt-b".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    let engine_reg = engine.clone();
+    let reg_b_task = tokio::spawn(async move {
+        engine_reg
+            .register_push_token(alkemio_domain::PushTransport::Apns, "ep-lost", Some("b"))
+            .await
+    });
+    b_sub_started.notified().await;
+
+    // 4. Release A's refresh: A reaches `try_lock_for_cleanup` while B holds the endpoint lock.
+    //    First call fails on Matrix `/logout` 500; retry succeeds on Matrix `/logout` AND defers
+    //    push cleanup at lock acquisition without blocking on B!
+    a_refresh_release.notify_one();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), a_finish_task)
+            .await
+            .expect("A attempt 1 must not block on B's stalled endpoint lock")
+            .unwrap()
+            .is_err()
+    );
+    let revoked_a = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        engine.finish_logout(&handle_a),
+    )
+    .await
+    .expect("A retry must defer at lock acquisition instead of blocking on B")
+    .expect("A retry should succeed")
+    .expect("A retry should return A's confirmed rotated session");
+    assert_eq!(revoked_a.access_token, "at-a-refreshed");
+    assert!(!reg_b_task.is_finished(), "B must still be stalled");
+
+    // 5. Release B's registration: server COMMITS B's `[alkemio-reg:<uuid>]` on the reused
+    //    `sub_id` and DROPS the socket (lost response), so B records `active_unconfirmed_endpoints`
+    //    and releases `(same_actor, "ep-lost")` lock. A's deferred background unsubscribe acquires
+    //    the lock, queries `viewer.pushSubscriptions`, sees B's active `reg_tag` on `sub_id`, and
+    //    MUST NOT delete B's subscription!
+    unsub_auths.lock().unwrap().clear();
+    b_sub_release.notify_one();
+    assert!(reg_b_task.await.unwrap().is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        list_calls.load(Ordering::SeqCst) >= 1,
+        "A's deferred cleanup must resolve B's unconfirmed registration via viewer.pushSubscriptions"
+    );
+    assert!(
+        unsub_auths.lock().unwrap().is_empty(),
+        "A's deferred cleanup must NEVER delete B's committed lost-response subscription, saw {:?}",
+        *unsub_auths.lock().unwrap()
+    );
+
+    // 6. Logging out B now resolves B's unconfirmed registration and deletes `sub_id` under B's bearer.
+    engine.logout().await.unwrap();
+    assert_eq!(
+        *unsub_auths.lock().unwrap(),
+        vec!["Bearer at-b".to_string()]
+    );
+
+    srv.abort();
+    engine.shutdown().await.unwrap();
+}
