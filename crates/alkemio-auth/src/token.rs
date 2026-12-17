@@ -433,6 +433,12 @@ impl LogoutTokenProvider {
             .map(|s| s.access_token)
     }
 
+    /// Returns the latest `AuthSession` held by this logout provider, reflecting any
+    /// adopted in-flight refresh or mid-logout OAuth token rotation.
+    pub async fn current_session(&self) -> Option<AuthSession> {
+        self.ephemeral.current_session().await
+    }
+
     /// Returns the existing access token if it has NOT actually expired (`expires_at > now`,
     /// ignoring the 60s proactive refresh leeway). Used by GraphQL `unsubscribePush` so a
     /// still-usable bearer is attempted immediately without blocking on a potentially stalled

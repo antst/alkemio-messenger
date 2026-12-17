@@ -900,6 +900,10 @@ pub struct MessengerEngine {
     /// Matrix device logouts (plus any drained call leaves) persisted before releasing
     /// `lifecycle_lock` so cancelling `logout()` mid-flight never strands a live Matrix grant.
     pending_matrix_logouts: Arc<Mutex<Vec<PendingMatrixLogout>>>,
+    /// Logout provider captured when the active session was taken for logout, retained across
+    /// transient logout retries and consumed once logout completes so callers can observe the
+    /// exact final rotated credential pair revoked on the server.
+    last_logout_provider: Arc<Mutex<Option<Arc<LogoutTokenProvider>>>>,
     /// Subscriptions already deleted by an in-flight `register_push_token`'s orphan cleanup
     /// while `logout()` was waiting on `push_lock`, keyed by `(ActorId, Uuid)`.
     completed_orphan_unsubscribes: Arc<Mutex<HashSet<PushSubKey>>>,
@@ -1053,6 +1057,7 @@ impl MessengerEngine {
             pending_push_unsubscribes: Arc::new(Mutex::new(HashMap::new())),
             pending_unconfirmed_push_cleanups: Arc::new(Mutex::new(HashMap::new())),
             pending_matrix_logouts: Arc::new(Mutex::new(Vec::new())),
+            last_logout_provider: Arc::new(Mutex::new(None)),
             completed_orphan_unsubscribes: Arc::new(Mutex::new(HashSet::new())),
             reconcile_lock: Arc::new(Mutex::new(())),
             recheck_lock: Arc::new(Mutex::new(())),
@@ -1397,6 +1402,7 @@ impl MessengerEngine {
         let pending_push_unsubscribes = self.pending_push_unsubscribes.clone();
         let pending_unconfirmed_push_cleanups = self.pending_unconfirmed_push_cleanups.clone();
         let completed_orphan_unsubscribes = self.completed_orphan_unsubscribes.clone();
+        let last_logout_provider = self.last_logout_provider.clone();
         let events = self.events.clone();
         let http = self.http.clone();
         let graphql_url = self.config.graphql_url.clone();
@@ -1591,6 +1597,7 @@ impl MessengerEngine {
                 if let Ok(mut guard) = active_store.write() {
                     *guard = Some(store.clone());
                 }
+                *last_logout_provider.lock().await = None;
                 let calls = if prev.is_some() {
                     active_calls.write().await.drain().map(|(_, c)| c).collect()
                 } else {
@@ -3911,6 +3918,16 @@ impl MessengerEngine {
     ///    returned `LogoutTokenProvider`, which coalesces onto any already-in-flight refresh
     ///    (never reusing a single-use Hydra refresh token) and refreshes expired idle bearers
     pub async fn logout(&self) -> DomainResult<()> {
+        let _ = self.logout_returning_revoked_session().await?;
+        Ok(())
+    }
+
+    /// Signs out locally and remotely, returning the exact final `AuthSession` credential pair
+    /// held by the logout provider AFTER any in-flight adoption or mid-logout OAuth token rotation.
+    ///
+    /// If logout fails transiently and is retried on the same engine, the provider from the
+    /// displaced session is preserved across retries and cleared from memory once logout succeeds.
+    pub async fn logout_returning_revoked_session(&self) -> DomainResult<Option<AuthSession>> {
         // Run the entire local sign-out phase in a detached task owning `lifecycle_guard`
         // (matching `activate_session_locked` cancel-safety):
         // - `tokens.take_session_for_logout()` runs FIRST as the ONLY fallible step: if
@@ -3937,6 +3954,7 @@ impl MessengerEngine {
         let pending_push_unsubscribes = self.pending_push_unsubscribes.clone();
         let pending_unconfirmed_push_cleanups = self.pending_unconfirmed_push_cleanups.clone();
         let pending_matrix_logouts = self.pending_matrix_logouts.clone();
+        let last_logout_provider = self.last_logout_provider.clone();
         let completed_orphan_unsubscribes = self.completed_orphan_unsubscribes.clone();
         let events = self.events.clone();
 
@@ -4013,6 +4031,7 @@ impl MessengerEngine {
                 }
                 drop(unconf_guard);
                 if let Some((session, provider)) = logout_ctx {
+                    *last_logout_provider.lock().await = Some(provider.clone());
                     let matrix_seq = push_seq.fetch_add(1, Ordering::SeqCst) + 1;
                     pending_matrix_logouts
                         .lock()
@@ -4020,15 +4039,18 @@ impl MessengerEngine {
                         .push(PendingMatrixLogout {
                             seq: matrix_seq,
                             session,
-                            provider,
+                            provider: provider.clone(),
                             call_creds,
                             queued_pushes,
                             queued_unconfirmed,
                             in_flight: InFlightSlot::new(),
                         });
+                    (calls, Some(provider))
+                } else {
+                    (calls, None)
                 }
-                calls
             };
+            let (drained_calls, this_logout_provider) = drained_calls;
             if let Ok(mut guard) = active_store.write() {
                 *guard = None;
             }
@@ -4043,10 +4065,10 @@ impl MessengerEngine {
                     let _ = hb.join.await;
                 }
             }
-            Ok::<_, DomainError>(current_actor)
+            Ok::<_, DomainError>((current_actor, this_logout_provider))
         });
 
-        let current_actor = local_logout_task
+        let (current_actor, this_logout_provider) = local_logout_task
             .await
             .map_err(|e| DomainError::Protocol(format!("local logout task failed: {e}")))??;
         // If `take_session_for_logout()` reconciled an earlier `RestoreHead`, immediately
@@ -4079,7 +4101,21 @@ impl MessengerEngine {
         }
         // `lifecycle_lock` is now released: local sign-out is complete and the next sign-in
         // can proceed immediately even if remote revocation below is slow or stalled.
-        self.drain_pending_logout_cleanups(current_actor).await
+        self.drain_pending_logout_cleanups(current_actor).await?;
+        let provider = match this_logout_provider {
+            Some(p) => {
+                let mut slot = self.last_logout_provider.lock().await;
+                if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &p)) {
+                    *slot = None;
+                }
+                Some(p)
+            }
+            None => self.last_logout_provider.lock().await.take(),
+        };
+        match provider {
+            Some(p) => Ok(p.current_session().await),
+            None => Ok(None),
+        }
     }
 
     async fn drain_pending_logout_cleanups(
