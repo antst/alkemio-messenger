@@ -149,6 +149,7 @@ public final class MessengerStore {
     public var threadItems: [FfiTimelineItem] = []
     public var threadComposerText: String = ""
     public var roomMembers: [FfiRoomMember] = []
+    private var cachedMembersByRoom: [String: [FfiRoomMember]] = [:]
 
     public var hierarchyScope: FfiHierarchyScope?
     public var activeCallRoomIds: Set<String> = []
@@ -902,6 +903,7 @@ public final class MessengerStore {
         threadDraftRevisions.removeAll()
         roomDraftRevisions.removeAll()
         roomMembers = []
+        cachedMembersByRoom.removeAll()
         inspectorMode = .none
         composerText = ""
         composerMode = .normal
@@ -1137,7 +1139,7 @@ public final class MessengerStore {
         scrollToMessageId = nil
         pinnedSearchMessage = nil
         isLoadingHistory = false
-        roomMembers = []
+        roomMembers = cachedMembersByRoom[roomId] ?? []
         if case .thread = inspectorMode {
             inspectorMode = .none
             threadItems = []
@@ -1189,9 +1191,7 @@ public final class MessengerStore {
                 )
             }
 
-            if self.inspectorMode == .roomInfo {
-                await self.loadMembers(for: roomId)
-            }
+            await self.loadMembers(for: roomId, silent: self.inspectorMode != .roomInfo)
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
@@ -2255,19 +2255,69 @@ public final class MessengerStore {
         }
     }
 
-    public func loadMembers(for roomId: String) async {
+    /// Resolves a human-readable sender display name for an actor ID using the message's own
+    /// `senderName`, cached `roomMembers`, `myProfile`, or the DM room title before falling back
+    /// to an abbreviated UUID prefix.
+    public func displayName(for actorId: String, fallback: String? = nil) -> String {
+        if let fallback {
+            let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let memberName = roomMembers.first(where: { $0.actorId == actorId })?.displayName {
+            let trimmed = memberName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if actorId == myProfile?.id, let selfName = myProfile?.displayName {
+            let trimmed = selfName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let room = selectedRoom, room.kind == .direct, actorId != myProfile?.id {
+            let trimmed = room.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return String(actorId.prefix(8))
+    }
+
+    /// Resolves an actor's `mxc://` avatar URI from `roomMembers`, `myProfile`, or DM room summary.
+    public func avatarMxc(for actorId: String) -> String? {
+        if let memberAvatar = roomMembers.first(where: { $0.actorId == actorId })?.avatarMxc,
+           !memberAvatar.isEmpty
+        {
+            return memberAvatar
+        }
+        if actorId == myProfile?.id,
+           let selfAvatar = myProfile?.avatarMxcUri,
+           !selfAvatar.isEmpty
+        {
+            return selfAvatar
+        }
+        if let room = selectedRoom,
+           room.kind == .direct,
+           actorId != myProfile?.id,
+           let roomAvatar = room.avatarMxc,
+           !roomAvatar.isEmpty
+        {
+            return roomAvatar
+        }
+        return nil
+    }
+
+    public func loadMembers(for roomId: String, silent: Bool = false) async {
         guard let client else { return }
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
         do {
             let members = try await client.listMembers(roomUuid: roomId)
-            guard self.sessionEpoch == capturedEpoch,
-                  self.roomSelectionEpoch == capturedSelection,
+            guard self.sessionEpoch == capturedEpoch else { return }
+            cachedMembersByRoom[roomId] = members
+            guard self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
             else { return }
             roomMembers = members
         } catch {
-            errorBanner = describeError(error)
+            if !silent && self.sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
         }
     }
 

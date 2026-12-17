@@ -3787,6 +3787,83 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testSenderDisplayNameAndAvatarResolveFromAutoLoadedMembersProfileAndDMFallback() async {
+        let mockClient = MockAlkemioClient()
+        let dmRoom = FfiRoomSummary(
+            id: "room-dm",
+            matrixRoomId: "!dm:alkem.io",
+            kind: .direct,
+            title: "Polina Boneva",
+            topic: nil,
+            avatarMxc: "mxc://alkem.io/polina-room-avatar",
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: "good )",
+            lastMessageTsMs: 2_000,
+            isPinned: true,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        mockClient.rooms = [dmRoom]
+        mockClient.members = [
+            FfiRoomMember(
+                actorId: "512a4d1b-0000-0000-0000-000000000001",
+                matrixUserId: "@512a4d1b:alkem.io",
+                displayName: "Polina Boneva",
+                avatarMxc: "mxc://alkem.io/polina-member-avatar",
+                role: .member,
+                presence: .online
+            ),
+            FfiRoomMember(
+                actorId: "56ea0d19-0000-0000-0000-000000000002",
+                matrixUserId: "@56ea0d19:alkem.io",
+                displayName: "Anton Starikov",
+                avatarMxc: "mxc://alkem.io/anton-avatar",
+                role: .admin,
+                presence: .online
+            ),
+        ]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-sender-resolve-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        XCTAssertEqual(store.inspectorMode, .none)
+
+        store.selectRoom("room-dm")
+        // Instant DM peer fallback even before listMembers finishes
+        XCTAssertEqual(
+            store.displayName(for: "512a4d1b-0000-0000-0000-000000000001", fallback: nil),
+            "Polina Boneva"
+        )
+        XCTAssertEqual(
+            store.avatarMxc(for: "512a4d1b-0000-0000-0000-000000000001"),
+            "mxc://alkem.io/polina-room-avatar"
+        )
+
+        // Auto-loaded roomMembers populate both sender display names and member avatars
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(store.roomMembers.count, 2)
+        XCTAssertEqual(
+            store.displayName(for: "56ea0d19-0000-0000-0000-000000000002", fallback: nil),
+            "Anton Starikov"
+        )
+        XCTAssertEqual(
+            store.avatarMxc(for: "56ea0d19-0000-0000-0000-000000000002"),
+            "mxc://alkem.io/anton-avatar"
+        )
+        XCTAssertEqual(
+            store.avatarMxc(for: "512a4d1b-0000-0000-0000-000000000001"),
+            "mxc://alkem.io/polina-member-avatar"
+        )
+
+        await store.signOut()
+    }
 }
 
 private extension FfiRoomSummary {

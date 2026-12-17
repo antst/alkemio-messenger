@@ -145,12 +145,15 @@ public struct TimelineView: View {
 
     private struct TimelineRowModel: Identifiable {
         let item: FfiTimelineItem
+        let senderDisplayName: String
+        let senderAvatarMxc: String?
         let showSenderHeader: Bool
         let showDateDivider: Bool
         let showUnreadDividerBefore: Bool
         let isOutgoing: Bool
         let isReadByPeer: Bool
         let replyTarget: FfiTimelineItem?
+        let replyTargetSenderName: String?
         var id: String { item.id }
     }
 
@@ -169,6 +172,9 @@ public struct TimelineView: View {
         var previous: FfiTimelineItem?
         for item in items {
             let replyTarget = item.replyToId.flatMap { itemsById[$0] }
+            let replyTargetSenderName = replyTarget.map {
+                store.displayName(for: $0.senderId, fallback: $0.senderName)
+            }
             let isOutgoing = (myActorId != nil && item.senderId == myActorId)
             let isReadByPeer = MessengerStore.isOutgoingMessageRead(
                 item: item,
@@ -178,12 +184,15 @@ public struct TimelineView: View {
             rows.append(
                 TimelineRowModel(
                     item: item,
+                    senderDisplayName: store.displayName(for: item.senderId, fallback: item.senderName),
+                    senderAvatarMxc: store.avatarMxc(for: item.senderId),
                     showSenderHeader: shouldShowSenderHeader(item: item, previous: previous),
                     showDateDivider: shouldShowDateDivider(item: item, previous: previous),
                     showUnreadDividerBefore: dividerEventId == item.id,
                     isOutgoing: isOutgoing,
                     isReadByPeer: isReadByPeer,
-                    replyTarget: replyTarget
+                    replyTarget: replyTarget,
+                    replyTargetSenderName: replyTargetSenderName
                 )
             )
             previous = item
@@ -233,11 +242,14 @@ public struct TimelineView: View {
 
                         MessageRowView(
                             item: row.item,
+                            senderDisplayName: row.senderDisplayName,
+                            senderAvatarMxc: row.senderAvatarMxc,
                             showSenderHeader: row.showSenderHeader,
                             isOutgoing: row.isOutgoing,
                             isReadByPeer: row.isReadByPeer,
                             isHighlighted: store.scrollToMessageId == row.item.id,
                             replyTarget: row.replyTarget,
+                            replyTargetSenderName: row.replyTargetSenderName,
                             store: store
                         )
                         .id(row.id)
@@ -409,7 +421,7 @@ public struct TimelineView: View {
             case .reply(let target):
                 composerContextStrip(
                     icon: "arrowshape.turn.up.left.fill",
-                    title: "Replying to \(target.senderName ?? "Message")",
+                    title: "Replying to \(store.displayName(for: target.senderId, fallback: target.senderName))",
                     snippet: target.maskedPreviewText
                 )
             case .edit(let target):
@@ -708,11 +720,14 @@ struct StagedAttachmentChipView: View {
 /// hover quick-reactions + full Unicode emoji picker, thread launcher, and send-state feedback.
 struct MessageRowView: View {
     let item: FfiTimelineItem
+    let senderDisplayName: String
+    let senderAvatarMxc: String?
     let showSenderHeader: Bool
     let isOutgoing: Bool
     let isReadByPeer: Bool
     let isHighlighted: Bool
     let replyTarget: FfiTimelineItem?
+    let replyTargetSenderName: String?
     let store: MessengerStore
 
     @State private var isHovered: Bool = false
@@ -728,8 +743,9 @@ struct MessageRowView: View {
                     Task { await store.openActorProfile(actorId: item.senderId) }
                 } label: {
                     AvatarView(
-                        title: item.senderName ?? item.senderId,
+                        title: senderDisplayName,
                         seed: item.senderId,
+                        avatarMxc: senderAvatarMxc,
                         size: 32,
                         store: store
                     )
@@ -745,7 +761,7 @@ struct MessageRowView: View {
                         Button {
                             Task { await store.openActorProfile(actorId: item.senderId) }
                         } label: {
-                            Text(item.senderName ?? String(item.senderId.prefix(8)))
+                            Text(senderDisplayName)
                                 .font(.system(size: 13, weight: .semibold))
                         }
                         .buttonStyle(.plain)
@@ -770,7 +786,7 @@ struct MessageRowView: View {
                                 .fill(Color.accentColor)
                                 .frame(width: 2.5)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(replyTarget.senderName ?? "Reply")
+                                Text(replyTargetSenderName ?? "Reply")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(Color.accentColor)
                                 Text(replyTarget.maskedPreviewText)

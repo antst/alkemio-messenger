@@ -76,7 +76,7 @@ public struct InspectorView: View {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     if let root = store.activeThreadRootItem {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(root.senderName ?? "Thread Root")
+                            Text(store.displayName(for: root.senderId, fallback: root.senderName))
                                 .font(.caption.weight(.semibold))
                             RichMessageView(
                                 blocks: root.richBlocks,
@@ -94,7 +94,7 @@ public struct InspectorView: View {
                     ForEach(store.threadItems.filter { $0.id != rootId }, id: \.id) { reply in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text(reply.senderName ?? String(reply.senderId.prefix(8)))
+                                Text(store.displayName(for: reply.senderId, fallback: reply.senderName))
                                     .font(.caption.weight(.semibold))
                                 Text(formatMessageTime(reply.timestampMs))
                                     .font(.caption2)
