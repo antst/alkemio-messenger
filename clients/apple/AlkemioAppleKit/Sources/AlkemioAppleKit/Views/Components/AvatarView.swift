@@ -30,9 +30,18 @@ public struct AvatarView: View {
         self.store = store
     }
 
+    private static let avatarThumbPx: UInt32 = 128
+
     public var body: some View {
+        let resolvedURL = localImageURL ?? avatarMxc.flatMap {
+            store?.cachedMediaURL(
+                mxcUri: $0,
+                thumbWidth: Self.avatarThumbPx,
+                thumbHeight: Self.avatarThumbPx
+            )
+        }
         ZStack {
-            if let localImageURL, let image = loadPlatformImage(from: localImageURL) {
+            if let resolvedURL, let image = loadPlatformImage(from: resolvedURL) {
                 image
                     .resizable()
                     .scaledToFill()
@@ -54,11 +63,18 @@ public struct AvatarView: View {
                 localImageURL = nil
                 return
             }
-            let px = UInt32(max(64, Int(size * 2)))
+            if let cached = store.cachedMediaURL(
+                mxcUri: avatarMxc,
+                thumbWidth: Self.avatarThumbPx,
+                thumbHeight: Self.avatarThumbPx
+            ) {
+                localImageURL = cached
+                return
+            }
             localImageURL = await store.resolveMediaURL(
                 mxcUri: avatarMxc,
-                thumbWidth: px,
-                thumbHeight: px
+                thumbWidth: Self.avatarThumbPx,
+                thumbHeight: Self.avatarThumbPx
             )
         }
     }
@@ -113,8 +129,15 @@ public struct CachedMediaImageView: View {
     }
 
     public var body: some View {
+        let thumbW = UInt32(maxWidth * 2)
+        let thumbH = UInt32(maxHeight * 2)
+        let resolvedURL = localURL ?? store.cachedMediaURL(
+            mxcUri: mxcUri,
+            thumbWidth: thumbW,
+            thumbHeight: thumbH
+        )
         Group {
-            if let localURL, let image = loadPlatformImage(from: localURL) {
+            if let resolvedURL, let image = loadPlatformImage(from: resolvedURL) {
                 image
                     .resizable()
                     .scaledToFit()
@@ -131,21 +154,69 @@ public struct CachedMediaImageView: View {
             }
         }
         .task(id: mxcUri) {
+            if let cached = store.cachedMediaURL(
+                mxcUri: mxcUri,
+                thumbWidth: thumbW,
+                thumbHeight: thumbH
+            ) {
+                localURL = cached
+                return
+            }
             localURL = await store.resolveMediaURL(
                 mxcUri: mxcUri,
-                thumbWidth: UInt32(maxWidth * 2),
-                thumbHeight: UInt32(maxHeight * 2)
+                thumbWidth: thumbW,
+                thumbHeight: thumbH
             )
         }
     }
 }
 
+#if canImport(AppKit)
+private final class PlatformImageCache: @unchecked Sendable {
+    static let shared = PlatformImageCache()
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 256
+        return c
+    }()
+
+    func image(for url: URL) -> NSImage? {
+        let key = url.path as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        guard let loaded = NSImage(contentsOf: url) else { return nil }
+        cache.setObject(loaded, forKey: key)
+        return loaded
+    }
+}
+#elseif canImport(UIKit)
+private final class PlatformImageCache: @unchecked Sendable {
+    static let shared = PlatformImageCache()
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 256
+        return c
+    }()
+
+    func image(for url: URL) -> UIImage? {
+        let key = url.path as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        guard let loaded = UIImage(contentsOfFile: url.path) else { return nil }
+        cache.setObject(loaded, forKey: key)
+        return loaded
+    }
+}
+#endif
+
 func loadPlatformImage(from url: URL) -> Image? {
     #if canImport(AppKit)
-    guard let nsImage = NSImage(contentsOf: url) else { return nil }
+    guard let nsImage = PlatformImageCache.shared.image(for: url) else { return nil }
     return Image(nsImage: nsImage)
     #elseif canImport(UIKit)
-    guard let uiImage = UIImage(contentsOfFile: url.path) else { return nil }
+    guard let uiImage = PlatformImageCache.shared.image(for: url) else { return nil }
     return Image(uiImage: uiImage)
     #else
     return nil

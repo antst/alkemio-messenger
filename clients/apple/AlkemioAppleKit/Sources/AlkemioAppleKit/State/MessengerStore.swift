@@ -1171,6 +1171,11 @@ public final class MessengerStore {
 
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
+        if cachedMembersByRoom[roomId] == nil || inspectorMode == .roomInfo {
+            Task {
+                await self.loadMembers(for: roomId, silent: self.inspectorMode != .roomInfo)
+            }
+        }
         Task {
             await hydrateRoomHistory(roomId: roomId, paginateOlder: false)
             guard self.sessionEpoch == capturedEpoch,
@@ -1190,12 +1195,6 @@ public final class MessengerStore {
                     timeline: self.timeline
                 )
             }
-
-            await self.loadMembers(for: roomId, silent: self.inspectorMode != .roomInfo)
-            guard self.sessionEpoch == capturedEpoch,
-                  self.roomSelectionEpoch == capturedSelection,
-                  self.selectedRoomId == roomId
-            else { return }
 
             // Telegram behavior: when opening a room WITH unread messages, do NOT eagerly call
             // `markRead` while unread items sit below the divider; wait until the user reaches the
@@ -2500,6 +2499,16 @@ public final class MessengerStore {
         }
     }
 
+    /// Fast in-memory lookup for an already-resolved media URL (zero disk I/O or FFI).
+    public func cachedMediaURL(
+        mxcUri: String,
+        thumbWidth: UInt32? = nil,
+        thumbHeight: UInt32? = nil
+    ) -> URL? {
+        let cacheKey = "\(mxcUri)|\(thumbWidth ?? 0)x\(thumbHeight ?? 0)"
+        return cachedMediaPaths[cacheKey]
+    }
+
     /// Resolves an `mxc://` URI to a local disk cache file via Rust's authenticated Bearer media
     /// pipeline + LRU disk cache (`alkemio-store`).
     ///
@@ -3012,9 +3021,10 @@ public final class MessengerStore {
     }
 
     private func flushPendingDraftNow() {
+        let hadPendingDraft = draftSaveTask != nil
         draftSaveTask?.cancel()
         draftSaveTask = nil
-        if let roomId = selectedRoomId {
+        if hadPendingDraft, let roomId = selectedRoomId {
             persistDraft(roomId: roomId, text: composerText, mode: composerMode)
         }
     }
