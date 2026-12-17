@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     summary_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     membership_gen INTEGER NOT NULL DEFAULT 1,
-    local_read_receipt_ts_ms INTEGER
+    local_read_receipt_ts_ms INTEGER,
+    sync_fully_read_event_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_rooms_sort
@@ -156,6 +157,7 @@ CREATE TABLE IF NOT EXISTS room_pending_receipts (
     kind TEXT NOT NULL,
     event_id TEXT NOT NULL,
     clear_unread INTEGER NOT NULL DEFAULT 0,
+    replaces_event_id TEXT,
     PRIMARY KEY (room_id, kind, event_id)
 );
 
@@ -265,6 +267,8 @@ impl LocalStore {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&conn, "rooms", "local_read_receipt_ts_ms", "INTEGER")?;
+        ensure_column(&conn, "rooms", "sync_fully_read_event_id", "TEXT")?;
+        ensure_column(&conn, "room_pending_receipts", "replaces_event_id", "TEXT")?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -375,9 +379,11 @@ impl LocalStore {
 
         let joined_ids: HashSet<String> = joined_rooms.iter().map(|r| r.id.0.to_string()).collect();
 
-        let existing_rows: HashMap<String, (RoomSummary, Option<i64>)> = {
+        let existing_rows: HashMap<String, (RoomSummary, Option<i64>, Option<MessageId>)> = {
             let mut stmt = tx
-                .prepare("SELECT id, summary_json, local_read_receipt_ts_ms FROM rooms")
+                .prepare(
+                    "SELECT id, summary_json, local_read_receipt_ts_ms, sync_fully_read_event_id FROM rooms",
+                )
                 .map_err(sql_err)?;
             let mut map = HashMap::new();
             let rows = stmt
@@ -386,13 +392,17 @@ impl LocalStore {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 })
                 .map_err(sql_err)?;
             for row in rows {
-                let (id, raw_json, local_read_ts) = row.map_err(sql_err)?;
+                let (id, raw_json, local_read_ts, sync_fr_str) = row.map_err(sql_err)?;
+                let sync_fr = sync_fr_str
+                    .and_then(|s| Uuid::parse_str(&s).ok())
+                    .map(MessageId);
                 if let Ok(parsed) = serde_json::from_str::<RoomSummary>(&raw_json) {
-                    map.insert(id, (parsed, local_read_ts));
+                    map.insert(id, (parsed, local_read_ts, sync_fr));
                 }
             }
             map
@@ -451,8 +461,10 @@ impl LocalStore {
         for room in joined_rooms {
             let room_key = room.id.0.to_string();
             let mut merged = room.clone();
+            let incoming_sync_marker = room.fully_read_event_id;
             let existing = existing_rows.get(&room_key);
-            if let Some((prev, _)) = existing {
+            let prev_sync_marker = existing.and_then(|(_, _, sm)| *sm);
+            if let Some((prev, _, _)) = existing {
                 let incoming_is_same = merged.last_message_id.is_some()
                     && merged.last_message_id == prev.last_message_id;
                 let incoming_is_older = match (merged.last_message_ts_ms, prev.last_message_ts_ms) {
@@ -483,6 +495,13 @@ impl LocalStore {
                 //   AND enqueue any uncached anchor (`prev_id` / `inc_id`) into `room_dirty_targets`
                 //   so reconciliation fetches its exact `origin_server_ts` via `/event/{id}` and
                 //   `resolve_pending_receipts_on` compares both timestamps deterministically!
+                // Only allow a sequential Sliding Sync observation to replace a permanently
+                // missing 404 marker when THAT exact marker was itself installed/observed via
+                // Sliding Sync (`prev_sync_marker == prev.fully_read_event_id`); otherwise a
+                // replayed SDK cache projection from before an independent HTTP read-back could
+                // move `fully_read_event_id` backward!
+                let allow_replace_missing_prev = prev.fully_read_event_id.is_some()
+                    && prev_sync_marker == prev.fully_read_event_id;
                 merged.fully_read_event_id = match merged.fully_read_event_id {
                     None => prev.fully_read_event_id,
                     Some(inc_id) => Some(merge_fully_read_marker_on(
@@ -490,7 +509,7 @@ impl LocalStore {
                         &room_key,
                         prev.fully_read_event_id,
                         inc_id,
-                        true,
+                        allow_replace_missing_prev,
                     )?),
                 };
                 // Monotonically preserve peer read receipts (`✓✓` read watermark); if an incoming
@@ -546,7 +565,7 @@ impl LocalStore {
             merged.fully_read_up_to_ts_ms = match merged.fully_read_event_id {
                 Some(fr_id) => {
                     let cached_ts = message_timestamp_on(&tx, &room_key, fr_id)?;
-                    let prev_ts = existing.and_then(|(prev, _)| {
+                    let prev_ts = existing.and_then(|(prev, _, _)| {
                         (prev.fully_read_event_id == Some(fr_id))
                             .then_some(prev.fully_read_up_to_ts_ms)
                             .flatten()
@@ -568,9 +587,10 @@ impl LocalStore {
             // confirmed `m.read` / `m.read.private` receipt (`local_read_receipt_ts_ms`) strictly
             // covers `merged.last_message_ts_ms`. Never suppress from `m.fully_read` alone because
             // `server-go` computes unread counters from `m.read` / `m.read.private`.
-            if let (Some(local_read_ts), Some(last_ts)) =
-                (existing.and_then(|(_, ts)| *ts), merged.last_message_ts_ms)
-                && local_read_ts >= last_ts
+            if let (Some(local_read_ts), Some(last_ts)) = (
+                existing.and_then(|(_, ts, _)| *ts),
+                merged.last_message_ts_ms,
+            ) && local_read_ts >= last_ts
             {
                 merged.unread_count = 0;
                 merged.highlight_count = 0;
@@ -580,6 +600,9 @@ impl LocalStore {
             {
                 merged.last_message_preview = None;
             }
+            let next_sync_marker = incoming_sync_marker
+                .or(prev_sync_marker)
+                .map(|id| id.0.to_string());
             let new_membership_gen = if existing.is_some() {
                 0
             } else {
@@ -588,8 +611,8 @@ impl LocalStore {
             let json = serde_json::to_string(&merged).map_err(ser_err)?;
             tx.execute(
                 r#"
-                INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen, sync_fully_read_event_id)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 ON CONFLICT(id) DO UPDATE SET
                     kind = excluded.kind,
                     is_pinned = excluded.is_pinned,
@@ -598,7 +621,8 @@ impl LocalStore {
                     unread_count = excluded.unread_count,
                     last_message_ts_ms = excluded.last_message_ts_ms,
                     summary_json = excluded.summary_json,
-                    updated_at_ms = excluded.updated_at_ms
+                    updated_at_ms = excluded.updated_at_ms,
+                    sync_fully_read_event_id = excluded.sync_fully_read_event_id
                 "#,
                 params![
                     room_key,
@@ -611,6 +635,7 @@ impl LocalStore {
                     json,
                     now,
                     new_membership_gen,
+                    next_sync_marker,
                 ],
             )
             .map_err(sql_err)?;
@@ -2874,10 +2899,13 @@ fn merge_fully_read_marker_on(
         }
         (None, _) if is_event_missing_on(tx, room_key, inc_id)? => Ok(prev_id),
         _ => {
+            let replaces = allow_replace_missing_prev.then(|| prev_id.0.to_string());
             tx.execute(
-                "INSERT OR IGNORE INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
-                 VALUES (?1, ?2, ?3, 0)",
-                params![room_key, pending_kind, inc_id.0.to_string()],
+                "INSERT INTO room_pending_receipts (room_id, kind, event_id, clear_unread, replaces_event_id)
+                 VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT(room_id, kind, event_id) DO UPDATE SET
+                     replaces_event_id = COALESCE(excluded.replaces_event_id, room_pending_receipts.replaces_event_id)",
+                params![room_key, pending_kind, inc_id.0.to_string(), replaces],
             )
             .map_err(sql_err)?;
             if inc_ts.is_none() {
@@ -2943,21 +2971,26 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
     }
 
     // 2. Resolve any deferred uncached receipt / read-marker targets in `room_pending_receipts`.
-    let pending: Vec<(String, String, bool)> = {
+    let pending: Vec<(String, String, bool, Option<String>)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT kind, event_id, clear_unread FROM room_pending_receipts WHERE room_id = ?1",
+                "SELECT kind, event_id, clear_unread, replaces_event_id FROM room_pending_receipts WHERE room_id = ?1",
             )
             .map_err(sql_err)?;
         let rows = stmt
             .query_map(params![room_key], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, Option<String>>(3)?,
+                ))
             })
             .map_err(sql_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
     };
 
-    for (kind, event_str, clear_unread) in pending {
+    for (kind, event_str, clear_unread, replaces_event_id) in pending {
         let Ok(uuid) = Uuid::parse_str(&event_str) else {
             conn.execute(
                 "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = ?2 AND event_id = ?3",
@@ -3040,11 +3073,14 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
                         true
                     }
                     // If `cur_id` permanently 404'd: promote `eid` ONLY if it came from a fresher
-                    // sequential Sliding Sync tick (`sync_fully_read`); otherwise drop the
-                    // unverified delayed HTTP GET row without moving the marker backward!
+                    // sequential Sliding Sync transition whose predecessor was `cur_id` itself
+                    // (`replaces_event_id == Some(cur_id)`); otherwise drop the unverified row!
                     None => {
                         if is_event_missing_on(conn, &room_key, cur_id)? {
-                            if from_sync {
+                            if from_sync
+                                && replaces_event_id.as_deref()
+                                    == Some(cur_id.0.to_string().as_str())
+                            {
                                 room.fully_read_event_id = Some(eid);
                                 room.fully_read_up_to_ts_ms =
                                     Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
@@ -4889,6 +4925,76 @@ mod tests {
         let after_m2 = store.get_room(missing2_id).unwrap().unwrap();
         assert_eq!(after_m2.fully_read_event_id, Some(known_b2));
         assert_eq!(after_m2.fully_read_up_to_ts_ms, Some(4500));
+
+        // Inverse ordering: Sync tick 1 sees `older_b`, independent HTTP read-back installs
+        // newer `missing_http_a` (which later returns 404), then Sync tick 2 replays cached
+        // `older_b` -> MUST NOT replace `missing_http_a` because sync never transitioned from
+        // `missing_http_a` -> `older_b`! Only once sync catches up to `missing_http_a` and then
+        // transitions to `newer_c` may it advance past the 404 marker.
+        let inv_uuid = Uuid::new_v4();
+        let inv_id = RoomId(inv_uuid);
+        let older_b = MessageId(Uuid::new_v4());
+        let missing_http_a = MessageId(Uuid::new_v4());
+        let newer_c = MessageId(Uuid::new_v4());
+        let mut inv_room = sample_room(inv_uuid, RoomKind::Direct, false, 6000, 1);
+        inv_room.fully_read_event_id = None;
+        store.sync_rooms(&[inv_room.clone()]).unwrap();
+        let (_, _) = store
+            .upsert_messages_batch(&[
+                TimelineItem {
+                    timestamp_ms: 2000,
+                    ..sample_echo(inv_id, older_b, "older B")
+                },
+                TimelineItem {
+                    timestamp_ms: 6000,
+                    ..sample_echo(inv_id, newer_c, "newer C")
+                },
+            ])
+            .unwrap();
+        // Independent HTTP read-back installs `missing_http_a` ahead of SDK's cached sync state.
+        let _ = store
+            .set_room_fully_read(inv_id, missing_http_a, None)
+            .unwrap();
+        let mut inv_http_room = inv_room.clone();
+        inv_http_room.fully_read_event_id = Some(missing_http_a);
+        // Sync tick 2 replays older cached `older_b` BEFORE `/event/missing_http_a` settles as 404.
+        inv_room.fully_read_event_id = Some(older_b);
+        store.sync_rooms(&[inv_room.clone()]).unwrap();
+        let inv_snap = store.snapshot_dirty_room(inv_id).unwrap().unwrap();
+        let _ = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: inv_id,
+                items: &[],
+                event_timestamps: &[],
+                missing_events: &[missing_http_a],
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((inv_snap.membership_gen, inv_snap.dirty_rev)),
+                max_event_write_seq: Some(inv_snap.event_write_seq),
+                cleared_targets: &inv_snap.dirty_targets,
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_room(inv_id).unwrap().unwrap().fully_read_event_id,
+            Some(missing_http_a),
+            "pending replayed sync B must not replace HTTP-installed 404 marker A"
+        );
+        // Sync tick 3 replays cached `older_b` AFTER `missing_http_a` returned 404 -> still rejected!
+        store.sync_rooms(&[inv_room.clone()]).unwrap();
+        assert_eq!(
+            store.get_room(inv_id).unwrap().unwrap().fully_read_event_id,
+            Some(missing_http_a),
+            "replayed sync B after 404 must not overwrite HTTP-installed marker A"
+        );
+        // Once sync observes `missing_http_a` and then sequentially transitions to `newer_c`, it advances!
+        store.sync_rooms(&[inv_http_room]).unwrap();
+        let mut inv_room_c = inv_room;
+        inv_room_c.fully_read_event_id = Some(newer_c);
+        store.sync_rooms(&[inv_room_c]).unwrap();
+        let after_inv_c = store.get_room(inv_id).unwrap().unwrap();
+        assert_eq!(after_inv_c.fully_read_event_id, Some(newer_c));
+        assert_eq!(after_inv_c.fully_read_up_to_ts_ms, Some(6000));
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.
         let url = "https://alkem.io/messenger";
