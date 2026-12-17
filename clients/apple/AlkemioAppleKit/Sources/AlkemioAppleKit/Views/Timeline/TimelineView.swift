@@ -14,7 +14,8 @@ public struct TimelineView: View {
     /// or unread divider without any visible scroll-through animation.
     @State private var observedRoomId: String?
     @State private var observedLastMessageId: String?
-    @State private var isAtBottom: Bool = true
+    /// Room ID whose bottom sentinel is currently visible in the viewport.
+    @State private var bottomSentinelRoomId: String?
     @State private var hasCompletedInitialPositioningForRoomId: String?
     @State private var snappedUnreadDividerForRoomId: String?
 
@@ -259,13 +260,15 @@ public struct TimelineView: View {
                         .frame(height: 1)
                         .id(Self.bottomAnchorId)
                         .onAppear {
-                            isAtBottom = true
+                            bottomSentinelRoomId = room.id
                             if hasCompletedInitialPositioningForRoomId == room.id {
                                 Task { await store.markCurrentRoomReadIfNeeded() }
                             }
                         }
                         .onDisappear {
-                            isAtBottom = false
+                            if bottomSentinelRoomId == room.id {
+                                bottomSentinelRoomId = nil
+                            }
                         }
                 }
                 .padding(.horizontal, 16)
@@ -274,12 +277,13 @@ public struct TimelineView: View {
             .defaultScrollAnchor(.bottom)
             .id(room.id)
             .overlay(alignment: .bottomTrailing) {
-                if !isAtBottom {
+                let isAtBottom = (bottomSentinelRoomId == room.id)
+                if !isAtBottom && hasCompletedInitialPositioningForRoomId == room.id {
                     scrollToBottomButton(unreadCount: room.unreadCount) {
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo(Self.bottomAnchorId, anchor: .bottom)
                         }
-                        isAtBottom = true
+                        bottomSentinelRoomId = room.id
                         Task { await store.markCurrentRoomReadIfNeeded(force: true) }
                     }
                     .padding(.trailing, 18)
@@ -295,7 +299,7 @@ public struct TimelineView: View {
                 if store.unreadDividerBeforeEventId != nil {
                     snapToUnreadDivider(proxy: proxy, roomId: room.id)
                 } else {
-                    isAtBottom = true
+                    bottomSentinelRoomId = room.id
                     hasCompletedInitialPositioningForRoomId = room.id
                 }
             }
@@ -315,6 +319,7 @@ public struct TimelineView: View {
                 let isSameOpenRoom = observedRoomId == room.id
                 let hadPreviousTail = observedLastMessageId != nil
                 let isNewTail = lastId != nil && lastId != observedLastMessageId
+                let isAtBottom = (bottomSentinelRoomId == room.id)
                 observedRoomId = room.id
                 observedLastMessageId = lastId
 
@@ -341,7 +346,7 @@ public struct TimelineView: View {
             }
             .onChange(of: room.unreadCount) { _, newUnread in
                 if newUnread > 0,
-                   isAtBottom,
+                   bottomSentinelRoomId == room.id,
                    hasCompletedInitialPositioningForRoomId == room.id
                 {
                     Task { await store.markCurrentRoomReadIfNeeded() }
@@ -352,15 +357,21 @@ public struct TimelineView: View {
 
     private func snapToUnreadDivider(proxy: ScrollViewProxy, roomId: String) {
         snappedUnreadDividerForRoomId = roomId
-        isAtBottom = false
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
             proxy.scrollTo(Self.unreadDividerAnchorId, anchor: UnitPoint(x: 0.5, y: 0.25))
         }
-        DispatchQueue.main.async {
-            if store.selectedRoomId == roomId {
-                hasCompletedInitialPositioningForRoomId = roomId
+        Task { @MainActor in
+            // Allow SwiftUI's post-scroll layout pass to settle so `bottomAnchorId`'s
+            // `.onAppear` / `.onDisappear` reflects whether unread items extend below the viewport.
+            try? await Task.sleep(for: .milliseconds(50))
+            guard store.selectedRoomId == roomId else { return }
+            hasCompletedInitialPositioningForRoomId = roomId
+            // If all unread messages already fit in the viewport (bottom sentinel is visible),
+            // mark the room read immediately so the unread badge and `↓ N` button don't stay stuck.
+            if bottomSentinelRoomId == roomId {
+                await store.markCurrentRoomReadIfNeeded()
             }
         }
     }
