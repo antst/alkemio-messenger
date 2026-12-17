@@ -2855,7 +2855,7 @@ impl MessengerEngine {
         if new_body.html.is_none() {
             new_body.html = format_message_markdown(&new_body.plain);
         }
-        let baseline_fence = rt.store.snapshot_local_edit_fence()?;
+        let baseline_fence = rt.store.snapshot_local_edit_fence(room_id)?;
         let edit_id = rt
             .matrix
             .edit_text_with_txn(room_id, Uuid::new_v4(), target, &new_body)

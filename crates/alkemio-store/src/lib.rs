@@ -278,6 +278,13 @@ pub enum EditRefreshCommitOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalEditFence {
+    pub membership_gen: Option<i64>,
+    pub write_seq: i64,
+    pub fg_edit_commit_seq: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalEditOutcome {
     Applied { summary_updated: bool },
     DeferredToReconcile,
@@ -3128,40 +3135,62 @@ impl LocalStore {
         Ok((sanitized, preview_cleared))
     }
 
-    /// Captures `(write_seq, fg_edit_commit_seq)` atomically BEFORE issuing a foreground
-    /// `edit_message` HTTP request so a delayed acknowledgment can verify neither a reconciliation
-    /// write (`write_rev`) nor a history/thread verified edit (`fg_edit_commit_rev`) superseded
-    /// the target row while the request was in flight.
-    pub fn snapshot_local_edit_fence(&self) -> DomainResult<(i64, i64)> {
+    /// Captures `(membership_gen, write_seq, fg_edit_commit_seq)` atomically BEFORE issuing a
+    /// foreground `edit_message` HTTP request so a delayed acknowledgment can verify neither a
+    /// leave/rejoin cycle (`membership_gen`), a reconciliation write (`write_rev`), nor a
+    /// history/thread verified edit (`fg_edit_commit_rev`) superseded the target row in flight.
+    pub fn snapshot_local_edit_fence(&self, room_id: RoomId) -> DomainResult<LocalEditFence> {
         let conn = self.lock()?;
+        let membership_gen: Option<i64> = conn
+            .query_row(
+                "SELECT membership_gen FROM rooms WHERE id = ?1",
+                params![room_id.0.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
         let write_seq = current_event_write_seq(&conn)?;
         let fg_edit_commit_seq = current_fg_edit_commit_seq(&conn)?;
-        Ok((write_seq, fg_edit_commit_seq))
+        Ok(LocalEditFence {
+            membership_gen,
+            write_seq,
+            fg_edit_commit_seq,
+        })
     }
 
     /// Atomically records `(room_id, edit_id, target)` AND updates the cached target message row
     /// (plus `rooms.last_message_preview` when `target` is the room's latest message) right after
-    /// `edit_text_with_txn` succeeds, provided no newer write (`write_rev`) or verified foreground
-    /// edit read (`fg_edit_commit_rev`) touched `target` since `baseline_fence` (captured before
-    /// sending the edit) and neither `target` nor `edit_id` is tombstoned.
+    /// `edit_text_with_txn` succeeds, provided `membership_gen` still matches (no leave/rejoin
+    /// wiped per-room revision rows), no newer write (`write_rev`) or verified foreground edit
+    /// read (`fg_edit_commit_rev`) touched `target` since `baseline_fence`, and neither `target`
+    /// nor `edit_id` is tombstoned.
     ///
-    /// When a concurrent write or history-verified edit already bumped either revision past
-    /// `baseline_fence`, returns [`LocalEditOutcome::DeferredToReconcile`] and queues an
-    /// authoritative `/relations/.../m.replace` refresh instead of risking overwriting a newer edit.
+    /// When `membership_gen` no longer matches, returns [`LocalEditOutcome::Ignored`] BEFORE
+    /// writing either `room_relation_targets` or `messages`. When a concurrent write or
+    /// history-verified edit already bumped either revision past `baseline_fence`, returns
+    /// [`LocalEditOutcome::DeferredToReconcile`] and queues an authoritative
+    /// `/relations/.../m.replace` refresh instead of risking overwriting a newer edit.
     pub fn apply_local_edit(
         &self,
         room_id: RoomId,
         target: MessageId,
         edit_id: MessageId,
         new_body: &MessageBody,
-        baseline_fence: (i64, i64),
+        baseline_fence: LocalEditFence,
     ) -> DomainResult<LocalEditOutcome> {
-        let (baseline_write_seq, baseline_fg_edit_commit_seq) = baseline_fence;
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let target_key = target.0.to_string();
         let edit_key = edit_id.0.to_string();
+
+        let gen_valid = match baseline_fence.membership_gen {
+            Some(expected_gen) => room_membership_gen_matches_on(&tx, &room_key, expected_gen)?,
+            None => false,
+        };
+        if !gen_valid {
+            return Ok(LocalEditOutcome::Ignored);
+        }
 
         tx.execute(
             r#"
@@ -3185,8 +3214,8 @@ impl LocalStore {
             &tx,
             &room_key,
             &target_key,
-            baseline_write_seq,
-            baseline_fg_edit_commit_seq,
+            baseline_fence.write_seq,
+            baseline_fence.fg_edit_commit_seq,
         )? {
             enqueue_pending_edit_refresh_on(&tx, &room_key, target)?;
             tx.commit().map_err(sql_err)?;
@@ -3637,9 +3666,10 @@ impl LocalStore {
     }
 
     /// Returns all currently due `pending` outbox items (`(item, retry_count)`) while strictly
-    /// preserving per-room FIFO order: if an older `pending` item in a room is waiting in retry
-    /// backoff (`next_retry_at_ms > now_ms`), later `pending` items in that SAME room wait behind
-    /// it, while unrelated rooms remain due immediately. Also returns the earliest future
+    /// preserving per-room durable FIFO insertion order (`ORDER BY rowid ASC`, immune to backward
+    /// wall-clock adjustments): if an older `pending` item in a room is waiting in retry backoff
+    /// (`next_retry_at_ms > now_ms`), later `pending` items in that SAME room wait behind it,
+    /// while unrelated rooms remain due immediately. Also returns the earliest future
     /// `next_retry_at_ms` so the outbox worker wakes cleanly when backoff expires.
     pub fn list_due_pending_outbox(&self, now_ms: i64) -> DomainResult<DueOutboxBatch> {
         let conn = self.lock()?;
@@ -3649,7 +3679,7 @@ impl LocalStore {
                 SELECT txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms, retry_count, next_retry_at_ms
                 FROM outbox
                 WHERE state = 'pending'
-                ORDER BY created_at_ms ASC, rowid ASC
+                ORDER BY rowid ASC
                 "#,
             )
             .map_err(sql_err)?;
@@ -3699,7 +3729,7 @@ impl LocalStore {
                 SELECT txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms
                 FROM outbox
                 WHERE room_id = ?1
-                ORDER BY created_at_ms ASC
+                ORDER BY rowid ASC
                 "#,
             )
             .map_err(sql_err)?;
@@ -3958,7 +3988,7 @@ impl LocalStore {
                 SELECT txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms
                 FROM outbox
                 WHERE state = ?1
-                ORDER BY created_at_ms ASC
+                ORDER BY rowid ASC
                 "#,
             )
             .map_err(sql_err)?;
@@ -9329,7 +9359,7 @@ mod tests {
             .upsert_message(&sample_echo(room_id, msg_id, "before"))
             .unwrap();
 
-        let baseline_before_a = store.snapshot_local_edit_fence().unwrap();
+        let baseline_before_a = store.snapshot_local_edit_fence(room_id).unwrap();
         let outcome = store
             .apply_local_edit(
                 room_id,
@@ -9383,7 +9413,7 @@ mod tests {
         // A history/thread read verifying a newer foreground edit advances ONLY
         // `fg_edit_commit_rev` (without bumping `write_rev`); a delayed local edit ack
         // captured BEFORE that history read MUST also defer instead of overwriting it!
-        let fence_before_history_edit = store.snapshot_local_edit_fence().unwrap();
+        let fence_before_history_edit = store.snapshot_local_edit_fence(room_id).unwrap();
         let history_fence = store.snapshot_room_read_fence(room_id).unwrap();
         let edit_from_history_id = MessageId(Uuid::new_v4());
         let mut history_verified_item = sample_echo(room_id, msg_id, "verified from history read");
@@ -9401,9 +9431,15 @@ mod tests {
             )
             .unwrap();
         // Verify write_seq did not change while fg_edit_commit_seq advanced.
-        let fence_after_history_edit = store.snapshot_local_edit_fence().unwrap();
-        assert_eq!(fence_after_history_edit.0, fence_before_history_edit.0);
-        assert!(fence_after_history_edit.1 > fence_before_history_edit.1);
+        let fence_after_history_edit = store.snapshot_local_edit_fence(room_id).unwrap();
+        assert_eq!(
+            fence_after_history_edit.write_seq,
+            fence_before_history_edit.write_seq
+        );
+        assert!(
+            fence_after_history_edit.fg_edit_commit_seq
+                > fence_before_history_edit.fg_edit_commit_seq
+        );
 
         let delayed_vs_fg_edit = store
             .apply_local_edit(
@@ -9425,9 +9461,42 @@ mod tests {
             "delayed edit ack must never overwrite a history-verified foreground edit"
         );
 
+        // Leave + rejoin deletes per-room revision rows while retaining cached messages.
+        // A delayed pre-departure edit ack MUST be ignored by `membership_gen` BEFORE writing
+        // either `room_relation_targets` or `messages`.
+        store.sync_rooms(&[]).unwrap();
+        store.sync_rooms(&[room]).unwrap();
+        let pre_leave_edit_id = MessageId(Uuid::new_v4());
+        let stale_after_rejoin = store
+            .apply_local_edit(
+                room_id,
+                msg_id,
+                pre_leave_edit_id,
+                &MessageBody {
+                    plain: "pre-departure edit overwriting post-rejoin cache".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                fence_before_history_edit,
+            )
+            .unwrap();
+        assert_eq!(stale_after_rejoin, LocalEditOutcome::Ignored);
+        assert_eq!(
+            store
+                .resolve_relation_target(room_id, pre_leave_edit_id)
+                .unwrap(),
+            None,
+            "rejected pre-departure edit must not write relation links"
+        );
+        let still_after_rejoin = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert!(
+            matches!(&still_after_rejoin.content, MessageContent::Text(b) if b.plain == "verified from history read"),
+            "rejected pre-departure edit must not overwrite cached message after leave/rejoin"
+        );
+
         // Redacting the message prevents any subsequent local edit from resurrecting it.
         store.record_redactions(&[(room_id, msg_id)]).unwrap();
-        let baseline_after_redact = store.snapshot_local_edit_fence().unwrap();
+        let baseline_after_redact = store.snapshot_local_edit_fence(room_id).unwrap();
         let redacted_outcome = store
             .apply_local_edit(
                 room_id,
@@ -9444,5 +9513,88 @@ mod tests {
         assert_eq!(redacted_outcome, LocalEditOutcome::Ignored);
         let after_redact = store.get_message(room_id, msg_id).unwrap().unwrap();
         assert_eq!(after_redact.content, MessageContent::Redacted);
+    }
+
+    #[test]
+    fn outbox_fifo_uses_insertion_order_even_when_wall_clock_moves_backward() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let txn1 = Uuid::new_v4();
+        let txn2 = Uuid::new_v4();
+        let echo1 = MessageId(Uuid::new_v4());
+        let echo2 = MessageId(Uuid::new_v4());
+
+        // Enqueue msg 1 at wall-clock ts = 50_000, claim it, and place it into retry backoff until 60_000.
+        store
+            .enqueue_outbox_with_echo(
+                &OutboxItem {
+                    txn_id: txn1,
+                    room_id,
+                    local_echo_id: echo1,
+                    payload: OutboxPayload::Text {
+                        body: MessageBody {
+                            plain: "first".into(),
+                            html: None,
+                            mentions: Mentions::default(),
+                        },
+                        reply_to: None,
+                        thread_root: None,
+                    },
+                    state: OutboxState::Pending,
+                    attempts: 0,
+                    last_error: None,
+                    created_at_ms: 50_000,
+                },
+                &sample_echo(room_id, echo1, "first"),
+                false,
+            )
+            .unwrap();
+        let claim1 = store.claim_outbox_item(txn1).unwrap().unwrap();
+        assert!(
+            store
+                .schedule_outbox_retry(txn1, claim1, 60_000, "503")
+                .unwrap()
+        );
+
+        // Wall clock jumps BACKWARD to 10_000 and msg 2 is enqueued in the SAME room.
+        store
+            .enqueue_outbox_with_echo(
+                &OutboxItem {
+                    txn_id: txn2,
+                    room_id,
+                    local_echo_id: echo2,
+                    payload: OutboxPayload::Text {
+                        body: MessageBody {
+                            plain: "second after backward clock jump".into(),
+                            html: None,
+                            mentions: Mentions::default(),
+                        },
+                        reply_to: None,
+                        thread_root: None,
+                    },
+                    state: OutboxState::Pending,
+                    attempts: 0,
+                    last_error: None,
+                    created_at_ms: 10_000,
+                },
+                &sample_echo(room_id, echo2, "second after backward clock jump"),
+                false,
+            )
+            .unwrap();
+
+        // At now = 55_000 (< 60_000), msg 1 is still backed off so msg 2 MUST NOT bypass it!
+        let batch = store.list_due_pending_outbox(55_000).unwrap();
+        assert!(
+            batch.due_items.is_empty(),
+            "msg 2 with earlier wall-clock ts must not bypass backed-off msg 1"
+        );
+        assert_eq!(batch.earliest_future_retry_ms, Some(60_000));
+
+        // Once now reaches 60_000, msg 1 MUST come strictly BEFORE msg 2!
+        let due_after = store.list_due_pending_outbox(60_000).unwrap();
+        assert_eq!(due_after.due_items.len(), 2);
+        assert_eq!(due_after.due_items[0].0.txn_id, txn1);
+        assert_eq!(due_after.due_items[1].0.txn_id, txn2);
     }
 }
