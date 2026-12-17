@@ -564,6 +564,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         // while an earlier `unpublish` is in flight.
         screenShareEpoch &+= 1
         isScreenShareDesired = false
+        let stopEpoch = screenShareEpoch
         let targetGen = transportGeneration
         let targetRoom = self.room
         let targetActive = self.activeScreenSharePublication
@@ -611,13 +612,16 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 if firstError == nil { firstError = error }
             }
         } else if firstError == nil,
+                  self.screenShareEpoch == stopEpoch,
+                  !self.isScreenShareDesired,
                   self.transportGeneration == targetGen,
                   self.room === targetRoom,
                   self.activeScreenSharePublication == nil
         {
             do {
                 _ = try await targetRoom.localParticipant.setScreenShare(enabled: false)
-                if self.transportGeneration == targetGen,
+                if self.screenShareEpoch == stopEpoch,
+                   self.transportGeneration == targetGen,
                    self.room === targetRoom,
                    self.activeScreenSharePublication == nil
                 {

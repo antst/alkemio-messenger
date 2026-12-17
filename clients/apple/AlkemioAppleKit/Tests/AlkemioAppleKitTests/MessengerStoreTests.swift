@@ -4718,6 +4718,26 @@ final class MessengerStoreTests: XCTestCase {
 
         let futureExpiryMs = Int64(Date().timeIntervalSince1970 * 1000.0) + 60_000
 
+        // Round 6 Finding #3: A ring when the caller is NOT in `room.activeCallParticipants`
+        // is dropped immediately.
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-call-1",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-ring-stale",
+                isVideo: true,
+                eventId: "evt-ring-stale",
+                timestampMs: 500,
+                expiresAtMs: futureExpiryMs
+            )
+        )
+        XCTAssertNil(store.incomingCall)
+
+        // Populate `activeCallParticipants` so `"actor-peer"` is an active caller in the room.
+        mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+
         // 1. Incoming call ring -> Decline sends `declineCall(notificationEventUuid:)` and clears banner.
         store.handleCoreEvent(
             .incomingCall(
@@ -4787,6 +4807,10 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertNil(store.incomingCall)
 
+        // Clear existing call participants so step 3 starts a fresh call (firing `sendCallNotify`).
+        mockClient.rooms[0].activeCallParticipants = []
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+
         // 3. Starting a fresh call connects LiveKit, fires `sendCallNotify`, and opens Call Stage.
         await store.startOrJoinCall(roomId: "room-call-1", isVideo: true)
         XCTAssertEqual(store.activeCall?.roomId, "room-call-1")
@@ -4819,12 +4843,15 @@ final class MessengerStoreTests: XCTestCase {
         await store.stopScreenShare()
         XCTAssertNil(store.activeScreenShareSource)
 
-        // 5. Logout cleanly disconnects the active LiveKit call.
+        // 5. Logout cleanly disconnects the active LiveKit call locally without blocking on
+        // remote `leaveCallAttempt` (Rust `MessengerEngine::logout()` drains active calls).
+        let leaveAttemptsBeforeSignOut = mockClient.leftCallAttempts.count
         await store.signOut()
         XCTAssertNil(store.activeCall)
         XCTAssertFalse(store.showCallStage)
         XCTAssertEqual(store.callConnectionState, .disconnected)
         XCTAssertGreaterThanOrEqual(mockTransport.disconnectCount, 1)
+        XCTAssertEqual(mockClient.leftCallAttempts.count, leaveAttemptsBeforeSignOut)
     }
 
     func testWPM3RoomManagementModerationAndBannedMembers() async throws {
@@ -5114,6 +5141,8 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNil(store.incomingCall)
 
         // Short-lived ring auto-dismisses after expiry.
+        mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         store.handleCoreEvent(
             .incomingCall(
                 roomId: "room-a",
@@ -5128,6 +5157,25 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertEqual(store.incomingCall?.eventId, "evt-short")
         try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertNil(store.incomingCall)
+
+        // Round 6 Finding #3: `.roomsUpdated` removing `callerId` from `activeCallParticipants`
+        // dismisses the active ring immediately.
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-a",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-vanish",
+                isVideo: false,
+                eventId: "evt-vanish",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-vanish")
+        mockClient.rooms[0].activeCallParticipants = []
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         XCTAssertNil(store.incomingCall)
 
         // Finding #8: Room actions with stale `expectedSessionEpoch` are rejected without touching the room.
@@ -5243,6 +5291,8 @@ final class MessengerStoreTests: XCTestCase {
         )
         await store.loadMyProfile(silent: true)
         let myId = try XCTUnwrap(store.myActorId)
+        mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         store.handleCoreEvent(
             .incomingCall(
                 roomId: "room-a",

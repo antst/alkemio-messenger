@@ -697,8 +697,23 @@ public final class MessengerStore {
         draftSaveTask?.cancel()
         typingResetTask?.cancel()
         errorBanner = nil
-        if activeCall != nil || callConnectionState != .disconnected {
-            await leaveActiveCall()
+        // Disconnect LiveKit locally and clear call UI immediately so local credential teardown
+        // (`client.logout()`) is NEVER blocked on a slow/stalled remote `leaveCallAttempt` HTTP
+        // request. Rust `MessengerEngine::logout()` drains `active_calls` and queues remote
+        // `leave_call` cleanup asynchronously after wiping local credentials.
+        dismissIncomingCall()
+        if let current = activeCall {
+            callSessionEpoch &+= 1
+            activeCall = nil
+            showCallStage = false
+            showScreenSharePicker = false
+            activeCallRoomIds.remove(current.roomId)
+            await callTransport.disconnect()
+        } else if callConnectionState != .disconnected {
+            callSessionEpoch &+= 1
+            showCallStage = false
+            showScreenSharePicker = false
+            await callTransport.disconnect()
         }
 
         var remoteRevocationWarning: String?
@@ -1008,6 +1023,13 @@ public final class MessengerStore {
             syncStatus = status
         case .roomsUpdated:
             refreshCachedRooms()
+            if let ring = incomingCall,
+               let room = rooms.first(where: { $0.id == ring.roomId })
+                   ?? allNonArchivedRooms.first(where: { $0.id == ring.roomId }),
+               !room.activeCallParticipants.contains(ring.callerId)
+            {
+                dismissIncomingCall()
+            }
         case .timelineUpdated(let roomId):
             if roomId == selectedRoomId {
                 refreshCachedTimeline(for: roomId)
@@ -1049,9 +1071,14 @@ public final class MessengerStore {
             if activeCall?.roomId == roomId && activeCall?.callId == callId {
                 return
             }
-            let roomTitle = rooms.first(where: { $0.id == roomId })?.title
-                ?? allNonArchivedRooms.first(where: { $0.id == roomId })?.title
-                ?? "Conversation"
+            let knownRoom = rooms.first(where: { $0.id == roomId })
+                ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+            // Drop stale rings if the room is known locally and the caller is not an active
+            // call participant in that room.
+            if let knownRoom, !knownRoom.activeCallParticipants.contains(callerId) {
+                return
+            }
+            let roomTitle = knownRoom?.title ?? "Conversation"
             let resolvedCaller = (callerName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
                 ?? displayName(for: callerId)
             let ring = IncomingCallRing(
@@ -2918,6 +2945,12 @@ public final class MessengerStore {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         dismissIncomingCall()
         guard nowMs < ring.expiresAtMs else { return }
+        if let room = rooms.first(where: { $0.id == ring.roomId })
+            ?? allNonArchivedRooms.first(where: { $0.id == ring.roomId }),
+           !room.activeCallParticipants.contains(ring.callerId)
+        {
+            return
+        }
         selectRoom(ring.roomId)
         await startOrJoinCall(roomId: ring.roomId, isVideo: asVideo, explicitCallId: ring.callId)
     }
