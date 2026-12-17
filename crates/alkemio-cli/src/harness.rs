@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use alkemio_auth::{OidcClient, OidcConfig};
 use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
 use alkemio_domain::{
-    AuthSession, ChatFilter, DomainError, DomainResult, MediaVariant, Mentions, MessageBody,
-    MessageContent, PushTransport, RoomId, SendState, SyncStatus,
+    ActorId, AuthSession, ChatFilter, DomainError, DomainResult, MediaVariant, Mentions,
+    MessageBody, MessageContent, PushTransport, RoomId, SendState, SyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -290,7 +290,9 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
     };
 
     // 10. Clean logout (Matrix /v3/logout + push unsubscribe + local session wipe)
-    //     and verify Matrix token (HTTP 401) + refresh token (HTTP 400 error=invalid_grant).
+    //     and verify Matrix token (HTTP 401) + refresh token (HTTP 400 error=invalid_grant)
+    //     using the token pair active immediately before logout.
+    let pre_logout_session = engine.restore_session().await?.unwrap_or(rotated);
     if let Err(err) = logout_with_retry(&engine).await {
         return Err(DomainError::Unavailable(format!(
             "remote logout cleanup incomplete for device_id={device_id}: {err}"
@@ -310,7 +312,7 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
         .map_err(|e| DomainError::InvalidConfig(format!("whoami url: {e}")))?;
     let post_logout_whoami = http
         .get(whoami_url)
-        .bearer_auth(&rotated.access_token)
+        .bearer_auth(&pre_logout_session.access_token)
         .send()
         .await
         .map_err(|e| DomainError::Network(format!("post-logout whoami: {e}")))?;
@@ -321,13 +323,20 @@ pub async fn run_live_e2e(cfg: LiveE2eConfig) -> DomainResult<LiveE2eReport> {
         )));
     }
 
+    let pre_logout_refresh = pre_logout_session
+        .refresh_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            DomainError::Protocol("active session before logout had no refresh_token".into())
+        })?;
     let oidc = OidcClient::new(http.clone());
     let metadata = oidc.discover(&cfg.homeserver_url).await?;
     verify_refresh_revoked_invalid_grant(
         &http,
         &metadata.token_endpoint,
         &cfg.client_id,
-        rotated.refresh_token.as_deref().unwrap_or_default(),
+        pre_logout_refresh,
     )
     .await?;
 
@@ -498,7 +507,7 @@ async fn verify_refresh_revoked_invalid_grant(
 
 struct SignedInParty {
     engine: MessengerEngine,
-    session: AuthSession,
+    actor_id: ActorId,
     device_id: String,
 }
 
@@ -582,7 +591,7 @@ async fn sign_in_live_party(
 
     Ok(SignedInParty {
         engine,
-        session,
+        actor_id: session.actor_id,
         device_id,
     })
 }
@@ -638,6 +647,24 @@ async fn verify_party_logout_revoked(
     client_id: &str,
     timeout: Duration,
 ) -> DomainResult<()> {
+    // Capture the exact credential pair active in the engine immediately before logout so
+    // any token rotation during the run is probed (never a stale expired/spent sign-in pair).
+    let active_session = match tokio::time::timeout(timeout, party.engine.restore_session()).await {
+        Ok(Ok(Some(session))) => session,
+        Ok(Ok(None)) => {
+            return Err(DomainError::Unauthenticated(format!(
+                "{label}: no active session immediately before logout"
+            )));
+        }
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(DomainError::Unavailable(format!(
+                "{label}: reading active session before logout timed out after {}ms",
+                timeout.as_millis()
+            )));
+        }
+    };
+
     match tokio::time::timeout(timeout, logout_with_retry(&party.engine)).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
@@ -668,7 +695,7 @@ async fn verify_party_logout_revoked(
         .map_err(|e| DomainError::InvalidConfig(format!("whoami url: {e}")))?;
     let resp = http
         .get(whoami_url)
-        .bearer_auth(&party.session.access_token)
+        .bearer_auth(&active_session.access_token)
         .send()
         .await
         .map_err(|e| DomainError::Network(format!("{label} post-logout whoami: {e}")))?;
@@ -678,15 +705,19 @@ async fn verify_party_logout_revoked(
             resp.status().as_u16()
         )));
     }
+    let refresh_token = active_session
+        .refresh_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            DomainError::Protocol(format!(
+                "{label}: active session before logout had no refresh_token"
+            ))
+        })?;
     let oidc = OidcClient::new(http.clone());
     let metadata = oidc.discover(homeserver_url).await?;
-    verify_refresh_revoked_invalid_grant(
-        &http,
-        &metadata.token_endpoint,
-        client_id,
-        party.session.refresh_token.as_deref().unwrap_or_default(),
-    )
-    .await
+    verify_refresh_revoked_invalid_grant(&http, &metadata.token_endpoint, client_id, refresh_token)
+        .await
 }
 
 /// Runs a complete two-party live end-to-end verification across two independent `MessengerEngine`
@@ -733,7 +764,7 @@ pub async fn run_live_two_party_e2e(cfg: LiveTwoPartyE2eConfig) -> DomainResult<
         }
     };
 
-    if alice.session.actor_id == bob.session.actor_id {
+    if alice.actor_id == bob.actor_id {
         let err = DomainError::InvalidConfig(
             "alice and bob resolved to the same actor_id; provide two distinct test accounts"
                 .into(),
@@ -971,7 +1002,7 @@ async fn run_two_party_steps(
         .create_group(
             Some(&group_name),
             Some("Two-party live E2E verification"),
-            &[bob.session.actor_id],
+            &[bob.actor_id],
             None,
         )
         .await?;
@@ -1067,7 +1098,7 @@ async fn run_two_party_steps(
         let rooms = alice.engine.cached_conversations(&ChatFilter::All, false)?;
         Ok(rooms
             .into_iter()
-            .find(|r| r.id == room_id && r.typing_actors.contains(&bob.session.actor_id)))
+            .find(|r| r.id == room_id && r.typing_actors.contains(&bob.actor_id)))
     })
     .await?;
     let _ = bob.engine.set_typing(room_id, false).await;
@@ -1589,10 +1620,10 @@ mod tests {
             refresh_token: None,
             expires_at_unix_secs: Some(i64::MAX / 2),
         };
-        engine.login_with_session(session.clone()).await.unwrap();
+        engine.login_with_session(session).await.unwrap();
         let party = SignedInParty {
             engine,
-            session,
+            actor_id,
             device_id: "dev-stall".into(),
         };
 
@@ -1723,6 +1754,241 @@ mod tests {
                 .is_some_and(|e| e.to_string().contains("timed out")),
             "expected alice logout timeout error, got {:?}",
             alice_td.logout_result
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_party_logout_revoked_probes_rotated_active_credentials_not_initial_signin_pair()
+    {
+        use alkemio_auth::InMemorySecureStore;
+        use alkemio_domain::{ActorId, DeviceId};
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        #[derive(Clone, Copy)]
+        enum RevocationBehavior {
+            /// Original pair is invalid, rotated access token STILL returns 200 on whoami.
+            AccessStillUsable,
+            /// Original pair is invalid, rotated access returns 401, rotated refresh STILL returns 200.
+            RefreshStillUsable,
+            /// Original pair is invalid, AND rotated pair is properly revoked (401 + 400 invalid_grant).
+            PairRevoked,
+        }
+
+        async fn run_case(behavior: RevocationBehavior) -> (DomainResult<()>, Vec<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+            let observed_srv = observed.clone();
+
+            let srv = tokio::spawn(async move {
+                let mut orig_rt_spent = false;
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let auth_header = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                        .map(|l| l.split_once(':').map(|(_, v)| v.trim()).unwrap_or(""))
+                        .unwrap_or("");
+
+                    let (status, resp_body) = if path == "/_matrix/client/v1/auth_metadata" {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"issuer":"http://127.0.0.1:{port}","authorization_endpoint":"http://127.0.0.1:{port}/auth","token_endpoint":"http://127.0.0.1:{port}/oauth2/token"}}"#
+                            ),
+                        )
+                    } else if path == "/oauth2/token" {
+                        if body.contains("refresh_token=orig-rt") {
+                            if !orig_rt_spent {
+                                orig_rt_spent = true;
+                                (
+                                    "200 OK",
+                                    r#"{"access_token":"rotated-at","token_type":"Bearer","expires_in":3600,"refresh_token":"rotated-rt"}"#.to_string(),
+                                )
+                            } else {
+                                observed_srv
+                                    .lock()
+                                    .unwrap()
+                                    .push("token:orig-rt".to_string());
+                                (
+                                    "400 Bad Request",
+                                    r#"{"error":"invalid_grant"}"#.to_string(),
+                                )
+                            }
+                        } else if body.contains("refresh_token=rotated-rt") {
+                            observed_srv
+                                .lock()
+                                .unwrap()
+                                .push("token:rotated-rt".to_string());
+                            match behavior {
+                                RevocationBehavior::RefreshStillUsable
+                                | RevocationBehavior::AccessStillUsable => (
+                                    "200 OK",
+                                    r#"{"access_token":"still-alive-at","token_type":"Bearer","expires_in":3600,"refresh_token":"still-alive-rt"}"#.to_string(),
+                                ),
+                                RevocationBehavior::PairRevoked => {
+                                    ("400 Bad Request", r#"{"error":"invalid_grant"}"#.to_string())
+                                }
+                            }
+                        } else {
+                            (
+                                "400 Bad Request",
+                                r#"{"error":"invalid_grant"}"#.to_string(),
+                            )
+                        }
+                    } else if path == "/_matrix/client/v3/logout" {
+                        ("200 OK", "{}".to_string())
+                    } else if path == "/_matrix/client/v3/account/whoami" {
+                        observed_srv
+                            .lock()
+                            .unwrap()
+                            .push(format!("whoami:{auth_header}"));
+                        if auth_header == "Bearer orig-at" {
+                            // Original access token already expired before logout.
+                            (
+                                "401 Unauthorized",
+                                r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#.to_string(),
+                            )
+                        } else if auth_header == "Bearer rotated-at" {
+                            match behavior {
+                                RevocationBehavior::AccessStillUsable => (
+                                    "200 OK",
+                                    r#"{"user_id":"@00000000-0000-0000-0000-000000000001:localhost","device_id":"dev-rot"}"#.to_string(),
+                                ),
+                                RevocationBehavior::RefreshStillUsable
+                                | RevocationBehavior::PairRevoked => (
+                                    "401 Unauthorized",
+                                    r#"{"errcode":"M_UNKNOWN_TOKEN","error":"revoked"}"#.to_string(),
+                                ),
+                            }
+                        } else {
+                            (
+                                "401 Unauthorized",
+                                r#"{"errcode":"M_UNKNOWN_TOKEN"}"#.to_string(),
+                            )
+                        }
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let dir =
+                std::env::temp_dir().join(format!("alkemio-cli-rot-rev-{}", uuid::Uuid::new_v4()));
+            let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+            let graphql = base.join("/graphql").unwrap();
+            let engine = MessengerEngine::new(
+                EngineConfig::new(
+                    base.clone(),
+                    graphql.clone(),
+                    format!("127.0.0.1:{port}"),
+                    dir.clone(),
+                    OidcConfig::default(),
+                ),
+                Arc::new(InMemorySecureStore::default()),
+            )
+            .unwrap();
+            let actor_id = ActorId(uuid::Uuid::new_v4());
+            let initial_session = AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: graphql,
+                server_name: format!("127.0.0.1:{port}"),
+                actor_id,
+                matrix_user_id: format!("@{}:127.0.0.1:{port}", actor_id.0),
+                device_id: DeviceId("dev-rot".into()),
+                access_token: "orig-at".into(),
+                refresh_token: Some("orig-rt".into()),
+                expires_at_unix_secs: Some(i64::MAX / 2),
+            };
+            engine.login_with_session(initial_session).await.unwrap();
+
+            // Simulate mid-run credential rotation inside the live engine:
+            // `orig-at` is now expired and `orig-rt` is spent, while `rotated-at` / `rotated-rt`
+            // are the active credentials immediately before logout.
+            let rotated = engine.force_refresh().await.unwrap();
+            assert_eq!(rotated.access_token, "rotated-at");
+            assert_eq!(rotated.refresh_token.as_deref(), Some("rotated-rt"));
+
+            let party = SignedInParty {
+                engine,
+                actor_id,
+                device_id: "dev-rot".into(),
+            };
+            let result = verify_party_logout_revoked(
+                "alice",
+                &party,
+                &base,
+                "alkemio-messenger",
+                Duration::from_secs(5),
+            )
+            .await;
+
+            srv.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+            let log = observed.lock().unwrap().clone();
+            (result, log)
+        }
+
+        // Case 1: Original pair is invalid, rotated access token is still usable -> MUST FAIL.
+        let (res_at, log_at) = run_case(RevocationBehavior::AccessStillUsable).await;
+        let err_at = res_at
+            .expect_err("unrevoked rotated access token must fail post-logout verification")
+            .to_string();
+        assert!(
+            err_at.contains("HTTP 401") && err_at.contains("200"),
+            "unexpected error for unrevoked rotated access token: {err_at}"
+        );
+        assert!(
+            log_at.iter().any(|e| e == "whoami:Bearer rotated-at"),
+            "expected whoami probe with rotated-at, observed {log_at:?}"
+        );
+
+        // Case 2: Original pair is invalid, rotated access is 401, rotated refresh is still usable -> MUST FAIL.
+        let (res_rt, log_rt) = run_case(RevocationBehavior::RefreshStillUsable).await;
+        let err_rt = res_rt
+            .expect_err("unrevoked rotated refresh token must fail post-logout verification")
+            .to_string();
+        assert!(
+            err_rt.contains("invalid_grant") && err_rt.contains("200"),
+            "unexpected error for unrevoked rotated refresh token: {err_rt}"
+        );
+        assert!(
+            log_rt.iter().any(|e| e == "whoami:Bearer rotated-at")
+                && log_rt.iter().any(|e| e == "token:rotated-rt"),
+            "expected probes with rotated-at and rotated-rt, observed {log_rt:?}"
+        );
+
+        // Case 3: Rotated pair is actually revoked -> MUST PASS and probe rotated credentials.
+        let (res_ok, log_ok) = run_case(RevocationBehavior::PairRevoked).await;
+        res_ok.expect("properly revoked rotated pair must pass");
+        assert!(
+            log_ok.iter().any(|e| e == "whoami:Bearer rotated-at")
+                && log_ok.iter().any(|e| e == "token:rotated-rt"),
+            "expected probes with rotated-at and rotated-rt, observed {log_ok:?}"
+        );
+        assert!(
+            !log_ok.iter().any(|e| e.contains("orig-")),
+            "must never probe stale sign-in credentials: {log_ok:?}"
         );
     }
 }
