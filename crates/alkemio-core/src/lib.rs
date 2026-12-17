@@ -904,6 +904,9 @@ pub struct MessengerEngine {
     /// worker + manual `reconcile_pending_rooms()`) even across sign-out / re-sign-in as the
     /// same actor on the same account SQLite database.
     reconcile_lock: Arc<Mutex<()>>,
+    /// Independent engine-lifetime lock serializing authoritative `GET .../account_data/m.fully_read`
+    /// recheck probes so a stalled probe NEVER holds `reconcile_lock` or delays timeline batches.
+    recheck_lock: Arc<Mutex<()>>,
     /// Per-(room, target) weak lock table serializing concurrent `toggle_reaction` calls on the
     /// same message across `/relations` read, `/send` or `/redact` write, and `/event` parent
     /// refresh so neither rapid double-clicks nor different-emoji clicks can race or overwrite
@@ -1041,6 +1044,7 @@ impl MessengerEngine {
             pending_matrix_logouts: Arc::new(Mutex::new(Vec::new())),
             completed_orphan_unsubscribes: Arc::new(Mutex::new(HashSet::new())),
             reconcile_lock: Arc::new(Mutex::new(())),
+            recheck_lock: Arc::new(Mutex::new(())),
             reaction_toggle_locks: Arc::new(StdMutex::new(HashMap::new())),
             events,
             _dir_lock: dir_lock,
@@ -1745,6 +1749,7 @@ impl MessengerEngine {
         let matrix = rt.matrix.clone();
         let store = rt.store.clone();
         let reconcile_lock = self.reconcile_lock.clone();
+        let recheck_lock = self.recheck_lock.clone();
         let events = self.events.clone();
         let shut_down_sync = self.shut_down.clone();
 
@@ -1763,7 +1768,9 @@ impl MessengerEngine {
             // Run room reconciliation in a dedicated child worker woken by `Notify` so
             // Sliding Sync ticks NEVER block waiting on `/messages` or `/event` HTTP calls.
             let reconcile_notify = Arc::new(Notify::new());
+            let recheck_notify = Arc::new(Notify::new());
             let reconcile_notify_bg = reconcile_notify.clone();
+            let recheck_notify_from_rec = recheck_notify.clone();
             let matrix_rec = matrix.clone();
             let store_rec = store.clone();
             let reconcile_lock_rec = reconcile_lock.clone();
@@ -1804,6 +1811,9 @@ impl MessengerEngine {
                             break;
                         }
                     };
+                    if store_rec.has_fully_read_recheck_rooms().unwrap_or(false) {
+                        recheck_notify_from_rec.notify_one();
+                    }
                     if !outcome.remaining_dirty {
                         retry_delay_ms = None;
                     } else if !outcome.had_failures && outcome.any_completed {
@@ -1820,11 +1830,76 @@ impl MessengerEngine {
                     }
                 }
             });
-            // Resume any dirty rooms persisted before a prior shutdown immediately.
+
+            // Independent worker for authoritative `GET .../account_data/m.fully_read` probes:
+            // runs completely outside `reconcile_lock` so a slow or stalled probe can NEVER block
+            // subsequent timeline reconciliation passes for this room or any other room.
+            let recheck_notify_bg = recheck_notify.clone();
+            let reconcile_notify_from_chk = reconcile_notify.clone();
+            let matrix_chk = matrix.clone();
+            let store_chk = store.clone();
+            let recheck_lock_chk = recheck_lock.clone();
+            let events_chk = events.clone();
+            let mut stop_rx_chk = stop_rx.clone();
+            let recheck_handle = tokio::spawn(async move {
+                const RECHECK_RETRY_MIN_MS: u64 = 250;
+                const RECHECK_RETRY_MAX_MS: u64 = 10_000;
+                let mut retry_delay_ms: Option<u64> = None;
+
+                loop {
+                    if *stop_rx_chk.borrow() {
+                        break;
+                    }
+                    let woken = match retry_delay_ms {
+                        Some(delay_ms) => tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut stop_rx_chk) => false,
+                            _ = recheck_notify_bg.notified() => true,
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => true,
+                        },
+                        None => tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut stop_rx_chk) => false,
+                            _ = recheck_notify_bg.notified() => true,
+                        },
+                    };
+                    if !woken || *stop_rx_chk.borrow() {
+                        break;
+                    }
+                    let outcome = tokio::select! {
+                        outcome = async {
+                            let _guard = recheck_lock_chk.lock().await;
+                            recheck_fully_read_rooms(&matrix_chk, &store_chk, &events_chk).await
+                        } => outcome,
+                        _ = wait_for_shutdown(&mut stop_rx_chk) => {
+                            debug!("aborting in-flight m.fully_read recheck on sync shutdown; pending flags preserved");
+                            break;
+                        }
+                    };
+                    if store_chk.has_dirty_rooms().unwrap_or(false) {
+                        reconcile_notify_from_chk.notify_one();
+                    }
+                    if !outcome.remaining_dirty {
+                        retry_delay_ms = None;
+                    } else if !outcome.had_failures && outcome.any_completed {
+                        retry_delay_ms = None;
+                        recheck_notify_bg.notify_one();
+                    } else {
+                        retry_delay_ms = Some(
+                            retry_delay_ms
+                                .map(|ms| (ms * 2).min(RECHECK_RETRY_MAX_MS))
+                                .unwrap_or(RECHECK_RETRY_MIN_MS),
+                        );
+                    }
+                }
+            });
+            // Resume any dirty rooms or pending m.fully_read probes persisted before a prior shutdown.
             reconcile_notify.notify_one();
+            recheck_notify.notify_one();
 
             let events_status = events.clone();
             let reconcile_notify_cb = reconcile_notify.clone();
+            let recheck_notify_cb = recheck_notify.clone();
             matrix
                 .run_sliding_sync_loop(
                     stop_rx,
@@ -1835,6 +1910,7 @@ impl MessengerEngine {
                         let store_inner = store.clone();
                         let events_inner = events.clone();
                         let notify_inner = reconcile_notify_cb.clone();
+                        let recheck_notify_inner = recheck_notify_cb.clone();
                         async move {
                             // Persist room state, relation links, and dirty markers synchronously
                             // FIRST so aborting reconciliation on shutdown preserves all pending work,
@@ -1886,13 +1962,18 @@ impl MessengerEngine {
                             {
                                 notify_inner.notify_one();
                             }
+                            if store_inner.has_fully_read_recheck_rooms().unwrap_or(false) {
+                                recheck_notify_inner.notify_one();
+                            }
                         }
                     },
                 )
                 .await;
 
             reconcile_notify.notify_waiters();
+            recheck_notify.notify_waiters();
             let _ = reconciler_handle.await;
+            let _ = recheck_handle.await;
         });
 
         *sync_slot = Some(WorkerHandle { stop_tx, join });
@@ -2194,9 +2275,33 @@ impl MessengerEngine {
                 Err(DomainError::Unavailable("session displaced".into()))
             }
             _ = async {
-                let _guard = self.reconcile_lock.lock().await;
-                if !*rt.cancel_tx.borrow() {
-                    reconcile_dirty_rooms(&rt.matrix, &rt.store, &self.events).await;
+                {
+                    let _guard = self.reconcile_lock.lock().await;
+                    if !*rt.cancel_tx.borrow() {
+                        reconcile_dirty_rooms(&rt.matrix, &rt.store, &self.events).await;
+                    }
+                }
+                // Run authoritative `m.fully_read` probes strictly OUTSIDE `reconcile_lock` so
+                // a stalled probe never delays subsequent timeline batches. If another recheck
+                // pass is already running, return immediately without stalling behind it.
+                let mut recheck_completed = false;
+                if !*rt.cancel_tx.borrow()
+                    && rt.store.has_fully_read_recheck_rooms().unwrap_or(false)
+                    && let Ok(_recheck_guard) = self.recheck_lock.try_lock()
+                    && !*rt.cancel_tx.borrow()
+                {
+                    let recheck_outcome =
+                        recheck_fully_read_rooms(&rt.matrix, &rt.store, &self.events).await;
+                    recheck_completed = recheck_outcome.any_completed;
+                }
+                if recheck_completed
+                    && !*rt.cancel_tx.borrow()
+                    && rt.store.has_dirty_rooms().unwrap_or(false)
+                {
+                    let _guard = self.reconcile_lock.lock().await;
+                    if !*rt.cancel_tx.borrow() {
+                        reconcile_dirty_rooms(&rt.matrix, &rt.store, &self.events).await;
+                    }
                 }
             } => {
                 if *rt.cancel_tx.borrow() {
@@ -4308,6 +4413,7 @@ async fn reconcile_single_room(
             room_id,
             snapshot.membership_gen,
             snapshot.dirty_rev,
+            snapshot.recheck_rev,
             &snapshot.dirty_targets,
         );
         return RoomReconcileStatus::Skipped;
@@ -4418,19 +4524,18 @@ async fn reconcile_single_room(
         return RoomReconcileStatus::Failed;
     }
 
-    let should_recheck_fully_read = snapshot.needs_fully_read_recheck
-        || snapshot
-            .current_fully_read_event_id
-            .is_some_and(|fr| missing_events.contains(&fr));
-    let initial_recheck_outcome = if should_recheck_fully_read {
+    // If `/event/{id}` just discovered that the room's stored `m.fully_read` marker permanently
+    // 404s, flag `needs_fully_read_recheck = 1` atomically with the timeline commit so the
+    // independent `m.fully_read` probe worker runs outside `reconcile_lock`.
+    let discovered_missing_fully_read = snapshot
+        .current_fully_read_event_id
+        .is_some_and(|fr| missing_events.contains(&fr));
+    let initial_recheck_outcome = if discovered_missing_fully_read {
         alkemio_store::FullyReadRecheckOutcome::FailedRetry
     } else {
         alkemio_store::FullyReadRecheckOutcome::NotRequested
     };
 
-    // Commit fetched timeline/relation data and emit `TimelineUpdated` BEFORE awaiting the
-    // optional account-data `m.fully_read` probe so a slow or stalled probe can NEVER delay
-    // newly fetched messages from appearing in the timeline.
     let summary_updated = match store.complete_room_reconcile(alkemio_store::RoomReconcileCommit {
         room_id,
         items: &collected,
@@ -4462,11 +4567,61 @@ async fn reconcile_single_room(
         let _ = events.send(CoreEvent::RoomsUpdated(cached));
     }
     let _ = events.send(CoreEvent::TimelineUpdated { room_id });
+    RoomReconcileStatus::Completed
+}
 
-    if !should_recheck_fully_read {
-        return RoomReconcileStatus::Completed;
+/// Runs causally fresh `GET .../account_data/m.fully_read` probes for every room with
+/// `needs_fully_read_recheck = 1`. Always invoked OUTSIDE `reconcile_lock` so a slow or
+/// stalled probe can never delay timeline reconciliation for any room.
+async fn recheck_fully_read_rooms(
+    matrix: &Arc<MatrixAdapter>,
+    store: &Arc<LocalStore>,
+    events: &broadcast::Sender<CoreEvent>,
+) -> ReconcileOutcome {
+    let Ok(rooms) = store.list_fully_read_recheck_rooms() else {
+        return ReconcileOutcome {
+            had_failures: true,
+            any_completed: false,
+            remaining_dirty: true,
+        };
+    };
+    if rooms.is_empty() {
+        return ReconcileOutcome::default();
     }
+    let mut had_failures = false;
+    let mut any_completed = false;
+    let mut stream = stream::iter(rooms)
+        .map(|room_id| recheck_single_room_fully_read(matrix, store, events, room_id))
+        .buffer_unordered(CONCURRENT_RECONCILE_ROOMS);
+    while let Some(status) = stream.next().await {
+        match status {
+            RoomReconcileStatus::Completed => any_completed = true,
+            RoomReconcileStatus::Skipped => {}
+            RoomReconcileStatus::Failed => had_failures = true,
+        }
+    }
+    let remaining_dirty = store.has_fully_read_recheck_rooms().unwrap_or(had_failures);
+    ReconcileOutcome {
+        had_failures,
+        any_completed,
+        remaining_dirty,
+    }
+}
 
+async fn recheck_single_room_fully_read(
+    matrix: &MatrixAdapter,
+    store: &LocalStore,
+    events: &broadcast::Sender<CoreEvent>,
+    room_id: RoomId,
+) -> RoomReconcileStatus {
+    let snapshot = match store.snapshot_dirty_room(room_id) {
+        Ok(Some(s)) if s.needs_fully_read_recheck => s,
+        Ok(_) => return RoomReconcileStatus::Skipped,
+        Err(err) => {
+            warn!(room = %room_id.0, error = %err, "failed to snapshot room for m.fully_read recheck");
+            return RoomReconcileStatus::Failed;
+        }
+    };
     let probe_outcome = match matrix.fetch_fully_read(room_id).await {
         Ok(server_marker) => alkemio_store::FullyReadRecheckOutcome::Confirmed {
             expected_prev: snapshot.current_fully_read_event_id,
@@ -4484,7 +4639,7 @@ async fn reconcile_single_room(
     match store.apply_fully_read_recheck(
         room_id,
         snapshot.membership_gen,
-        snapshot.dirty_rev,
+        snapshot.recheck_rev,
         probe_outcome,
     ) {
         Ok(ReconcileCommitOutcome::Committed {

@@ -103,7 +103,8 @@ CREATE TABLE IF NOT EXISTS room_sync_state (
     needs_reconcile INTEGER NOT NULL DEFAULT 0,
     last_synced_event_id TEXT,
     dirty_rev INTEGER NOT NULL DEFAULT 0,
-    needs_fully_read_recheck INTEGER NOT NULL DEFAULT 0
+    needs_fully_read_recheck INTEGER NOT NULL DEFAULT 0,
+    recheck_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS room_dirty_targets (
@@ -190,6 +191,7 @@ pub struct DirtyRoomSnapshot {
     pub room_id: RoomId,
     pub membership_gen: i64,
     pub dirty_rev: i64,
+    pub recheck_rev: i64,
     pub event_write_seq: i64,
     pub last_synced_event_id: Option<MessageId>,
     pub dirty_targets: Vec<(MessageId, i64)>,
@@ -296,6 +298,12 @@ impl LocalStore {
             &conn,
             "room_sync_state",
             "needs_fully_read_recheck",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "room_sync_state",
+            "recheck_rev",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
 
@@ -831,6 +839,7 @@ impl LocalStore {
         room_id: RoomId,
         expected_membership_gen: i64,
         expected_room_rev: i64,
+        expected_recheck_rev: i64,
         captured_targets: &[(MessageId, i64)],
     ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
@@ -848,15 +857,17 @@ impl LocalStore {
             return Ok(false);
         }
         if current_gen.is_some() {
-            let current_rev: Option<i64> = tx
+            let current_revs: Option<(i64, i64)> = tx
                 .query_row(
-                    "SELECT dirty_rev FROM room_sync_state WHERE room_id = ?1",
+                    "SELECT dirty_rev, recheck_rev FROM room_sync_state WHERE room_id = ?1",
                     params![room_key],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(sql_err)?;
-            if current_rev.is_some_and(|rev| rev != expected_room_rev) {
+            if current_revs
+                .is_some_and(|(rev, rrev)| rev != expected_room_rev || rrev != expected_recheck_rev)
+            {
                 return Ok(false);
             }
             let captured_map: HashMap<String, i64> = captured_targets
@@ -1218,7 +1229,7 @@ impl LocalStore {
             .query_row(
                 r#"
                 SELECT EXISTS(
-                    SELECT 1 FROM room_sync_state WHERE needs_reconcile = 1 OR needs_fully_read_recheck = 1
+                    SELECT 1 FROM room_sync_state WHERE needs_reconcile = 1
                     UNION ALL
                     SELECT 1 FROM room_dirty_targets
                 )
@@ -1235,7 +1246,7 @@ impl LocalStore {
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT room_id FROM room_sync_state WHERE needs_reconcile = 1 OR needs_fully_read_recheck = 1
+                SELECT room_id FROM room_sync_state WHERE needs_reconcile = 1
                 UNION
                 SELECT DISTINCT room_id FROM room_dirty_targets
                 "#,
@@ -1252,7 +1263,38 @@ impl LocalStore {
             .collect()
     }
 
-    /// Atomically captures the room's current `membership_gen`, `dirty_rev`,
+    /// Returns `true` when at least one room has a pending authoritative
+    /// `GET .../account_data/m.fully_read` probe (run independently of timeline reconciliation).
+    pub fn has_fully_read_recheck_rooms(&self) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        let has: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM room_sync_state WHERE needs_fully_read_recheck = 1)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        Ok(has != 0)
+    }
+
+    /// Lists rooms needing a causally fresh `GET .../account_data/m.fully_read` probe.
+    pub fn list_fully_read_recheck_rooms(&self) -> DomainResult<Vec<RoomId>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT room_id FROM room_sync_state WHERE needs_fully_read_recheck = 1")
+            .map_err(sql_err)?;
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?
+            .map(|res| {
+                let raw = res.map_err(sql_err)?;
+                Uuid::parse_str(&raw)
+                    .map(RoomId)
+                    .map_err(|e| DomainError::Storage(format!("bad recheck room_id: {e}")))
+            })
+            .collect()
+    }
+
+    /// Atomically captures the room's current `membership_gen`, `dirty_rev`, `recheck_rev`,
     /// `last_synced_event_id`, and all pending `(event_id, dirty_rev)` targets before starting
     /// HTTP reconciliation requests. Returns `Ok(None)` if the room is not joined or not dirty.
     pub fn snapshot_dirty_room(&self, room_id: RoomId) -> DomainResult<Option<DirtyRoomSnapshot>> {
@@ -1272,11 +1314,11 @@ impl LocalStore {
         let current_fully_read_event_id = serde_json::from_str::<RoomSummary>(&raw_summary)
             .ok()
             .and_then(|r| r.fully_read_event_id);
-        let state_row: Option<(i64, Option<String>, i64, i64)> = conn
+        let state_row: Option<(i64, Option<String>, i64, i64, i64)> = conn
             .query_row(
-                "SELECT needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck FROM room_sync_state WHERE room_id = ?1",
+                "SELECT needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck, recheck_rev FROM room_sync_state WHERE room_id = ?1",
                 params![room_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(sql_err)?;
@@ -1297,11 +1339,11 @@ impl LocalStore {
             })
             .collect::<DomainResult<Vec<_>>>()?;
 
-        let (needs_reconcile, raw_last_synced, dirty_rev, needs_fully_read_recheck) =
+        let (needs_reconcile, raw_last_synced, dirty_rev, needs_fully_read_recheck, recheck_rev) =
             match state_row {
                 Some(row) => row,
                 None if dirty_targets.is_empty() => return Ok(None),
-                None => (1, None, 0, 0),
+                None => (1, None, 0, 0, 0),
             };
         if needs_reconcile == 0 && needs_fully_read_recheck == 0 && dirty_targets.is_empty() {
             return Ok(None);
@@ -1318,6 +1360,7 @@ impl LocalStore {
             room_id,
             membership_gen,
             dirty_rev,
+            recheck_rev,
             event_write_seq,
             last_synced_event_id,
             dirty_targets,
@@ -1478,8 +1521,8 @@ impl LocalStore {
             Some(captured_room_rev) => {
                 tx.execute(
                     r#"
-                    INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck)
-                    VALUES (?1, 0, ?2, ?3, ?4)
+                    INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck, recheck_rev)
+                    VALUES (?1, 0, ?2, ?3, ?4, ?4)
                     ON CONFLICT(room_id) DO UPDATE SET
                         needs_reconcile = CASE
                             WHEN room_sync_state.dirty_rev = ?3
@@ -1491,6 +1534,10 @@ impl LocalStore {
                             WHEN ?5 = 1 THEN 1
                             WHEN ?5 = 2 AND room_sync_state.dirty_rev = ?3 THEN 0
                             ELSE room_sync_state.needs_fully_read_recheck
+                        END,
+                        recheck_rev = CASE
+                            WHEN ?5 = 1 THEN room_sync_state.recheck_rev + 1
+                            ELSE room_sync_state.recheck_rev
                         END,
                         last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
                     "#,
@@ -1507,8 +1554,8 @@ impl LocalStore {
             None => {
                 tx.execute(
                     r#"
-                    INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck)
-                    VALUES (?1, 0, ?2, 0, ?3)
+                    INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck, recheck_rev)
+                    VALUES (?1, 0, ?2, 0, ?3, ?3)
                     ON CONFLICT(room_id) DO UPDATE SET
                         needs_reconcile = CASE
                             WHEN NOT EXISTS (SELECT 1 FROM room_dirty_targets WHERE room_id = ?1)
@@ -1519,6 +1566,10 @@ impl LocalStore {
                             WHEN ?4 = 1 THEN 1
                             WHEN ?4 = 2 THEN 0
                             ELSE room_sync_state.needs_fully_read_recheck
+                        END,
+                        recheck_rev = CASE
+                            WHEN ?4 = 1 THEN room_sync_state.recheck_rev + 1
+                            ELSE room_sync_state.recheck_rev
                         END,
                         last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
                     "#,
@@ -1617,13 +1668,13 @@ impl LocalStore {
     }
 
     /// Atomically applies the outcome of a causally fresh `GET .../account_data/m.fully_read`
-    /// probe AFTER timeline reconciliation has already committed and broadcast `TimelineUpdated`,
-    /// fenced by `(expected_membership_gen, expected_dirty_rev)`.
+    /// probe independently of timeline reconciliation, fenced by
+    /// `(expected_membership_gen, expected_recheck_rev)`.
     pub fn apply_fully_read_recheck(
         &self,
         room_id: RoomId,
         expected_membership_gen: i64,
-        expected_dirty_rev: i64,
+        expected_recheck_rev: i64,
         outcome: FullyReadRecheckOutcome,
     ) -> DomainResult<ReconcileCommitOutcome> {
         let mut conn = self.lock()?;
@@ -1641,26 +1692,29 @@ impl LocalStore {
             return Ok(ReconcileCommitOutcome::RejectedStaleGeneration);
         }
 
-        let recheck_mode: i64 = match outcome {
-            FullyReadRecheckOutcome::NotRequested => 0,
-            FullyReadRecheckOutcome::FailedRetry => 1,
-            FullyReadRecheckOutcome::Confirmed { .. } => 2,
-        };
-        let initial_recheck_flag: i64 = i64::from(recheck_mode == 1);
-        tx.execute(
-            r#"
-            INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev, needs_fully_read_recheck)
-            VALUES (?1, 0, ?2, ?3)
-            ON CONFLICT(room_id) DO UPDATE SET
-                needs_fully_read_recheck = CASE
-                    WHEN ?4 = 1 THEN 1
-                    WHEN ?4 = 2 AND room_sync_state.dirty_rev = ?2 THEN 0
-                    ELSE room_sync_state.needs_fully_read_recheck
-                END
-            "#,
-            params![room_key, expected_dirty_rev, initial_recheck_flag, recheck_mode],
-        )
-        .map_err(sql_err)?;
+        match outcome {
+            FullyReadRecheckOutcome::NotRequested => {}
+            FullyReadRecheckOutcome::FailedRetry => {
+                tx.execute(
+                    r#"
+                    INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev, needs_fully_read_recheck, recheck_rev)
+                    VALUES (?1, 0, 0, 1, ?2)
+                    ON CONFLICT(room_id) DO UPDATE SET needs_fully_read_recheck = 1
+                    "#,
+                    params![room_key, expected_recheck_rev],
+                )
+                .map_err(sql_err)?;
+            }
+            FullyReadRecheckOutcome::Confirmed { .. } => {
+                tx.execute(
+                    "UPDATE room_sync_state
+                     SET needs_fully_read_recheck = 0
+                     WHERE room_id = ?1 AND recheck_rev = ?2",
+                    params![room_key, expected_recheck_rev],
+                )
+                .map_err(sql_err)?;
+            }
+        }
 
         let mut summary_updated = false;
         if let Some(raw_room) = tx
@@ -3053,11 +3107,11 @@ fn schedule_fully_read_recheck_on(
         .map_err(sql_err)?;
     if inserted > 0 {
         tx.execute(
-            "INSERT INTO room_sync_state (room_id, needs_reconcile, needs_fully_read_recheck, dirty_rev)
-             VALUES (?1, 0, 1, 1)
+            "INSERT INTO room_sync_state (room_id, needs_reconcile, needs_fully_read_recheck, dirty_rev, recheck_rev)
+             VALUES (?1, 0, 1, 0, 1)
              ON CONFLICT(room_id) DO UPDATE SET
                  needs_fully_read_recheck = 1,
-                 dirty_rev = room_sync_state.dirty_rev + 1",
+                 recheck_rev = room_sync_state.recheck_rev + 1",
             params![room_key],
         )
         .map_err(sql_err)?;
@@ -5009,29 +5063,24 @@ mod tests {
         assert!(recheck_b_snap.needs_fully_read_recheck);
         // Fresh GET confirms server is STILL at `missing_a` -> clears `needs_fully_read_recheck`.
         let _ = store
-            .complete_room_reconcile(RoomReconcileCommit {
-                room_id: inv_id,
-                items: &[],
-                event_timestamps: &[],
-                missing_events: &[],
-                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+            .apply_fully_read_recheck(
+                inv_id,
+                recheck_b_snap.membership_gen,
+                recheck_b_snap.recheck_rev,
+                FullyReadRecheckOutcome::Confirmed {
                     expected_prev: Some(missing_a),
                     server_marker: Some(missing_a),
                 },
-                relation_links: &[],
-                redacted_reactions: &[],
-                newest_event_id: None,
-                expected_fence: Some((recheck_b_snap.membership_gen, recheck_b_snap.dirty_rev)),
-                max_event_write_seq: Some(recheck_b_snap.event_write_seq),
-                cleared_targets: &recheck_b_snap.dirty_targets,
-            })
+            )
             .unwrap();
         assert!(store.list_dirty_rooms().unwrap().is_empty());
+        assert!(!store.has_fully_read_recheck_rooms().unwrap());
         // Repeated replays of `older_b` (or delayed GET returning `older_b`) are deduped -> ZERO new probes!
         store.sync_rooms(&[sync_b]).unwrap();
         let _ = store.set_room_fully_read(inv_id, older_b, None).unwrap();
         assert!(
-            store.list_dirty_rooms().unwrap().is_empty(),
+            store.list_dirty_rooms().unwrap().is_empty()
+                && !store.has_fully_read_recheck_rooms().unwrap(),
             "repeated stale candidate B against 404 A must be deduped"
         );
 
@@ -5044,22 +5093,15 @@ mod tests {
         let recheck_c_snap = store.snapshot_dirty_room(inv_id).unwrap().unwrap();
         assert!(recheck_c_snap.needs_fully_read_recheck);
         let c_outcome = store
-            .complete_room_reconcile(RoomReconcileCommit {
-                room_id: inv_id,
-                items: &[],
-                event_timestamps: &[],
-                missing_events: &[],
-                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+            .apply_fully_read_recheck(
+                inv_id,
+                recheck_c_snap.membership_gen,
+                recheck_c_snap.recheck_rev,
+                FullyReadRecheckOutcome::Confirmed {
                     expected_prev: Some(missing_a),
                     server_marker: Some(newer_c),
                 },
-                relation_links: &[],
-                redacted_reactions: &[],
-                newest_event_id: None,
-                expected_fence: Some((recheck_c_snap.membership_gen, recheck_c_snap.dirty_rev)),
-                max_event_write_seq: Some(recheck_c_snap.event_write_seq),
-                cleared_targets: &recheck_c_snap.dirty_targets,
-            })
+            )
             .unwrap();
         assert_eq!(
             c_outcome,
@@ -5071,6 +5113,7 @@ mod tests {
         assert_eq!(after_c.fully_read_event_id, Some(newer_c));
         assert_eq!(after_c.fully_read_up_to_ts_ms, Some(6000));
         assert!(store.list_dirty_rooms().unwrap().is_empty());
+        assert!(!store.has_fully_read_recheck_rooms().unwrap());
 
         // 4. CAS safety: if concurrent `set_room_fully_read(concurrent_d, ts=7000)` moved the
         //    marker past `newer_c` while an older recheck GET returning `newer_c` was in flight,
@@ -5138,45 +5181,32 @@ mod tests {
         assert!(empty_probe_snap.needs_fully_read_recheck);
         // Empty/404 probe (`None`) clears flag AND releases dedupe entry for `both_a`.
         let _ = store
-            .complete_room_reconcile(RoomReconcileCommit {
-                room_id: both_id,
-                items: &[],
-                event_timestamps: &[],
-                missing_events: &[],
-                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+            .apply_fully_read_recheck(
+                both_id,
+                empty_probe_snap.membership_gen,
+                empty_probe_snap.recheck_rev,
+                FullyReadRecheckOutcome::Confirmed {
                     expected_prev: Some(both_a),
                     server_marker: None,
                 },
-                relation_links: &[],
-                redacted_reactions: &[],
-                newest_event_id: None,
-                expected_fence: Some((empty_probe_snap.membership_gen, empty_probe_snap.dirty_rev)),
-                max_event_write_seq: Some(empty_probe_snap.event_write_seq),
-                cleared_targets: &empty_probe_snap.dirty_targets,
-            })
+            )
             .unwrap();
         assert!(store.list_dirty_rooms().unwrap().is_empty());
+        assert!(!store.has_fully_read_recheck_rooms().unwrap());
         // Seeing `both_c` again after endpoint recovery schedules a fresh probe!
         store.sync_rooms(&[both_room_c]).unwrap();
         let recovered_snap = store.snapshot_dirty_room(both_id).unwrap().unwrap();
         assert!(recovered_snap.needs_fully_read_recheck);
         let _ = store
-            .complete_room_reconcile(RoomReconcileCommit {
-                room_id: both_id,
-                items: &[],
-                event_timestamps: &[],
-                missing_events: &[],
-                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+            .apply_fully_read_recheck(
+                both_id,
+                recovered_snap.membership_gen,
+                recovered_snap.recheck_rev,
+                FullyReadRecheckOutcome::Confirmed {
                     expected_prev: Some(both_a),
                     server_marker: Some(both_c),
                 },
-                relation_links: &[],
-                redacted_reactions: &[],
-                newest_event_id: None,
-                expected_fence: Some((recovered_snap.membership_gen, recovered_snap.dirty_rev)),
-                max_event_write_seq: Some(recovered_snap.event_write_seq),
-                cleared_targets: &recovered_snap.dirty_targets,
-            })
+            )
             .unwrap();
         assert_eq!(
             store
@@ -5187,11 +5217,12 @@ mod tests {
             Some(both_c)
         );
 
-        // 6. Probe-only dirty state (`needs_reconcile = 0`, no dirty targets,
-        //    `needs_fully_read_recheck = 1`) MUST report `has_dirty_rooms() == true` so the
-        //    background retry timer never goes to sleep, AND `clear_room_sync_state_if_gen`
-        //    (history 403/404 cleanup) MUST release `room_rechecked_markers` so replaying the
-        //    same candidate after access recovers schedules a fresh probe!
+        // 6. Probe-only state (`needs_reconcile = 0`, no dirty targets,
+        //    `needs_fully_read_recheck = 1`) MUST report `has_fully_read_recheck_rooms() == true`
+        //    while keeping `has_dirty_rooms() == false` (independent of timeline reconciliation),
+        //    AND `clear_room_sync_state_if_gen` (history 403/404 cleanup) MUST release
+        //    `room_rechecked_markers` so replaying the same candidate after access recovers
+        //    schedules a fresh probe!
         let recov_uuid = Uuid::new_v4();
         let recov_id = RoomId(recov_uuid);
         let recov_a = MessageId(Uuid::new_v4());
@@ -5219,12 +5250,21 @@ mod tests {
             })
             .unwrap();
         assert!(!store.has_dirty_rooms().unwrap());
+        assert!(!store.has_fully_read_recheck_rooms().unwrap());
         let mut recov_room_c = recov_room;
         recov_room_c.fully_read_event_id = Some(recov_c);
         store.sync_rooms(&[recov_room_c.clone()]).unwrap();
         assert!(
-            store.has_dirty_rooms().unwrap(),
-            "probe-only needs_fully_read_recheck=1 must report has_dirty_rooms()==true"
+            !store.has_dirty_rooms().unwrap(),
+            "probe-only recheck must stay decoupled from timeline dirty-room reconciliation"
+        );
+        assert!(
+            store.has_fully_read_recheck_rooms().unwrap(),
+            "probe-only needs_fully_read_recheck=1 must report has_fully_read_recheck_rooms()==true"
+        );
+        assert_eq!(
+            store.list_fully_read_recheck_rooms().unwrap(),
+            vec![recov_id]
         );
         // Simulate history 403/404 cleanup before the probe runs.
         let before_403 = store.snapshot_dirty_room(recov_id).unwrap().unwrap();
@@ -5234,15 +5274,16 @@ mod tests {
                     recov_id,
                     before_403.membership_gen,
                     before_403.dirty_rev,
+                    before_403.recheck_rev,
                     &before_403.dirty_targets,
                 )
                 .unwrap()
         );
-        assert!(!store.has_dirty_rooms().unwrap());
+        assert!(!store.has_fully_read_recheck_rooms().unwrap());
         // After access recovers, replaying the SAME candidate `recov_c` MUST schedule a probe!
         store.sync_rooms(&[recov_room_c]).unwrap();
         assert!(
-            store.has_dirty_rooms().unwrap(),
+            store.has_fully_read_recheck_rooms().unwrap(),
             "clear_room_sync_state_if_gen must clear room_rechecked_markers so candidate retries"
         );
         assert!(

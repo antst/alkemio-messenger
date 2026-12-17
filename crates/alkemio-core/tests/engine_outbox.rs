@@ -12812,9 +12812,16 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
     let probe_entered_srv = probe_entered.clone();
     let release_probe = Arc::new(AtomicBool::new(false));
     let release_probe_srv = release_probe.clone();
+    let other_room_id = RoomId(Uuid::new_v4());
+    let encoded_other_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(other_room_id).as_bytes()).collect();
     let ev_fresh_msg = MessageId(Uuid::new_v4());
+    let ev_fresh_msg_2 = MessageId(Uuid::new_v4());
+    let ev_other_room_msg = MessageId(Uuid::new_v4());
     let emit_fresh_msg = Arc::new(AtomicBool::new(false));
     let emit_fresh_msg_srv = emit_fresh_msg.clone();
+    let emit_second_batch = Arc::new(AtomicBool::new(false));
+    let emit_second_batch_srv = emit_second_batch.clone();
     let get_fully_read_hits = Arc::new(AtomicUsize::new(0));
     let get_fully_read_hits_srv = get_fully_read_hits.clone();
     let event_a_hits = Arc::new(AtomicUsize::new(0));
@@ -12853,6 +12860,48 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
             return (
                 200,
                 serde_json::to_vec(&json!({ "event_id": codec_srv.format_event(cur) })).unwrap(),
+            );
+        }
+        if emit_second_batch_srv.load(Ordering::SeqCst)
+            && req.path.contains(&encoded_other_room)
+            && req.path.contains("/messages")
+        {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [{
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(ev_other_room_msg),
+                        "sender": codec_srv.format_user(peer),
+                        "origin_server_ts": 7100,
+                        "content": { "msgtype": "m.text", "body": "other room while probe gated" }
+                    }]
+                }))
+                .unwrap(),
+            );
+        }
+        if emit_second_batch_srv.load(Ordering::SeqCst) && req.path.contains("/messages") {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [
+                        {
+                            "type": "m.room.message",
+                            "event_id": codec_srv.format_event(ev_fresh_msg_2),
+                            "sender": codec_srv.format_user(peer),
+                            "origin_server_ts": 7000,
+                            "content": { "msgtype": "m.text", "body": "second batch while probe gated" }
+                        },
+                        {
+                            "type": "m.room.message",
+                            "event_id": codec_srv.format_event(ev_fresh_msg),
+                            "sender": codec_srv.format_user(peer),
+                            "origin_server_ts": 6500,
+                            "content": { "msgtype": "m.text", "body": "fresh during 503 probe" }
+                        }
+                    ]
+                }))
+                .unwrap(),
             );
         }
         if emit_fresh_msg_srv.load(Ordering::SeqCst) && req.path.contains("/messages") {
@@ -13029,10 +13078,38 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
     );
 
     // 3. Server advances to `ev_c`, and sync skips `ev_a_404` directly (`B -> C`).
-    //    Gate the probe request while `/messages` returns `ev_fresh_msg`:
-    //    `ev_fresh_msg` MUST ALREADY be committed in `cached_timeline` BEFORE the gated probe is
-    //    released! Then release the probe with 503 -> `has_dirty_rooms()` MUST stay `true` so
-    //    retry recovers automatically and advances `fully_read_event_id` to `ev_c`!
+    //    Gate the probe request while `/messages` returns batch 1 (`ev_fresh_msg`):
+    //    - `ev_fresh_msg` MUST ALREADY be committed in `cached_timeline` BEFORE the probe finishes.
+    //    - A SECOND batch arriving on BOTH `room_id` (`ev_fresh_msg_2`) AND `other_room_id`
+    //      (`ev_other_room_msg`) while the probe remains gated MUST ALSO reconcile and commit
+    //      immediately because the probe runs outside `reconcile_lock`!
+    //    - Then release the probe with 503 -> `has_fully_read_recheck_rooms()` MUST stay `true`
+    //      so the independent recheck worker retries automatically and advances to `ev_c`!
+    let make_other_room = || alkemio_domain::RoomSummary {
+        id: other_room_id,
+        matrix_room_id: codec.format_room(other_room_id),
+        kind: alkemio_domain::RoomKind::Direct,
+        title: "Other Room".into(),
+        topic: None,
+        avatar_mxc: None,
+        unread_count: 1,
+        highlight_count: 0,
+        last_message_id: None,
+        last_message_preview: None,
+        last_message_ts_ms: None,
+        typing_actors: vec![],
+        is_pinned: false,
+        is_muted: false,
+        is_archived: false,
+        draft_text: None,
+        peer_presence: None,
+        fully_read_event_id: None,
+        fully_read_up_to_ts_ms: None,
+        peer_read_event_id: None,
+        peer_read_up_to_ts_ms: None,
+        context: None,
+        capabilities: alkemio_domain::RoomCapabilities::default(),
+    };
     let engine = Arc::new(engine);
     *server_marker.lock().unwrap() = ev_c;
     gate_probe.store(true, Ordering::SeqCst);
@@ -13040,13 +13117,14 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
     fail_probe_with_503.store(true, Ordering::SeqCst);
     emit_fresh_msg.store(true, Ordering::SeqCst);
     acct_store
-        .sync_rooms(&[make_sync_room(Some(ev_c))])
+        .sync_rooms(&[make_sync_room(Some(ev_c)), make_other_room()])
         .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
     let eng_bg = engine.clone();
     let reconcile_task =
         tokio::spawn(async move { eng_bg.reconcile_pending_rooms().await.unwrap() });
     probe_entered.notified().await;
-    // BEFORE releasing the stalled probe, `ev_fresh_msg` MUST ALREADY be committed in SQLite!
+    // BEFORE releasing the stalled probe, batch 1 (`ev_fresh_msg`) MUST ALREADY be committed!
     assert!(
         engine
             .cached_timeline(room_id, None, 20)
@@ -13055,13 +13133,46 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
             .any(|m| m.id == ev_fresh_msg),
         "stalled m.fully_read probe must never hold fetched messages before timeline commit"
     );
+    // STILL WHILE THE PROBE IS GATED: deliver a second batch for BOTH `room_id` and `other_room_id`!
+    // Timeline reconciliation MUST acquire `reconcile_lock` immediately and commit both rooms!
+    emit_second_batch.store(true, Ordering::SeqCst);
+    acct_store
+        .mark_rooms_dirty(&[room_id, other_room_id])
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        engine.reconcile_pending_rooms(),
+    )
+    .await
+    .expect("second timeline batch must NOT block on stalled m.fully_read probe")
+    .unwrap();
+    assert!(
+        engine
+            .cached_timeline(room_id, None, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.id == ev_fresh_msg_2),
+        "second timeline batch on the same room must commit while probe remains gated"
+    );
+    assert!(
+        engine
+            .cached_timeline(other_room_id, None, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.id == ev_other_room_msg),
+        "timeline batch on another room must commit while probe remains gated"
+    );
     release_probe.store(true, Ordering::SeqCst);
     reconcile_task.await.unwrap();
     gate_probe.store(false, Ordering::SeqCst);
     assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 3);
     assert!(
-        acct_store.has_dirty_rooms().unwrap(),
-        "probe-only failed 503 state must keep has_dirty_rooms()==true so background retry wakes"
+        !acct_store.has_dirty_rooms().unwrap(),
+        "timeline reconciliation must be clean after committing batches 1 and 2"
+    );
+    assert!(
+        acct_store.has_fully_read_recheck_rooms().unwrap(),
+        "failed 503 probe must keep has_fully_read_recheck_rooms()==true so background retry wakes"
     );
     assert!(
         acct_store
@@ -13078,6 +13189,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
     assert_eq!(event_a_hits.load(Ordering::SeqCst), 1);
     assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 4);
     assert!(!acct_store.has_dirty_rooms().unwrap());
+    assert!(!acct_store.has_fully_read_recheck_rooms().unwrap());
     let final_room = acct_store.get_room(room_id).unwrap().unwrap();
     assert_eq!(final_room.fully_read_event_id, Some(ev_c));
     assert_eq!(final_room.fully_read_up_to_ts_ms, Some(6000));
