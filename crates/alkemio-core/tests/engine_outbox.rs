@@ -8137,7 +8137,7 @@ async fn deferred_uncertain_login_grant_revoked_once_selector_rollback_succeeds(
     })
     .await
     .expect("timed out waiting for local sign-out event");
-    sub_release.notify_waiters();
+    sub_release.notify_one();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), reg_task)
         .await
         .expect("reg_task timed out");
@@ -14460,21 +14460,16 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
 }
 
 #[tokio::test]
-async fn logout_returning_revoked_session_binds_retry_to_awaited_entry_across_concurrent_session_b()
-{
+async fn logout_handle_binds_retry_even_when_session_b_queues_before_a_retries() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
 
     let a_first_500 = Arc::new(AtomicBool::new(true));
-    let a_retry_started = Arc::new(tokio::sync::Notify::new());
-    let a_retry_release = Arc::new(tokio::sync::Notify::new());
     let b_logout_started = Arc::new(tokio::sync::Notify::new());
     let b_logout_release = Arc::new(tokio::sync::Notify::new());
 
     let a_first_srv = a_first_500.clone();
-    let a_started_srv = a_retry_started.clone();
-    let a_release_srv = a_retry_release.clone();
     let b_started_srv = b_logout_started.clone();
     let b_release_srv = b_logout_release.clone();
     let srv = tokio::spawn(async move {
@@ -14483,8 +14478,6 @@ async fn logout_returning_revoked_session_binds_retry_to_awaited_entry_across_co
                 break;
             };
             let a_first = a_first_srv.clone();
-            let a_started = a_started_srv.clone();
-            let a_release = a_release_srv.clone();
             let b_started = b_started_srv.clone();
             let b_release = b_release_srv.clone();
             tokio::spawn(async move {
@@ -14507,12 +14500,10 @@ async fn logout_returning_revoked_session_binds_retry_to_awaited_entry_across_co
                     if a_first.swap(false, Ordering::SeqCst) {
                         (500, r#"{"error":"transient"}"#)
                     } else {
-                        a_started.notify_waiters();
-                        a_release.notified().await;
                         (200, "{}")
                     }
                 } else if auth == "Bearer at-b" {
-                    b_started.notify_waiters();
+                    b_started.notify_one();
                     b_release.notified().await;
                     (200, "{}")
                 } else {
@@ -14560,16 +14551,13 @@ async fn logout_returning_revoked_session_binds_retry_to_awaited_entry_across_co
         .await
         .unwrap();
 
-    // 1. Session A's first logout fails transiently with HTTP 500, leaving A queued.
-    assert!(engine.logout_returning_revoked_session().await.is_err());
+    // 1. Session A begins logout and its first `finish_logout` fails transiently (HTTP 500),
+    //    leaving A queued in `pending_matrix_logouts`.
+    let handle_a = engine.begin_logout().await.unwrap();
+    assert!(engine.finish_logout(&handle_a).await.is_err());
 
-    // 2. Retry Session A's logout (no active session) and pause while A's `/logout` is in flight.
-    let engine_retry_a = engine.clone();
-    let retry_a_task =
-        tokio::spawn(async move { engine_retry_a.logout_returning_revoked_session().await });
-    a_retry_started.notified().await;
-
-    // 3. While A's retry is still draining, Session B signs in and starts logging out (paused).
+    // 2. BEFORE A even starts retrying, Session B signs in, queues a higher-seq logout, and
+    //    pauses mid-flight inside B's `/logout`.
     engine
         .login_with_session(AuthSession {
             homeserver_url: base.clone(),
@@ -14584,19 +14572,22 @@ async fn logout_returning_revoked_session_binds_retry_to_awaited_entry_across_co
         })
         .await
         .unwrap();
-    let engine_logout_b = engine.clone();
-    let logout_b_task =
-        tokio::spawn(async move { engine_logout_b.logout_returning_revoked_session().await });
+    let handle_b = engine.begin_logout().await.unwrap();
+    let engine_b = engine.clone();
+    let handle_b_task = handle_b.clone();
+    let logout_b_task = tokio::spawn(async move { engine_b.finish_logout(&handle_b_task).await });
     b_logout_started.notified().await;
 
-    // 4. Release ONLY A's retry while B's logout is STILL in flight: A's retry MUST return
-    //    Session A's credentials (never Session B's unrevoked credentials!).
-    a_retry_release.notify_waiters();
-    let a_revoked = retry_a_task
-        .await
-        .unwrap()
-        .expect("retry A should succeed")
-        .expect("retry A should return A's confirmed session");
+    // 3. Now A retries `finish_logout(&handle_a)` while BOTH A and B are in the queue and B is
+    //    paused: A MUST complete immediately without awaiting B and return ONLY A's credentials!
+    let a_revoked = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        engine.finish_logout(&handle_a),
+    )
+    .await
+    .expect("A's retry must not block on B's paused logout")
+    .expect("A's retry should succeed")
+    .expect("A's retry should return A's confirmed session");
     assert_eq!(a_revoked.actor_id, actor_a);
     assert_eq!(a_revoked.access_token, "at-a");
     assert_eq!(a_revoked.refresh_token.as_deref(), Some("rt-a"));
@@ -14605,8 +14596,8 @@ async fn logout_returning_revoked_session_binds_retry_to_awaited_entry_across_co
         "B's logout must still be in flight"
     );
 
-    // 5. Now release B's logout and confirm it returns Session B's credentials.
-    b_logout_release.notify_waiters();
+    // 4. Release B's logout and verify it returns B's credentials.
+    b_logout_release.notify_one();
     let b_revoked = logout_b_task
         .await
         .unwrap()
@@ -14621,7 +14612,178 @@ async fn logout_returning_revoked_session_binds_retry_to_awaited_entry_across_co
 }
 
 #[tokio::test]
-async fn logout_returning_revoked_session_returns_none_after_unconfirmed_unauthenticated_logout() {
+async fn logout_handle_preserves_confirmed_matrix_logout_across_late_orphan_push_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let sub_id = Uuid::new_v4();
+    let sub_started = Arc::new(tokio::sync::Notify::new());
+    let sub_release = Arc::new(tokio::sync::Notify::new());
+    let unsub_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let sub_started_srv = sub_started.clone();
+    let sub_release_srv = sub_release.clone();
+    let unsub_attempts_srv = unsub_attempts.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let sub_started = sub_started_srv.clone();
+            let sub_release = sub_release_srv.clone();
+            let unsub_attempts = unsub_attempts_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp_buf = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = socket.read(&mut tmp_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp_buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+
+                let (status, body) = if path == "/_matrix/client/v3/logout" {
+                    (200, "{}".to_string())
+                } else if path == "/graphql" && req.contains("unsubscribePush") {
+                    let hit = unsub_attempts.fetch_add(1, Ordering::SeqCst);
+                    // Fail BOTH the orphan inline attempt (hit 0) and first logout drain (hit 1),
+                    // then succeed on the retry (hit 2)!
+                    if hit < 2 {
+                        (500, r#"{"error":"transient push glitch"}"#.to_string())
+                    } else {
+                        (200, r#"{"data":{"unsubscribePush":true}}"#.to_string())
+                    }
+                } else if path == "/graphql" && req.contains("subscribePush") {
+                    sub_started.notify_one();
+                    sub_release.notified().await;
+                    (
+                        200,
+                        format!(
+                            r#"{{"data":{{"subscribePush":{{"id":"{sub_id}","transport":"apns","status":"ACTIVE","userAgent":null}}}}}}"#
+                        ),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                format!("127.0.0.1:{port}"),
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", actor.0),
+            device_id: DeviceId("dev-late-push".into()),
+            access_token: "late-push-at".into(),
+            refresh_token: Some("late-push-rt".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+
+    // 1. Start `register_push_token` and pause it mid-request.
+    let engine_reg = engine.clone();
+    let reg_task = tokio::spawn(async move {
+        engine_reg
+            .register_push_token(
+                alkemio_domain::PushTransport::Apns,
+                "apns-token-late",
+                Some("test"),
+            )
+            .await
+    });
+    sub_started.notified().await;
+
+    // 2. Begin logout while `subscribePush` is still in flight, then release `subscribePush` so it
+    //    finishes after local sign-out and queues a late orphan `PendingPushUnsubscribe` that fails 500.
+    let handle = engine.begin_logout().await.unwrap();
+    let engine_finish = engine.clone();
+    let handle_attempt1 = handle.clone();
+    let attempt1_task =
+        tokio::spawn(async move { engine_finish.finish_logout(&handle_attempt1).await });
+    sub_release.notify_one();
+    assert!(reg_task.await.unwrap().is_err());
+
+    // Attempt 1 succeeds on Matrix `/logout` (removing the Matrix entry) but fails on the late
+    // orphan push unsubscribe.
+    assert!(attempt1_task.await.unwrap().is_err());
+
+    // 3. Retry `finish_logout(&handle)`: push cleanup succeeds and `handle` MUST still return the
+    //    confirmed revoked Matrix session!
+    let revoked = engine
+        .finish_logout(&handle)
+        .await
+        .expect("retry finishing late orphan push should succeed")
+        .expect("confirmed Matrix logout session must be preserved across late push retry");
+    assert_eq!(revoked.actor_id, actor);
+    assert_eq!(revoked.access_token, "late-push-at");
+    assert_eq!(revoked.refresh_token.as_deref(), Some("late-push-rt"));
+    assert_eq!(unsub_attempts.load(Ordering::SeqCst), 3);
+
+    srv.abort();
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn logout_handle_returns_none_after_unconfirmed_unauthenticated_logout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
@@ -14703,8 +14865,9 @@ async fn logout_returning_revoked_session_returns_none_after_unconfirmed_unauthe
         .unwrap();
 
     // 1. Terminal `Unauthenticated` fails revocation and removes the entry without confirming it.
+    let handle = engine.begin_logout().await.unwrap();
     let err = engine
-        .logout_returning_revoked_session()
+        .finish_logout(&handle)
         .await
         .expect_err("unconfirmed Unauthenticated logout must error");
     assert!(
@@ -14712,10 +14875,10 @@ async fn logout_returning_revoked_session_returns_none_after_unconfirmed_unauthe
         "expected Unauthenticated, got {err:?}"
     );
 
-    // 2. Subsequent call drains an empty queue and MUST return `Ok(None)` — never `Ok(Some(...))`
-    //    for the unconfirmed grant!
+    // 2. Subsequent `finish_logout(&handle)` drains an empty queue and MUST return `Ok(None)` —
+    //    never `Ok(Some(...))` for the unconfirmed grant!
     let second = engine
-        .logout_returning_revoked_session()
+        .finish_logout(&handle)
         .await
         .expect("subsequent empty drain should return Ok(None)");
     assert!(

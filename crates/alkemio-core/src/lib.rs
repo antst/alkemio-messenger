@@ -772,10 +772,6 @@ struct PendingPushUnsubscribe {
     endpoint: String,
     tokens: PushCleanupTokens,
     in_flight: Arc<InFlightSlot>,
-    /// Populated ONLY after the owning `PendingMatrixLogout` confirmed HTTP 200 Matrix `/logout`
-    /// so a subsequent retry that only finishes push cleanup can still return the confirmed
-    /// revoked session bound to this exact logout entry.
-    confirmed_revoked_session: Option<AuthSession>,
 }
 
 type PendingPushUnsubscribes = HashMap<PushSubKey, PendingPushUnsubscribe>;
@@ -798,8 +794,6 @@ struct PendingUnconfirmedPushCleanup {
     spec: UnconfirmedPushSpec,
     tokens: PushCleanupTokens,
     in_flight: Arc<InFlightSlot>,
-    /// Populated ONLY after the owning `PendingMatrixLogout` confirmed HTTP 200 Matrix `/logout`.
-    confirmed_revoked_session: Option<AuthSession>,
 }
 
 type PendingUnconfirmedPushCleanups = HashMap<PushUnconfirmedKey, PendingUnconfirmedPushCleanup>;
@@ -816,6 +810,19 @@ struct PendingMatrixLogout {
     /// Written ONLY when `cleanup_matrix.logout()` confirms `Ok(())` (never on `Unauthenticated`
     /// or transient failures), bound strictly to this logout entry.
     confirmed_session: Arc<StdMutex<Option<AuthSession>>>,
+}
+
+/// Handle representing a single sign-out operation started by [`MessengerEngine::begin_logout`].
+///
+/// Binds retries strictly to this specific logout entry's `matrix_seq` / `actor_id` and preserves
+/// its confirmed revoked [`AuthSession`] across transient retries (e.g. if Matrix `/logout`
+/// succeeded on attempt 1 while a late orphan push unsubscribe failed and is retried on attempt 2,
+/// or if another session signs in and queues a logout concurrently).
+#[derive(Clone)]
+pub struct LogoutHandle {
+    actor_id: Option<ActorId>,
+    matrix_seq: Option<u64>,
+    confirmed_session: Option<Arc<StdMutex<Option<AuthSession>>>>,
 }
 
 struct ActiveCall {
@@ -1631,7 +1638,6 @@ impl MessengerEngine {
                                     endpoint: endpoint.clone(),
                                     tokens: tokens.clone(),
                                     in_flight,
-                                    confirmed_revoked_session: None,
                                 },
                             );
                             completed.remove(&sub_key);
@@ -1666,7 +1672,6 @@ impl MessengerEngine {
                                     spec: spec.clone(),
                                     tokens: tokens.clone(),
                                     in_flight,
-                                    confirmed_revoked_session: None,
                                 },
                             );
                             old_unconfirmed.push((key, entry_seq, spec, tokens, in_flight_guard));
@@ -2158,7 +2163,7 @@ impl MessengerEngine {
                 )
                 .await;
                 self.drain_pending_login_revocations().await?;
-                let _ = self.drain_pending_logout_cleanups(None).await?;
+                self.drain_pending_logout_cleanups(None, None).await?;
 
                 // 3. Sticky non-consuming read: Retry NEVER silently acknowledges an unconfirmable
                 //    remote activation/revocation; only explicit `force_shutdown()` ("Quit Anyway")
@@ -3829,7 +3834,6 @@ impl MessengerEngine {
                                     spec,
                                     tokens: PushCleanupTokens::Static(used_bearer),
                                     in_flight: InFlightSlot::new(),
-                                    confirmed_revoked_session: None,
                                 });
                         }
                     }
@@ -3886,7 +3890,6 @@ impl MessengerEngine {
                                         endpoint: device_token.clone(),
                                         tokens: PushCleanupTokens::Static(used_bearer),
                                         in_flight: InFlightSlot::new(),
-                                        confirmed_revoked_session: None,
                                     });
                                 return Err(err);
                             }
@@ -3924,16 +3927,17 @@ impl MessengerEngine {
     ///    returned `LogoutTokenProvider`, which coalesces onto any already-in-flight refresh
     ///    (never reusing a single-use Hydra refresh token) and refreshes expired idle bearers
     pub async fn logout(&self) -> DomainResult<()> {
-        let _ = self.logout_returning_revoked_session().await?;
+        let handle = self.begin_logout().await?;
+        let _ = self.finish_logout(&handle).await?;
         Ok(())
     }
 
-    /// Signs out locally and remotely, returning the exact final `AuthSession` credential pair
-    /// held by the logout provider AFTER any in-flight adoption or mid-logout OAuth token rotation.
-    ///
-    /// If logout fails transiently and is retried on the same engine, the provider from the
-    /// displaced session is preserved across retries and cleared from memory once logout succeeds.
-    pub async fn logout_returning_revoked_session(&self) -> DomainResult<Option<AuthSession>> {
+    /// Performs local sign-out (clearing stored credentials, stopping workers, and queuing
+    /// remote Matrix + push cleanups) and returns a [`LogoutHandle`] bound to this specific
+    /// logout operation. Call [`Self::finish_logout`] (retrying on transient network/5xx errors
+    /// with the same handle) to complete remote revocation and obtain the exact confirmed
+    /// post-rotation [`AuthSession`].
+    pub async fn begin_logout(&self) -> DomainResult<LogoutHandle> {
         // Run the entire local sign-out phase in a detached task owning `lifecycle_guard`
         // (matching `activate_session_locked` cancel-safety):
         // - `tokens.take_session_for_logout()` runs FIRST as the ONLY fallible step: if
@@ -3977,7 +3981,7 @@ impl MessengerEngine {
             let current_actor = logout_ctx.as_ref().map(|(s, _)| s.actor_id);
 
             // Infallible local teardown (zero `?` returns after credentials are deleted):
-            let drained_calls = {
+            let (drained_calls, handle) = {
                 let mut rt_guard = runtime.write().await;
                 if let Some(prev_rt) = rt_guard.take() {
                     let _ = prev_rt.cancel_tx.send_replace(true);
@@ -4005,7 +4009,6 @@ impl MessengerEngine {
                                     endpoint,
                                     tokens: PushCleanupTokens::Logout(provider.clone()),
                                     in_flight: InFlightSlot::new(),
-                                    confirmed_revoked_session: None,
                                 },
                             );
                             queued_pushes.push((sub_key, seq));
@@ -4029,7 +4032,6 @@ impl MessengerEngine {
                                     spec,
                                     tokens: PushCleanupTokens::Logout(provider.clone()),
                                     in_flight: InFlightSlot::new(),
-                                    confirmed_revoked_session: None,
                                 },
                             );
                             queued_unconfirmed.push((unconf_key, seq));
@@ -4037,8 +4039,9 @@ impl MessengerEngine {
                     }
                 }
                 drop(unconf_guard);
-                if let Some((session, provider)) = logout_ctx {
+                let handle = if let Some((session, provider)) = logout_ctx {
                     let matrix_seq = push_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let confirmed_session = Arc::new(StdMutex::new(None));
                     pending_matrix_logouts
                         .lock()
                         .await
@@ -4050,10 +4053,21 @@ impl MessengerEngine {
                             queued_pushes,
                             queued_unconfirmed,
                             in_flight: InFlightSlot::new(),
-                            confirmed_session: Arc::new(StdMutex::new(None)),
+                            confirmed_session: confirmed_session.clone(),
                         });
-                }
-                calls
+                    LogoutHandle {
+                        actor_id: current_actor,
+                        matrix_seq: Some(matrix_seq),
+                        confirmed_session: Some(confirmed_session),
+                    }
+                } else {
+                    LogoutHandle {
+                        actor_id: None,
+                        matrix_seq: None,
+                        confirmed_session: None,
+                    }
+                };
+                (calls, handle)
             };
             if let Ok(mut guard) = active_store.write() {
                 *guard = None;
@@ -4069,10 +4083,10 @@ impl MessengerEngine {
                     let _ = hb.join.await;
                 }
             }
-            Ok::<_, DomainError>(current_actor)
+            Ok::<_, DomainError>(handle)
         });
 
-        let current_actor = local_logout_task
+        let handle = local_logout_task
             .await
             .map_err(|e| DomainError::Protocol(format!("local logout task failed: {e}")))??;
         // If `take_session_for_logout()` reconciled an earlier `RestoreHead`, immediately
@@ -4105,26 +4119,46 @@ impl MessengerEngine {
         }
         // `lifecycle_lock` is now released: local sign-out is complete and the next sign-in
         // can proceed immediately even if remote revocation below is slow or stalled.
-        self.drain_pending_logout_cleanups(current_actor).await
+        Ok(handle)
+    }
+
+    /// Completes remote Matrix + push cleanup for `handle`, returning the exact confirmed
+    /// post-rotation [`AuthSession`] ONLY if `handle`'s own Matrix `/logout` succeeded (`Ok(())`).
+    ///
+    /// Safe to retry with the same `handle` on transient errors without ever returning another
+    /// session's credentials or losing an already-confirmed Matrix logout across late push retries.
+    pub async fn finish_logout(&self, handle: &LogoutHandle) -> DomainResult<Option<AuthSession>> {
+        self.drain_pending_logout_cleanups(handle.actor_id, handle.matrix_seq)
+            .await?;
+        Ok(handle
+            .confirmed_session
+            .as_ref()
+            .and_then(|slot| slot.lock().ok().and_then(|guard| guard.clone())))
     }
 
     async fn drain_pending_logout_cleanups(
         &self,
         current_actor: Option<ActorId>,
-    ) -> DomainResult<Option<AuthSession>> {
+        target_matrix_seq: Option<u64>,
+    ) -> DomainResult<()> {
         // Run Phase 1 (Matrix call-leave & device logout) and Phase 2 (GraphQL `unsubscribePush`)
         // CONCURRENTLY via `tokio::join!` so a stalled Matrix OAuth retry after a lost response
         // NEVER blocks GraphQL `unsubscribePush` from immediately using a still-usable bearer
         // (server-go#263 D7).
         let matrix_phase = async {
             let mut matrix_err: Option<DomainError> = None;
-            let mut confirmed_sessions: Vec<(u64, AuthSession)> = Vec::new();
             let (sync_matrix, bg_matrix) = {
                 let pending = self.pending_matrix_logouts.lock().await;
                 let mut sync_items = Vec::new();
                 let mut bg_items = Vec::new();
                 for item in pending.iter() {
-                    if current_actor.is_none() || current_actor == Some(item.session.actor_id) {
+                    let is_target = match target_matrix_seq {
+                        Some(seq) => item.seq == seq,
+                        None => {
+                            current_actor.is_none() || current_actor == Some(item.session.actor_id)
+                        }
+                    };
+                    if is_target {
                         sync_items.push(item.clone());
                     } else if let ClaimOutcome::Claimed(guard) = item.in_flight.try_claim() {
                         bg_items.push((item.clone(), guard));
@@ -4156,8 +4190,6 @@ impl MessengerEngine {
             }
             let mut matrix_join = JoinSet::new();
             for item in sync_matrix {
-                let seq = item.seq;
-                let confirmed_slot = item.confirmed_session.clone();
                 let http = self.http.clone();
                 let data_dir = self.config.data_dir.clone();
                 let pending_matrix = self.pending_matrix_logouts.clone();
@@ -4165,7 +4197,7 @@ impl MessengerEngine {
                 let pending_unconf = self.pending_unconfirmed_push_cleanups.clone();
                 let ambiguous_rev = self.ambiguous_login_activation.clone();
                 matrix_join.spawn(async move {
-                    let res = run_or_coalesce_matrix_logout(
+                    run_or_coalesce_matrix_logout(
                         item,
                         http,
                         data_dir,
@@ -4174,23 +4206,13 @@ impl MessengerEngine {
                         pending_unconf,
                         ambiguous_rev,
                     )
-                    .await;
-                    let confirmed = if res.is_ok() {
-                        confirmed_slot.lock().ok().and_then(|guard| guard.clone())
-                    } else {
-                        None
-                    };
-                    (seq, confirmed, res)
+                    .await
                 });
             }
-            while let Some(joined) = matrix_join.join_next().await {
-                match joined {
-                    Ok((seq, confirmed, Ok(()))) => {
-                        if let Some(sess) = confirmed {
-                            confirmed_sessions.push((seq, sess));
-                        }
-                    }
-                    Ok((_, _, Err(err))) => {
+            while let Some(res) = matrix_join.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
                         if matrix_err.is_none() {
                             matrix_err = Some(err);
                         }
@@ -4203,12 +4225,11 @@ impl MessengerEngine {
                     }
                 }
             }
-            (matrix_err, confirmed_sessions)
+            matrix_err
         };
 
         let push_phase = async {
             let mut push_err: Option<DomainError> = None;
-            let mut confirmed_push_sessions: Vec<(u64, AuthSession)> = Vec::new();
             // Wait for any already-executing `register_push_token` tasks matching `current_actor`
             // (or all active registrations when `current_actor == None`) to finish installing or
             // queuing orphan cleanups. Registrations merely waiting on another actor's endpoint
@@ -4251,7 +4272,6 @@ impl MessengerEngine {
                                 entry.endpoint.clone(),
                                 entry.tokens.clone(),
                                 entry.in_flight.clone(),
-                                entry.confirmed_revoked_session.clone(),
                             ));
                         } else if let ClaimOutcome::Claimed(guard) = entry.in_flight.try_claim() {
                             bg_items.push((
@@ -4279,7 +4299,6 @@ impl MessengerEngine {
                             entry.spec.clone(),
                             entry.tokens.clone(),
                             entry.in_flight.clone(),
-                            entry.confirmed_revoked_session.clone(),
                         ));
                     } else if let ClaimOutcome::Claimed(guard) = entry.in_flight.try_claim() {
                         bg_unconf_items.push((
@@ -4341,9 +4360,7 @@ impl MessengerEngine {
                 });
             }
             let mut push_join = JoinSet::new();
-            for (sub_key, item_seq, endpoint, tokens_for_id, in_flight, confirmed_revoked) in
-                sync_push
-            {
+            for (sub_key, item_seq, endpoint, tokens_for_id, in_flight) in sync_push {
                 let http = self.http.clone();
                 let gql = self.config.graphql_url.clone();
                 let push_locks = self.push_locks.clone();
@@ -4351,7 +4368,7 @@ impl MessengerEngine {
                 let pending_push = self.pending_push_unsubscribes.clone();
                 let completed = self.completed_orphan_unsubscribes.clone();
                 push_join.spawn(async move {
-                    let res = run_or_coalesce_push_unsubscribe(
+                    run_or_coalesce_push_unsubscribe(
                         sub_key,
                         item_seq,
                         endpoint,
@@ -4364,20 +4381,17 @@ impl MessengerEngine {
                         pending_push,
                         completed,
                     )
-                    .await;
-                    (item_seq, confirmed_revoked, res)
+                    .await
                 });
             }
-            for (unconf_key, item_seq, spec, tokens_for_id, in_flight, confirmed_revoked) in
-                sync_unconf
-            {
+            for (unconf_key, item_seq, spec, tokens_for_id, in_flight) in sync_unconf {
                 let http = self.http.clone();
                 let gql = self.config.graphql_url.clone();
                 let push_locks = self.push_locks.clone();
                 let push_subs = self.active_push_subscriptions.clone();
                 let pending_unconf = self.pending_unconfirmed_push_cleanups.clone();
                 push_join.spawn(async move {
-                    let res = run_or_coalesce_unconfirmed_push_cleanup(
+                    run_or_coalesce_unconfirmed_push_cleanup(
                         unconf_key,
                         item_seq,
                         spec,
@@ -4389,18 +4403,13 @@ impl MessengerEngine {
                         push_subs,
                         pending_unconf,
                     )
-                    .await;
-                    (item_seq, confirmed_revoked, res)
+                    .await
                 });
             }
-            while let Some(joined) = push_join.join_next().await {
-                match joined {
-                    Ok((seq, confirmed, Ok(()))) => {
-                        if let Some(sess) = confirmed {
-                            confirmed_push_sessions.push((seq, sess));
-                        }
-                    }
-                    Ok((_, _, Err(err))) => {
+            while let Some(res) = push_join.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
                         if push_err.is_none() {
                             push_err = Some(err);
                         }
@@ -4414,20 +4423,14 @@ impl MessengerEngine {
                     }
                 }
             }
-            (push_err, confirmed_push_sessions)
+            push_err
         };
 
-        let ((matrix_err, matrix_sessions), (push_err, push_sessions)) =
-            tokio::join!(matrix_phase, push_phase);
+        let (matrix_err, push_err) = tokio::join!(matrix_phase, push_phase);
         if let Some(err) = matrix_err.or(push_err) {
             return Err(err);
         }
-        let confirmed = matrix_sessions
-            .into_iter()
-            .max_by_key(|(seq, _)| *seq)
-            .or_else(|| push_sessions.into_iter().max_by_key(|(seq, _)| *seq))
-            .map(|(_, sess)| sess);
-        Ok(confirmed)
+        Ok(())
     }
 
     // ---- Internal Workers (must hold `lifecycle_lock`) ----
@@ -5789,8 +5792,7 @@ async fn execute_pending_matrix_logout(
                 .retain(|e| e.seq != item.seq);
             // Matrix `/logout` revoked the refresh grant while the current bearer remains valid
             // on `/graphql` until expiry (server-go#263 D7). Immediately switch all of this
-            // logout's exact `seq` entries to `Static` so entering the 60s leeway never fails,
-            // and attach `final_session` ONLY after confirmed Matrix `/logout` success.
+            // logout's exact `seq` entries to `Static` so entering the 60s leeway never fails.
             if let Some(tok) = final_session.as_ref().map(|s| s.access_token.clone()) {
                 if !item.queued_pushes.is_empty() {
                     let mut pending = pending_push_unsubscribes.lock().await;
@@ -5799,7 +5801,6 @@ async fn execute_pending_matrix_logout(
                             && slot.seq == push_seq
                         {
                             slot.tokens = PushCleanupTokens::Static(tok.clone());
-                            slot.confirmed_revoked_session = final_session.clone();
                         }
                     }
                 }
@@ -5810,7 +5811,6 @@ async fn execute_pending_matrix_logout(
                             && slot.seq == *unconf_seq
                         {
                             slot.tokens = PushCleanupTokens::Static(tok.clone());
-                            slot.confirmed_revoked_session = final_session.clone();
                         }
                     }
                 }

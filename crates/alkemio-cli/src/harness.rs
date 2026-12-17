@@ -133,6 +133,10 @@ pub async fn logout_with_retry(engine: &MessengerEngine) -> DomainResult<()> {
 
 /// Like [`logout_with_retry`], returning the exact final `AuthSession` credential pair held
 /// by the logout provider AFTER any in-flight adoption or mid-logout OAuth token rotation.
+///
+/// Acquires a [`alkemio_core::LogoutHandle`] once via `begin_logout()` and retries
+/// `finish_logout(&handle)` with that exact handle so retries stay strictly bound to this
+/// logout entry and never lose a confirmed Matrix revocation across late push retries.
 pub async fn logout_with_retry_returning_session(
     engine: &MessengerEngine,
 ) -> DomainResult<Option<AuthSession>> {
@@ -142,8 +146,18 @@ pub async fn logout_with_retry_returning_session(
         Duration::from_secs(1),
     ];
     let mut attempt = 0;
+    let handle = loop {
+        match engine.begin_logout().await {
+            Ok(h) => break h,
+            Err(err) if is_retryable_logout_err(&err) && attempt < backoffs.len() => {
+                tokio::time::sleep(backoffs[attempt]).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
     loop {
-        match engine.logout_returning_revoked_session().await {
+        match engine.finish_logout(&handle).await {
             Ok(session) => return Ok(session),
             Err(err) if is_retryable_logout_err(&err) && attempt < backoffs.len() => {
                 tokio::time::sleep(backoffs[attempt]).await;
