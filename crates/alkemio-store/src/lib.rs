@@ -256,6 +256,7 @@ pub struct PendingEditRefresh {
     pub dirty_rev: i64,
     pub event_write_seq: i64,
     pub fg_edit_commit_seq: i64,
+    pub history_read_ticket: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -752,8 +753,15 @@ impl LocalStore {
         let mut mutated_rooms = Vec::new();
         let mut seen = HashSet::new();
         for &(room_id, rxn_id) in reactions {
-            if !mark_redacted_reactions_on(&tx, &room_id.0.to_string(), &[rxn_id], None, None)?
-                .is_empty()
+            if !mark_redacted_reactions_on(
+                &tx,
+                &room_id.0.to_string(),
+                &[rxn_id],
+                None,
+                None,
+                true,
+            )?
+            .is_empty()
                 && seen.insert(room_id)
             {
                 mutated_rooms.push(room_id);
@@ -815,6 +823,7 @@ impl LocalStore {
             redacted_reactions,
             None,
             Some((expected_max_write_seq, &mut tracked_self_revs)),
+            false,
         )?
         .is_empty();
         let now = now_ms();
@@ -830,6 +839,7 @@ impl LocalStore {
             false,
             None,
             Some((expected_max_write_seq, &mut tracked_self_revs)),
+            false,
             now,
         )?;
         tx.commit().map_err(sql_err)?;
@@ -863,7 +873,8 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
             let mut mutated_for_event =
-                !clear_cached_my_reaction_on(&tx, &room_key, *event_id, None, None)?.is_empty();
+                !clear_cached_my_reaction_on(&tx, &room_key, *event_id, None, None, true)?
+                    .is_empty();
             let deleted_my_rxn = tx
                 .execute(
                     "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
@@ -1250,9 +1261,12 @@ impl LocalStore {
     }
 
     /// Atomically tombstones a known reaction redaction (`toggle_reaction`), removes its
-    /// ownership row from `room_my_reactions`, marks any matching `room_relation_targets`
-    /// row with `is_reaction = 1`, and clears stale `reacted_by_me` / `my_reaction_event_id`
-    /// from any cached parent message in `messages`.
+    /// ownership row from `room_my_reactions`, and marks any matching `room_relation_targets`
+    /// row with `is_reaction = 1` so neither this call nor a subsequent Sliding Sync delivery
+    /// of the same redaction ever suppresses legacy edited bodies on the target message.
+    /// Deliberately leaves `messages` reaction counts untouched because `toggle_reaction`
+    /// immediately follows with `reserve_event_mutation` -> `/event` refresh (or
+    /// `apply_my_reaction_delta` on 503).
     pub fn record_reaction_redaction(
         &self,
         room_id: RoomId,
@@ -1261,7 +1275,24 @@ impl LocalStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
-        let _ = mark_redacted_reactions_on(&tx, &room_key, &[reaction_event_id], None, None)?;
+        let rxn_key = reaction_event_id.0.to_string();
+        tx.execute(
+            "INSERT INTO room_redacted_events (room_id, event_id, is_reaction)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT(room_id, event_id) DO UPDATE SET is_reaction = 1",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "UPDATE room_relation_targets SET is_reaction = 1 WHERE room_id = ?1 AND relation_event_id = ?2",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(())
     }
@@ -1720,7 +1751,7 @@ impl LocalStore {
         // in the same transaction so removed ownership rows never mis-hydrate another user's
         // remaining reaction with the same emoji key as ours AND unknown-parent redacted
         // reactions carry `is_reaction = 1` before explicit redaction pre-application runs.
-        let _ = mark_redacted_reactions_on(&tx, &room_key, redacted_reactions, None, None)?;
+        let _ = mark_redacted_reactions_on(&tx, &room_key, redacted_reactions, None, None, false)?;
         let mut preview_cleared = preapply_wire_redactions_on(
             &tx,
             &room_key,
@@ -1729,6 +1760,7 @@ impl LocalStore {
             true,
             None,
             None,
+            false,
             now_ms(),
         )?
         .0;
@@ -2533,6 +2565,7 @@ impl LocalStore {
         let conn = self.lock()?;
         let event_write_seq = current_event_write_seq(&conn)?;
         let fg_edit_commit_seq = current_fg_edit_commit_seq(&conn)?;
+        let history_read_ticket = current_history_read_ticket(&conn)?;
         let mut stmt = conn
             .prepare(
                 "SELECT p.room_id, p.event_id, r.membership_gen, p.dirty_rev
@@ -2564,6 +2597,7 @@ impl LocalStore {
                 dirty_rev,
                 event_write_seq,
                 fg_edit_commit_seq,
+                history_read_ticket,
             })
         })
         .collect()
@@ -2612,7 +2646,27 @@ impl LocalStore {
                 // commit bumped `fg_edit_commit_rev` or `write_rev`.
                 return Ok(EditRefreshCommitOutcome::RetryStaleConflict);
             }
-            let (stored, preview_cleared) = upsert_message_with_edit_on(&tx, it, applied_edit_id)?;
+            // If a fresher foreground history read committed newer reaction aggregates while
+            // this worker was waiting on `/m.replace` (`read_rev > target.history_read_ticket`),
+            // preserve those fresher cached reactions while applying the resolved edit body!
+            let mut item_to_store = it.clone();
+            if item_to_store.content != MessageContent::Redacted
+                && event_read_rev_exceeds(&tx, &room_key, &event_key, target.history_read_ticket)?
+                && let Some(cached_raw) = tx
+                    .query_row(
+                        "SELECT item_json FROM messages WHERE id = ?1 AND room_id = ?2",
+                        params![event_key, room_key],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+                && let Ok(cached_item) = serde_json::from_str::<TimelineItem>(&cached_raw)
+                && cached_item.content != MessageContent::Redacted
+            {
+                item_to_store.reactions = cached_item.reactions;
+            }
+            let (stored, preview_cleared) =
+                upsert_message_with_edit_on(&tx, &item_to_store, applied_edit_id)?;
             summary_updated |= preview_cleared;
             if let Some(clean) = stored {
                 let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
@@ -2884,6 +2938,7 @@ impl LocalStore {
             redacted_reactions,
             Some(&page_item_ids),
             None,
+            true,
         )?
         .into_iter()
         .collect();
@@ -2897,6 +2952,7 @@ impl LocalStore {
             true,
             Some(&page_item_ids),
             None,
+            true,
             now_ms(),
         )?;
         rxn_mutated_ids.extend(prepass_rxn_mutated);
@@ -4587,6 +4643,7 @@ fn clear_cached_my_reaction_on(
     rxn_id: MessageId,
     skip_bump_ids: Option<&HashSet<MessageId>>,
     mut self_write_tracker: Option<SelfWriteRevTracker<'_>>,
+    mark_dirty_target: bool,
 ) -> DomainResult<Vec<MessageId>> {
     let rxn_key = rxn_id.0.to_string();
     let known_target: Option<String> = conn
@@ -4639,26 +4696,38 @@ fn clear_cached_my_reaction_on(
         let mut changed = false;
         for group in &mut item.reactions {
             if group.my_reaction_event_id == Some(rxn_id) {
+                // Clear ONLY local ownership (`reacted_by_me` + `my_reaction_event_id`) without
+                // guessing a `count` decrement: if a prior history fetch already received the
+                // post-redaction server aggregate (`count = 1` for a remaining peer), subtracting
+                // here would erroneously drop `1 -> 0` and hide the peer's reaction! Instead,
+                // mark the off-page parent in `room_dirty_targets` so reconciliation refreshes
+                // the authoritative server count cleanly.
                 group.reacted_by_me = false;
                 group.my_reaction_event_id = None;
-                group.count = group.count.saturating_sub(1);
                 changed = true;
             }
         }
         if changed {
-            item.reactions.retain(|g| g.count > 0);
             let updated = serde_json::to_string(&item).map_err(ser_err)?;
             conn.execute(
                 "UPDATE messages SET item_json = ?1 WHERE room_id = ?2 AND id = ?3",
                 params![updated, room_key, msg_key],
             )
             .map_err(sql_err)?;
-            // Advance `write_rev` so a delayed history response started before this redaction
-            // cannot overwrite the decremented reaction count with a stale server aggregate.
-            // If `self_write_tracker` was supplied, check against `max(base_seq, prior_self_rev)`
-            // and update the map in place so removing 2+ reactions from the same message in one
-            // backfill pass tracks every self-bump cleanly without treating itself as concurrent!
             if !skip_bump_ids.is_some_and(|set| set.contains(&item.id)) {
+                if mark_dirty_target {
+                    let target_dirty_rev = allocate_dirty_target_rev_on(conn)?;
+                    conn.execute(
+                        r#"
+                        INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev)
+                        VALUES (?1, ?2, ?3)
+                        ON CONFLICT(room_id, event_id) DO UPDATE SET
+                            dirty_rev = excluded.dirty_rev
+                        "#,
+                        params![room_key, msg_key, target_dirty_rev],
+                    )
+                    .map_err(sql_err)?;
+                }
                 let no_concurrent_writer = self_write_tracker
                     .as_ref()
                     .map(|(base_seq, tracked)| {
@@ -4686,6 +4755,7 @@ fn mark_redacted_reactions_on(
     redacted_reactions: &[MessageId],
     skip_bump_ids: Option<&HashSet<MessageId>>,
     mut self_write_tracker: Option<SelfWriteRevTracker<'_>>,
+    mark_dirty_target: bool,
 ) -> DomainResult<Vec<MessageId>> {
     let mut mutated_ids = Vec::new();
     for &rxn_id in redacted_reactions {
@@ -4699,6 +4769,7 @@ fn mark_redacted_reactions_on(
             rxn_id,
             skip_bump_ids,
             sub_tracker,
+            mark_dirty_target,
         )?);
         conn.execute(
             "INSERT INTO room_redacted_events (room_id, event_id, is_reaction)
@@ -4721,6 +4792,7 @@ fn mark_redacted_reactions_on(
     Ok(mutated_ids)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_single_redaction_on(
     conn: &Connection,
     room_key: &str,
@@ -4728,11 +4800,18 @@ fn apply_single_redaction_on(
     allow_room_wide_legacy: bool,
     skip_bump_ids: Option<&HashSet<MessageId>>,
     self_write_tracker: Option<SelfWriteRevTracker<'_>>,
+    mark_dirty_target: bool,
     now: i64,
 ) -> DomainResult<(bool, bool, Vec<MessageId>)> {
     let event_key = event_id.0.to_string();
-    let rxn_mutated_ids =
-        clear_cached_my_reaction_on(conn, room_key, event_id, skip_bump_ids, self_write_tracker)?;
+    let rxn_mutated_ids = clear_cached_my_reaction_on(
+        conn,
+        room_key,
+        event_id,
+        skip_bump_ids,
+        self_write_tracker,
+        mark_dirty_target,
+    )?;
     let mut mutated = !rxn_mutated_ids.is_empty();
     conn.execute(
         "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
@@ -4803,6 +4882,7 @@ fn preapply_wire_redactions_with_mutation_on(
     allow_room_wide_legacy: bool,
     skip_bump_ids: Option<&HashSet<MessageId>>,
     mut self_write_tracker: Option<SelfWriteRevTracker<'_>>,
+    mark_dirty_target: bool,
     now: i64,
 ) -> DomainResult<(bool, bool, Vec<MessageId>)> {
     let mut mutated_timeline = false;
@@ -4823,6 +4903,7 @@ fn preapply_wire_redactions_with_mutation_on(
             allow_room_wide_legacy,
             skip_bump_ids,
             sub_tracker,
+            mark_dirty_target,
             now,
         )?;
         mutated_timeline |= mutated;
@@ -4840,6 +4921,7 @@ fn preapply_wire_redactions_with_mutation_on(
             allow_room_wide_legacy,
             skip_bump_ids,
             sub_tracker,
+            mark_dirty_target,
             now,
         )?;
         mutated_timeline |= mutated;
@@ -4862,6 +4944,7 @@ fn preapply_wire_redactions_on(
     allow_room_wide_legacy: bool,
     skip_bump_ids: Option<&HashSet<MessageId>>,
     self_write_tracker: Option<SelfWriteRevTracker<'_>>,
+    mark_dirty_target: bool,
     now: i64,
 ) -> DomainResult<(bool, Vec<MessageId>)> {
     let (_, cleared, rxn_ids) = preapply_wire_redactions_with_mutation_on(
@@ -4872,6 +4955,7 @@ fn preapply_wire_redactions_on(
         allow_room_wide_legacy,
         skip_bump_ids,
         self_write_tracker,
+        mark_dirty_target,
         now,
     )?;
     Ok((cleared, rxn_ids))
@@ -5289,6 +5373,24 @@ fn bump_fg_edit_commit_rev_on(
     )
     .map_err(sql_err)?;
     Ok(next)
+}
+
+fn event_read_rev_exceeds(
+    conn: &Connection,
+    room_key: &str,
+    event_key: &str,
+    max_read_ticket: i64,
+) -> DomainResult<bool> {
+    let read_rev: i64 = conn
+        .query_row(
+            "SELECT read_rev FROM room_event_write_revs WHERE room_id = ?1 AND event_id = ?2",
+            params![room_key, event_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .unwrap_or(0);
+    Ok(read_rev > max_read_ticket)
 }
 
 fn current_history_read_ticket(conn: &Connection) -> DomainResult<i64> {
@@ -7600,8 +7702,10 @@ mod tests {
 
         // 1c5e. Foreground history redacted `m.reaction` clears stale `reacted_by_me` and
         //       `my_reaction_event_id` on cached parent messages EVEN WHEN the parent is outside
-        //       the fetched `/messages` page, AND advances `write_rev` so a delayed history
-        //       response started BEFORE the redaction cannot restore the old reaction count!
+        //       the fetched `/messages` page, NEVER undercounts a remaining peer's `count = 1`
+        //       to `0`, queues the off-page parent in `room_dirty_targets` for authoritative
+        //       count refresh, AND advances `write_rev` so a delayed pre-redaction history
+        //       response cannot restore `reacted_by_me = true`!
         let rxn_parent_id = MessageId(Uuid::new_v4());
         let rxn_keep_peer = MessageId(Uuid::new_v4());
         let rxn_drop_zero = MessageId(Uuid::new_v4());
@@ -7609,7 +7713,7 @@ mod tests {
         rxn_parent.reactions = vec![
             ReactionGroup {
                 key: "👍".into(),
-                count: 2,
+                count: 1,
                 reacted_by_me: true,
                 my_reaction_event_id: Some(rxn_keep_peer),
             },
@@ -7640,20 +7744,33 @@ mod tests {
             )
             .unwrap();
         let rxn_parent_after = store.get_message(room_id, rxn_parent_id).unwrap().unwrap();
-        assert_eq!(rxn_parent_after.reactions.len(), 1);
+        assert_eq!(
+            rxn_parent_after.reactions.len(),
+            2,
+            "redaction cleanup must clear ownership without guessing a count decrement that could delete a remaining peer's reaction"
+        );
         assert_eq!(rxn_parent_after.reactions[0].key, "👍");
         assert_eq!(rxn_parent_after.reactions[0].count, 1);
         assert!(!rxn_parent_after.reactions[0].reacted_by_me);
         assert_eq!(rxn_parent_after.reactions[0].my_reaction_event_id, None);
-        // Delayed history response started BEFORE the redaction carries stale server aggregate
-        // `count = 2` -> MUST NOT restore `count = 2`!
+        assert!(!rxn_parent_after.reactions[1].reacted_by_me);
+        assert_eq!(rxn_parent_after.reactions[1].my_reaction_event_id, None);
+        assert!(
+            store
+                .list_dirty_targets(room_id)
+                .unwrap()
+                .contains(&rxn_parent_id),
+            "off-page reaction parent must be marked dirty so reconciliation refreshes authoritative count"
+        );
+        // Delayed history response started BEFORE the redaction carries stale `reacted_by_me = true`
+        // -> MUST NOT overwrite our cleared ownership!
         let mut stale_aggregate_parent =
             sample_echo(room_id, rxn_parent_id, "reacted parent off page");
         stale_aggregate_parent.reactions = vec![ReactionGroup {
             key: "👍".into(),
             count: 2,
-            reacted_by_me: false,
-            my_reaction_event_id: None,
+            reacted_by_me: true,
+            my_reaction_event_id: Some(rxn_keep_peer),
         }];
         let (delayed_out, _) = store
             .upsert_messages_batch_fenced(
@@ -7666,18 +7783,9 @@ mod tests {
                 &[],
             )
             .unwrap();
-        assert_eq!(
-            delayed_out[0].reactions[0].count, 1,
-            "delayed pre-redaction history response must not restore removed reaction count"
-        );
-        assert_eq!(
-            store
-                .get_message(room_id, rxn_parent_id)
-                .unwrap()
-                .unwrap()
-                .reactions[0]
-                .count,
-            1
+        assert!(
+            !delayed_out[0].reactions[0].reacted_by_me && delayed_out[0].reactions[0].count == 1,
+            "delayed pre-redaction history response must not overwrite cleared reaction ownership"
         );
 
         // 1c5f. Unreact + `/event` 503 fallback MUST NOT double-decrement: `record_reaction_redaction`
@@ -7821,8 +7929,8 @@ mod tests {
         stale_sp_parent.reactions = vec![ReactionGroup {
             key: "👍".into(),
             count: 2,
-            reacted_by_me: false,
-            my_reaction_event_id: None,
+            reacted_by_me: true,
+            my_reaction_event_id: Some(sp_rxn_event_id),
         }];
         let (older_sp_out, _) = store
             .upsert_messages_batch_fenced(
@@ -7835,9 +7943,10 @@ mod tests {
                 &[],
             )
             .unwrap();
-        assert_eq!(
-            older_sp_out[0].reactions[0].count, 1,
-            "same-page failed /m.replace early-return must still advance write_rev so older read cannot restore reaction count"
+        assert!(
+            !older_sp_out[0].reactions[0].reacted_by_me
+                && older_sp_out[0].reactions[0].my_reaction_event_id.is_none(),
+            "same-page failed /m.replace early-return must still advance write_rev so older read cannot restore removed reaction ownership"
         );
         if let Some(p) = store
             .snapshot_pending_edit_refreshes()
@@ -8015,6 +8124,68 @@ mod tests {
             "final backfill commit must not overwrite a fresher foreground history read committed after per-page cleanup"
         );
         store.delete_message(ov_parent_id).unwrap();
+
+        // (e) Edit worker vs fresher foreground history reactions:
+        //     Edit worker snapshots `ew_pending` (capturing `history_read_ticket`), then a newer
+        //     foreground history read commits `🔥 count = 4` (advancing `read_rev`), then the
+        //     edit worker completes with resolved edit `"authoritative edit body"` carrying older
+        //     `🔥 count = 1` -> MUST apply `"authoritative edit body"` AND preserve `🔥 count = 4`!
+        let ew_msg_id = MessageId(Uuid::new_v4());
+        let ew_edit_id = MessageId(Uuid::new_v4());
+        let ew_initial = sample_echo(room_id, ew_msg_id, "unedited original");
+        let _ = store
+            .upsert_messages_batch(std::slice::from_ref(&ew_initial))
+            .unwrap();
+        store
+            .enqueue_pending_edit_refreshes(room_id, &[ew_msg_id])
+            .unwrap();
+        let ew_pending = store
+            .snapshot_pending_edit_refreshes()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.event_id == ew_msg_id)
+            .unwrap();
+        let ew_fg_fence = store.snapshot_room_read_fence(room_id).unwrap();
+        let mut ew_fg_fresh_rxn = sample_echo(room_id, ew_msg_id, "unedited original");
+        ew_fg_fresh_rxn.reactions = vec![ReactionGroup {
+            key: "🔥".into(),
+            count: 4,
+            reacted_by_me: false,
+            my_reaction_event_id: None,
+        }];
+        let _ = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                ew_fg_fence,
+                std::slice::from_ref(&ew_fg_fresh_rxn),
+                &empty_edits,
+                &empty_origs,
+                &empty_checked,
+                &[],
+            )
+            .unwrap();
+        let mut ew_resolved = sample_echo(room_id, ew_msg_id, "authoritative edit body");
+        ew_resolved.is_edited = true;
+        ew_resolved.reactions = vec![ReactionGroup {
+            key: "🔥".into(),
+            count: 1,
+            reacted_by_me: false,
+            my_reaction_event_id: None,
+        }];
+        let _ = store
+            .complete_pending_edit_refresh(ew_pending, Some(&ew_resolved), Some(ew_edit_id))
+            .unwrap();
+        let ew_after = store.get_message(room_id, ew_msg_id).unwrap().unwrap();
+        assert!(
+            ew_after.is_edited
+                && matches!(&ew_after.content, MessageContent::Text(b) if b.plain == "authoritative edit body"),
+            "edit worker must still apply resolved edit body"
+        );
+        assert_eq!(
+            ew_after.reactions[0].count, 4,
+            "edit worker must preserve fresher reaction aggregates committed by a newer foreground history read"
+        );
+        store.delete_message(ew_msg_id).unwrap();
         store.delete_message(rxn_parent_id).unwrap();
 
         // 1c6. Overlapping history reads vs redacted parent (Finding #1):

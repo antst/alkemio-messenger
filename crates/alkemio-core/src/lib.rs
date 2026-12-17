@@ -916,6 +916,7 @@ pub struct MessengerEngine {
     edit_refresh_lock: Arc<Mutex<()>>,
     /// Engine-lifetime notifier waking the background edit-refresh worker from reconciliation or
     /// tombstone rejections on foreground history/thread/reaction reads.
+    reconcile_notify: Arc<Notify>,
     edit_refresh_notify: Arc<Notify>,
     /// Per-(room, target) weak lock table serializing concurrent `toggle_reaction` calls on the
     /// same message across `/relations` read, `/send` or `/redact` write, and `/event` parent
@@ -1056,6 +1057,7 @@ impl MessengerEngine {
             reconcile_lock: Arc::new(Mutex::new(())),
             recheck_lock: Arc::new(Mutex::new(())),
             edit_refresh_lock: Arc::new(Mutex::new(())),
+            reconcile_notify: Arc::new(Notify::new()),
             edit_refresh_notify: Arc::new(Notify::new()),
             reaction_toggle_locks: Arc::new(StdMutex::new(HashMap::new())),
             events,
@@ -1763,6 +1765,7 @@ impl MessengerEngine {
         let reconcile_lock = self.reconcile_lock.clone();
         let recheck_lock = self.recheck_lock.clone();
         let edit_refresh_lock = self.edit_refresh_lock.clone();
+        let reconcile_notify = self.reconcile_notify.clone();
         let edit_refresh_notify = self.edit_refresh_notify.clone();
         let events = self.events.clone();
         let shut_down_sync = self.shut_down.clone();
@@ -1781,7 +1784,6 @@ impl MessengerEngine {
             }
             // Run room reconciliation in a dedicated child worker woken by `Notify` so
             // Sliding Sync ticks NEVER block waiting on `/messages` or `/event` HTTP calls.
-            let reconcile_notify = Arc::new(Notify::new());
             let recheck_notify = Arc::new(Notify::new());
             let reconcile_notify_bg = reconcile_notify.clone();
             let recheck_notify_from_rec = recheck_notify.clone();
@@ -2916,6 +2918,9 @@ impl MessengerEngine {
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
             self.edit_refresh_notify.notify_one();
         }
+        if rt.store.has_dirty_rooms().unwrap_or(false) {
+            self.reconcile_notify.notify_one();
+        }
         page.items = sanitized
             .into_iter()
             .filter(|item| page_ids.contains(&item.id) && item.thread_root_id.is_none())
@@ -3001,6 +3006,9 @@ impl MessengerEngine {
         )?;
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
             self.edit_refresh_notify.notify_one();
+        }
+        if rt.store.has_dirty_rooms().unwrap_or(false) {
+            self.reconcile_notify.notify_one();
         }
         page.items = sanitized;
         if preview_cleared && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
