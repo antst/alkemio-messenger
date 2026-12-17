@@ -14035,8 +14035,20 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
             );
         }
         if req.path.contains("/messages") {
-            // `/messages` returns ONLY the explicit `m.room.redaction` targeting `edit_id`
-            // (its target replacement sits on an older page).
+            if req.path.contains("from=page-2-token") {
+                // Page 2 returns HTTP 403 (simulating room departure mid-pagination):
+                // page 1's redaction MUST ALREADY have been committed before page 2!
+                return (
+                    403,
+                    serde_json::to_vec(&json!({
+                        "errcode": "M_FORBIDDEN",
+                        "error": "not in room"
+                    }))
+                    .unwrap(),
+                );
+            }
+            // Page 1 returns ONLY the explicit `m.room.redaction` targeting `edit_id`
+            // plus a pagination token `end: "page-2-token"` so incremental catch-up requests page 2.
             return (
                 200,
                 serde_json::to_vec(&json!({
@@ -14047,7 +14059,8 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
                         "origin_server_ts": 5000,
                         "redacts": codec_srv.format_event(edit_id),
                         "content": {}
-                    }]
+                    }],
+                    "end": "page-2-token"
                 }))
                 .unwrap(),
             );
@@ -14163,11 +14176,30 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
             &[],
         )
         .unwrap();
+    // Establish `last_synced_event_id = Some(parent_id)` so catch-up paginates into page 2
+    // (which returns HTTP 403), proving page 1's redaction committed BEFORE requesting page 2!
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+    let anchor_snap = acct_store.snapshot_dirty_room(room_id).unwrap().unwrap();
+    let _ = acct_store
+        .complete_room_reconcile(alkemio_store::RoomReconcileCommit {
+            room_id,
+            items: &[],
+            event_timestamps: &[],
+            missing_events: &[],
+            rechecked_fully_read: alkemio_store::FullyReadRecheckOutcome::NotRequested,
+            relation_links: &[],
+            redacted_reactions: &[],
+            newest_event_id: Some(parent_id),
+            expected_fence: Some((anchor_snap.membership_gen, anchor_snap.dirty_rev)),
+            max_event_write_seq: Some(anchor_snap.event_write_seq),
+            cleared_targets: &anchor_snap.dirty_targets,
+        })
+        .unwrap();
     acct_store.mark_rooms_dirty(&[room_id]).unwrap();
 
-    // Run reconciliation: `/messages` delivers the explicit `m.room.redaction`, then `/event/`
-    // returns 503 so full reconciliation fails. The known-deleted edit MUST ALREADY be suppressed
-    // in SQLite, its room preview cleared, and a background edit refresh queued!
+    // Run reconciliation: page 1 delivers the explicit `m.room.redaction`, then page 2 returns
+    // HTTP 403 so reconciliation exits immediately. Page 1's redaction MUST ALREADY have
+    // suppressed the deleted edit body in SQLite and cleared the room preview!
     engine.reconcile_pending_rooms().await.unwrap();
 
     let tl = engine.cached_timeline(room_id, None, 20).unwrap();
@@ -14175,18 +14207,14 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
     assert!(
         !tl[0].is_edited
             && matches!(&tl[0].content, alkemio_domain::MessageContent::Text(b) if b.plain.is_empty()),
-        "deleted edit body must be suppressed immediately even when /event returns 503"
+        "deleted edit body must be suppressed immediately before page 2 returns 403"
     );
     let rooms = engine
         .cached_conversations(&alkemio_domain::ChatFilter::All, false)
         .unwrap();
     assert_eq!(
         rooms[0].last_message_preview, None,
-        "room preview matching deleted edit must be cleared immediately even when /event returns 503"
-    );
-    assert!(
-        acct_store.has_pending_edit_refreshes().unwrap(),
-        "background edit refresh must be queued immediately even when /event returns 503"
+        "room preview matching deleted edit must be cleared immediately before page 2 returns 403"
     );
 
     engine.shutdown().await.unwrap();

@@ -2021,10 +2021,16 @@ impl MessengerEngine {
                             {
                                 warn!(error = %err, "failed to record relation target links");
                             }
-                            if let Err(err) =
-                                store_inner.record_redacted_reactions(&batch.redacted_reactions)
-                            {
-                                warn!(error = %err, "failed to record redacted reactions");
+                            match store_inner.record_redacted_reactions(&batch.redacted_reactions) {
+                                Ok(mutated_rooms) => {
+                                    for room_id in mutated_rooms {
+                                        let _ = events_inner
+                                            .send(CoreEvent::TimelineUpdated { room_id });
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "failed to record redacted reactions");
+                                }
                             }
                             match store_inner.record_redactions(&batch.redacted_events) {
                                 Ok(mutated_rooms) => {
@@ -4609,11 +4615,61 @@ async fn reconcile_single_room(
                 }
                 let reached_anchor = stop_at
                     .is_some_and(|anchor| backfill.page.items.iter().any(|m| m.id == anchor));
+                let page_links: Vec<(RoomId, MessageId, MessageId, bool)> = backfill
+                    .relation_links
+                    .into_iter()
+                    .map(|(rel_id, target_id, is_reaction)| {
+                        (room_id, rel_id, target_id, is_reaction)
+                    })
+                    .collect();
+
+                // Commit any redactions received on THIS page under the room's membership
+                // generation fence IMMEDIATELY — BEFORE requesting the next `/messages` page
+                // (which may stall or return 403/404/503) or issuing `/event/{id}` lookups!
+                let page_has_redactions = !backfill.redacted_targets.is_empty()
+                    || !backfill.redacted_reactions.is_empty()
+                    || backfill
+                        .page
+                        .items
+                        .iter()
+                        .any(|it| it.content == MessageContent::Redacted);
+                if page_has_redactions {
+                    match store.record_backfill_redactions_fenced(
+                        room_id,
+                        snapshot.membership_gen,
+                        &page_links,
+                        &backfill.redacted_reactions,
+                        &backfill.page.items,
+                        &backfill.redacted_targets,
+                    ) {
+                        Ok(Some((mutated_timeline, preview_cleared))) => {
+                            if preview_cleared
+                                && let Ok(cached) =
+                                    store.list_conversations(&ChatFilter::All, false)
+                            {
+                                let _ = events.send(CoreEvent::RoomsUpdated(cached));
+                            }
+                            if mutated_timeline {
+                                let _ = events.send(CoreEvent::TimelineUpdated { room_id });
+                            }
+                            if store.has_pending_edit_refreshes().unwrap_or(false) {
+                                edit_refresh_notify.notify_one();
+                            }
+                        }
+                        Ok(None) => return RoomReconcileStatus::Skipped,
+                        Err(err) => {
+                            warn!(
+                                room = %room_id.0,
+                                error = %err,
+                                "failed to pre-commit page backfill redactions"
+                            );
+                        }
+                    }
+                }
+
                 collected.extend(backfill.page.items);
                 backfill_targets.extend(backfill.mutated_targets);
-                backfill_links.extend(backfill.relation_links.into_iter().map(
-                    |(rel_id, target_id, is_reaction)| (room_id, rel_id, target_id, is_reaction),
-                ));
+                backfill_links.extend(page_links);
                 backfill_redacted_reactions.extend(backfill.redacted_reactions);
                 backfill_redacted_targets.extend(backfill.redacted_targets);
                 backfill_edit_targets.extend(backfill.edit_targets);
@@ -4648,48 +4704,6 @@ async fn reconcile_single_room(
             &snapshot.dirty_targets,
         );
         return RoomReconcileStatus::Skipped;
-    }
-
-    // Persist any redactions (explicit `m.room.redaction` targets, wire-redacted events, and
-    // known redacted `m.reaction` IDs + relation links) already received from `/messages` under
-    // the room's membership generation fence IMMEDIATELY — BEFORE a failed later page or any
-    // stalled/503 `/event/{id}` lookup can delay or abort redaction enforcement!
-    let has_backfill_redactions = !backfill_redacted_targets.is_empty()
-        || !backfill_redacted_reactions.is_empty()
-        || collected
-            .iter()
-            .any(|it| it.content == MessageContent::Redacted);
-    if has_backfill_redactions {
-        match store.record_backfill_redactions_fenced(
-            room_id,
-            snapshot.membership_gen,
-            &backfill_links,
-            &backfill_redacted_reactions,
-            &collected,
-            &backfill_redacted_targets,
-        ) {
-            Ok(Some((mutated_timeline, preview_cleared))) => {
-                if preview_cleared
-                    && let Ok(cached) = store.list_conversations(&ChatFilter::All, false)
-                {
-                    let _ = events.send(CoreEvent::RoomsUpdated(cached));
-                }
-                if mutated_timeline {
-                    let _ = events.send(CoreEvent::TimelineUpdated { room_id });
-                }
-                if store.has_pending_edit_refreshes().unwrap_or(false) {
-                    edit_refresh_notify.notify_one();
-                }
-            }
-            Ok(None) => return RoomReconcileStatus::Skipped,
-            Err(err) => {
-                warn!(
-                    room = %room_id.0,
-                    error = %err,
-                    "failed to pre-commit backfill redactions before /event lookups"
-                );
-            }
-        }
     }
 
     if failed {
