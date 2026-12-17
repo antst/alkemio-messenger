@@ -5,7 +5,8 @@ use std::time::Duration;
 use alkemio_auth::OidcConfig;
 use alkemio_cli::file_store::{FileSecureStore, ProfileBinding, ProfileLock};
 use alkemio_cli::harness::{
-    LiveE2eConfig, default_graphql_url, default_server_name, logout_with_retry, run_live_e2e,
+    LiveE2eConfig, LiveTwoPartyE2eConfig, default_graphql_url, default_server_name,
+    logout_with_retry, run_live_e2e, run_live_two_party_e2e,
 };
 use alkemio_cli::loopback::LoopbackCallbackServer;
 use alkemio_core::{CoreEvent, EngineConfig, MessengerEngine};
@@ -59,7 +60,7 @@ fn main() {
     // Acquire the OS profile lock OUTSIDE the Tokio runtime for every profile-touching
     // subcommand so the lock is NEVER released until AFTER `drop(rt)` shuts down all
     // detached background tasks (including any in-flight `TokenManager` refresh write).
-    let needs_profile_lock = cmd.as_str() != "e2e-headless";
+    let needs_profile_lock = !matches!(cmd.as_str(), "e2e-headless" | "e2e-two-party");
     let _profile_lock = if needs_profile_lock {
         match ProfileLock::acquire(&globals.data_dir) {
             Ok(lock) => Some(lock),
@@ -113,6 +114,7 @@ async fn dispatch(globals: CliGlobals, cmd: &str, cmd_args: &[String]) -> Domain
         "search" => cmd_search(globals, cmd_args).await,
         "logout" => cmd_logout(globals).await,
         "e2e-headless" => cmd_e2e_headless(globals, cmd_args).await,
+        "e2e-two-party" => cmd_e2e_two_party(globals, cmd_args).await,
         other => Err(DomainError::InvalidConfig(format!(
             "unknown subcommand '{other}'. Run `alkemio help` for usage."
         ))),
@@ -748,6 +750,108 @@ async fn cmd_e2e_headless(globals: CliGlobals, args: &[String]) -> DomainResult<
     }
 }
 
+async fn cmd_e2e_two_party(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
+    let mut alice_email = std::env::var("ALKEMIO_LIVE_ALICE_EMAIL").ok();
+    let mut alice_password = std::env::var("ALKEMIO_LIVE_ALICE_PASSWORD").ok();
+    let mut bob_email = std::env::var("ALKEMIO_LIVE_BOB_EMAIL").ok();
+    let mut bob_password = std::env::var("ALKEMIO_LIVE_BOB_PASSWORD").ok();
+    let mut timeout_secs: u64 = 30;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--alice-email" => {
+                i += 1;
+                alice_email = Some(require_value(args, i, "--alice-email")?);
+            }
+            "--alice-password" => {
+                i += 1;
+                alice_password = Some(require_value(args, i, "--alice-password")?);
+            }
+            "--bob-email" => {
+                i += 1;
+                bob_email = Some(require_value(args, i, "--bob-email")?);
+            }
+            "--bob-password" => {
+                i += 1;
+                bob_password = Some(require_value(args, i, "--bob-password")?);
+            }
+            "--timeout-secs" => {
+                i += 1;
+                let raw = require_value(args, i, "--timeout-secs")?;
+                timeout_secs = raw.parse().map_err(|_| {
+                    DomainError::InvalidConfig(format!("invalid --timeout-secs: {raw}"))
+                })?;
+            }
+            other => {
+                return Err(DomainError::InvalidConfig(format!(
+                    "unexpected e2e-two-party argument: {other}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let alice_email = alice_email.ok_or_else(|| {
+        DomainError::InvalidConfig(
+            "missing --alice-email (or ALKEMIO_LIVE_ALICE_EMAIL) for e2e-two-party".into(),
+        )
+    })?;
+    let alice_password = alice_password.ok_or_else(|| {
+        DomainError::InvalidConfig(
+            "missing --alice-password (or ALKEMIO_LIVE_ALICE_PASSWORD) for e2e-two-party".into(),
+        )
+    })?;
+    let bob_email = bob_email.ok_or_else(|| {
+        DomainError::InvalidConfig(
+            "missing --bob-email (or ALKEMIO_LIVE_BOB_EMAIL) for e2e-two-party".into(),
+        )
+    })?;
+    let bob_password = bob_password.ok_or_else(|| {
+        DomainError::InvalidConfig(
+            "missing --bob-password (or ALKEMIO_LIVE_BOB_PASSWORD) for e2e-two-party".into(),
+        )
+    })?;
+
+    let run_dir = std::env::temp_dir().join(format!("alkemio-e2e-2p-{}", Uuid::new_v4()));
+    let report = run_live_two_party_e2e(LiveTwoPartyE2eConfig {
+        homeserver_url: globals.homeserver_url,
+        graphql_url: globals.graphql_url,
+        server_name: globals.server_name,
+        client_id: globals.client_id,
+        alice_email,
+        alice_password,
+        bob_email,
+        bob_password,
+        data_dir: run_dir.clone(),
+        timeout: Duration::from_secs(timeout_secs),
+    })
+    .await;
+
+    match report {
+        Ok(report) => {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| DomainError::Protocol(format!("serialize report: {e}")))?
+            );
+            Ok(())
+        }
+        Err(err) => {
+            if !err.to_string().contains("remote logout cleanup") {
+                let _ = std::fs::remove_dir_all(&run_dir);
+            } else {
+                eprintln!(
+                    "note: preserved temp run directory at {} for diagnostics",
+                    run_dir.display()
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
 fn parse_uuid(raw: &str, label: &str) -> DomainResult<Uuid> {
     Uuid::parse_str(raw).map_err(|_| DomainError::InvalidId(format!("invalid {label} UUID: {raw}")))
 }
@@ -774,7 +878,8 @@ SUBCOMMANDS:
   create-group <name> [member-uuid...]
   search <query>
   logout
-  e2e-headless --email <email> --password <password> [--test-push --disposable-push-account] [--timeout-secs N]"
+  e2e-headless --email <email> --password <password> [--test-push --disposable-push-account] [--timeout-secs N]
+  e2e-two-party --alice-email <e1> --alice-password <p1> --bob-email <e2> --bob-password <p2> [--timeout-secs N]"
     );
 }
 

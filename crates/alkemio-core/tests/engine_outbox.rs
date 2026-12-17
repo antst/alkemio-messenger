@@ -13358,3 +13358,169 @@ async fn dual_503_reconciler_and_recheck_workers_respect_backoff() {
     stop_sync_mock.store(true, Ordering::SeqCst);
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_history_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let orig_id = MessageId(Uuid::new_v4());
+    let edit_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+    let codec_srv = codec.clone();
+    let serve_old_page_only = Arc::new(AtomicBool::new(false));
+    let serve_old_page_only_srv = serve_old_page_only.clone();
+
+    // Emulate `alkem-io/server-go`'s `/messages` (`render.record`): emits the original message
+    // WITHOUT `unsigned.m.relations.m.replace` and the `m.replace` edit as a separate chunk item.
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/messages") {
+            let chunk = if serve_old_page_only_srv.load(Ordering::SeqCst) {
+                vec![json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(orig_id),
+                    "sender": codec_srv.format_user(peer),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "original text" }
+                })]
+            } else {
+                vec![
+                    json!({
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(edit_id),
+                        "sender": codec_srv.format_user(peer),
+                        "origin_server_ts": 2000,
+                        "content": {
+                            "msgtype": "m.text",
+                            "body": "* edited text",
+                            "m.new_content": {
+                                "msgtype": "m.text",
+                                "body": "edited text",
+                                "format": "org.matrix.custom.html",
+                                "formatted_body": "<strong>edited text</strong>"
+                            },
+                            "m.relates_to": {
+                                "rel_type": "m.replace",
+                                "event_id": codec_srv.format_event(orig_id)
+                            }
+                        }
+                    }),
+                    json!({
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(orig_id),
+                        "sender": codec_srv.format_user(peer),
+                        "origin_server_ts": 1000,
+                        "content": { "msgtype": "m.text", "body": "original text" }
+                    }),
+                ]
+            };
+            return (200, serde_json::to_vec(&json!({ "chunk": chunk })).unwrap());
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-unbundled-edit".into()),
+            access_token: "tok-unbundled-edit".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .sync_rooms(&[alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Peer".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 1,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        }])
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    // 1. Reconcile folds the unbundled `m.replace` edit onto `orig_id` directly from `/messages`.
+    engine.reconcile_pending_rooms().await.unwrap();
+    let timeline = engine.cached_timeline(room_id, None, 20).unwrap();
+    assert_eq!(timeline.len(), 1);
+    assert_eq!(timeline[0].id, orig_id);
+    assert!(timeline[0].is_edited);
+    assert!(
+        matches!(&timeline[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "edited text")
+    );
+
+    // 2. Subsequent `fetch_room_history` returning an older unbundled page (without the newer
+    //    `m.replace` event) MUST preserve the already-known edited content!
+    serve_old_page_only.store(true, Ordering::SeqCst);
+    let page = engine.fetch_room_history(room_id, None, 20).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(page.items[0].is_edited);
+    assert!(
+        matches!(&page.items[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "edited text")
+    );
+    let timeline_after = engine.cached_timeline(room_id, None, 20).unwrap();
+    assert!(timeline_after[0].is_edited);
+    assert!(
+        matches!(&timeline_after[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "edited text")
+    );
+
+    engine.shutdown().await.unwrap();
+}

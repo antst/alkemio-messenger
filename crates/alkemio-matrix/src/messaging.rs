@@ -7,20 +7,22 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::events::{
-    FetchedEventInfo, decode_fetched_event_info, decode_timeline_event,
-    extract_mutated_target_event, extract_relation_link, is_redacted_reaction_event,
+    ChunkReplacement, FetchedEventInfo, apply_chunk_replacements, decode_fetched_event_info,
+    decode_timeline_event, extract_chunk_replacement, extract_mutated_target_event,
+    extract_relation_link, is_redacted_reaction_event,
 };
 use crate::http::MatrixHttp;
 
 /// Result of a `/messages` catch-up backfill page, carrying decoded timeline messages,
 /// mutated target IDs (edits/reactions/redactions), observed `(relation_id, target_id)` links,
-/// and any redacted `m.reaction` event IDs included directly in the history chunk.
+/// any redacted `m.reaction` event IDs, and unbundled `m.replace` edits included in the chunk.
 #[derive(Debug, Clone)]
 pub struct MessagesBackfillPage {
     pub page: TimelinePage,
     pub mutated_targets: Vec<MessageId>,
     pub relation_links: Vec<(MessageId, MessageId)>,
     pub redacted_reactions: Vec<MessageId>,
+    pub replacements: Vec<ChunkReplacement>,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +254,7 @@ impl<'a> MessagingOps<'a> {
         let mut mutated_targets = Vec::new();
         let mut relation_links = Vec::new();
         let mut redacted_reactions = Vec::new();
+        let mut replacements = Vec::new();
         let mut items: Vec<TimelineItem> = Vec::with_capacity(resp.chunk.len());
         for ev in &resp.chunk {
             if let Some(link) = extract_relation_link(self.codec, ev) {
@@ -259,6 +262,9 @@ impl<'a> MessagingOps<'a> {
             }
             if let Some(target_id) = extract_mutated_target_event(self.codec, ev) {
                 mutated_targets.push(target_id);
+            }
+            if let Some(rep) = extract_chunk_replacement(self.codec, ev) {
+                replacements.push(rep);
             }
             if is_redacted_reaction_event(ev)
                 && let Some(raw_id) = ev.get("event_id").and_then(Value::as_str)
@@ -271,6 +277,7 @@ impl<'a> MessagingOps<'a> {
             }
         }
         items.reverse();
+        apply_chunk_replacements(&mut items, &replacements);
 
         Ok(MessagesBackfillPage {
             page: TimelinePage {
@@ -280,6 +287,7 @@ impl<'a> MessagingOps<'a> {
             mutated_targets,
             relation_links,
             redacted_reactions,
+            replacements,
         })
     }
 
@@ -301,11 +309,17 @@ impl<'a> MessagingOps<'a> {
         }
 
         let resp: ThreadsResp = self.http.get_json(&path).await?;
-        let items = resp
+        let replacements: Vec<_> = resp
+            .chunk
+            .iter()
+            .filter_map(|ev| extract_chunk_replacement(self.codec, ev))
+            .collect();
+        let mut items: Vec<TimelineItem> = resp
             .chunk
             .iter()
             .filter_map(|ev| decode_timeline_event(self.codec, room_id, self.my_actor_id, ev))
             .collect();
+        apply_chunk_replacements(&mut items, &replacements);
 
         Ok(TimelinePage {
             items,
@@ -334,7 +348,12 @@ impl<'a> MessagingOps<'a> {
         }
 
         let resp: ThreadsResp = self.http.get_json(&path).await?;
-        let items = resp
+        let replacements: Vec<_> = resp
+            .chunk
+            .iter()
+            .filter_map(|ev| extract_chunk_replacement(self.codec, ev))
+            .collect();
+        let mut items: Vec<TimelineItem> = resp
             .chunk
             .iter()
             .filter_map(|ev| {
@@ -347,6 +366,7 @@ impl<'a> MessagingOps<'a> {
                 Some(item)
             })
             .collect();
+        apply_chunk_replacements(&mut items, &replacements);
 
         Ok(TimelinePage {
             items,

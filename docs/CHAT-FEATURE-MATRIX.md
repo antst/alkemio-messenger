@@ -102,7 +102,7 @@ Legend:
 | 6.9 | **Create DM / Group chat + Room moderation (rename, invite, kick, ban, roles)** | P1 | **Core Only** | **Partial** | Create DM/Group exists; rename/invite/kick/ban/roles need UI in Room Info inspector |
 | 6.10 | **Desktop notifications (macOS `UNUserNotificationCenter`) + Dock unread badge** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): `MacNotificationCoordinator` with per-account isolation, click-to-room routing, and unmuted Dock badge sync |
 | 6.11 | **Standard macOS app/window lifecycle** (close window keeps app alive, Dock reopen & deminiaturize) | P0 | N/A | **Done** | Shipped in `53f63a2` |
-| 6.12 | **2-Messenger Live E2E Verification Suite** | P0 | **In Progress** | N/A | Next immediate step |
+| 6.12 | **2-Messenger Live E2E Verification Suite** | P0 | **Done** | N/A | `alkemio e2e-two-party` + `live_two_party_messenger_e2e` verified 13/13 steps PASS (1.84s, 77ms first sync) against live `alkem-io/server-go` `develop` (`1b8768b`), catching & fixing unbundled `/messages` `m.replace` edits |
 
 ---
 
@@ -127,4 +127,5 @@ Legend:
    - Client-side SSRF-safe OpenGraph URL link preview fetcher, local static PNG cache & SQLite TTL cache + toggleable preview cards.
    - macOS native `UNUserNotificationCenter` notifications + unmuted Dock unread badge count (pairs with background window-closed mode!).
    - Telegram-exact upper-third (`y: 0.25`) `"Unread Messages"` divider + instant open positioning + floating `↓ N` button, causally sound `m.fully_read` / `m.read` separation, quote-click jump, `↑` edit-last-message, `Esc` cancel, message delete confirmation, live typing indicator in chat row/header, `✓✓` read checkmarks, local per-room mute toggle.
-4. **Now — 2-Messenger Live E2E Verification against `https://dev-alkem.io`**, followed by **WP-M3 — LiveKit Calls, Moderation UI, VC Badge/Reset & APNs Push** (or P1 In-Chat Polish pack).
+4. **2-Messenger Live E2E Verification** — **DONE**: verified 13/13 two-party steps (1.84s, 77ms first sync) + 8/8 single-party OIDC/refresh steps against live `alkem-io/server-go` `develop` (`1b8768b`), catching & fixing unbundled `/messages` `m.replace` edit folding.
+5. **Next — WP-M3 (LiveKit Calls, Moderation UI, VC Badge/Reset & APNs Push) or P1 In-Chat Polish Pack**.

@@ -430,25 +430,31 @@ async fn search_preserves_context_and_room_creation_matches_backend_validation()
         codec: &codec,
         my_actor_id: my_actor,
     };
-    // Invalid short/whitespace name or topic without valid name must fail locally.
+    // Non-empty short name (< 3 chars) or > 128 chars must fail locally, while blank/unnamed
+    // groups (with or without topic/avatar) are permitted per server-go `validGroupAbout()`.
     assert!(
         room_ops
             .create_group(Some("   ab "), None, &[peer], None)
             .await
             .is_err()
     );
+    let too_long = "x".repeat(129);
     assert!(
         room_ops
-            .create_group(None, Some("topic without name"), &[peer], None)
+            .create_group(Some(&too_long), None, &[peer], None)
             .await
             .is_err()
     );
-    assert!(
-        room_ops
-            .create_group(None, None, &[peer], Some("mxc://alkem.io/avatar"))
-            .await
-            .is_err()
-    );
+    let unnamed_with_topic = room_ops
+        .create_group(Some("   "), Some("topic without name"), &[peer], None)
+        .await
+        .unwrap();
+    assert_eq!(unnamed_with_topic, created_room);
+    let unnamed_with_avatar = room_ops
+        .create_group(None, None, &[peer], Some("mxc://alkem.io/avatar"))
+        .await
+        .unwrap();
+    assert_eq!(unnamed_with_avatar, created_room);
 
     let created = room_ops
         .create_group(Some("Core Team"), Some("Daily chat"), &[peer], None)
@@ -475,8 +481,14 @@ async fn search_preserves_context_and_room_creation_matches_backend_validation()
     );
 
     let reqs = recorded.lock().unwrap();
-    assert_eq!(reqs.len(), 2);
-    let search_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(reqs.len(), 4);
+    let unnamed_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert!(
+        unnamed_body.get("name").is_none(),
+        "blank/whitespace group name must omit `name` on wire"
+    );
+    assert_eq!(unnamed_body["topic"], json!("topic without name"));
+    let search_body: Value = serde_json::from_str(&reqs[3].body).unwrap();
     assert_eq!(
         search_body["search_categories"]["room_events"]["keys"],
         json!(["content.body"])

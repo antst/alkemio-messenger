@@ -2746,6 +2746,21 @@ impl MessengerEngine {
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
         let mut page = rt.matrix.fetch_messages(room_id, from_token, limit).await?;
+        // `server-go`'s `/messages` (`render.record`) emits `m.replace` edits as separate timeline
+        // rows rather than bundling `unsigned.m.relations.m.replace`. If an older message was
+        // already cached with an authoritative edit from a newer page or `/event/{id}`, preserve
+        // its edited content instead of regressing to the unedited original during scroll-up.
+        for item in &mut page.items {
+            if !item.is_edited
+                && item.content != MessageContent::Redacted
+                && let Ok(Some(existing)) = rt.store.get_message(room_id, item.id)
+                && existing.is_edited
+                && existing.content != MessageContent::Redacted
+            {
+                item.content = existing.content;
+                item.is_edited = true;
+            }
+        }
         // Persist fetched history pages without touching `room_sync_state` or
         // `room_dirty_targets` so manual pagination never drops pending sync work,
         // and return only main-timeline (non-thread-reply) tombstone-sanitized items
@@ -4371,6 +4386,7 @@ async fn reconcile_single_room(
     let mut backfill_targets: Vec<MessageId> = Vec::new();
     let mut backfill_links: Vec<(RoomId, MessageId, MessageId)> = Vec::new();
     let mut backfill_redacted_reactions: Vec<MessageId> = Vec::new();
+    let mut backfill_replacements: Vec<alkemio_matrix::events::ChunkReplacement> = Vec::new();
     let mut from_token: Option<String> = None;
     let mut newest_event_id: Option<MessageId> = None;
     let mut failed = false;
@@ -4396,6 +4412,7 @@ async fn reconcile_single_room(
                         .map(|(rel_id, target_id)| (room_id, rel_id, target_id)),
                 );
                 backfill_redacted_reactions.extend(backfill.redacted_reactions);
+                backfill_replacements.extend(backfill.replacements);
 
                 // Cold initial discovery (`stop_at == None`) fetches only the latest page so
                 // first sync never crawls multi-year histories; older pages load lazily on scroll
@@ -4431,6 +4448,10 @@ async fn reconcile_single_room(
     if failed {
         return RoomReconcileStatus::Failed;
     }
+
+    // Fold unbundled `m.replace` edits across all backfilled `/messages` pages so edits
+    // separated from their original message by a page boundary still resolve cleanly.
+    alkemio_matrix::events::apply_chunk_replacements(&mut collected, &backfill_replacements);
 
     // Keep relation links observed during catch-up backfill in memory for target resolution
     // and persist them atomically inside `complete_room_reconcile` AFTER the membership

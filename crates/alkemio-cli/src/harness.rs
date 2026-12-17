@@ -1,20 +1,45 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alkemio_auth::{OidcClient, OidcConfig};
-use alkemio_core::{CoreEvent, EngineConfig, MessengerEngine};
+use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
 use alkemio_domain::{
-    AuthSession, ChatFilter, DomainError, DomainResult, PushTransport, SyncStatus,
+    AuthSession, ChatFilter, DomainError, DomainResult, MediaVariant, Mentions, MessageBody,
+    MessageContent, PushTransport, RoomId, SendState, SyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
+use uuid::Uuid;
 
 use crate::file_store::FileSecureStore;
 use crate::headless_oauth::drive_headless_oauth;
 use crate::loopback::LoopbackCallbackServer;
 
 const SHARED_DEFAULT_ACCOUNT: &str = "admin@alkem.io";
+
+/// Minimal valid 1x1 red PNG used for cross-party media upload + Bearer download verification.
+const TEST_PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+#[derive(Debug, Clone)]
+pub struct LiveTwoPartyE2eConfig {
+    pub homeserver_url: Url,
+    pub graphql_url: Url,
+    pub server_name: String,
+    pub client_id: String,
+    pub alice_email: String,
+    pub alice_password: String,
+    pub bob_email: String,
+    pub bob_password: String,
+    pub data_dir: PathBuf,
+    pub timeout: Duration,
+}
 
 #[derive(Debug, Clone)]
 pub struct LiveE2eConfig {
@@ -468,6 +493,669 @@ async fn verify_refresh_revoked_invalid_grant(
             parsed.error
         )));
     }
+    Ok(())
+}
+
+struct SignedInParty {
+    engine: MessengerEngine,
+    session: AuthSession,
+    device_id: String,
+}
+
+async fn sign_in_live_party(
+    label: &str,
+    cfg: &LiveTwoPartyE2eConfig,
+    email: &str,
+    password: &str,
+    party_dir: PathBuf,
+    steps: &mut Vec<StepReport>,
+) -> DomainResult<SignedInParty> {
+    let loopback = LoopbackCallbackServer::bind().await?;
+    let redirect_uri = loopback.redirect_uri().clone();
+    let store = Arc::new(FileSecureStore::new(party_dir.join("secrets.json"))?);
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            cfg.homeserver_url.clone(),
+            cfg.graphql_url.clone(),
+            cfg.server_name.clone(),
+            party_dir,
+            OidcConfig {
+                client_id: cfg.client_id.clone(),
+                redirect_uri: redirect_uri.clone(),
+                audiences: Vec::new(),
+            },
+        ),
+        store,
+    )?;
+
+    let auth_req = engine.begin_login().await?;
+    let expected_state = auth_req.state.clone();
+    let timeout = cfg.timeout;
+    let wait_handle =
+        tokio::spawn(async move { loopback.wait_for_callback(&expected_state, timeout).await });
+
+    let oauth_res = drive_headless_oauth(
+        &auth_req.authorize_url,
+        &cfg.homeserver_url,
+        &redirect_uri,
+        email,
+        password,
+    )
+    .await?;
+    let callback = wait_handle
+        .await
+        .map_err(|e| DomainError::Protocol(format!("{label} loopback task panicked: {e}")))??;
+    if !oauth_res.consent_page_seen {
+        return Err(DomainError::Protocol(format!(
+            "{label}: expected Hydra consent page, but sign-in bypassed consent"
+        )));
+    }
+
+    let session = engine
+        .complete_login(&callback.code, &callback.state)
+        .await?;
+    let device_id = session.device_id.as_str().to_string();
+    if session.refresh_token.is_none() {
+        return Err(fail_with_cleanup(
+            &engine,
+            &device_id,
+            DomainError::Protocol(format!(
+                "{label}: token exchange did not return a refresh_token"
+            )),
+        )
+        .await);
+    }
+    let viewer = match engine.viewer().await {
+        Ok(v) => v,
+        Err(err) => return Err(fail_with_cleanup(&engine, &device_id, err).await),
+    };
+    steps.push(StepReport {
+        name: format!("{label}_login_whoami_viewer"),
+        status: "PASS".into(),
+        detail: format!(
+            "actor={} device={} consent_hops={} viewer_ok=true",
+            viewer.actor_id.0,
+            device_id,
+            oauth_res.hops.len()
+        ),
+    });
+
+    Ok(SignedInParty {
+        engine,
+        session,
+        device_id,
+    })
+}
+
+async fn start_sync_and_wait(engine: &MessengerEngine, timeout: Duration) -> DomainResult<u128> {
+    let started = Instant::now();
+    let mut events = engine.subscribe();
+    engine.start_sync().await?;
+    let res = tokio::time::timeout(timeout, async {
+        loop {
+            match events.recv().await {
+                Ok(CoreEvent::SyncStatusChanged(SyncStatus::Syncing)) => return Ok(()),
+                Ok(CoreEvent::Error { message }) => {
+                    return Err(DomainError::Protocol(format!("sync error: {message}")));
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return Err(DomainError::Protocol("event bus closed during sync".into()));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| DomainError::Unavailable("timed out waiting for Sliding Sync Syncing".into()))?;
+    res?;
+    Ok(started.elapsed().as_millis())
+}
+
+async fn poll_until<T, F>(timeout: Duration, label: &str, mut check: F) -> DomainResult<T>
+where
+    F: FnMut() -> DomainResult<Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(value) = check()? {
+            return Ok(value);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DomainError::Unavailable(format!(
+                "timed out after {}s waiting for {label}",
+                timeout.as_secs()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+}
+
+async fn verify_party_logout_revoked(
+    label: &str,
+    party: &SignedInParty,
+    homeserver_url: &Url,
+    client_id: &str,
+) -> DomainResult<()> {
+    if let Err(err) = logout_with_retry(&party.engine).await {
+        return Err(DomainError::Unavailable(format!(
+            "remote logout cleanup incomplete for {label} device_id={}: {err}",
+            party.device_id
+        )));
+    }
+    if party.engine.restore_session().await?.is_some() {
+        return Err(DomainError::Storage(format!(
+            "{label}: restore_session returned Some after logout"
+        )));
+    }
+    let http = reqwest::Client::new();
+    let whoami_url = homeserver_url
+        .join("/_matrix/client/v3/account/whoami")
+        .map_err(|e| DomainError::InvalidConfig(format!("whoami url: {e}")))?;
+    let resp = http
+        .get(whoami_url)
+        .bearer_auth(&party.session.access_token)
+        .send()
+        .await
+        .map_err(|e| DomainError::Network(format!("{label} post-logout whoami: {e}")))?;
+    if resp.status().as_u16() != 401 {
+        return Err(DomainError::Protocol(format!(
+            "{label}: expected HTTP 401 on post-logout whoami, got {}",
+            resp.status().as_u16()
+        )));
+    }
+    let oidc = OidcClient::new(http.clone());
+    let metadata = oidc.discover(homeserver_url).await?;
+    verify_refresh_revoked_invalid_grant(
+        &http,
+        &metadata.token_endpoint,
+        client_id,
+        party.session.refresh_token.as_deref().unwrap_or_default(),
+    )
+    .await
+}
+
+/// Runs a complete two-party live end-to-end verification across two independent `MessengerEngine`
+/// instances (`alice` and `bob`) connected to a real `alkem-io/server-go` stack:
+/// OIDC PKCE sign-in, fast first sync timing, temporary group creation & discovery, real-time
+/// Markdown + code-block message delivery, typing indicators, replies & thread isolation, edits,
+/// reaction toggle (add + un-react), `m.read` / `m.fully_read` receipts, authenticated media
+/// upload/download, redaction, and guaranteed room-leave + logout cleanup for both accounts.
+pub async fn run_live_two_party_e2e(cfg: LiveTwoPartyE2eConfig) -> DomainResult<LiveE2eReport> {
+    if cfg
+        .alice_email
+        .trim()
+        .eq_ignore_ascii_case(cfg.bob_email.trim())
+    {
+        return Err(DomainError::InvalidConfig(
+            "two-party E2E requires two distinct user accounts (alice_email != bob_email)".into(),
+        ));
+    }
+
+    let mut steps = Vec::new();
+    let alice = sign_in_live_party(
+        "alice",
+        &cfg,
+        &cfg.alice_email,
+        &cfg.alice_password,
+        cfg.data_dir.join("alice"),
+        &mut steps,
+    )
+    .await?;
+
+    let bob = match sign_in_live_party(
+        "bob",
+        &cfg,
+        &cfg.bob_email,
+        &cfg.bob_password,
+        cfg.data_dir.join("bob"),
+        &mut steps,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            return Err(fail_with_cleanup(&alice.engine, &alice.device_id, err).await);
+        }
+    };
+
+    if alice.session.actor_id == bob.session.actor_id {
+        let err = DomainError::InvalidConfig(
+            "alice and bob resolved to the same actor_id; provide two distinct test accounts"
+                .into(),
+        );
+        let err = fail_with_cleanup(&bob.engine, &bob.device_id, err).await;
+        return Err(fail_with_cleanup(&alice.engine, &alice.device_id, err).await);
+    }
+
+    let mut temp_room_id: Option<RoomId> = None;
+    let body_res = run_two_party_steps(&alice, &bob, &cfg, &mut temp_room_id, &mut steps).await;
+
+    alice.engine.stop_sync().await;
+    bob.engine.stop_sync().await;
+    if let Some(room_id) = temp_room_id {
+        let _ = bob.engine.leave_room(room_id).await;
+        let _ = alice.engine.leave_room(room_id).await;
+    }
+
+    if let Err(primary_err) = body_res {
+        let err = fail_with_cleanup(&bob.engine, &bob.device_id, primary_err).await;
+        return Err(fail_with_cleanup(&alice.engine, &alice.device_id, err).await);
+    }
+
+    verify_party_logout_revoked("alice", &alice, &cfg.homeserver_url, &cfg.client_id).await?;
+    verify_party_logout_revoked("bob", &bob, &cfg.homeserver_url, &cfg.client_id).await?;
+    steps.push(StepReport {
+        name: "cleanup_leave_and_logout".into(),
+        status: "PASS".into(),
+        detail: "left temp group, logged out both devices, verified 401 whoami + 400 invalid_grant"
+            .into(),
+    });
+
+    Ok(LiveE2eReport {
+        passed: true,
+        homeserver_url: cfg.homeserver_url.to_string(),
+        server_name: cfg.server_name,
+        client_id: cfg.client_id,
+        steps,
+    })
+}
+
+async fn run_two_party_steps(
+    alice: &SignedInParty,
+    bob: &SignedInParty,
+    cfg: &LiveTwoPartyE2eConfig,
+    temp_room_id: &mut Option<RoomId>,
+    steps: &mut Vec<StepReport>,
+) -> DomainResult<()> {
+    // 1. Fast first sync for both Alice and Bob.
+    let (alice_sync_ms, bob_sync_ms) = tokio::try_join!(
+        start_sync_and_wait(&alice.engine, cfg.timeout),
+        start_sync_and_wait(&bob.engine, cfg.timeout),
+    )?;
+    let alice_rooms = alice.engine.cached_conversations(&ChatFilter::All, false)?;
+    let bob_rooms = bob.engine.cached_conversations(&ChatFilter::All, false)?;
+    steps.push(StepReport {
+        name: "fast_first_sync".into(),
+        status: "PASS".into(),
+        detail: format!(
+            "alice_sync_ms={alice_sync_ms} (rooms={}) bob_sync_ms={bob_sync_ms} (rooms={})",
+            alice_rooms.len(),
+            bob_rooms.len()
+        ),
+    });
+
+    // 2. Create a uniquely named temporary group room and verify live discovery on both sides.
+    let tag = &Uuid::new_v4().simple().to_string()[..8];
+    let group_name = format!("Alkemio E2E {tag}");
+    let room_id = alice
+        .engine
+        .create_group(
+            Some(&group_name),
+            Some("Two-party live E2E verification"),
+            &[bob.session.actor_id],
+            None,
+        )
+        .await?;
+    *temp_room_id = Some(room_id);
+
+    poll_until(cfg.timeout, "alice group room discovery", || {
+        let rooms = alice.engine.cached_conversations(&ChatFilter::All, false)?;
+        Ok(rooms.into_iter().find(|r| r.id == room_id))
+    })
+    .await?;
+    let bob_group = poll_until(cfg.timeout, "bob group room discovery", || {
+        let rooms = bob.engine.cached_conversations(&ChatFilter::All, false)?;
+        Ok(rooms.into_iter().find(|r| r.id == room_id))
+    })
+    .await?;
+    steps.push(StepReport {
+        name: "create_and_discover_temp_group".into(),
+        status: "PASS".into(),
+        detail: format!("room_id={} bob_title={:?}", room_id.0, bob_group.title),
+    });
+
+    // 3. Real-time Markdown + code block + emoji message send & delivery + unread counter.
+    let plain_text =
+        format!("Hello **Bob** `{tag}` 🎉\n```rust\nfn ping_{tag}() -> u8 {{ 42 }}\n```");
+    let _echo = alice
+        .engine
+        .enqueue_text_message(
+            room_id,
+            MessageBody {
+                plain: plain_text.clone(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            None,
+        )
+        .await?;
+    let alice_sent = poll_until(cfg.timeout, "alice outbox promotion", || {
+        let items = alice.engine.cached_timeline(room_id, None, 30)?;
+        Ok(items.into_iter().find(|m| {
+            m.send_state == SendState::Sent
+                && matches!(&m.content, MessageContent::Text(b) if b.plain == plain_text)
+        }))
+    })
+    .await?;
+    let alice_msg_id = alice_sent.id;
+
+    let bob_received = poll_until(cfg.timeout, "bob receiving alice message", || {
+        let items = bob.engine.cached_timeline(room_id, None, 30)?;
+        Ok(items.into_iter().find(|m| m.id == alice_msg_id))
+    })
+    .await?;
+    match &bob_received.content {
+        MessageContent::Text(body) => {
+            if body.plain != plain_text {
+                return Err(DomainError::Protocol(format!(
+                    "bob message plain mismatch: got {:?}",
+                    body.plain
+                )));
+            }
+            let html = body.html.as_deref().unwrap_or("");
+            if !html.contains("<strong>Bob</strong>") || !html.contains("<pre><code") {
+                return Err(DomainError::Protocol(format!(
+                    "bob message missing expected rich HTML formatting: {html:?}"
+                )));
+            }
+        }
+        other => {
+            return Err(DomainError::Protocol(format!(
+                "expected Text message on bob, got {other:?}"
+            )));
+        }
+    }
+    let bob_room_unread = poll_until(cfg.timeout, "bob unread_count >= 1", || {
+        let rooms = bob.engine.cached_conversations(&ChatFilter::All, false)?;
+        Ok(rooms
+            .into_iter()
+            .find(|r| r.id == room_id && r.unread_count >= 1))
+    })
+    .await?;
+    steps.push(StepReport {
+        name: "realtime_markdown_message_and_unread".into(),
+        status: "PASS".into(),
+        detail: format!(
+            "event_id={} bob_unread={}",
+            alice_msg_id.0, bob_room_unread.unread_count
+        ),
+    });
+
+    // 4. Typing indicator propagation (Bob -> Alice).
+    bob.engine.set_typing(room_id, true).await?;
+    poll_until(cfg.timeout, "alice observing bob typing", || {
+        let rooms = alice.engine.cached_conversations(&ChatFilter::All, false)?;
+        Ok(rooms
+            .into_iter()
+            .find(|r| r.id == room_id && r.typing_actors.contains(&bob.session.actor_id)))
+    })
+    .await?;
+    let _ = bob.engine.set_typing(room_id, false).await;
+    steps.push(StepReport {
+        name: "typing_indicator_propagation".into(),
+        status: "PASS".into(),
+        detail: "alice observed bob in typing_actors".into(),
+    });
+
+    // 5. Reply + Thread reply propagation and main-timeline thread isolation.
+    let reply_text = format!("Direct reply to {tag}");
+    let thread_text = format!("Thread-only reply {tag}");
+    let _ = bob
+        .engine
+        .enqueue_text_message(
+            room_id,
+            MessageBody {
+                plain: reply_text.clone(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            Some(alice_msg_id),
+            None,
+        )
+        .await?;
+    let _ = bob
+        .engine
+        .enqueue_text_message(
+            room_id,
+            MessageBody {
+                plain: thread_text.clone(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            Some(alice_msg_id),
+        )
+        .await?;
+    let alice_saw_reply = poll_until(cfg.timeout, "alice receiving reply", || {
+        let items = alice.engine.cached_timeline(room_id, None, 30)?;
+        Ok(items.into_iter().find(|m| {
+            matches!(&m.content, MessageContent::Text(b) if b.plain == reply_text)
+                && m.reply_to
+                    .as_ref()
+                    .is_some_and(|r| r.target_message_id == alice_msg_id)
+        }))
+    })
+    .await?;
+    let thread_page =
+        {
+            let deadline = tokio::time::Instant::now() + cfg.timeout;
+            loop {
+                let page = alice
+                    .engine
+                    .fetch_thread_replies(room_id, alice_msg_id, None, 20)
+                    .await?;
+                if let Some(found) = page.items.iter().find(
+                    |m| matches!(&m.content, MessageContent::Text(b) if b.plain == thread_text),
+                ) {
+                    break found.clone();
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(DomainError::Unavailable(
+                        "timed out waiting for thread reply on alice".into(),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        };
+    let alice_main_timeline = alice.engine.cached_timeline(room_id, None, 50)?;
+    if alice_main_timeline.iter().any(|m| m.id == thread_page.id) {
+        return Err(DomainError::Protocol(
+            "thread reply leaked into main cached_timeline".into(),
+        ));
+    }
+    steps.push(StepReport {
+        name: "reply_and_thread_isolation".into(),
+        status: "PASS".into(),
+        detail: format!(
+            "reply_id={} thread_reply_id={} isolated_from_main=true",
+            alice_saw_reply.id.0, thread_page.id.0
+        ),
+    });
+
+    // 6. Edit propagation (Alice edits -> Bob sees updated text + is_edited=true).
+    let edited_text = format!("Edited by Alice **{tag}**");
+    let _edit_id = alice
+        .engine
+        .edit_message(
+            room_id,
+            alice_msg_id,
+            MessageBody {
+                plain: edited_text.clone(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+        )
+        .await?;
+    poll_until(cfg.timeout, "bob observing edited message", || {
+        let items = bob.engine.cached_timeline(room_id, None, 30)?;
+        Ok(items.into_iter().find(|m| {
+            m.id == alice_msg_id
+                && m.is_edited
+                && matches!(&m.content, MessageContent::Text(b) if b.plain == edited_text)
+        }))
+    })
+    .await?;
+    steps.push(StepReport {
+        name: "edit_propagation".into(),
+        status: "PASS".into(),
+        detail: format!("bob observed edited text on {}", alice_msg_id.0),
+    });
+
+    // 7. Authoritative reaction toggle (add + un-react via redaction) propagated to Alice.
+    let added = bob
+        .engine
+        .toggle_reaction(room_id, alice_msg_id, "🚀")
+        .await?;
+    if !added {
+        return Err(DomainError::Protocol(
+            "expected first toggle_reaction to add 🚀".into(),
+        ));
+    }
+    poll_until(cfg.timeout, "alice observing 🚀 reaction added", || {
+        let items = alice.engine.cached_timeline(room_id, None, 30)?;
+        Ok(items.into_iter().find(|m| {
+            m.id == alice_msg_id && m.reactions.iter().any(|r| r.key == "🚀" && r.count == 1)
+        }))
+    })
+    .await?;
+    let still_added = bob
+        .engine
+        .toggle_reaction(room_id, alice_msg_id, "🚀")
+        .await?;
+    if still_added {
+        return Err(DomainError::Protocol(
+            "expected second toggle_reaction to remove 🚀".into(),
+        ));
+    }
+    poll_until(cfg.timeout, "alice observing 🚀 reaction removed", || {
+        let items = alice.engine.cached_timeline(room_id, None, 30)?;
+        Ok(items.into_iter().find(|m| {
+            m.id == alice_msg_id && !m.reactions.iter().any(|r| r.key == "🚀" && r.count > 0)
+        }))
+    })
+    .await?;
+    steps.push(StepReport {
+        name: "reaction_toggle_add_and_unreact".into(),
+        status: "PASS".into(),
+        detail: "alice observed 🚀 count 0 -> 1 -> 0".into(),
+    });
+
+    // 8. Media upload + authenticated Bearer download across parties (1x1 PNG + caption).
+    let png_path = cfg.data_dir.join(format!("e2e-{tag}.png"));
+    std::fs::write(&png_path, TEST_PNG_1X1)
+        .map_err(|e| DomainError::Storage(format!("write temp png: {e}")))?;
+    let caption_text = format!("Image caption {tag}");
+    let _ = alice
+        .engine
+        .enqueue_media_message(EnqueueMediaRequest {
+            room_id,
+            local_path: png_path.to_string_lossy().into_owned(),
+            filename: format!("e2e-{tag}.png"),
+            mime_type: "image/png".into(),
+            caption: Some(MessageBody {
+                plain: caption_text.clone(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: None,
+        })
+        .await?;
+    let bob_media_item = poll_until(cfg.timeout, "bob receiving image message", || {
+        let items = bob.engine.cached_timeline(room_id, None, 50)?;
+        Ok(items.into_iter().find(|m| {
+            matches!(
+                &m.content,
+                MessageContent::Image { media, .. } if media.mxc_uri.starts_with("mxc://")
+            )
+        }))
+    })
+    .await?;
+    let mxc_uri = match &bob_media_item.content {
+        MessageContent::Image { media, .. } => media.mxc_uri.clone(),
+        _ => unreachable!(),
+    };
+    let downloaded_path = bob
+        .engine
+        .fetch_media_path(&mxc_uri, MediaVariant::Original)
+        .await?;
+    let downloaded_bytes = std::fs::read(&downloaded_path)
+        .map_err(|e| DomainError::Storage(format!("read downloaded media: {e}")))?;
+    // `server-go`'s `file` service re-encodes uploaded images (e.g. via libvips) to strip
+    // metadata/normalize color profiles, so verify the downloaded payload is a valid PNG.
+    if downloaded_bytes.len() < 8 || !downloaded_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(DomainError::Protocol(format!(
+            "downloaded PNG missing valid PNG header (got {} bytes)",
+            downloaded_bytes.len()
+        )));
+    }
+    steps.push(StepReport {
+        name: "media_upload_and_bearer_download".into(),
+        status: "PASS".into(),
+        detail: format!(
+            "mxc={mxc_uri} bytes={} valid_png=true",
+            downloaded_bytes.len()
+        ),
+    });
+
+    // 9. Read markers (`m.fully_read`) and peer `m.read` receipt checkmarks (Bob -> Alice).
+    bob.engine
+        .mark_read(room_id, bob_media_item.id, false, None)
+        .await?;
+    let bob_room_read = poll_until(cfg.timeout, "bob unread=0 & fully_read updated", || {
+        let rooms = bob.engine.cached_conversations(&ChatFilter::All, false)?;
+        Ok(rooms.into_iter().find(|r| {
+            r.id == room_id
+                && r.unread_count == 0
+                && r.fully_read_event_id == Some(bob_media_item.id)
+        }))
+    })
+    .await?;
+    let alice_saw_receipt = poll_until(
+        cfg.timeout,
+        "alice observing bob peer m.read receipt",
+        || {
+            let rooms = alice.engine.cached_conversations(&ChatFilter::All, false)?;
+            Ok(rooms.into_iter().find(|r| {
+                r.id == room_id
+                    && r.peer_read_up_to_ts_ms
+                        .is_some_and(|ts| ts >= bob_media_item.timestamp_ms)
+            }))
+        },
+    )
+    .await?;
+    steps.push(StepReport {
+        name: "read_markers_and_peer_receipts".into(),
+        status: "PASS".into(),
+        detail: format!(
+            "bob_unread={} bob_fully_read={} alice_peer_read_ts={:?}",
+            bob_room_read.unread_count,
+            bob_media_item.id.0,
+            alice_saw_receipt.peer_read_up_to_ts_ms
+        ),
+    });
+
+    // 10. Message redaction propagation (Alice redacts -> Bob sees Redacted).
+    let _redact_id = alice
+        .engine
+        .redact_message(room_id, alice_msg_id, Some("e2e cleanup"))
+        .await?;
+    poll_until(cfg.timeout, "bob observing redacted message", || {
+        let items = bob.engine.cached_timeline(room_id, None, 50)?;
+        Ok(items
+            .into_iter()
+            .find(|m| m.id == alice_msg_id && m.content == MessageContent::Redacted))
+    })
+    .await?;
+    steps.push(StepReport {
+        name: "redaction_propagation".into(),
+        status: "PASS".into(),
+        detail: format!("bob observed Redacted on {}", alice_msg_id.0),
+    });
+
     Ok(())
 }
 
