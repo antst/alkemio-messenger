@@ -4599,6 +4599,7 @@ async fn reconcile_single_room(
     let mut backfill_redacted_reactions: Vec<MessageId> = Vec::new();
     let mut backfill_redacted_targets: Vec<MessageId> = Vec::new();
     let mut backfill_edit_targets: Vec<MessageId> = Vec::new();
+    let mut self_bumped_write_revs: HashMap<MessageId, i64> = HashMap::new();
     let mut from_token: Option<String> = None;
     let mut newest_event_id: Option<MessageId> = None;
     let mut failed = false;
@@ -4637,19 +4638,26 @@ async fn reconcile_single_room(
                     match store.record_backfill_redactions_fenced(
                         room_id,
                         snapshot.membership_gen,
+                        snapshot.event_write_seq,
                         &page_links,
                         &backfill.redacted_reactions,
                         &backfill.page.items,
                         &backfill.redacted_targets,
                     ) {
-                        Ok(Some((mutated_timeline, preview_cleared))) => {
-                            if preview_cleared
+                        Ok(Some(res)) => {
+                            for (mid, rev) in res.self_bumped_write_revs {
+                                self_bumped_write_revs
+                                    .entry(mid)
+                                    .and_modify(|cur| *cur = (*cur).max(rev))
+                                    .or_insert(rev);
+                            }
+                            if res.preview_cleared
                                 && let Ok(cached) =
                                     store.list_conversations(&ChatFilter::All, false)
                             {
                                 let _ = events.send(CoreEvent::RoomsUpdated(cached));
                             }
-                            if mutated_timeline {
+                            if res.mutated_timeline {
                                 let _ = events.send(CoreEvent::TimelineUpdated { room_id });
                             }
                             if store.has_pending_edit_refreshes().unwrap_or(false) {
@@ -4891,6 +4899,7 @@ async fn reconcile_single_room(
         &pending_edit_refreshes,
         &applied_edit_ids,
         &backfill_redacted_targets,
+        &self_bumped_write_revs,
     ) {
         Ok(ReconcileCommitOutcome::Committed { summary_updated }) => summary_updated,
         Ok(ReconcileCommitOutcome::RejectedStaleGeneration) => {
