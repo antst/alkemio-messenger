@@ -144,12 +144,26 @@ public struct InspectorView: View {
                 EmojiShortcodeBarView(
                     suggestions: EmojiCatalog.shared.search(query: shortcode.query, limit: 8)
                 ) { entry in
+                    let start = store.threadComposerText.distance(
+                        from: store.threadComposerText.startIndex,
+                        to: shortcode.range.lowerBound
+                    )
+                    let end = store.threadComposerText.distance(
+                        from: store.threadComposerText.startIndex,
+                        to: shortcode.range.upperBound
+                    )
                     let updated = EmojiCatalog.applyingShortcode(
                         entry.emoji,
                         to: store.threadComposerText,
                         query: shortcode
                     )
-                    store.onThreadComposerTextChanged(updated)
+                    store.onThreadComposerTextChanged(
+                        updated,
+                        edit: TextEditRange(
+                            replacedRange: start..<end,
+                            replacementLength: updated.count - (store.threadComposerText.count - (end - start))
+                        )
+                    )
                 }
             }
 

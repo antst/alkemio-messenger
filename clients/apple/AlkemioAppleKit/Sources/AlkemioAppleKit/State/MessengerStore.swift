@@ -1457,8 +1457,19 @@ public final class MessengerStore {
             .map { line in line.isEmpty ? ">" : "> \(line)" }
             .joined(separator: "\n")
         let existing = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let updated = existing.isEmpty ? "\(quotedBlock)\n\n" : "\(quotedBlock)\n\n\(composerText)"
-        onComposerTextChanged(updated)
+        let prefix = "\(quotedBlock)\n\n"
+        if existing.isEmpty {
+            let oldLen = composerText.count
+            onComposerTextChanged(
+                prefix,
+                edit: TextEditRange(replacedRange: 0..<oldLen, replacementLength: prefix.count)
+            )
+        } else {
+            onComposerTextChanged(
+                "\(prefix)\(composerText)",
+                edit: TextEditRange(replacedRange: 0..<0, replacementLength: prefix.count)
+            )
+        }
     }
 
     public func beginEdit(item: FfiTimelineItem) {

@@ -175,24 +175,28 @@ public enum MentionParser {
             oldEditEnd = edit.replacedRange.upperBound
             delta = edit.replacementLength - (oldEditEnd - oldEditStart)
         } else {
-            var prefixLen = 0
             let minLen = min(oldChars.count, newChars.count)
-            while prefixLen < minLen && oldChars[prefixLen] == newChars[prefixLen] {
-                prefixLen += 1
+            var maxPrefixLen = 0
+            while maxPrefixLen < minLen && oldChars[maxPrefixLen] == newChars[maxPrefixLen] {
+                maxPrefixLen += 1
             }
 
-            var suffixLen = 0
-            let maxSuffix = min(oldChars.count - prefixLen, newChars.count - prefixLen)
-            while suffixLen < maxSuffix
-                && oldChars[oldChars.count - 1 - suffixLen] == newChars[newChars.count - 1 - suffixLen]
+            var maxSuffixLen = 0
+            while maxSuffixLen < minLen
+                && oldChars[oldChars.count - 1 - maxSuffixLen] == newChars[newChars.count - 1 - maxSuffixLen]
             {
-                suffixLen += 1
+                maxSuffixLen += 1
             }
 
-            oldEditStart = prefixLen
-            oldEditEnd = oldChars.count - suffixLen
-            let newEditEnd = newChars.count - suffixLen
-            delta = newEditEnd - oldEditEnd
+            // Use the conservative intersection of the leftmost and rightmost minimal edit
+            // interpretations: selections are only preserved when strictly outside the ambiguous
+            // overlap zone (so deleting `@room ` in `@room @room` on iOS without an explicit
+            // `TextEditRange` conservatively invalidates the selection instead of transferring it).
+            let safePrefixLen = min(maxPrefixLen, minLen - maxSuffixLen)
+            let safeSuffixLen = min(maxSuffixLen, minLen - maxPrefixLen)
+            oldEditStart = safePrefixLen
+            oldEditEnd = oldChars.count - safeSuffixLen
+            delta = newChars.count - oldChars.count
         }
 
         var reconciled: [SelectedMention] = []

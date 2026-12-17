@@ -520,12 +520,26 @@ public struct TimelineView: View {
                 EmojiShortcodeBarView(
                     suggestions: EmojiCatalog.shared.search(query: shortcode.query, limit: 8)
                 ) { entry in
+                    let start = store.composerText.distance(
+                        from: store.composerText.startIndex,
+                        to: shortcode.range.lowerBound
+                    )
+                    let end = store.composerText.distance(
+                        from: store.composerText.startIndex,
+                        to: shortcode.range.upperBound
+                    )
                     let updated = EmojiCatalog.applyingShortcode(
                         entry.emoji,
                         to: store.composerText,
                         query: shortcode
                     )
-                    store.onComposerTextChanged(updated)
+                    store.onComposerTextChanged(
+                        updated,
+                        edit: TextEditRange(
+                            replacedRange: start..<end,
+                            replacementLength: updated.count - (store.composerText.count - (end - start))
+                        )
+                    )
                 }
             }
 

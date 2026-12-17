@@ -4368,6 +4368,58 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertTrue(mockClient.sentMediaRequests[0].mentionRoom)
         XCTAssertEqual(store.composerText, "New unrelated draft")
 
+        // Round 5 Finding #1: iOS fallback (`edit == nil`) deleting the first `@room ` in
+        // `@room @room` must conservatively invalidate the ambiguous selection instead of
+        // transferring the broadcast to the surviving literal `@room`.
+        store.onComposerTextChanged("@ro")
+        let iosQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: iosQ)
+        store.onComposerTextChanged("@room @room")
+        store.onComposerTextChanged("@room")
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 6)
+        XCTAssertFalse(mockClient.sentMentions[5].mentionRoom)
+
+        // Round 5 Finding #2: Quote Reply prepending `> @room\n\n` onto a draft of `> @room `
+        // must shift the selection onto the draft (never onto the quote), so deleting the draft
+        // and sending only the quote does NOT broadcast `@room`.
+        store.onComposerTextChanged("> @ro")
+        let quoteDraftQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: quoteDraftQ)
+        XCTAssertEqual(store.composerText, "> @room ")
+        let quoteTarget = FfiTimelineItem(
+            id: "evt-quote-room",
+            matrixEventId: "$evt-quote-room",
+            roomId: "room-group-1",
+            senderId: polina.actorId,
+            senderName: "Polina Boneva",
+            timestampMs: 1_000,
+            bodyPlain: "@room",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "@room")])],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        store.beginQuotedReply(to: quoteTarget, quote: "@room")
+        XCTAssertEqual(store.composerText, "> @room\n\n> @room ")
+        // Delete the original draft text `> @room ` (`9..<17`), leaving only the quote `> @room\n\n`.
+        store.onComposerTextChanged(
+            "> @room\n\n",
+            edit: TextEditRange(replacedRange: 9..<17, replacementLength: 0)
+        )
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 7)
+        XCTAssertFalse(mockClient.sentMentions[6].mentionRoom)
+
         await store.signOut()
     }
 
