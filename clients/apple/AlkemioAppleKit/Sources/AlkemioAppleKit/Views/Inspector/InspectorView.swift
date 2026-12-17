@@ -198,6 +198,11 @@ public struct InspectorView: View {
                         maxLines: 4,
                         fontSize: 13,
                         insertionRequest: threadInsertion,
+                        onConsumeInsertion: { id in
+                            if threadInsertion?.id == id {
+                                threadInsertion = nil
+                            }
+                        },
                         onTextEdited: { newValue, edit in
                             store.onThreadComposerTextChanged(newValue, edit: edit)
                         },
@@ -225,15 +230,24 @@ public struct InspectorView: View {
                     .help("Insert emoji")
                     .popover(isPresented: $showThreadEmojiPicker, arrowEdge: .top) {
                         EmojiPickerView { emoji in
-                            threadInsertion = ComposerInsertionRequest(text: emoji)
+                            threadInsertion = ComposerInsertionRequest(
+                                text: emoji,
+                                contextID: "\(store.selectedRoomId ?? "")|\(rootId)"
+                            )
                             showThreadEmojiPicker = false
                         }
                     }
                     .onDisappear {
                         showThreadEmojiPicker = false
+                        threadInsertion = nil
                     }
                     .onChange(of: store.selectedRoomId) { _, _ in
                         showThreadEmojiPicker = false
+                        threadInsertion = nil
+                    }
+                    .onChange(of: store.inspectorMode) { _, _ in
+                        showThreadEmojiPicker = false
+                        threadInsertion = nil
                     }
                     .onChange(of: rootId) { _, _ in
                         showThreadEmojiPicker = false

@@ -322,8 +322,12 @@ public struct TimelineView: View {
                 Button("Delete", role: .destructive) {
                     if let target = pendingDeleteTarget {
                         pendingDeleteTarget = nil
-                        if target.item.roomId == room.id && target.sessionEpoch == store.sessionEpoch {
-                            Task { await store.redact(item: target.item) }
+                        Task {
+                            await store.redact(
+                                item: target.item,
+                                expectedSessionEpoch: target.sessionEpoch,
+                                expectedSelectedRoomId: target.item.roomId
+                            )
                         }
                     }
                 }
@@ -605,6 +609,11 @@ public struct TimelineView: View {
                         maxLines: 10,
                         fontSize: 14,
                         insertionRequest: composerInsertion,
+                        onConsumeInsertion: { id in
+                            if composerInsertion?.id == id {
+                                composerInsertion = nil
+                            }
+                        },
                         onTextEdited: { newValue, edit in
                             store.onComposerTextChanged(newValue, edit: edit)
                         },
@@ -633,15 +642,20 @@ public struct TimelineView: View {
                     .help("Insert emoji")
                     .popover(isPresented: $showComposerEmojiPicker, arrowEdge: .top) {
                         EmojiPickerView { emoji in
-                            composerInsertion = ComposerInsertionRequest(text: emoji)
+                            composerInsertion = ComposerInsertionRequest(
+                                text: emoji,
+                                contextID: store.selectedRoomId ?? ""
+                            )
                             showComposerEmojiPicker = false
                         }
                     }
                     .onDisappear {
                         showComposerEmojiPicker = false
+                        composerInsertion = nil
                     }
                     .onChange(of: store.selectedRoomId) { _, _ in
                         showComposerEmojiPicker = false
+                        composerInsertion = nil
                     }
                 }
                 .padding(.leading, 22)

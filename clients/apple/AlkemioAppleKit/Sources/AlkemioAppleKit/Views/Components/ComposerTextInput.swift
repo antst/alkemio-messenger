@@ -304,14 +304,17 @@ public enum ComposerFormatting {
     }
 }
 
-/// Token triggering insertion of a string (e.g., picked emoji) at the composer's current caret.
+/// Token triggering insertion of a string (e.g., picked emoji) at the composer's current caret,
+/// bound to `contextID` so remounting a different room or thread can never replay a stale token.
 public struct ComposerInsertionRequest: Equatable, Sendable {
     public let id: UUID
     public let text: String
+    public let contextID: String
 
-    public init(id: UUID = UUID(), text: String) {
+    public init(id: UUID = UUID(), text: String, contextID: String = "") {
         self.id = id
         self.text = text
+        self.contextID = contextID
     }
 }
 
@@ -338,6 +341,7 @@ public struct ComposerTextInput: View {
     let maxLines: Int
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
+    let onConsumeInsertion: ((UUID) -> Void)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
@@ -356,6 +360,7 @@ public struct ComposerTextInput: View {
         maxLines: Int = 6,
         fontSize: CGFloat = 14,
         insertionRequest: ComposerInsertionRequest? = nil,
+        onConsumeInsertion: ((UUID) -> Void)? = nil,
         onTextChanged: ((String) -> Void)? = nil,
         onTextEdited: ((String, TextEditRange?) -> Void)? = nil,
         onPasteAttachments: (([PastedAttachment]) -> Void)? = nil,
@@ -370,6 +375,7 @@ public struct ComposerTextInput: View {
         self.maxLines = max(1, maxLines)
         self.fontSize = fontSize
         self.insertionRequest = insertionRequest
+        self.onConsumeInsertion = onConsumeInsertion
         self.onTextChanged = onTextChanged
         self.onTextEdited = onTextEdited
         self.onPasteAttachments = onPasteAttachments
@@ -399,6 +405,7 @@ public struct ComposerTextInput: View {
                 maxLines: maxLines,
                 fontSize: fontSize,
                 insertionRequest: insertionRequest,
+                onConsumeInsertion: onConsumeInsertion,
                 onTextChanged: onTextChanged,
                 onTextEdited: onTextEdited,
                 onPasteAttachments: onPasteAttachments,
@@ -425,6 +432,7 @@ public struct ComposerTextInput: View {
                 maxLines: maxLines,
                 fontSize: fontSize,
                 insertionRequest: insertionRequest,
+                onConsumeInsertion: onConsumeInsertion,
                 onTextChanged: onTextChanged,
                 onTextEdited: onTextEdited
             )
@@ -850,6 +858,7 @@ private struct MacComposerTextView: NSViewRepresentable {
     let maxLines: Int
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
+    let onConsumeInsertion: ((UUID) -> Void)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
@@ -964,9 +973,18 @@ private struct MacComposerTextView: NSViewRepresentable {
             context.coordinator.lastSyncedText = text
             context.coordinator.lastContextID = contextID
         }
-        if let req = insertionRequest, req.id != context.coordinator.lastInsertionID {
+        if let req = insertionRequest,
+           req.id != context.coordinator.lastInsertionID,
+           req.contextID.isEmpty || req.contextID == contextID
+        {
             context.coordinator.lastInsertionID = req.id
-            textView.insertTextAtCaret(req.text)
+            let expectedContextID = contextID
+            let coordinator = context.coordinator
+            Task { @MainActor in
+                guard coordinator.lastContextID == expectedContextID else { return }
+                textView.insertTextAtCaret(req.text)
+                coordinator.parent.onConsumeInsertion?(req.id)
+            }
         }
         scrollView.syncDocumentWidthAndHeight()
     }
@@ -1041,6 +1059,7 @@ private struct IOSComposerTextView: UIViewRepresentable {
     let maxLines: Int
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
+    let onConsumeInsertion: ((UUID) -> Void)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
 
@@ -1077,7 +1096,10 @@ private struct IOSComposerTextView: UIViewRepresentable {
             context.coordinator.lastSyncedText = text
             context.coordinator.lastContextID = contextID
         }
-        if let req = insertionRequest, req.id != context.coordinator.lastInsertionID {
+        if let req = insertionRequest,
+           req.id != context.coordinator.lastInsertionID,
+           req.contextID.isEmpty || req.contextID == contextID
+        {
             context.coordinator.lastInsertionID = req.id
             let current = textView.text ?? ""
             let targetRange = textView.selectedTextRange
@@ -1106,7 +1128,14 @@ private struct IOSComposerTextView: UIViewRepresentable {
                 context.coordinator.isProgrammaticChange = false
             }
             let updated = textView.text ?? ""
-            context.coordinator.commitChange(newValue: updated, edit: editRange)
+            context.coordinator.lastSyncedText = updated
+            let expectedContextID = contextID
+            let coordinator = context.coordinator
+            Task { @MainActor in
+                guard coordinator.lastContextID == expectedContextID else { return }
+                coordinator.commitChange(newValue: updated, edit: editRange)
+                coordinator.parent.onConsumeInsertion?(req.id)
+            }
         }
         textView.invalidateIntrinsicContentSize()
     }

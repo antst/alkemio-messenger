@@ -2037,7 +2037,17 @@ public final class MessengerStore {
         }
     }
 
-    public func redact(item: FfiTimelineItem) async {
+    public func redact(
+        item: FfiTimelineItem,
+        expectedSessionEpoch: UInt64? = nil,
+        expectedSelectedRoomId: String? = nil
+    ) async {
+        if let expectedSessionEpoch, sessionEpoch != expectedSessionEpoch {
+            return
+        }
+        if let expectedSelectedRoomId, selectedRoomId != expectedSelectedRoomId {
+            return
+        }
         guard let client else { return }
         let capturedEpoch = sessionEpoch
         do {
