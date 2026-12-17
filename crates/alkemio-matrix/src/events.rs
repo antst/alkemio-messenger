@@ -277,6 +277,9 @@ fn decode_reactions(
 #[derive(Debug, Clone)]
 pub struct FetchedEventInfo {
     pub item: Option<TimelineItem>,
+    /// Raw `origin_server_ts` (ms) of the fetched event, preserved even for non-message
+    /// timeline events (e.g. `m.reaction`) that intentionally decode to `item = None`.
+    pub origin_server_ts: Option<i64>,
     pub parent_target: Option<MessageId>,
     /// True when the fetched event is a redacted `m.reaction` (which `alkem-io/server-go`
     /// renders with `content: {}` so `parent_target` cannot be recovered from the event body).
@@ -306,10 +309,12 @@ pub fn decode_fetched_event_info(
     raw: &Value,
 ) -> FetchedEventInfo {
     let item = decode_timeline_event(codec, room_id, my_actor_id, raw);
+    let origin_server_ts = raw.get("origin_server_ts").and_then(Value::as_i64);
     let parent_target = extract_relation_parent_event(codec, raw).filter(|&p| p != event_id);
     let is_redacted_reaction = is_redacted_reaction_event(raw);
     FetchedEventInfo {
         item,
+        origin_server_ts,
         parent_target,
         is_redacted_reaction,
     }

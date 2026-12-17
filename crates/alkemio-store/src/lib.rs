@@ -165,6 +165,12 @@ CREATE TABLE IF NOT EXISTS room_event_timestamps (
     timestamp_ms INTEGER NOT NULL,
     PRIMARY KEY (room_id, event_id)
 );
+
+CREATE TABLE IF NOT EXISTS room_missing_events (
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (room_id, event_id)
+);
 "#;
 
 /// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests
@@ -199,6 +205,8 @@ pub struct EventMutationReservation {
 pub struct RoomReconcileCommit<'a> {
     pub room_id: RoomId,
     pub items: &'a [TimelineItem],
+    pub event_timestamps: &'a [(MessageId, i64)],
+    pub missing_events: &'a [MessageId],
     pub relation_links: &'a [(RoomId, MessageId, MessageId)],
     pub redacted_reactions: &'a [MessageId],
     pub newest_event_id: Option<MessageId>,
@@ -430,6 +438,11 @@ impl LocalStore {
                     params![id],
                 )
                 .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM room_missing_events WHERE room_id = ?1",
+                    params![id],
+                )
+                .map_err(sql_err)?;
                 removed += 1;
             }
         }
@@ -575,16 +588,25 @@ impl LocalStore {
                         (None, Some(b), _) => Some(b),
                         (None, None, c) => c,
                     };
-                    if resolved.is_none()
-                        && existing.is_none_or(|(prev, _)| prev.fully_read_event_id != Some(fr_id))
-                    {
-                        let rev = allocate_dirty_target_rev_on(&tx)?;
-                        tx.execute(
-                            "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
-                             ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
-                            params![room_key, fr_id.0.to_string(), rev],
-                        )
-                        .map_err(sql_err)?;
+                    if resolved.is_none() {
+                        let known_missing = tx
+                            .query_row(
+                                "SELECT 1 FROM room_missing_events WHERE room_id = ?1 AND event_id = ?2",
+                                params![room_key, fr_id.0.to_string()],
+                                |_| Ok(()),
+                            )
+                            .optional()
+                            .map_err(sql_err)?
+                            .is_some();
+                        if !known_missing {
+                            let rev = allocate_dirty_target_rev_on(&tx)?;
+                            tx.execute(
+                                "INSERT INTO room_dirty_targets (room_id, event_id, dirty_rev) VALUES (?1, ?2, ?3)
+                                 ON CONFLICT(room_id, event_id) DO UPDATE SET dirty_rev = excluded.dirty_rev",
+                                params![room_key, fr_id.0.to_string(), rev],
+                            )
+                            .map_err(sql_err)?;
+                        }
                     }
                     resolved
                 }
@@ -1343,6 +1365,8 @@ impl LocalStore {
         let RoomReconcileCommit {
             room_id,
             items,
+            event_timestamps,
+            missing_events,
             relation_links,
             redacted_reactions,
             newest_event_id,
@@ -1416,6 +1440,30 @@ impl LocalStore {
                 let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
             }
             preview_cleared |= cleared;
+        }
+        // Persist fetched event timestamps independently of `TimelineItem` so non-message
+        // timeline events (such as `m.reaction` targets of `m.fully_read`) resolve cleanly.
+        for &(event_id, ts_ms) in event_timestamps {
+            let event_key = event_id.0.to_string();
+            tx.execute(
+                "INSERT INTO room_event_timestamps (room_id, event_id, timestamp_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(room_id, event_id) DO UPDATE SET timestamp_ms = excluded.timestamp_ms",
+                params![room_key, event_key, ts_ms],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM room_missing_events WHERE room_id = ?1 AND event_id = ?2",
+                params![room_key, event_key],
+            )
+            .map_err(sql_err)?;
+        }
+        for &missing_id in missing_events {
+            tx.execute(
+                "INSERT OR IGNORE INTO room_missing_events (room_id, event_id) VALUES (?1, ?2)",
+                params![room_key, missing_id.0.to_string()],
+            )
+            .map_err(sql_err)?;
         }
         for (target_id, captured_rev) in cleared_targets {
             tx.execute(
@@ -4012,6 +4060,8 @@ mod tests {
             .complete_room_reconcile(RoomReconcileCommit {
                 room_id,
                 items: &[],
+                event_timestamps: &[],
+                missing_events: &[],
                 relation_links: &[],
                 redacted_reactions: &[],
                 newest_event_id: None,
@@ -4574,6 +4624,69 @@ mod tests {
         let after_cold = store.get_room(cold_room_id).unwrap().unwrap();
         assert_eq!(after_cold.fully_read_event_id, Some(cold_old_marker));
         assert_eq!(after_cold.fully_read_up_to_ts_ms, Some(1500));
+
+        // Pre-upgrade persisted room (saved with an unchanged out-of-window marker and
+        // `fully_read_up_to_ts_ms = None`, no `room_dirty_targets`) MUST enqueue the marker on
+        // its next sync AND resolve `fully_read_up_to_ts_ms` even if the fetched target is a
+        // non-message event (e.g. `m.reaction`, persisted solely via `event_timestamps`)!
+        let upgrade_room_uuid = Uuid::new_v4();
+        let upgrade_room_id = RoomId(upgrade_room_uuid);
+        let rxn_marker = MessageId(Uuid::new_v4());
+        let mut pre_upgrade_room = sample_room(upgrade_room_uuid, RoomKind::Direct, false, 9000, 2);
+        pre_upgrade_room.fully_read_event_id = Some(rxn_marker);
+        pre_upgrade_room.fully_read_up_to_ts_ms = None;
+        store.upsert_room(&pre_upgrade_room).unwrap();
+        assert!(
+            store
+                .list_dirty_targets(upgrade_room_id)
+                .unwrap()
+                .is_empty()
+        );
+        // Next sync carries the exact same unchanged marker ID -> must still enqueue lookup!
+        store.sync_rooms(&[pre_upgrade_room.clone()]).unwrap();
+        assert_eq!(
+            store.list_dirty_targets(upgrade_room_id).unwrap(),
+            vec![rxn_marker]
+        );
+        // Reconcile resolves `rxn_marker` via `event_timestamps` alone (no `TimelineItem`).
+        let snap = store.snapshot_dirty_room(upgrade_room_id).unwrap().unwrap();
+        let outcome = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: upgrade_room_id,
+                items: &[],
+                event_timestamps: &[(rxn_marker, 3500)],
+                missing_events: &[],
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((snap.membership_gen, snap.dirty_rev)),
+                max_event_write_seq: Some(snap.event_write_seq),
+                cleared_targets: &snap.dirty_targets,
+            })
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ReconcileCommitOutcome::Committed {
+                summary_updated: true
+            }
+        );
+        let after_upgrade = store.get_room(upgrade_room_id).unwrap().unwrap();
+        assert_eq!(after_upgrade.fully_read_event_id, Some(rxn_marker));
+        assert_eq!(after_upgrade.fully_read_up_to_ts_ms, Some(3500));
+        assert!(
+            store
+                .list_dirty_targets(upgrade_room_id)
+                .unwrap()
+                .is_empty()
+        );
+        // Subsequent sync sees `resolved.is_some()` and does not re-queue.
+        store.sync_rooms(&[pre_upgrade_room]).unwrap();
+        assert!(
+            store
+                .list_dirty_targets(upgrade_room_id)
+                .unwrap()
+                .is_empty()
+        );
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.
         let url = "https://alkem.io/messenger";

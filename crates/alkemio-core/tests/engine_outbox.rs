@@ -627,6 +627,8 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
         .complete_room_reconcile(alkemio_store::RoomReconcileCommit {
             room_id,
             items: &[],
+            event_timestamps: &[],
+            missing_events: &[],
             relation_links: &[],
             redacted_reactions: &[],
             newest_event_id: Some(ev1),
@@ -12595,6 +12597,182 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
             .unwrap(),
         None
     );
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reconcile_resolves_non_message_reaction_fully_read_marker_timestamp_via_event_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let parent_msg_id = MessageId(Uuid::new_v4());
+    let rxn_marker_id = MessageId(Uuid::new_v4());
+    let unread_msg_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+    let codec_srv = codec.clone();
+
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_rxn: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(rxn_marker_id).as_bytes())
+            .collect();
+    let encoded_parent: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(parent_msg_id).as_bytes())
+            .collect();
+    let rxn_event_path = format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_rxn}");
+    let parent_event_path =
+        format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_parent}");
+
+    let rxn_event_hits = Arc::new(AtomicUsize::new(0));
+    let rxn_event_hits_srv = rxn_event_hits.clone();
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == rxn_event_path {
+            rxn_event_hits_srv.fetch_add(1, Ordering::SeqCst);
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.reaction",
+                    "event_id": codec_srv.format_event(rxn_marker_id),
+                    "sender": codec_srv.format_user(peer),
+                    "origin_server_ts": 3500,
+                    "content": {
+                        "m.relates_to": {
+                            "rel_type": "m.annotation",
+                            "event_id": codec_srv.format_event(parent_msg_id),
+                            "key": "👍"
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == parent_event_path {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(parent_msg_id),
+                    "sender": codec_srv.format_user(peer),
+                    "origin_server_ts": 2000,
+                    "content": { "msgtype": "m.text", "body": "parent msg" }
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{\"chunk\":[]}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-rxn-marker".into()),
+            access_token: "tok-rxn-marker".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let mut rx = engine.subscribe();
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    // Simulate a room whose `m.fully_read` points at an `m.reaction` event (`rxn_marker_id`).
+    acct_store
+        .sync_rooms(&[alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Peer".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 1,
+            highlight_count: 0,
+            last_message_id: Some(unread_msg_id),
+            last_message_preview: Some("unread after reaction".into()),
+            last_message_ts_ms: Some(4000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: Some(rxn_marker_id),
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        }])
+        .unwrap();
+    assert_eq!(
+        acct_store.list_dirty_targets(room_id).unwrap(),
+        vec![rxn_marker_id]
+    );
+
+    // Reconcile fetches `/event/{rxn_marker_id}` (`m.reaction` -> `item = None`, `origin_server_ts = 3500`),
+    // resolves `fully_read_up_to_ts_ms = Some(3500)`, clears dirty target, and omits the reaction from timeline.
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert_eq!(rxn_event_hits.load(Ordering::SeqCst), 1);
+    assert!(acct_store.list_dirty_targets(room_id).unwrap().is_empty());
+
+    let rooms = engine
+        .cached_conversations(&alkemio_domain::ChatFilter::All, false)
+        .unwrap();
+    assert_eq!(rooms[0].fully_read_event_id, Some(rxn_marker_id));
+    assert_eq!(rooms[0].fully_read_up_to_ts_ms, Some(3500));
+    assert_eq!(rooms[0].unread_count, 1);
+
+    let timeline = engine.cached_timeline(room_id, None, 20).unwrap();
+    assert!(
+        !timeline.iter().any(|item| item.id == rxn_marker_id),
+        "m.reaction event must remain omitted from rendered timeline"
+    );
+
+    let mut saw_rooms_updated = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, alkemio_core::CoreEvent::RoomsUpdated(_)) {
+            saw_rooms_updated = true;
+        }
+    }
+    assert!(saw_rooms_updated);
 
     engine.shutdown().await.unwrap();
 }

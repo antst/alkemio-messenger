@@ -4351,6 +4351,8 @@ async fn reconcile_single_room(
         }
     }
     let mut discovered_redacted_reactions: Vec<MessageId> = backfill_redacted_reactions;
+    let mut fetched_event_timestamps: Vec<(MessageId, i64)> = Vec::new();
+    let mut missing_events: Vec<MessageId> = Vec::new();
     for &rxn_id in &discovered_redacted_reactions {
         if let Some(parent_id) = resolve_parent(rxn_id) {
             if queued_or_seen.insert(parent_id) {
@@ -4377,6 +4379,9 @@ async fn reconcile_single_room(
         }
         match matrix.fetch_event_info(room_id, target_id).await {
             Ok(info) => {
+                if let Some(ts_ms) = info.origin_server_ts {
+                    fetched_event_timestamps.push((target_id, ts_ms));
+                }
                 if let Some(item) = info.item {
                     collected.push(item);
                 }
@@ -4398,7 +4403,9 @@ async fn reconcile_single_room(
                     }
                 }
             }
-            Err(DomainError::NotFound(_)) => {}
+            Err(DomainError::NotFound(_)) => {
+                missing_events.push(target_id);
+            }
             Err(err) => {
                 warn!(room = %room_id.0, target = %target_id.0, error = %err, "target event refresh failed; will retry");
                 failed = true;
@@ -4414,6 +4421,8 @@ async fn reconcile_single_room(
     let summary_updated = match store.complete_room_reconcile(alkemio_store::RoomReconcileCommit {
         room_id,
         items: &collected,
+        event_timestamps: &fetched_event_timestamps,
+        missing_events: &missing_events,
         relation_links: &backfill_links,
         redacted_reactions: &discovered_redacted_reactions,
         newest_event_id,
