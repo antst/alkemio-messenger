@@ -32,6 +32,7 @@ public struct ChatListView: View {
                     TextField("Search chats (⌘K)", text: $localFilterQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
+                        .disableWritingToolsIfAvailable()
                     if !localFilterQuery.isEmpty {
                         Button {
                             localFilterQuery = ""
@@ -269,6 +270,17 @@ private struct ChatListRowView: View {
             Text("No messages yet")
                 .italic()
                 .foregroundStyle(isSelected ? Color.white.opacity(0.7) : Color.secondary.opacity(0.65))
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func disableWritingToolsIfAvailable() -> some View {
+        if #available(macOS 15.0, iOS 18.0, *) {
+            self.writingToolsBehavior(.disabled)
+        } else {
+            self
         }
     }
 }

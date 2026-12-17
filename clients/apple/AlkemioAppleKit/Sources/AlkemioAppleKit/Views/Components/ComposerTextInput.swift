@@ -846,6 +846,11 @@ private struct MacComposerTextView: NSViewRepresentable {
         textView.textContainerInset = NSSize(width: 0, height: 2)
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
+        if #available(macOS 15.0, *) {
+            // Keep Writing Tools available (Edit menu & right-click -> Writing Tools) while
+            // avoiding macOS 27.2's inline CampoLightweightUI floating overlay glitch.
+            textView.writingToolsBehavior = .limited
+        }
         textView.sendKeyBehavior = sendKeyBehavior
         textView.onSend = onSend
         textView.onPasteAttachments = onPasteAttachments
