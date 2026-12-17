@@ -4643,14 +4643,9 @@ async fn reconcile_single_room(
                         &backfill.redacted_reactions,
                         &backfill.page.items,
                         &backfill.redacted_targets,
+                        &mut self_bumped_write_revs,
                     ) {
                         Ok(Some(res)) => {
-                            for (mid, rev) in res.self_bumped_write_revs {
-                                self_bumped_write_revs
-                                    .entry(mid)
-                                    .and_modify(|cur| *cur = (*cur).max(rev))
-                                    .or_insert(rev);
-                            }
                             if res.preview_cleared
                                 && let Ok(cached) =
                                     store.list_conversations(&ChatFilter::All, false)
@@ -4900,6 +4895,7 @@ async fn reconcile_single_room(
         &applied_edit_ids,
         &backfill_redacted_targets,
         &self_bumped_write_revs,
+        Some(snapshot.history_read_ticket),
     ) {
         Ok(ReconcileCommitOutcome::Committed { summary_updated }) => summary_updated,
         Ok(ReconcileCommitOutcome::RejectedStaleGeneration) => {
