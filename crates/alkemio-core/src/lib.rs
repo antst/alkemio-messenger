@@ -4751,7 +4751,6 @@ async fn reconcile_single_room(
     let mut queue: VecDeque<MessageId> = VecDeque::new();
     let mut queued_or_seen: HashSet<MessageId> = HashSet::new();
     let mut pending_edit_set: HashSet<MessageId> = backfill_edit_targets.iter().copied().collect();
-    let mut cached_edited_ids: HashSet<MessageId> = HashSet::new();
     for item in &collected {
         if item.content != MessageContent::Redacted
             && !item.is_edited
@@ -4761,14 +4760,8 @@ async fn reconcile_single_room(
                 .flatten()
                 .is_some_and(|cached| cached.is_edited)
         {
-            cached_edited_ids.insert(item.id);
             pending_edit_set.insert(item.id);
         }
-    }
-    // Preserve already-cached edited rows in SQLite until the out-of-lock edit worker confirms
-    // the authoritative post-edit / post-redaction body, preventing any unbundled flash/regression.
-    if !cached_edited_ids.is_empty() {
-        collected.retain(|item| !cached_edited_ids.contains(&item.id));
     }
     for tid in snapshot
         .dirty_targets
@@ -4808,7 +4801,7 @@ async fn reconcile_single_room(
                 queue.push_back(parent_id);
             }
         }
-        if collected.iter().any(|m| m.id == target_id) || cached_edited_ids.contains(&target_id) {
+        if collected.iter().any(|m| m.id == target_id) {
             continue;
         }
         match matrix.fetch_event_info(room_id, target_id).await {
@@ -4820,22 +4813,15 @@ async fn reconcile_single_room(
                     if let Some(edit_id) = info.applied_edit_event_id {
                         applied_edit_ids.insert(item.id, edit_id);
                     }
-                    let already_cached_edited = item.content != MessageContent::Redacted
-                        && !item.is_edited
-                        && store
-                            .get_message(room_id, item.id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|cached| cached.is_edited);
                     if item.content != MessageContent::Redacted && !item.is_edited {
                         // Queue `/m.replace` resolution outside `reconcile_lock` so edits on
-                        // this target (or reactions on an edited target) converge authoritatively
-                        // without blocking timeline commits.
+                        // this target converge authoritatively without blocking timeline commits,
+                        // while STILL passing `item` to `complete_room_reconcile_with_edit_work`
+                        // so fresh `reactions` and `thread_summary` merge onto any live cached
+                        // edited row independently of `/m.replace` success!
                         pending_edit_set.insert(item.id);
                     }
-                    if !already_cached_edited {
-                        collected.push(item);
-                    }
+                    collected.push(item);
                 }
                 if let Some(parent_id) = info.parent_target {
                     pending_edit_set.insert(parent_id);

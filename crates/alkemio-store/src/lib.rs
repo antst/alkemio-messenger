@@ -5257,9 +5257,54 @@ fn sanitize_slice_on(
         {
             copy.content = MessageContent::Redacted;
         }
+        if copy.content != MessageContent::Redacted && !copy.reactions.is_empty() {
+            hydrate_my_reactions_read_only_on(conn, &room_key, &event_key, &mut copy.reactions)?;
+        }
         out.push(copy);
     }
     Ok(out)
+}
+
+/// Read-only hydration of `reacted_by_me` and `my_reaction_event_id` from non-redacted
+/// `room_my_reactions` rows onto server `{key, count}` aggregates (used by `sanitize_slice_on`
+/// for `fetch_room_threads` without mutating SQLite).
+fn hydrate_my_reactions_read_only_on(
+    conn: &Connection,
+    room_key: &str,
+    event_key: &str,
+    reactions: &mut [ReactionGroup],
+) -> DomainResult<()> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT m.emoji_key, m.reaction_event_id
+            FROM room_my_reactions m
+            LEFT JOIN room_redacted_events r
+                ON r.room_id = m.room_id AND r.event_id = m.reaction_event_id
+            WHERE m.room_id = ?1 AND m.target_event_id = ?2 AND r.event_id IS NULL
+            "#,
+        )
+        .map_err(sql_err)?;
+    let my_map: HashMap<String, MessageId> = stmt
+        .query_map(params![room_key, event_key], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(sql_err)?
+        .filter_map(Result::ok)
+        .filter_map(|(k, id_str)| Uuid::parse_str(&id_str).ok().map(|u| (k, MessageId(u))))
+        .collect();
+    for rxn in reactions {
+        if let Some(rxn_event_id) = rxn.my_reaction_event_id {
+            if is_event_redacted_on(conn, room_key, &rxn_event_id.0.to_string())? {
+                rxn.reacted_by_me = false;
+                rxn.my_reaction_event_id = None;
+            }
+        } else if let Some(&my_rxn_id) = my_map.get(&rxn.key) {
+            rxn.reacted_by_me = true;
+            rxn.my_reaction_event_id = Some(my_rxn_id);
+        }
+    }
+    Ok(())
 }
 
 fn room_membership_gen_matches_on(
@@ -7362,10 +7407,23 @@ mod tests {
         );
 
         // 1c2. Read-only `sanitize_timeline_items_with_edits` (`fetch_room_threads`) preserves
-        //      verified cached edits when `failed_edit_targets` includes the thread root!
+        //      verified cached edits when `failed_edit_targets` includes the thread root AND
+        //      merges fresh server `{key, count}` reaction aggregates with verified local
+        //      `room_my_reactions` ownership!
+        let thread_my_rxn_id = MessageId(Uuid::new_v4());
+        store
+            .record_my_reaction(room_id, msg_id, "🚀", thread_my_rxn_id)
+            .unwrap();
+        let mut stale_read1_with_rxn = stale_read1_item.clone();
+        stale_read1_with_rxn.reactions = vec![ReactionGroup {
+            key: "🚀".into(),
+            count: 2,
+            reacted_by_me: false,
+            my_reaction_event_id: None,
+        }];
         let thread_sanitized = store
             .sanitize_timeline_items_with_edits(
-                std::slice::from_ref(&stale_read1_item),
+                std::slice::from_ref(&stale_read1_with_rxn),
                 &empty_edits,
                 &empty_origs,
                 &[msg_id],
@@ -7376,6 +7434,16 @@ mod tests {
             matches!(&thread_sanitized[0].content, MessageContent::Text(b) if b.plain == "newer foreground edit"),
             "sanitize_timeline_items_with_edits must preserve verified cached edit on lookup failure"
         );
+        assert_eq!(thread_sanitized[0].reactions.len(), 1);
+        assert_eq!(thread_sanitized[0].reactions[0].count, 2);
+        assert!(
+            thread_sanitized[0].reactions[0].reacted_by_me
+                && thread_sanitized[0].reactions[0].my_reaction_event_id == Some(thread_my_rxn_id),
+            "read-only thread-list fallback must re-hydrate local reaction ownership onto fresh server counts"
+        );
+        store
+            .remove_my_reaction_by_event_id(room_id, thread_my_rxn_id)
+            .unwrap();
 
         // 1c3. Reconcile transaction protects concurrently committed foreground edits while STILL
         //      applying fresh server `reactions` and `thread_summary` independently of edit-body

@@ -14219,3 +14219,242 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
 
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_messages_when_replace_returns_503()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let msg_in_page_id = MessageId(Uuid::new_v4());
+    let msg_in_page_edit_id = MessageId(Uuid::new_v4());
+    let msg_off_page_id = MessageId(Uuid::new_v4());
+    let msg_off_page_edit_id = MessageId(Uuid::new_v4());
+    let reply_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+    let codec_srv = codec.clone();
+    let off_page_enc = msg_off_page_id.0.to_string();
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/relations/") && req.path.contains("/m.replace") {
+            return (
+                503,
+                serde_json::to_vec(&json!({
+                    "errcode": "M_UNKNOWN",
+                    "error": "replace lookup unavailable"
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/messages") {
+            // `/messages` returns unbundled `msg_in_page_id` carrying fresh `reactions` (`🔥: 5`)
+            // and fresh `thread_summary` (`reply_count = 2`).
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [{
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(msg_in_page_id),
+                        "sender": codec_srv.format_user(peer),
+                        "origin_server_ts": 2000,
+                        "content": { "msgtype": "m.text", "body": "raw unedited original" },
+                        "unsigned": {
+                            "m.relations": {
+                                "m.annotation": {
+                                    "chunk": [{ "type": "m.reaction", "key": "🔥", "count": 5 }]
+                                },
+                                "m.thread": {
+                                    "count": 2,
+                                    "latest_event": {
+                                        "event_id": codec_srv.format_event(reply_id),
+                                        "origin_server_ts": 3000
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/event/") && req.path.contains(&off_page_enc) {
+            // `/event/{msg_off_page_id}` returns unbundled message with fresh `🎉: 3` reactions!
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(msg_off_page_id),
+                    "sender": codec_srv.format_user(peer),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "off-page raw original" },
+                    "unsigned": {
+                        "m.relations": {
+                            "m.annotation": {
+                                "chunk": [{ "type": "m.reaction", "key": "🎉", "count": 3 }]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-reconcile-meta-503".into()),
+            access_token: "tok-reconcile-meta-503".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .sync_rooms(&[alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Meta 503 Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: Some(msg_in_page_id),
+            last_message_preview: Some("verified in-page edit".into()),
+            last_message_ts_ms: Some(2000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        }])
+        .unwrap();
+    let seed_fence = acct_store.snapshot_room_read_fence(room_id).unwrap();
+    let make_edited = |id: MessageId, ts: i64, text: &str| alkemio_domain::TimelineItem {
+        id,
+        matrix_event_id: codec.format_event(id),
+        room_id,
+        sender_id: peer,
+        sender_name: None,
+        sender_avatar_mxc: None,
+        timestamp_ms: ts,
+        content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+            plain: text.into(),
+            html: None,
+            mentions: Default::default(),
+        }),
+        is_edited: true,
+        reply_to: None,
+        thread_root_id: None,
+        thread_summary: None,
+        reactions: Vec::new(),
+        send_state: alkemio_domain::SendState::Sent,
+    };
+    let _ = acct_store
+        .upsert_messages_batch_fenced(
+            room_id,
+            seed_fence,
+            &[
+                make_edited(msg_off_page_id, 1000, "verified off-page edit"),
+                make_edited(msg_in_page_id, 2000, "verified in-page edit"),
+            ],
+            &std::collections::HashMap::from([
+                (msg_in_page_id, msg_in_page_edit_id),
+                (msg_off_page_id, msg_off_page_edit_id),
+            ]),
+            &std::collections::HashMap::new(),
+            &std::collections::HashSet::from([msg_in_page_id, msg_off_page_id]),
+            &[],
+        )
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+    acct_store
+        .mark_dirty_targets(&[(room_id, msg_off_page_id)])
+        .unwrap();
+
+    // Run reconciliation while `/m.replace` returns 503: BOTH the `/messages` in-page edited
+    // message AND the `/event/{id}` off-page edited message MUST keep their verified edit bodies
+    // AND immediately receive their fresh reactions + thread_summary!
+    engine.reconcile_pending_rooms().await.unwrap();
+
+    let in_page = acct_store
+        .get_message(room_id, msg_in_page_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        in_page.is_edited
+            && matches!(&in_page.content, alkemio_domain::MessageContent::Text(b) if b.plain == "verified in-page edit"),
+        "in-page cached edit body must be preserved during /m.replace 503"
+    );
+    assert_eq!(in_page.reactions.len(), 1);
+    assert_eq!(in_page.reactions[0].key, "🔥");
+    assert_eq!(in_page.reactions[0].count, 5);
+    assert_eq!(
+        in_page.thread_summary.as_ref().map(|t| t.reply_count),
+        Some(2)
+    );
+
+    let off_page = acct_store
+        .get_message(room_id, msg_off_page_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        off_page.is_edited
+            && matches!(&off_page.content, alkemio_domain::MessageContent::Text(b) if b.plain == "verified off-page edit"),
+        "off-page cached edit body must be preserved during /m.replace 503"
+    );
+    assert_eq!(off_page.reactions.len(), 1);
+    assert_eq!(off_page.reactions[0].key, "🎉");
+    assert_eq!(off_page.reactions[0].count, 3);
+    assert!(acct_store.has_pending_edit_refreshes().unwrap());
+
+    engine.shutdown().await.unwrap();
+}
