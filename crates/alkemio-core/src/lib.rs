@@ -2187,7 +2187,7 @@ impl MessengerEngine {
                             // Persist room state, relation links, and dirty markers synchronously
                             // FIRST so aborting reconciliation on shutdown preserves all pending work,
                             // then return immediately so Sliding Sync never stalls behind `/messages`.
-                            let reset_fenced = {
+                            {
                                 let _reset_guard = room_reset_lock_inner.lock().await;
                                 let fenced = matrix_inner
                                     .reset_fenced_rooms_since(&batch.pre_tick_reset_epochs)
@@ -2197,8 +2197,7 @@ impl MessengerEngine {
                                 {
                                     warn!(error = %err, "failed to reconcile synced rooms");
                                 }
-                                fenced
-                            };
+                            }
                             if let Err(err) =
                                 store_inner.upsert_actor_profiles(&batch.observed_profiles)
                             {
@@ -2267,13 +2266,11 @@ impl MessengerEngine {
                                     call_id,
                                 });
                             }
-                            let changed_for_reconcile: Vec<RoomId> = batch
-                                .changed_rooms
-                                .iter()
-                                .copied()
-                                .filter(|rid| !reset_fenced.contains(rid))
-                                .collect();
-                            if let Err(err) = store_inner.mark_rooms_dirty(&changed_for_reconcile) {
+                            // Always preserve `batch.changed_rooms` (even for reset-fenced rooms):
+                            // if a long poll started before reset and returned with a fresh
+                            // post-reset message, the post-reset reconciler must fetch `/messages`
+                            // to establish the authoritative post-reset timeline.
+                            if let Err(err) = store_inner.mark_rooms_dirty(&batch.changed_rooms) {
                                 warn!(error = %err, "failed to mark changed rooms dirty");
                             }
                             if let Err(err) = store_inner.mark_dirty_targets(&batch.dirty_targets) {
@@ -4149,24 +4146,37 @@ impl MessengerEngine {
         Ok(())
     }
 
+    /// Sends an MSC4075 call ring notification strictly bound to the active call attempt
+    /// identified by `(room_id, call_id, join_token)`. Rejects stale/inactive attempts so a
+    /// delayed ring can never be paired with a replacement call's membership event or sent
+    /// after leaving the call.
     pub async fn send_call_notify(
         &self,
         room_id: RoomId,
         call_id: &str,
+        join_token: &str,
         is_video: bool,
     ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
         let member_event_id = {
             let rt_guard = self.runtime.read().await;
-            if rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
-                self.active_calls
-                    .read()
-                    .await
-                    .get(&room_id)
-                    .and_then(|c| c.creds.member_event_id.clone())
-            } else {
-                None
+            if !rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
+                return Err(DomainError::Unauthenticated(
+                    "session ended before call notify".into(),
+                ));
             }
+            let calls = self.active_calls.read().await;
+            let Some(entry) = calls.get(&room_id) else {
+                return Err(DomainError::Unavailable(
+                    "no active call in room for notification".into(),
+                ));
+            };
+            if entry.creds.join_token != join_token || entry.creds.call_id != call_id {
+                return Err(DomainError::Unavailable(
+                    "call join attempt superseded; skipping stale ring notification".into(),
+                ));
+            }
+            entry.creds.member_event_id.clone()
         };
         rt.matrix
             .send_call_notify(room_id, call_id, is_video, member_event_id.as_deref())

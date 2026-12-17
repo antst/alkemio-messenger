@@ -801,11 +801,18 @@ impl MatrixAdapter {
                 // newly joined or changed rooms (`O(delta)` instead of re-querying SQLite state
                 // for every room on every growing batch or live message).
                 let mut projected_cache: HashMap<RoomId, Option<RoomSummary>> = HashMap::new();
+                let mut last_evicted_reset_epochs: HashMap<RoomId, u64> = HashMap::new();
                 let mut tick_index: u64 = 0;
 
                 loop {
                     let wait_started = std::time::Instant::now();
                     let pre_tick_reset_epochs = self.room_reset_epochs.read().await.clone();
+                    for (&rid, &cur) in &pre_tick_reset_epochs {
+                        if last_evicted_reset_epochs.get(&rid).copied().unwrap_or(0) != cur {
+                            projected_cache.remove(&rid);
+                            last_evicted_reset_epochs.insert(rid, cur);
+                        }
+                    }
                     tokio::select! {
                         changed = shutdown.changed() => {
                             if changed.is_err() || *shutdown.borrow() {
@@ -923,12 +930,20 @@ impl MatrixAdapter {
                                             .collect()
                                     };
                                     // Evict any room whose reset epoch advanced mid-tick from
-                                    // `projected_cache` so the next tick re-projects cleanly.
+                                    // `projected_cache` (and record it in `last_evicted_reset_epochs`)
+                                    // so neither this tick nor a subsequent empty tick can replay
+                                    // an older pre-reset projection.
                                     {
                                         let cur_epochs = self.room_reset_epochs.read().await;
                                         for (&rid, &cur) in cur_epochs.iter() {
-                                            if pre_tick_reset_epochs.get(&rid).copied().unwrap_or(0) != cur {
+                                            if last_evicted_reset_epochs
+                                                .get(&rid)
+                                                .copied()
+                                                .unwrap_or(0)
+                                                != cur
+                                            {
                                                 projected_cache.remove(&rid);
+                                                last_evicted_reset_epochs.insert(rid, cur);
                                             }
                                         }
                                     }

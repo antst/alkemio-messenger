@@ -17858,6 +17858,7 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
 
     let delay_counter = Arc::new(AtomicUsize::new(0));
     let send_delay_hits = Arc::new(AtomicUsize::new(0));
+    let notify_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
     let left_room = Arc::new(AtomicBool::new(false));
     let leave_entered = Arc::new(tokio::sync::Notify::new());
     let release_leave = Arc::new(tokio::sync::Notify::new());
@@ -17866,6 +17867,7 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
 
     let delay_counter_s = delay_counter.clone();
     let send_delay_s = send_delay_hits.clone();
+    let notify_bodies_s = notify_bodies.clone();
     let left_room_s = left_room.clone();
     let leave_entered_s = leave_entered.clone();
     let release_leave_s = release_leave.clone();
@@ -17883,6 +17885,7 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
             };
             let delay_counter = delay_counter_s.clone();
             let send_delay = send_delay_s.clone();
+            let notify_bodies = notify_bodies_s.clone();
             let left_room = left_room_s.clone();
             let leave_entered = leave_entered_s.clone();
             let release_leave = release_leave_s.clone();
@@ -17930,8 +17933,13 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
                             r#"{"errcode":"M_FORBIDDEN","error":"left room"}"#.to_string(),
                         )
                     } else {
-                        ("200 OK", r#"{"event_id":"$cm"}"#.to_string())
+                        let seq = delay_counter.load(Ordering::SeqCst) + 1;
+                        ("200 OK", format!(r#"{{"event_id":"$cm-{seq}"}}"#))
                     }
+                } else if path.contains("/send/org.matrix.msc4075.rtc.notification/") {
+                    let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    notify_bodies.lock().unwrap().push(body_str);
+                    ("200 OK", format!(r#"{{"event_id":"{ev_str}"}}"#))
                 } else if path.contains("/delayed_event/org.matrix.msc3401.call.member/") {
                     let id = delay_counter.fetch_add(1, Ordering::SeqCst) + 1;
                     ("200 OK", format!(r#"{{"delay_id":"delay-{id}"}}"#))
@@ -18064,10 +18072,37 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
             .is_empty()
     );
 
-    // Finding #1: stale `leave_call_attempt` using old `join_token` MUST NOT tear down replacement join.
+    // Finding #1 & #2: stale `join_token` rollback MUST NOT tear down replacement join, AND
+    // `send_call_notify` MUST reject stale/inactive join tokens while linking the active
+    // attempt's `member_event_id` via MSC4075 `m.reference`.
     let creds1 = engine.join_call(room_id, "call-1").await.unwrap();
     let creds2 = engine.join_call(room_id, "call-2").await.unwrap();
     assert_ne!(creds1.join_token, creds2.join_token);
+    assert_eq!(creds1.member_event_id.as_deref(), Some("$cm-1"));
+    assert_eq!(creds2.member_event_id.as_deref(), Some("$cm-2"));
+    assert!(
+        matches!(
+            engine
+                .send_call_notify(room_id, "call-1", &creds1.join_token, true)
+                .await,
+            Err(alkemio_domain::DomainError::Unavailable(_))
+        ),
+        "stale join_token must not send a call notification"
+    );
+    assert!(notify_bodies.lock().unwrap().is_empty());
+
+    engine
+        .send_call_notify(room_id, "call-2", &creds2.join_token, true)
+        .await
+        .unwrap();
+    {
+        let sent = notify_bodies.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(parsed["m.relates_to"]["rel_type"], "m.reference");
+        assert_eq!(parsed["m.relates_to"]["event_id"], "$cm-2");
+    }
+
     let sends_before = send_delay_hits.load(Ordering::SeqCst);
     engine
         .leave_call_attempt(room_id, &creds1.join_token)
@@ -18084,6 +18119,14 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
         .await
         .unwrap();
     assert_eq!(send_delay_hits.load(Ordering::SeqCst), sends_before + 1);
+    // After leaving, `send_call_notify` must also refuse to send an unlinked ring.
+    assert!(matches!(
+        engine
+            .send_call_notify(room_id, "call-2", &creds2.join_token, true)
+            .await,
+        Err(alkemio_domain::DomainError::Unavailable(_))
+    ));
+    assert_eq!(notify_bodies.lock().unwrap().len(), 1);
 
     // Finding #2: `leave_room` holds `call_lock` across `/leave`, fencing out a concurrent `join_call`.
     let eng_leave = engine.clone();

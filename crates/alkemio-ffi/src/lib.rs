@@ -1959,12 +1959,13 @@ impl AlkemioClient {
         &self,
         room_uuid: String,
         call_id: String,
+        join_token: String,
         is_video: bool,
     ) -> Result<String, FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         let id = self
             .engine
-            .send_call_notify(room_id, &call_id, is_video)
+            .send_call_notify(room_id, &call_id, &join_token, is_video)
             .await?;
         Ok(id.0.to_string())
     }
