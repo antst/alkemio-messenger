@@ -257,6 +257,7 @@ pub struct PendingEditRefresh {
 pub enum EditRefreshCommitOutcome {
     RejectedStale,
     RetryTombstonedEdit,
+    RetryStaleConflict,
     Committed { summary_updated: bool },
 }
 
@@ -765,7 +766,14 @@ impl LocalStore {
             // authoritative background edit refresh so the deleted edit body can never be served.
             let affected_parents: Vec<String> = {
                 let mut stmt = tx
-                    .prepare("SELECT id FROM messages WHERE room_id = ?1 AND applied_edit_id = ?2")
+                    .prepare(
+                        "SELECT id FROM messages
+                         WHERE room_id = ?1
+                           AND (
+                               applied_edit_id = ?2
+                               OR (applied_edit_id IS NULL AND item_json LIKE '%\"is_edited\":true%')
+                           )",
+                    )
                     .map_err(sql_err)?;
                 let rows = stmt
                     .query_map(params![room_key, event_key], |r| r.get::<_, String>(0))
@@ -1569,6 +1577,17 @@ impl LocalStore {
                 && let Some(max_seq) = max_event_write_seq
                 && event_write_rev_exceeds(&tx, &room_key, &event_key, max_seq)?
             {
+                continue;
+            }
+            // Protect concurrently committed live edited rows (e.g. from a foreground read whose
+            // `fg_edit_commit_rev` does not bump `write_rev`): never clobber a verified live edit
+            // with an unbundled raw `/messages` item; enqueue a background edit refresh instead.
+            if item.content != MessageContent::Redacted
+                && !item.is_edited
+                && !applied_edit_ids.contains_key(&item.id)
+                && load_live_cached_edited_on(&tx, &room_key, &event_key)?.is_some()
+            {
+                enqueue_pending_edit_refresh_on(&tx, &room_key, item.id)?;
                 continue;
             }
             let (stored, cleared) =
@@ -2398,35 +2417,38 @@ impl LocalStore {
                     target.event_write_seq,
                     target.fg_edit_commit_seq,
                 )?;
-            if !stale_writer {
-                let (stored, preview_cleared) =
-                    upsert_message_with_edit_on(&tx, it, applied_edit_id)?;
-                summary_updated |= preview_cleared;
-                if let Some(clean) = stored {
-                    let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
-                    let room_json: Option<String> = tx
-                        .query_row(
-                            "SELECT summary_json FROM rooms WHERE id = ?1",
-                            params![room_key],
-                            |r| r.get(0),
+            if stale_writer {
+                // Keep the pending entry intact so the worker retries with a fresh snapshot
+                // instead of dropping a newer authoritative edit after a concurrent foreground
+                // commit bumped `fg_edit_commit_rev` or `write_rev`.
+                return Ok(EditRefreshCommitOutcome::RetryStaleConflict);
+            }
+            let (stored, preview_cleared) = upsert_message_with_edit_on(&tx, it, applied_edit_id)?;
+            summary_updated |= preview_cleared;
+            if let Some(clean) = stored {
+                let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
+                let room_json: Option<String> = tx
+                    .query_row(
+                        "SELECT summary_json FROM rooms WHERE id = ?1",
+                        params![room_key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                if let Some(raw_room) = room_json
+                    && let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_room)
+                    && room.last_message_id == Some(clean.id)
+                {
+                    let next_preview = preview_for_timeline_item(&clean);
+                    if room.last_message_preview != next_preview {
+                        room.last_message_preview = next_preview;
+                        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+                        tx.execute(
+                            "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                            params![updated_json, now_ms(), room_key],
                         )
-                        .optional()
                         .map_err(sql_err)?;
-                    if let Some(raw_room) = room_json
-                        && let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_room)
-                        && room.last_message_id == Some(clean.id)
-                    {
-                        let next_preview = preview_for_timeline_item(&clean);
-                        if room.last_message_preview != next_preview {
-                            room.last_message_preview = next_preview;
-                            let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
-                            tx.execute(
-                                "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                                params![updated_json, now_ms(), room_key],
-                            )
-                            .map_err(sql_err)?;
-                            summary_updated = true;
-                        }
+                        summary_updated = true;
                     }
                 }
             }
@@ -2584,7 +2606,7 @@ impl LocalStore {
             };
             if !gen_valid {
                 let sanitized =
-                    sanitize_slice_on(&tx, items, applied_edit_ids, unedited_originals)?;
+                    sanitize_slice_on(&tx, items, applied_edit_ids, unedited_originals, &[])?;
                 return Ok((sanitized, false));
             }
         }
@@ -2615,24 +2637,10 @@ impl LocalStore {
             }
             if failed_set.contains(&item.id) && item.content != MessageContent::Redacted {
                 // Inline `/m.replace` failed or timed out: if SQLite STILL holds a live
-                // non-tombstoned edited row, leave SQLite untouched (preserving its exact
-                // `applied_edit_id`) and return that cached row; if absent (cold load or
-                // scrubbed by redaction), fall through to persist the unedited wire item cleanly.
-                let cached: Option<(String, Option<String>)> = tx
-                    .query_row(
-                        "SELECT item_json, applied_edit_id FROM messages WHERE id = ?1 AND room_id = ?2",
-                        params![event_key, item_room_key],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(sql_err)?;
-                if let Some((raw, cached_edit_id)) = cached
-                    && cached_edit_id.as_deref().is_none_or(|eid| {
-                        !is_event_redacted_on(&tx, &item_room_key, eid).unwrap_or(false)
-                    })
-                    && let Ok(fresh) = serde_json::from_str::<TimelineItem>(&raw)
-                    && fresh.is_edited
-                {
+                // non-tombstoned edited row with a verified `applied_edit_id`, leave SQLite
+                // untouched and return that cached row; if absent (cold load, legacy untagged
+                // row, or scrubbed by redaction), fall through to persist the unedited wire item.
+                if let Some(fresh) = load_live_cached_edited_on(&tx, &item_room_key, &event_key)? {
                     sanitized.push(fresh);
                     continue;
                 }
@@ -2647,20 +2655,7 @@ impl LocalStore {
                     f.read_ticket,
                 )?
             {
-                let cached: Option<(String, Option<String>)> = tx
-                    .query_row(
-                        "SELECT item_json, applied_edit_id FROM messages WHERE id = ?1 AND room_id = ?2",
-                        params![event_key, item_room_key],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(sql_err)?;
-                if let Some((raw, cached_edit_id)) = cached
-                    && cached_edit_id.as_deref().is_none_or(|eid| {
-                        !is_event_redacted_on(&tx, &item_room_key, eid).unwrap_or(false)
-                    })
-                    && let Ok(fresh) = serde_json::from_str::<TimelineItem>(&raw)
-                {
+                if let Some(fresh) = load_safe_cached_message_on(&tx, &item_room_key, &event_key)? {
                     sanitized.push(fresh);
                 } else {
                     sanitized.push(item.clone());
@@ -2693,19 +2688,27 @@ impl LocalStore {
     }
 
     /// Applies persisted event-level redaction tombstones (for both parent events and any
-    /// `applied_edit_ids`, reverting tombstoned edits to `unedited_originals`) without mutating
-    /// SQLite (used for read-only views like `fetch_room_threads`).
+    /// `applied_edit_ids`, reverting tombstoned edits to `unedited_originals`) and preserves
+    /// verified live cached edits for any `failed_edit_targets` without mutating SQLite (used
+    /// for read-only views like `fetch_room_threads`).
     pub fn sanitize_timeline_items_with_edits(
         &self,
         items: &[TimelineItem],
         applied_edit_ids: &HashMap<MessageId, MessageId>,
         unedited_originals: &HashMap<MessageId, TimelineItem>,
+        failed_edit_targets: &[MessageId],
     ) -> DomainResult<Vec<TimelineItem>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
         let conn = self.lock()?;
-        sanitize_slice_on(&conn, items, applied_edit_ids, unedited_originals)
+        sanitize_slice_on(
+            &conn,
+            items,
+            applied_edit_ids,
+            unedited_originals,
+            failed_edit_targets,
+        )
     }
 
     /// Applies persisted event-level redaction tombstones to a slice of timeline items
@@ -2714,7 +2717,7 @@ impl LocalStore {
         &self,
         items: &[TimelineItem],
     ) -> DomainResult<Vec<TimelineItem>> {
-        self.sanitize_timeline_items_with_edits(items, &HashMap::new(), &HashMap::new())
+        self.sanitize_timeline_items_with_edits(items, &HashMap::new(), &HashMap::new(), &[])
     }
 
     pub fn delete_message(&self, message_id: MessageId) -> DomainResult<()> {
@@ -4236,12 +4239,62 @@ fn enqueue_pending_edit_refresh_on(
     Ok(())
 }
 
+/// Loads a cached `TimelineItem` ONLY if it is safe to serve:
+/// - Parent `event_key` is not tombstoned (or the row itself is already `MessageContent::Redacted`).
+/// - Any edited row (`is_edited == true`) MUST carry a non-null `applied_edit_id` that is NOT
+///   tombstoned in `room_redacted_events` (refusing legacy pre-migration edited rows with
+///   `applied_edit_id IS NULL` so an unverified/redacted edit body can never be trusted).
+fn load_safe_cached_message_on(
+    conn: &Connection,
+    room_key: &str,
+    event_key: &str,
+) -> DomainResult<Option<TimelineItem>> {
+    let cached: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT item_json, applied_edit_id FROM messages WHERE id = ?1 AND room_id = ?2",
+            params![event_key, room_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((raw, cached_edit_id)) = cached else {
+        return Ok(None);
+    };
+    let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) else {
+        return Ok(None);
+    };
+    if item.content != MessageContent::Redacted && is_event_redacted_on(conn, room_key, event_key)?
+    {
+        return Ok(None);
+    }
+    if item.is_edited {
+        let Some(eid) = cached_edit_id.as_deref() else {
+            return Ok(None);
+        };
+        if is_event_redacted_on(conn, room_key, eid)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(item))
+}
+
+fn load_live_cached_edited_on(
+    conn: &Connection,
+    room_key: &str,
+    event_key: &str,
+) -> DomainResult<Option<TimelineItem>> {
+    Ok(load_safe_cached_message_on(conn, room_key, event_key)?
+        .filter(|it| it.is_edited && it.content != MessageContent::Redacted))
+}
+
 fn sanitize_slice_on(
     conn: &Connection,
     items: &[TimelineItem],
     applied_edit_ids: &HashMap<MessageId, MessageId>,
     unedited_originals: &HashMap<MessageId, TimelineItem>,
+    failed_edit_targets: &[MessageId],
 ) -> DomainResult<Vec<TimelineItem>> {
+    let failed_set: HashSet<MessageId> = failed_edit_targets.iter().copied().collect();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let room_key = item.room_id.0.to_string();
@@ -4253,6 +4306,11 @@ fn sanitize_slice_on(
                 continue;
             };
             orig.clone()
+        } else if failed_set.contains(&item.id)
+            && item.content != MessageContent::Redacted
+            && let Some(fresh) = load_live_cached_edited_on(conn, &room_key, &event_key)?
+        {
+            fresh
         } else {
             item.clone()
         };
@@ -6301,43 +6359,153 @@ mod tests {
             "stale-read fallback must not return scrubbed redacted edit text"
         );
 
-        // 1c. Equal-ticket race (Finding #2): foreground read allocates `fg_fence` BEFORE the
-        //     edit worker snapshots, then commits a fresher edit-checked body AFTER the worker
-        //     snapshots -> commit-time `fg_edit_commit_rev` beats the worker's older snapshot!
+        // 1c. Equal-ticket race: foreground read allocates `fg_fence` BEFORE the edit worker
+        //     snapshots, then commits a fresher edit-checked body AFTER the worker snapshots ->
+        //     commit-time `fg_edit_commit_rev` beats the worker's older snapshot AND returns
+        //     `RetryStaleConflict` WITHOUT deleting the pending refresh entry!
         let fg_fence_before_worker = store.snapshot_room_read_fence(room_id).unwrap();
         let pending_after_fg_start = store.snapshot_pending_edit_refreshes().unwrap();
         assert_eq!(pending_after_fg_start.len(), 1);
         let mut fg_newer = sample_echo(room_id, msg_id, "newer foreground edit");
         fg_newer.is_edited = true;
+        let fg_edit_id = MessageId(Uuid::new_v4());
+        let fg_edits = HashMap::from([(msg_id, fg_edit_id)]);
         let _ = store
             .upsert_messages_batch_fenced(
                 room_id,
                 fg_fence_before_worker,
                 std::slice::from_ref(&fg_newer),
-                &empty_edits,
+                &fg_edits,
                 &empty_origs,
                 &checked_msg,
                 &[],
             )
             .unwrap();
         let worker_older = sample_echo(room_id, msg_id, "older worker snapshot");
-        let _ = store
+        let conflict_outcome = store
             .complete_pending_edit_refresh(pending_after_fg_start[0], Some(&worker_older), None)
             .unwrap();
+        assert_eq!(
+            conflict_outcome,
+            EditRefreshCommitOutcome::RetryStaleConflict,
+            "worker conflict must return RetryStaleConflict instead of dropping pending refresh"
+        );
+        assert!(
+            store.has_pending_edit_refreshes().unwrap(),
+            "RetryStaleConflict must keep pending edit refresh queued so a fresher worker edit can converge"
+        );
         let stored_after_worker = store.get_message(room_id, msg_id).unwrap().unwrap();
         assert!(
             matches!(&stored_after_worker.content, MessageContent::Text(b) if b.plain == "newer foreground edit"),
             "older edit worker commit must not overwrite a fresher foreground read that started before snapshot"
         );
 
-        // 1d. Unchecked unedited history write vs pending edit worker (Finding #3):
+        // 1c2. Read-only `sanitize_timeline_items_with_edits` (`fetch_room_threads`) preserves
+        //      verified cached edits when `failed_edit_targets` includes the thread root!
+        let thread_sanitized = store
+            .sanitize_timeline_items_with_edits(
+                std::slice::from_ref(&stale_read1_item),
+                &empty_edits,
+                &empty_origs,
+                &[msg_id],
+            )
+            .unwrap();
+        assert!(thread_sanitized[0].is_edited);
+        assert!(
+            matches!(&thread_sanitized[0].content, MessageContent::Text(b) if b.plain == "newer foreground edit"),
+            "sanitize_timeline_items_with_edits must preserve verified cached edit on lookup failure"
+        );
+
+        // 1c3. Reconcile transaction protects concurrently committed foreground edits: an
+        //      unbundled raw `/messages` item (`!is_edited`) snapshotted at `event_write_seq`
+        //      MUST NOT overwrite the verified live edited row, and MUST queue a pending refresh!
+        let pending_before_rec = store.snapshot_pending_edit_refreshes().unwrap();
+        let _ = store
+            .complete_pending_edit_refresh(pending_before_rec[0], None, None)
+            .unwrap();
+        assert!(!store.has_pending_edit_refreshes().unwrap());
+        store.mark_rooms_dirty(&[room_id]).unwrap();
+        let raw_snap = store.snapshot_dirty_room(room_id).unwrap().unwrap();
+        let raw_unbundled = sample_echo(room_id, msg_id, "raw unbundled reconcile original");
+        let _ = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id,
+                items: std::slice::from_ref(&raw_unbundled),
+                event_timestamps: &[],
+                missing_events: &[],
+                rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: Some(msg_id),
+                expected_fence: Some((raw_snap.membership_gen, raw_snap.dirty_rev)),
+                max_event_write_seq: Some(raw_snap.event_write_seq),
+                cleared_targets: &raw_snap.dirty_targets,
+            })
+            .unwrap();
+        let stored_after_raw_rec = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert!(
+            stored_after_raw_rec.is_edited
+                && matches!(&stored_after_raw_rec.content, MessageContent::Text(b) if b.plain == "newer foreground edit"),
+            "unbundled reconcile item must not clobber concurrently committed verified live edit"
+        );
+        assert!(
+            store.has_pending_edit_refreshes().unwrap(),
+            "skipping raw reconcile overwrite of live edit must queue a pending edit refresh"
+        );
+
+        // 1c4. Legacy pre-migration edited rows with `applied_edit_id IS NULL` MUST NOT be trusted
+        //      by failed-edit fallback OR `sanitize_timeline_items_with_edits`, AND MUST be
+        //      scrubbed by `record_redactions` so unverified legacy edit bodies can never leak.
+        let legacy_msg_id = MessageId(Uuid::new_v4());
+        let mut legacy_edited = sample_echo(room_id, legacy_msg_id, "LEGACY UNTAGGED EDIT");
+        legacy_edited.is_edited = true;
+        let _ = store
+            .upsert_messages_batch(std::slice::from_ref(&legacy_edited))
+            .unwrap();
+        let legacy_wire_orig = sample_echo(room_id, legacy_msg_id, "fresh wire original");
+        let legacy_thread_out = store
+            .sanitize_timeline_items_with_edits(
+                std::slice::from_ref(&legacy_wire_orig),
+                &empty_edits,
+                &empty_origs,
+                &[legacy_msg_id],
+            )
+            .unwrap();
+        assert!(
+            !legacy_thread_out[0].is_edited
+                && matches!(&legacy_thread_out[0].content, MessageContent::Text(b) if b.plain == "fresh wire original"),
+            "legacy edited row with applied_edit_id=NULL must never be trusted on failed lookup"
+        );
+        let unrelated_redacted_ev = MessageId(Uuid::new_v4());
+        let scrubbed_rooms = store
+            .record_redactions(&[(room_id, unrelated_redacted_ev)])
+            .unwrap();
+        assert_eq!(scrubbed_rooms, vec![room_id]);
+        assert!(
+            store.get_message(room_id, legacy_msg_id).unwrap().is_none(),
+            "record_redactions must scrub legacy edited rows with applied_edit_id=NULL"
+        );
+        let legacy_pending = store
+            .snapshot_pending_edit_refreshes()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.event_id == legacy_msg_id)
+            .expect("scrubbing legacy edited row must enqueue a pending edit refresh");
+        let _ = store
+            .complete_pending_edit_refresh(legacy_pending, None, None)
+            .unwrap();
+
+        // 1d. Unchecked unedited history write vs pending edit worker:
         //     An unedited history read that did NOT check `/m.replace` (`edit_checked_ids` empty)
         //     MUST NOT block the worker's authoritative edit or drop the pending refresh!
         store
             .enqueue_pending_edit_refreshes(room_id, &[msg_id])
             .unwrap();
         let pending_for_unchecked = store.snapshot_pending_edit_refreshes().unwrap();
-        assert_eq!(pending_for_unchecked.len(), 1);
+        let pending_msg = pending_for_unchecked
+            .into_iter()
+            .find(|p| p.event_id == msg_id)
+            .unwrap();
         let unchecked_fence = store.snapshot_room_read_fence(room_id).unwrap();
         let unchecked_orig = sample_echo(room_id, msg_id, "unchecked unedited original");
         let _ = store
@@ -6353,8 +6521,13 @@ mod tests {
             .unwrap();
         let mut worker_auth = sample_echo(room_id, msg_id, "worker authoritative edit");
         worker_auth.is_edited = true;
+        let worker_auth_edit_id = MessageId(Uuid::new_v4());
         let _ = store
-            .complete_pending_edit_refresh(pending_for_unchecked[0], Some(&worker_auth), None)
+            .complete_pending_edit_refresh(
+                pending_msg,
+                Some(&worker_auth),
+                Some(worker_auth_edit_id),
+            )
             .unwrap();
         let stored_after_auth = store.get_message(room_id, msg_id).unwrap().unwrap();
         assert!(stored_after_auth.is_edited);
@@ -6369,20 +6542,26 @@ mod tests {
         let snap = store.snapshot_dirty_room(room_id).unwrap().unwrap();
         let mut reconciled = sample_echo(room_id, msg_id, "authoritative reconcile edit");
         reconciled.is_edited = true;
+        let reconciled_edit_id = MessageId(Uuid::new_v4());
+        let reconciled_edits = HashMap::from([(msg_id, reconciled_edit_id)]);
         let _ = store
-            .complete_room_reconcile(RoomReconcileCommit {
-                room_id,
-                items: std::slice::from_ref(&reconciled),
-                event_timestamps: &[],
-                missing_events: &[],
-                rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
-                relation_links: &[],
-                redacted_reactions: &[],
-                newest_event_id: Some(msg_id),
-                expected_fence: Some((snap.membership_gen, snap.dirty_rev)),
-                max_event_write_seq: Some(snap.event_write_seq),
-                cleared_targets: &snap.dirty_targets,
-            })
+            .complete_room_reconcile_with_edit_work(
+                RoomReconcileCommit {
+                    room_id,
+                    items: std::slice::from_ref(&reconciled),
+                    event_timestamps: &[],
+                    missing_events: &[],
+                    rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
+                    relation_links: &[],
+                    redacted_reactions: &[],
+                    newest_event_id: Some(msg_id),
+                    expected_fence: Some((snap.membership_gen, snap.dirty_rev)),
+                    max_event_write_seq: Some(snap.event_write_seq),
+                    cleared_targets: &snap.dirty_targets,
+                },
+                &[],
+                &reconciled_edits,
+            )
             .unwrap();
         let stored_rec = store.get_message(room_id, msg_id).unwrap().unwrap();
         assert!(matches!(

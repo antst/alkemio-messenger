@@ -2927,6 +2927,7 @@ impl MessengerEngine {
             &page.items,
             &edit_resolution.applied_edit_ids,
             &edit_resolution.unedited_originals,
+            &edit_resolution.failed_edit_targets,
         )?;
         Ok(page)
     }
@@ -4821,6 +4822,8 @@ async fn reconcile_single_room(
             return RoomReconcileStatus::Failed;
         }
     };
+    let queued_edit_refresh =
+        queued_edit_refresh || store.has_pending_edit_refreshes().unwrap_or(false);
     if summary_updated && let Ok(cached) = store.list_conversations(&ChatFilter::All, false) {
         let _ = events.send(CoreEvent::RoomsUpdated(cached));
     }
@@ -5162,7 +5165,10 @@ async fn refresh_single_pending_edit(
                 }
             }
             Ok(EditRefreshCommitOutcome::RejectedStale) => RoomReconcileStatus::Skipped,
-            Ok(EditRefreshCommitOutcome::RetryTombstonedEdit) => RoomReconcileStatus::Failed,
+            Ok(
+                EditRefreshCommitOutcome::RetryTombstonedEdit
+                | EditRefreshCommitOutcome::RetryStaleConflict,
+            ) => RoomReconcileStatus::Failed,
             Err(err) => {
                 warn!(
                     room = %target.room_id.0,
