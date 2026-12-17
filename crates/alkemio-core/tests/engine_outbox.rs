@@ -14890,3 +14890,314 @@ async fn logout_handle_returns_none_after_unconfirmed_unauthenticated_logout() {
     // Shutdown surfaces the preserved ambiguous-revocation warning as expected.
     let _ = engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn logout_handle_retry_not_blocked_by_same_account_relogin_stalled_push_work() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let a_first_500 = Arc::new(AtomicBool::new(true));
+    let b_sub_started = Arc::new(tokio::sync::Notify::new());
+    let b_sub_release = Arc::new(tokio::sync::Notify::new());
+
+    let a_first_srv = a_first_500.clone();
+    let b_started_srv = b_sub_started.clone();
+    let b_release_srv = b_sub_release.clone();
+    let sub_id = Uuid::new_v4();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let a_first = a_first_srv.clone();
+            let b_started = b_started_srv.clone();
+            let b_release = b_release_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp_buf = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = socket.read(&mut tmp_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp_buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if path == "/_matrix/client/v3/logout" && auth == "Bearer at-a"
+                {
+                    if a_first.swap(false, Ordering::SeqCst) {
+                        (500, r#"{"error":"transient"}"#.to_string())
+                    } else {
+                        (200, "{}".to_string())
+                    }
+                } else if path == "/_matrix/client/v3/logout" {
+                    (200, "{}".to_string())
+                } else if path == "/graphql" && req.contains("unsubscribePush") {
+                    (200, r#"{"data":{"unsubscribePush":true}}"#.to_string())
+                } else if path == "/graphql" && req.contains("subscribePush") {
+                    b_started.notify_one();
+                    b_release.notified().await;
+                    (
+                        200,
+                        format!(
+                            r#"{{"data":{{"subscribePush":{{"id":"{sub_id}","transport":"apns","status":"ACTIVE","userAgent":null}}}}}}"#
+                        ),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                format!("127.0.0.1:{port}"),
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+
+    // Same account `actor` signs in as Session A, begins logout, and fails attempt 1 with 500.
+    let same_actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-same-a".into()),
+            access_token: "at-a".into(),
+            refresh_token: Some("rt-a".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    let handle_a = engine.begin_logout().await.unwrap();
+    assert!(engine.finish_logout(&handle_a).await.is_err());
+
+    // Re-sign in under the EXACT SAME account (Session B) and start a stalled `register_push_token`.
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-same-b".into()),
+            access_token: "at-b".into(),
+            refresh_token: Some("rt-b".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    let engine_reg = engine.clone();
+    let reg_b_task = tokio::spawn(async move {
+        engine_reg
+            .register_push_token(
+                alkemio_domain::PushTransport::Apns,
+                "apns-same-actor-b",
+                Some("test"),
+            )
+            .await
+    });
+    b_sub_started.notified().await;
+
+    // Retrying `finish_logout(&handle_a)` MUST complete immediately without blocking on Session B's
+    // stalled push registration for the same account!
+    let revoked_a = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        engine.finish_logout(&handle_a),
+    )
+    .await
+    .expect("Session A logout retry must not block on same-account Session B stalled push work")
+    .expect("Session A logout retry should succeed")
+    .expect("Session A logout retry should return A's confirmed session");
+    assert_eq!(revoked_a.access_token, "at-a");
+    assert_eq!(revoked_a.refresh_token.as_deref(), Some("rt-a"));
+    assert!(
+        !reg_b_task.is_finished(),
+        "Session B push registration should still be stalled"
+    );
+
+    b_sub_release.notify_one();
+    let _ = reg_b_task.await.unwrap().unwrap();
+    engine.logout().await.unwrap();
+    srv.abort();
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn logout_handle_rejects_cross_engine_finish_without_draining_target_engine() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let logout_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logout_auths_srv = logout_auths.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let auths = logout_auths_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                auths.lock().unwrap().push(auth);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp_a = tempfile::tempdir().unwrap();
+    let tmp_b = tempfile::tempdir().unwrap();
+    let engine_a = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            format!("127.0.0.1:{port}"),
+            tmp_a.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    let engine_b = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            format!("127.0.0.1:{port}"),
+            tmp_b.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+
+    let actor_a = ActorId(Uuid::new_v4());
+    let actor_b = ActorId(Uuid::new_v4());
+    engine_a
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: actor_a,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", actor_a.0),
+            device_id: DeviceId("dev-eng-a".into()),
+            access_token: "eng-a-at".into(),
+            refresh_token: Some("eng-a-rt".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    engine_b
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: actor_b,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", actor_b.0),
+            device_id: DeviceId("dev-eng-b".into()),
+            access_token: "eng-b-at".into(),
+            refresh_token: Some("eng-b-rt".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+
+    // Both engines begin logout and assign `matrix_seq = 1`.
+    let handle_a = engine_a.begin_logout().await.unwrap();
+    let handle_b = engine_b.begin_logout().await.unwrap();
+
+    // Passing engine A's handle to engine B MUST be rejected before draining B's pending logout!
+    let err = engine_b
+        .finish_logout(&handle_a)
+        .await
+        .expect_err("wrong-engine LogoutHandle must be rejected");
+    assert!(
+        matches!(err, alkemio_domain::DomainError::InvalidConfig(_)),
+        "expected InvalidConfig, got {err:?}"
+    );
+    assert!(
+        logout_auths.lock().unwrap().is_empty(),
+        "rejected cross-engine handle must not drain target engine's pending logout"
+    );
+
+    // Finishing each handle on its own owning engine succeeds and returns its own credentials.
+    let revoked_a = engine_a.finish_logout(&handle_a).await.unwrap().unwrap();
+    let revoked_b = engine_b.finish_logout(&handle_b).await.unwrap().unwrap();
+    assert_eq!(revoked_a.access_token, "eng-a-at");
+    assert_eq!(revoked_b.access_token, "eng-b-at");
+
+    srv.abort();
+    engine_a.shutdown().await.unwrap();
+    engine_b.shutdown().await.unwrap();
+}

@@ -136,6 +136,7 @@ type UrlPreviewWatchRx = watch::Receiver<Option<Option<UrlPreview>>>;
 type InflightUrlPreviews = Arc<StdMutex<HashMap<String, UrlPreviewWatchRx>>>;
 
 struct ActiveRuntime {
+    session_id: Uuid,
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
     store: Arc<LocalStore>,
@@ -610,7 +611,7 @@ type PushEndpointKey = (ActorId, String);
 type PushLocks = StdRwLock<HashMap<PushEndpointKey, Arc<Mutex<()>>>>;
 type PushEndpointLocks = StdRwLock<HashMap<String, Arc<Mutex<()>>>>;
 type ActivePushSubscriptions = HashMap<PushSubKey, String>;
-type ActivePushRegistrations = StdMutex<Vec<(ActorId, watch::Receiver<bool>)>>;
+type ActivePushRegistrations = StdMutex<Vec<(ActorId, Uuid, watch::Receiver<bool>)>>;
 type InFlightResultRx = watch::Receiver<Option<DomainResult<()>>>;
 
 fn push_lock_for(locks: &PushLocks, actor_id: ActorId, endpoint: &str) -> Arc<Mutex<()>> {
@@ -649,7 +650,7 @@ impl Drop for RegDoneGuard {
     fn drop(&mut self) {
         let _ = self.tx.send(true);
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        reg.retain(|(_, rx)| !*rx.borrow());
+        reg.retain(|(_, _, rx)| !*rx.borrow());
     }
 }
 
@@ -769,6 +770,7 @@ enum PushCleanupTokens {
 
 struct PendingPushUnsubscribe {
     seq: u64,
+    session_id: Uuid,
     endpoint: String,
     tokens: PushCleanupTokens,
     in_flight: Arc<InFlightSlot>,
@@ -791,6 +793,7 @@ type PushUnconfirmedKey = (ActorId, Uuid);
 
 struct PendingUnconfirmedPushCleanup {
     seq: u64,
+    session_id: Uuid,
     spec: UnconfirmedPushSpec,
     tokens: PushCleanupTokens,
     in_flight: Arc<InFlightSlot>,
@@ -820,7 +823,9 @@ struct PendingMatrixLogout {
 /// or if another session signs in and queues a logout concurrently).
 #[derive(Clone)]
 pub struct LogoutHandle {
+    engine_id: Uuid,
     actor_id: Option<ActorId>,
+    session_id: Option<Uuid>,
     matrix_seq: Option<u64>,
     confirmed_session: Option<Arc<StdMutex<Option<AuthSession>>>>,
 }
@@ -835,6 +840,7 @@ struct ActiveCall {
 /// Sliding Sync loop with gap-free timeline reconciliation, Matrix + GraphQL coordination,
 /// LiveKit call heartbeats, and reactive events.
 pub struct MessengerEngine {
+    engine_id: Uuid,
     config: EngineConfig,
     http: reqwest::Client,
     oidc: OidcClient,
@@ -1037,6 +1043,7 @@ impl MessengerEngine {
         let (events, _) = broadcast::channel(512);
 
         Ok(Self {
+            engine_id: Uuid::new_v4(),
             config,
             http,
             oidc,
@@ -1580,6 +1587,7 @@ impl MessengerEngine {
                 AlkemioGraphqlClient::new(http.clone(), graphql_url.clone(), scoped_tokens);
 
             let rt = Arc::new(ActiveRuntime {
+                session_id: Uuid::new_v4(),
                 matrix,
                 graphql,
                 store: store.clone(),
@@ -1614,10 +1622,11 @@ impl MessengerEngine {
                 };
                 let mut old_pushes = Vec::new();
                 let mut old_unconfirmed = Vec::new();
-                if prev
+                if let Some(prev_rt) = prev
                     .as_ref()
-                    .is_some_and(|p| p.actor_id != committed_session.actor_id)
+                    .filter(|p| p.actor_id != committed_session.actor_id)
                 {
+                    let displaced_session_id = prev_rt.session_id;
                     let mut push_guard = active_push_subscriptions.write().await;
                     let drained_subs: Vec<(PushSubKey, String)> = push_guard.drain().collect();
                     let mut pending = pending_push_unsubscribes.lock().await;
@@ -1635,6 +1644,7 @@ impl MessengerEngine {
                                 sub_key,
                                 PendingPushUnsubscribe {
                                     seq: entry_seq,
+                                    session_id: displaced_session_id,
                                     endpoint: endpoint.clone(),
                                     tokens: tokens.clone(),
                                     in_flight,
@@ -1669,6 +1679,7 @@ impl MessengerEngine {
                                 key,
                                 PendingUnconfirmedPushCleanup {
                                     seq: entry_seq,
+                                    session_id: displaced_session_id,
                                     spec: spec.clone(),
                                     tokens: tokens.clone(),
                                     in_flight,
@@ -2163,7 +2174,7 @@ impl MessengerEngine {
                 )
                 .await;
                 self.drain_pending_login_revocations().await?;
-                self.drain_pending_logout_cleanups(None, None).await?;
+                self.drain_pending_logout_cleanups(None, None, None).await?;
 
                 // 3. Sticky non-consuming read: Retry NEVER silently acknowledges an unconfirmable
                 //    remote activation/revocation; only explicit `force_shutdown()` ("Quit Anyway")
@@ -2205,7 +2216,7 @@ impl MessengerEngine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .iter()
-                    .any(|(_, rx)| !*rx.borrow());
+                    .any(|(_, _, rx)| !*rx.borrow());
                 let has_new_cleanups = has_active_push_regs
                     || !self.pending_matrix_logouts.lock().await.is_empty()
                     || !self.pending_push_unsubscribes.lock().await.is_empty()
@@ -3761,8 +3772,8 @@ impl MessengerEngine {
             if self.is_closing_or_shut_down() {
                 return Err(DomainError::Unavailable("engine is shutting down".into()));
             }
-            reg.retain(|(_, rx)| !*rx.borrow());
-            reg.push((rt.actor_id, done_rx));
+            reg.retain(|(_, _, rx)| !*rx.borrow());
+            reg.push((rt.actor_id, rt.session_id, done_rx));
         }
         let done_guard = RegDoneGuard {
             tx: done_tx,
@@ -3831,6 +3842,7 @@ impl MessengerEngine {
                                 .entry(unconf_key)
                                 .or_insert_with(|| PendingUnconfirmedPushCleanup {
                                     seq,
+                                    session_id: rt.session_id,
                                     spec,
                                     tokens: PushCleanupTokens::Static(used_bearer),
                                     in_flight: InFlightSlot::new(),
@@ -3887,6 +3899,7 @@ impl MessengerEngine {
                                     .entry(sub_key)
                                     .or_insert_with(|| PendingPushUnsubscribe {
                                         seq,
+                                        session_id: rt.session_id,
                                         endpoint: device_token.clone(),
                                         tokens: PushCleanupTokens::Static(used_bearer),
                                         in_flight: InFlightSlot::new(),
@@ -3948,6 +3961,7 @@ impl MessengerEngine {
         //   (`pending_push_unsubscribes`) happens atomically before releasing `lifecycle_lock`,
         //   so cancelling `logout()` at ANY point never strands a live Matrix device grant or
         //   push subscription.
+        let engine_id = self.engine_id;
         let lifecycle_guard = self.lifecycle_lock.clone().lock_owned().await;
         let tokens = self.tokens.clone();
         let sync_worker = self.sync_worker.clone();
@@ -3983,9 +3997,12 @@ impl MessengerEngine {
             // Infallible local teardown (zero `?` returns after credentials are deleted):
             let (drained_calls, handle) = {
                 let mut rt_guard = runtime.write().await;
-                if let Some(prev_rt) = rt_guard.take() {
+                let logout_session_id = if let Some(prev_rt) = rt_guard.take() {
                     let _ = prev_rt.cancel_tx.send_replace(true);
-                }
+                    prev_rt.session_id
+                } else {
+                    Uuid::new_v4()
+                };
                 let calls = active_calls
                     .write()
                     .await
@@ -4006,6 +4023,7 @@ impl MessengerEngine {
                                 sub_key,
                                 PendingPushUnsubscribe {
                                     seq,
+                                    session_id: logout_session_id,
                                     endpoint,
                                     tokens: PushCleanupTokens::Logout(provider.clone()),
                                     in_flight: InFlightSlot::new(),
@@ -4029,6 +4047,7 @@ impl MessengerEngine {
                                 unconf_key,
                                 PendingUnconfirmedPushCleanup {
                                     seq,
+                                    session_id: logout_session_id,
                                     spec,
                                     tokens: PushCleanupTokens::Logout(provider.clone()),
                                     in_flight: InFlightSlot::new(),
@@ -4056,13 +4075,17 @@ impl MessengerEngine {
                             confirmed_session: confirmed_session.clone(),
                         });
                     LogoutHandle {
+                        engine_id,
                         actor_id: current_actor,
+                        session_id: Some(logout_session_id),
                         matrix_seq: Some(matrix_seq),
                         confirmed_session: Some(confirmed_session),
                     }
                 } else {
                     LogoutHandle {
+                        engine_id,
                         actor_id: None,
+                        session_id: None,
                         matrix_seq: None,
                         confirmed_session: None,
                     }
@@ -4128,7 +4151,12 @@ impl MessengerEngine {
     /// Safe to retry with the same `handle` on transient errors without ever returning another
     /// session's credentials or losing an already-confirmed Matrix logout across late push retries.
     pub async fn finish_logout(&self, handle: &LogoutHandle) -> DomainResult<Option<AuthSession>> {
-        self.drain_pending_logout_cleanups(handle.actor_id, handle.matrix_seq)
+        if handle.engine_id != self.engine_id {
+            return Err(DomainError::InvalidConfig(
+                "logout handle belongs to a different MessengerEngine instance".into(),
+            ));
+        }
+        self.drain_pending_logout_cleanups(handle.actor_id, handle.session_id, handle.matrix_seq)
             .await?;
         Ok(handle
             .confirmed_session
@@ -4139,6 +4167,7 @@ impl MessengerEngine {
     async fn drain_pending_logout_cleanups(
         &self,
         current_actor: Option<ActorId>,
+        target_session_id: Option<Uuid>,
         target_matrix_seq: Option<u64>,
     ) -> DomainResult<()> {
         // Run Phase 1 (Matrix call-leave & device logout) and Phase 2 (GraphQL `unsubscribePush`)
@@ -4241,10 +4270,11 @@ impl MessengerEngine {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     reg.iter()
-                        .filter(|(reg_actor, _)| {
-                            current_actor.is_none() || current_actor == Some(*reg_actor)
+                        .filter(|(reg_actor, reg_session, _)| match target_session_id {
+                            Some(sid) => *reg_session == sid,
+                            None => current_actor.is_none() || current_actor == Some(*reg_actor),
                         })
-                        .map(|(_, rx)| rx.clone())
+                        .map(|(_, _, rx)| rx.clone())
                         .collect()
                 };
                 for mut rx in active_regs {
@@ -4265,7 +4295,11 @@ impl MessengerEngine {
                     if completed.remove(sub_key) || active_subs.contains_key(sub_key) {
                         false
                     } else {
-                        if current_actor.is_none() || current_actor == Some(sub_key.0) {
+                        let is_target = match target_session_id {
+                            Some(sid) => entry.session_id == sid,
+                            None => current_actor.is_none() || current_actor == Some(sub_key.0),
+                        };
+                        if is_target {
                             sync_items.push((
                                 *sub_key,
                                 entry.seq,
@@ -4292,7 +4326,11 @@ impl MessengerEngine {
                 let mut sync_unconf_items = Vec::new();
                 let mut bg_unconf_items = Vec::new();
                 for (unconf_key, entry) in pending_unconf.iter() {
-                    if current_actor.is_none() || current_actor == Some(unconf_key.0) {
+                    let is_target = match target_session_id {
+                        Some(sid) => entry.session_id == sid,
+                        None => current_actor.is_none() || current_actor == Some(unconf_key.0),
+                    };
+                    if is_target {
                         sync_unconf_items.push((
                             *unconf_key,
                             entry.seq,
