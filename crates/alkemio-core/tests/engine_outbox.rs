@@ -15984,12 +15984,18 @@ async fn logout_handle_defers_on_attempt1_after_graphql_401_refresh() {
     let base_srv = base.to_string();
 
     let sub_id = Uuid::new_v4();
+    let unsub_401_sent = Arc::new(tokio::sync::Notify::new());
+    let unsub_401_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let matrix_logout_release = Arc::new(tokio::sync::Notify::new());
     let a_refresh_started = Arc::new(tokio::sync::Notify::new());
     let a_refresh_release = Arc::new(tokio::sync::Notify::new());
     let b_sub_started = Arc::new(tokio::sync::Notify::new());
     let b_sub_release = Arc::new(tokio::sync::Notify::new());
     let unsub_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 
+    let unsub_401_sent_srv = unsub_401_sent.clone();
+    let unsub_401_hits_srv = unsub_401_hits.clone();
+    let matrix_release_srv = matrix_logout_release.clone();
     let a_ref_started_srv = a_refresh_started.clone();
     let a_ref_release_srv = a_refresh_release.clone();
     let b_started_srv = b_sub_started.clone();
@@ -16002,6 +16008,9 @@ async fn logout_handle_defers_on_attempt1_after_graphql_401_refresh() {
                 break;
             };
             let base_url = base_srv.trim_end_matches('/').to_string();
+            let unsub_401_sent = unsub_401_sent_srv.clone();
+            let unsub_401_hits = unsub_401_hits_srv.clone();
+            let matrix_release = matrix_release_srv.clone();
             let a_ref_started = a_ref_started_srv.clone();
             let a_ref_release = a_ref_release_srv.clone();
             let b_started = b_started_srv.clone();
@@ -16066,8 +16075,9 @@ async fn logout_handle_defers_on_attempt1_after_graphql_401_refresh() {
                         ),
                     )
                 } else if path == "/oauth2/token" {
-                    // Pause between attempt 0's 401 and attempt 1's lock re-acquisition so B can
-                    // start registering the same endpoint while A refreshes!
+                    // Only GraphQL `unsubscribePush`'s 401 can trigger this refresh (Matrix
+                    // `/logout` stays paused on `matrix_release` and returns 200 without 401!).
+                    // Hold the refresh open until B owns the endpoint lock before attempt 1.
                     a_ref_started.notify_one();
                     a_ref_release.notified().await;
                     (
@@ -16075,14 +16085,16 @@ async fn logout_handle_defers_on_attempt1_after_graphql_401_refresh() {
                         r#"{"access_token":"at-a-rot","token_type":"Bearer","expires_in":3600,"refresh_token":"rt-a-rot"}"#.to_string(),
                     )
                 } else if path == "/_matrix/client/v3/logout" && auth == "Bearer at-a" {
-                    (
-                        401,
-                        r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#.to_string(),
-                    )
+                    // Hold Matrix `/logout` until after push cleanup's attempt-0 401 + refresh
+                    // completes so Matrix never triggers the refresh or switches tokens to Static.
+                    matrix_release.notified().await;
+                    (200, "{}".to_string())
                 } else if path == "/_matrix/client/v3/logout" {
                     (200, "{}".to_string())
                 } else if path == "/graphql" && req_body.contains("unsubscribePush") {
                     if auth == "Bearer at-a" {
+                        unsub_401_hits.fetch_add(1, Ordering::SeqCst);
+                        unsub_401_sent.notify_one();
                         (
                             401,
                             r#"{"errors":[{"message":"unauthorized"}]}"#.to_string(),
@@ -16153,15 +16165,23 @@ async fn logout_handle_defers_on_attempt1_after_graphql_401_refresh() {
         .await
         .unwrap();
 
-    // 1. A begins logout and hits 401 on attempt 0 -> releases endpoint lock and pauses in refresh.
+    // 1. A begins logout; gate B's start strictly on GraphQL `unsubscribePush` returning 401
+    //    (proving attempt 0 acquired and released the endpoint lock) AND entering `/oauth2/token`
+    //    refresh (while Matrix `/logout` is still held and never returns 401).
     let handle_a = engine.begin_logout().await.unwrap();
     let engine_a = engine.clone();
     let handle_a_task = handle_a.clone();
     let a_finish = tokio::spawn(async move { engine_a.finish_logout(&handle_a_task).await });
+    unsub_401_sent.notified().await;
+    assert_eq!(
+        unsub_401_hits.load(Ordering::SeqCst),
+        1,
+        "GraphQL unsubscribePush attempt 0 must have acquired lock and received 401"
+    );
     a_refresh_started.notified().await;
 
-    // 2. While A is refreshing after the 401, Session B (same account) signs in and stalls inside
-    //    `register_push_token("ep-401")`, acquiring the endpoint lock before A's attempt 1!
+    // 2. NOW Session B (same account) signs in and stalls inside `register_push_token("ep-401")`,
+    //    acquiring the endpoint lock strictly between attempt 0's 401 and attempt 1!
     engine
         .login_with_session(AuthSession {
             homeserver_url: base.clone(),
@@ -16184,8 +16204,10 @@ async fn logout_handle_defers_on_attempt1_after_graphql_401_refresh() {
     });
     b_sub_started.notified().await;
 
-    // 3. Release A's refresh: attempt 1 MUST defer at lock re-acquisition instead of blocking on B!
+    // 3. Release A's refresh and Matrix `/logout`: attempt 1 MUST defer at lock re-acquisition
+    //    instead of blocking on B!
     a_refresh_release.notify_one();
+    matrix_logout_release.notify_one();
     let revoked_a = tokio::time::timeout(std::time::Duration::from_secs(3), a_finish)
         .await
         .expect("A attempt 1 after 401 refresh must defer instead of stalling on B")
