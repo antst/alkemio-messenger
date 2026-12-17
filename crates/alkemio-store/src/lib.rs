@@ -211,17 +211,29 @@ pub struct EventMutationReservation {
     pub target_dirty_rev: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullyReadRecheckOutcome {
+    /// No `m.fully_read` probe was requested during this reconciliation pass.
+    NotRequested,
+    /// The probe failed transiently (e.g. HTTP 503); commit fetched timeline data anyway and
+    /// keep `needs_fully_read_recheck = 1` so the probe retries on the next pass.
+    FailedRetry,
+    /// The probe completed (`(expected_prev_marker, server_marker_opt)`): `Some(marker)` advances
+    /// via CAS when `room.fully_read_event_id == expected_prev_marker`; `None` (empty/404) clears
+    /// the flag and releases dedupe entries for `expected_prev_marker`.
+    Confirmed {
+        expected_prev: Option<MessageId>,
+        server_marker: Option<MessageId>,
+    },
+}
+
 /// Atomic commit payload for [`LocalStore::complete_room_reconcile`].
 pub struct RoomReconcileCommit<'a> {
     pub room_id: RoomId,
     pub items: &'a [TimelineItem],
     pub event_timestamps: &'a [(MessageId, i64)],
     pub missing_events: &'a [MessageId],
-    /// Causally fresh `GET .../account_data/m.fully_read` probe result:
-    /// `Some((expected_prev_marker, server_marker))`. Applied via CAS against
-    /// `room.fully_read_event_id == expected_prev_marker` so a 404 marker advances cleanly
-    /// without guessing or regressing against concurrent updates.
-    pub rechecked_fully_read: Option<(Option<MessageId>, Option<MessageId>)>,
+    pub rechecked_fully_read: FullyReadRecheckOutcome,
     pub relation_links: &'a [(RoomId, MessageId, MessageId)],
     pub redacted_reactions: &'a [MessageId],
     pub newest_event_id: Option<MessageId>,
@@ -1456,12 +1468,18 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         }
+        let recheck_mode: i64 = match rechecked_fully_read {
+            FullyReadRecheckOutcome::NotRequested => 0,
+            FullyReadRecheckOutcome::FailedRetry => 1,
+            FullyReadRecheckOutcome::Confirmed { .. } => 2,
+        };
+        let initial_recheck_flag: i64 = i64::from(recheck_mode == 1);
         match expected_fence.map(|(_, rev)| rev) {
             Some(captured_room_rev) => {
                 tx.execute(
                     r#"
                     INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck)
-                    VALUES (?1, 0, ?2, ?3, 0)
+                    VALUES (?1, 0, ?2, ?3, ?4)
                     ON CONFLICT(room_id) DO UPDATE SET
                         needs_reconcile = CASE
                             WHEN room_sync_state.dirty_rev = ?3
@@ -1470,8 +1488,8 @@ impl LocalStore {
                             ELSE room_sync_state.needs_reconcile
                         END,
                         needs_fully_read_recheck = CASE
-                            WHEN room_sync_state.dirty_rev = ?3
-                            THEN 0
+                            WHEN ?5 = 1 THEN 1
+                            WHEN ?5 = 2 AND room_sync_state.dirty_rev = ?3 THEN 0
                             ELSE room_sync_state.needs_fully_read_recheck
                         END,
                         last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
@@ -1480,6 +1498,8 @@ impl LocalStore {
                         room_key,
                         newest_event_id.map(|id| id.0.to_string()),
                         captured_room_rev,
+                        initial_recheck_flag,
+                        recheck_mode,
                     ],
                 )
                 .map_err(sql_err)?;
@@ -1488,17 +1508,26 @@ impl LocalStore {
                 tx.execute(
                     r#"
                     INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck)
-                    VALUES (?1, 0, ?2, 0, 0)
+                    VALUES (?1, 0, ?2, 0, ?3)
                     ON CONFLICT(room_id) DO UPDATE SET
                         needs_reconcile = CASE
                             WHEN NOT EXISTS (SELECT 1 FROM room_dirty_targets WHERE room_id = ?1)
                             THEN 0
                             ELSE room_sync_state.needs_reconcile
                         END,
-                        needs_fully_read_recheck = 0,
+                        needs_fully_read_recheck = CASE
+                            WHEN ?4 = 1 THEN 1
+                            WHEN ?4 = 2 THEN 0
+                            ELSE room_sync_state.needs_fully_read_recheck
+                        END,
                         last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
                     "#,
-                    params![room_key, newest_event_id.map(|id| id.0.to_string())],
+                    params![
+                        room_key,
+                        newest_event_id.map(|id| id.0.to_string()),
+                        initial_recheck_flag,
+                        recheck_mode,
+                    ],
                 )
                 .map_err(sql_err)?;
             }
@@ -1532,36 +1561,61 @@ impl LocalStore {
             let prev_fully_read = room.fully_read_event_id;
             let prev_fully_read_ts = room.fully_read_up_to_ts_ms;
 
-            if let Some((expected_prev_marker, Some(server_marker))) = rechecked_fully_read {
-                if room.fully_read_event_id == expected_prev_marker
-                    && expected_prev_marker != Some(server_marker)
-                {
-                    // Causally verified fresh `GET .../m.fully_read` issued after the missing
-                    // marker was already committed: advance directly to the server's monotonic head.
-                    room.fully_read_event_id = Some(server_marker);
-                    let resolved_ts = message_timestamp_on(&tx, &room_key, server_marker)?;
-                    room.fully_read_up_to_ts_ms = resolved_ts;
-                    if resolved_ts.is_none() {
-                        enqueue_dirty_target_if_not_missing_on(&tx, &room_key, server_marker)?;
+            if let FullyReadRecheckOutcome::Confirmed {
+                expected_prev: expected_prev_marker,
+                server_marker: server_marker_opt,
+            } = rechecked_fully_read
+            {
+                match server_marker_opt {
+                    Some(server_marker) => {
+                        if room.fully_read_event_id == expected_prev_marker
+                            && expected_prev_marker != Some(server_marker)
+                        {
+                            // Causally verified fresh `GET .../m.fully_read` issued after the
+                            // missing marker was already committed: advance directly to the
+                            // server's monotonic head.
+                            room.fully_read_event_id = Some(server_marker);
+                            let resolved_ts = message_timestamp_on(&tx, &room_key, server_marker)?;
+                            room.fully_read_up_to_ts_ms = resolved_ts;
+                            if resolved_ts.is_none() {
+                                enqueue_dirty_target_if_not_missing_on(
+                                    &tx,
+                                    &room_key,
+                                    server_marker,
+                                )?;
+                            }
+                            tx.execute(
+                                "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
+                                params![room_key],
+                            )
+                            .map_err(sql_err)?;
+                        } else if room.fully_read_event_id != Some(server_marker) {
+                            // Marker moved concurrently while the recheck GET was in flight; fall
+                            // back safely to verified timestamp comparison.
+                            let merged = merge_fully_read_marker_on(
+                                &tx,
+                                &room_key,
+                                room.fully_read_event_id,
+                                server_marker,
+                            )?;
+                            room.fully_read_event_id = Some(merged);
+                            if let Some(ts) = message_timestamp_on(&tx, &room_key, merged)? {
+                                room.fully_read_up_to_ts_ms =
+                                    Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
+                            }
+                        }
                     }
-                    tx.execute(
-                        "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
-                        params![room_key],
-                    )
-                    .map_err(sql_err)?;
-                } else if room.fully_read_event_id != Some(server_marker) {
-                    // Marker moved concurrently while the recheck GET was in flight; fall back
-                    // safely to verified timestamp comparison.
-                    let merged = merge_fully_read_marker_on(
-                        &tx,
-                        &room_key,
-                        room.fully_read_event_id,
-                        server_marker,
-                    )?;
-                    room.fully_read_event_id = Some(merged);
-                    if let Some(ts) = message_timestamp_on(&tx, &room_key, merged)? {
-                        room.fully_read_up_to_ts_ms =
-                            Some(room.fully_read_up_to_ts_ms.map_or(ts, |cur| cur.max(ts)));
+                    None => {
+                        // Empty/404 probe did not confirm any server marker; release the dedupe
+                        // entries for `expected_prev_marker` so seeing the candidate again after
+                        // the account-data endpoint recovers can schedule a fresh probe.
+                        if let Some(prev_m) = expected_prev_marker {
+                            tx.execute(
+                                "DELETE FROM room_rechecked_markers WHERE room_id = ?1 AND missing_event_id = ?2",
+                                params![room_key, prev_m.0.to_string()],
+                            )
+                            .map_err(sql_err)?;
+                        }
                     }
                 }
             }
@@ -2953,14 +3007,15 @@ fn merge_fully_read_marker_on(
             Ok(inc_id)
         }
         (Some(_), Some(_)) => Ok(prev_id),
-        (None, _) if is_event_missing_on(tx, room_key, inc_id)? => Ok(prev_id),
         (_, None) if is_event_missing_on(tx, room_key, prev_id)? => {
-            // `prev_id` permanently 404'd, so timestamp ordering is impossible. Never guess
-            // whether `inc_id` is newer or older — schedule one causally fresh
+            // `prev_id` permanently 404'd, so timestamp ordering is impossible (even if `inc_id`
+            // also 404'd, account-data GET can still confirm `inc_id` as the current server head).
+            // Never guess whether `inc_id` is newer or older — schedule one causally fresh
             // `GET .../account_data/m.fully_read` probe deduped per `(prev_id, inc_id)`.
             schedule_fully_read_recheck_on(tx, room_key, prev_id, inc_id)?;
             Ok(prev_id)
         }
+        (None, _) if is_event_missing_on(tx, room_key, inc_id)? => Ok(prev_id),
         _ => {
             tx.execute(
                 "INSERT OR IGNORE INTO room_pending_receipts (room_id, kind, event_id, clear_unread)
@@ -4169,7 +4224,7 @@ mod tests {
                 items: &[],
                 event_timestamps: &[],
                 missing_events: &[],
-                rechecked_fully_read: None,
+                rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
                 relation_links: &[],
                 redacted_reactions: &[],
                 newest_event_id: None,
@@ -4764,7 +4819,7 @@ mod tests {
                 items: &[],
                 event_timestamps: &[(rxn_marker, 3500)],
                 missing_events: &[],
-                rechecked_fully_read: None,
+                rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
                 relation_links: &[],
                 redacted_reactions: &[],
                 newest_event_id: None,
@@ -4839,7 +4894,10 @@ mod tests {
                 items: &[],
                 event_timestamps: &[],
                 missing_events: &[missing_a],
-                rechecked_fully_read: Some((Some(missing_a), Some(missing_a))),
+                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+                    expected_prev: Some(missing_a),
+                    server_marker: Some(missing_a),
+                },
                 relation_links: &[],
                 redacted_reactions: &[],
                 newest_event_id: None,
@@ -4869,7 +4927,10 @@ mod tests {
                 items: &[],
                 event_timestamps: &[],
                 missing_events: &[],
-                rechecked_fully_read: Some((Some(missing_a), Some(missing_a))),
+                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+                    expected_prev: Some(missing_a),
+                    server_marker: Some(missing_a),
+                },
                 relation_links: &[],
                 redacted_reactions: &[],
                 newest_event_id: None,
@@ -4901,7 +4962,10 @@ mod tests {
                 items: &[],
                 event_timestamps: &[],
                 missing_events: &[],
-                rechecked_fully_read: Some((Some(missing_a), Some(newer_c))),
+                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+                    expected_prev: Some(missing_a),
+                    server_marker: Some(newer_c),
+                },
                 relation_links: &[],
                 redacted_reactions: &[],
                 newest_event_id: None,
@@ -4933,7 +4997,10 @@ mod tests {
                 items: &[],
                 event_timestamps: &[],
                 missing_events: &[],
-                rechecked_fully_read: Some((Some(missing_a), Some(newer_c))),
+                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+                    expected_prev: Some(missing_a),
+                    server_marker: Some(newer_c),
+                },
                 relation_links: &[],
                 redacted_reactions: &[],
                 newest_event_id: None,
@@ -4945,6 +5012,93 @@ mod tests {
         let after_cas = store.get_room(inv_id).unwrap().unwrap();
         assert_eq!(after_cas.fully_read_event_id, Some(concurrent_d));
         assert_eq!(after_cas.fully_read_up_to_ts_ms, Some(7000));
+
+        // 5. Both stored marker `both_a` AND incoming candidate `both_c` are 404 -> comparison
+        //    MUST still schedule a recheck probe, and an empty/404 probe response (`None`) MUST
+        //    release the dedupe entry so seeing `both_c` again after recovery schedules a fresh
+        //    probe that confirms `both_c`!
+        let both_uuid = Uuid::new_v4();
+        let both_id = RoomId(both_uuid);
+        let both_a = MessageId(Uuid::new_v4());
+        let both_c = MessageId(Uuid::new_v4());
+        let mut both_room = sample_room(both_uuid, RoomKind::Direct, false, 8000, 1);
+        both_room.fully_read_event_id = Some(both_a);
+        store.sync_rooms(&[both_room.clone()]).unwrap();
+        let both_snap = store.snapshot_dirty_room(both_id).unwrap().unwrap();
+        let _ = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: both_id,
+                items: &[],
+                event_timestamps: &[],
+                missing_events: &[both_a, both_c],
+                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+                    expected_prev: Some(both_a),
+                    server_marker: Some(both_a),
+                },
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((both_snap.membership_gen, both_snap.dirty_rev)),
+                max_event_write_seq: Some(both_snap.event_write_seq),
+                cleared_targets: &both_snap.dirty_targets,
+            })
+            .unwrap();
+        // Incoming 404 candidate `both_c` against 404 `both_a` schedules a probe!
+        let mut both_room_c = both_room;
+        both_room_c.fully_read_event_id = Some(both_c);
+        store.sync_rooms(&[both_room_c.clone()]).unwrap();
+        let empty_probe_snap = store.snapshot_dirty_room(both_id).unwrap().unwrap();
+        assert!(empty_probe_snap.needs_fully_read_recheck);
+        // Empty/404 probe (`None`) clears flag AND releases dedupe entry for `both_a`.
+        let _ = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: both_id,
+                items: &[],
+                event_timestamps: &[],
+                missing_events: &[],
+                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+                    expected_prev: Some(both_a),
+                    server_marker: None,
+                },
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((empty_probe_snap.membership_gen, empty_probe_snap.dirty_rev)),
+                max_event_write_seq: Some(empty_probe_snap.event_write_seq),
+                cleared_targets: &empty_probe_snap.dirty_targets,
+            })
+            .unwrap();
+        assert!(store.list_dirty_rooms().unwrap().is_empty());
+        // Seeing `both_c` again after endpoint recovery schedules a fresh probe!
+        store.sync_rooms(&[both_room_c]).unwrap();
+        let recovered_snap = store.snapshot_dirty_room(both_id).unwrap().unwrap();
+        assert!(recovered_snap.needs_fully_read_recheck);
+        let _ = store
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: both_id,
+                items: &[],
+                event_timestamps: &[],
+                missing_events: &[],
+                rechecked_fully_read: FullyReadRecheckOutcome::Confirmed {
+                    expected_prev: Some(both_a),
+                    server_marker: Some(both_c),
+                },
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((recovered_snap.membership_gen, recovered_snap.dirty_rev)),
+                max_event_write_seq: Some(recovered_snap.event_write_seq),
+                cleared_targets: &recovered_snap.dirty_targets,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .get_room(both_id)
+                .unwrap()
+                .unwrap()
+                .fully_read_event_id,
+            Some(both_c)
+        );
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.
         let url = "https://alkem.io/messenger";

@@ -4418,21 +4418,32 @@ async fn reconcile_single_room(
         return RoomReconcileStatus::Failed;
     }
 
+    let mut probe_failed = false;
     let rechecked_fully_read = if snapshot.needs_fully_read_recheck
         || snapshot
             .current_fully_read_event_id
             .is_some_and(|fr| missing_events.contains(&fr))
     {
         match matrix.fetch_fully_read(room_id).await {
-            Ok(server_marker) => Some((snapshot.current_fully_read_event_id, server_marker)),
-            Err(DomainError::NotFound(_)) => Some((snapshot.current_fully_read_event_id, None)),
+            Ok(server_marker) => alkemio_store::FullyReadRecheckOutcome::Confirmed {
+                expected_prev: snapshot.current_fully_read_event_id,
+                server_marker,
+            },
+            Err(DomainError::NotFound(_)) => alkemio_store::FullyReadRecheckOutcome::Confirmed {
+                expected_prev: snapshot.current_fully_read_event_id,
+                server_marker: None,
+            },
             Err(err) => {
-                warn!(room = %room_id.0, error = %err, "authoritative m.fully_read recheck failed; will retry");
-                return RoomReconcileStatus::Failed;
+                // Commit fetched timeline/relation data anyway so a transient account-data 503
+                // never stalls room history; `FailedRetry` preserves `needs_fully_read_recheck = 1`
+                // so the probe retries on the next pass.
+                warn!(room = %room_id.0, error = %err, "authoritative m.fully_read recheck failed; committing timeline and retrying probe");
+                probe_failed = true;
+                alkemio_store::FullyReadRecheckOutcome::FailedRetry
             }
         }
     } else {
-        None
+        alkemio_store::FullyReadRecheckOutcome::NotRequested
     };
 
     let summary_updated = match store.complete_room_reconcile(alkemio_store::RoomReconcileCommit {
@@ -4466,7 +4477,11 @@ async fn reconcile_single_room(
         let _ = events.send(CoreEvent::RoomsUpdated(cached));
     }
     let _ = events.send(CoreEvent::TimelineUpdated { room_id });
-    RoomReconcileStatus::Completed
+    if probe_failed {
+        RoomReconcileStatus::Failed
+    } else {
+        RoomReconcileStatus::Completed
+    }
 }
 
 async fn drain_outbox_once(rt: &ActiveRuntime, events: &broadcast::Sender<CoreEvent>) {

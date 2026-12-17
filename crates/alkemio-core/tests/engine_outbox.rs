@@ -629,7 +629,7 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
             items: &[],
             event_timestamps: &[],
             missing_events: &[],
-            rechecked_fully_read: None,
+            rechecked_fully_read: alkemio_store::FullyReadRecheckOutcome::NotRequested,
             relation_links: &[],
             redacted_reactions: &[],
             newest_event_id: Some(ev1),
@@ -12804,6 +12804,11 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
     // Server's authoritative `m.fully_read` starts at `ev_a_404` and later advances to `ev_c`.
     let server_marker = Arc::new(Mutex::new(ev_a_404));
     let server_marker_srv = server_marker.clone();
+    let fail_probe_with_503 = Arc::new(AtomicBool::new(false));
+    let fail_probe_with_503_srv = fail_probe_with_503.clone();
+    let ev_fresh_msg = MessageId(Uuid::new_v4());
+    let emit_fresh_msg = Arc::new(AtomicBool::new(false));
+    let emit_fresh_msg_srv = emit_fresh_msg.clone();
     let get_fully_read_hits = Arc::new(AtomicUsize::new(0));
     let get_fully_read_hits_srv = get_fully_read_hits.clone();
     let event_a_hits = Arc::new(AtomicUsize::new(0));
@@ -12826,10 +12831,28 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         }
         if req.method == "GET" && req.path == fully_read_path {
             get_fully_read_hits_srv.fetch_add(1, Ordering::SeqCst);
+            if fail_probe_with_503_srv.load(Ordering::SeqCst) {
+                return (503, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec());
+            }
             let cur = *server_marker_srv.lock().unwrap();
             return (
                 200,
                 serde_json::to_vec(&json!({ "event_id": codec_srv.format_event(cur) })).unwrap(),
+            );
+        }
+        if emit_fresh_msg_srv.load(Ordering::SeqCst) && req.path.contains("/messages") {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [{
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(ev_fresh_msg),
+                        "sender": codec_srv.format_user(peer),
+                        "origin_server_ts": 6500,
+                        "content": { "msgtype": "m.text", "body": "fresh during 503 probe" }
+                    }]
+                }))
+                .unwrap(),
             );
         }
         (200, b"{\"chunk\":[]}".to_vec())
@@ -12990,15 +13013,40 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         "repeated stale sync B must not re-probe"
     );
 
-    // 3. Server advances to `ev_c`, and sync skips `ev_a_404` directly (`B -> C`) -> fresh GET
-    //    returns `ev_c` and advances `fully_read_event_id` + `fully_read_up_to_ts_ms` cleanly!
+    // 3. Server advances to `ev_c`, and sync skips `ev_a_404` directly (`B -> C`).
+    //    First probe hits transient HTTP 503 while `/messages` returns `ev_fresh_msg`:
+    //    reconciliation MUST STILL commit `ev_fresh_msg` to the timeline AND retain
+    //    `needs_fully_read_recheck = 1` so the next reconcile retries the probe and advances to `ev_c`!
     *server_marker.lock().unwrap() = ev_c;
+    fail_probe_with_503.store(true, Ordering::SeqCst);
+    emit_fresh_msg.store(true, Ordering::SeqCst);
     acct_store
         .sync_rooms(&[make_sync_room(Some(ev_c))])
         .unwrap();
     engine.reconcile_pending_rooms().await.unwrap();
-    assert_eq!(event_a_hits.load(Ordering::SeqCst), 1);
     assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 3);
+    assert!(
+        engine
+            .cached_timeline(room_id, None, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.id == ev_fresh_msg),
+        "transient 503 on m.fully_read probe must never stall timeline commit"
+    );
+    assert!(
+        acct_store
+            .snapshot_dirty_room(room_id)
+            .unwrap()
+            .unwrap()
+            .needs_fully_read_recheck,
+        "failed 503 probe must remain pending for retry"
+    );
+
+    // Probe recovers -> retries automatically and advances `fully_read_event_id` to `ev_c`!
+    fail_probe_with_503.store(false, Ordering::SeqCst);
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert_eq!(event_a_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 4);
     let final_room = acct_store.get_room(room_id).unwrap().unwrap();
     assert_eq!(final_room.fully_read_event_id, Some(ev_c));
     assert_eq!(final_room.fully_read_up_to_ts_ms, Some(6000));
