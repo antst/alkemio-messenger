@@ -537,7 +537,7 @@ public struct TimelineView: View {
                         ),
                         contextID: store.selectedRoomId ?? "",
                         sendKeyBehavior: store.sendKeyBehavior,
-                        maxLines: 6,
+                        maxLines: 10,
                         fontSize: 14,
                         insertionRequest: composerInsertion,
                         onPasteAttachments: { pasted in
