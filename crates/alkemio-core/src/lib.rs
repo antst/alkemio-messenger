@@ -2879,6 +2879,7 @@ impl MessengerEngine {
             &to_persist,
             &edit_resolution.applied_edit_ids,
             &edit_resolution.unedited_originals,
+            &edit_resolution.edit_checked_ids,
             &edit_resolution.failed_edit_targets,
         )?;
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
@@ -2963,6 +2964,7 @@ impl MessengerEngine {
             &page.items,
             &edit_resolution.applied_edit_ids,
             &edit_resolution.unedited_originals,
+            &edit_resolution.edit_checked_ids,
             &edit_resolution.failed_edit_targets,
         )?;
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
@@ -4833,26 +4835,34 @@ struct AuthoritativeEditResolution {
     extra_items: Vec<TimelineItem>,
     applied_edit_ids: HashMap<MessageId, MessageId>,
     unedited_originals: HashMap<MessageId, TimelineItem>,
+    /// Message IDs for which this call obtained a verified authoritative `/m.replace` or
+    /// `/event` result (never set for unchecked unedited originals or failed/timed-out lookups).
+    edit_checked_ids: HashSet<MessageId>,
     failed_edit_targets: Vec<MessageId>,
 }
 
-/// Bounded per-event timeout for inline foreground `/m.replace` enrichment inside
-/// `fetch_room_history`, `fetch_thread_replies`, and `fetch_room_threads`.
-/// Rationale: a stalled or 503 `/m.replace` lookup must NEVER hide or discard an already-fetched
-/// page of replies/history; any timed-out or failed target is returned immediately and queued in
-/// `room_pending_edit_refreshes` for background convergence.
-const INLINE_EDIT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shared page-level wall-clock budget for ALL inline foreground `/m.replace` + cross-page
+/// `/event` enrichment inside a single `fetch_room_history`, `fetch_thread_replies`, or
+/// `fetch_room_threads` call.
+/// Rationale: bounds total foreground latency even on a 200-reply page where `/m.replace`
+/// stalls; any lookup still incomplete at the deadline is immediately queued in
+/// `room_pending_edit_refreshes` for the background edit worker without hiding fetched replies.
+const INLINE_EDIT_PAGE_BUDGET: Duration = Duration::from_secs(3);
+
+/// Bounded per-event timeout for background out-of-lock `/m.replace` refreshes so one stalled
+/// target in Room A can never strand newly queued post-redaction or edit refreshes in Room B.
+const BACKGROUND_EDIT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Resolves edits authoritatively via bounded `/relations/{id}/m.replace?dir=b&limit=5` (and
-/// `/event/{id}` for cross-page `extra_edit_targets` absent from `items`).
+/// `/event/{id}` for cross-page `extra_edit_targets` absent from `items`) under ONE shared
+/// page-level deadline (`INLINE_EDIT_PAGE_BUDGET`).
 /// - When `refresh_all_unedited` is `true` (used by `fetch_thread_replies` & `fetch_room_threads`),
 ///   resolves edits for EVERY non-redacted unedited item in `items` concurrently so cold profiles
 ///   with zero local cache never miss edits on `/m.thread` or `/threads` responses.
-/// - Any transient error (e.g. 503) or timeout degrades gracefully: already-cached edited items
-///   preserve their cached edited text, cold items stay visible immediately, and failed targets
-///   are returned in `failed_edit_targets` so the background edit worker retries them.
-/// - Returns `applied_edit_ids` and `unedited_originals` so `alkemio-store` can atomically check
-///   `room_redacted_events` for the edit event ID and never persist or expose redacted edit text.
+/// - Never copies cached edited bodies back into `items` on failure (preserving exact SQLite
+///   `applied_edit_id` provenance and preventing resurrection of scrubbed edits); instead,
+///   failed/timed-out IDs are passed in `failed_edit_targets` so SQLite atomically preserves any
+///   live non-tombstoned edited row and queues a background refresh.
 async fn refresh_edited_items_authoritatively(
     matrix: &MatrixAdapter,
     store: &LocalStore,
@@ -4862,11 +4872,36 @@ async fn refresh_edited_items_authoritatively(
     refresh_all_unedited: bool,
     default_thread_root: Option<MessageId>,
 ) -> DomainResult<AuthoritativeEditResolution> {
+    refresh_edited_items_with_budget(
+        matrix,
+        store,
+        room_id,
+        items,
+        extra_edit_targets,
+        refresh_all_unedited,
+        default_thread_root,
+        INLINE_EDIT_PAGE_BUDGET,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_edited_items_with_budget(
+    matrix: &MatrixAdapter,
+    store: &LocalStore,
+    room_id: RoomId,
+    items: &mut [TimelineItem],
+    extra_edit_targets: &[MessageId],
+    refresh_all_unedited: bool,
+    default_thread_root: Option<MessageId>,
+    page_budget: Duration,
+) -> DomainResult<AuthoritativeEditResolution> {
     const CONCURRENT_REPLACEMENT_LOOKUPS: usize = 8;
 
+    let deadline = tokio::time::Instant::now() + page_budget;
     let extra_set: HashSet<MessageId> = extra_edit_targets.iter().copied().collect();
     let item_ids: HashSet<MessageId> = items.iter().map(|it| it.id).collect();
-    let mut in_page_candidates: Vec<(usize, MessageId, ActorId, Option<TimelineItem>)> = Vec::new();
+    let mut in_page_candidates: Vec<(usize, MessageId, ActorId)> = Vec::new();
     let mut unedited_originals: HashMap<MessageId, TimelineItem> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
         if item.content == MessageContent::Redacted || item.is_edited {
@@ -4874,66 +4909,14 @@ async fn refresh_edited_items_authoritatively(
         }
         let cached_edited = store
             .get_message(room_id, item.id)?
-            .filter(|cached| cached.is_edited);
-        let should_refresh =
-            refresh_all_unedited || extra_set.contains(&item.id) || cached_edited.is_some();
+            .is_some_and(|cached| cached.is_edited);
+        let should_refresh = refresh_all_unedited || extra_set.contains(&item.id) || cached_edited;
         if should_refresh {
             unedited_originals.insert(item.id, item.clone());
-            in_page_candidates.push((idx, item.id, item.sender_id, cached_edited));
+            in_page_candidates.push((idx, item.id, item.sender_id));
         }
     }
 
-    let mut applied_edit_ids: HashMap<MessageId, MessageId> = HashMap::new();
-    let mut failed_edit_targets: Vec<MessageId> = Vec::new();
-    let in_page_results: Vec<_> = stream::iter(in_page_candidates)
-        .map(|(idx, id, sender, cached_edited)| async move {
-            let res = tokio::time::timeout(
-                INLINE_EDIT_LOOKUP_TIMEOUT,
-                matrix.fetch_latest_replacement(room_id, id, sender),
-            )
-            .await;
-            (idx, id, cached_edited, res)
-        })
-        .buffer_unordered(CONCURRENT_REPLACEMENT_LOOKUPS)
-        .collect()
-        .await;
-    for (idx, id, cached_edited, res) in in_page_results {
-        match res {
-            Ok(Ok(Some((edit_id, new_content)))) => {
-                items[idx].content = new_content;
-                items[idx].is_edited = true;
-                applied_edit_ids.insert(id, edit_id);
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
-                warn!(
-                    room = %room_id.0,
-                    event = %id.0,
-                    error = %err,
-                    "inline /m.replace lookup failed; returning page and queuing background retry"
-                );
-                if let Some(cached) = cached_edited {
-                    items[idx] = cached;
-                }
-                failed_edit_targets.push(id);
-            }
-            Err(_) => {
-                warn!(
-                    room = %room_id.0,
-                    event = %id.0,
-                    "inline /m.replace lookup timed out; returning page and queuing background retry"
-                );
-                if let Some(cached) = cached_edited {
-                    items[idx] = cached;
-                }
-                failed_edit_targets.push(id);
-            }
-        }
-    }
-
-    // Cross-page `m.replace` targets whose original message is NOT in `items`: fetch via
-    // bounded `fetch_event_authoritative` so SQLite caches them with `is_edited = true` for later
-    // pages, degrading to `failed_edit_targets` on 503/timeout rather than discarding the page.
     let mut cross_page_targets: Vec<MessageId> = Vec::new();
     let mut seen_cross: HashSet<MessageId> = HashSet::new();
     for &tid in extra_edit_targets {
@@ -4941,64 +4924,163 @@ async fn refresh_edited_items_authoritatively(
             cross_page_targets.push(tid);
         }
     }
+
+    enum InlineLookup {
+        InPage(usize, MessageId, ActorId),
+        CrossPage(MessageId),
+    }
+    enum InlineLookupResult {
+        InPage(
+            usize,
+            MessageId,
+            Box<DomainResult<Option<(MessageId, MessageContent)>>>,
+        ),
+        CrossPage(
+            MessageId,
+            Box<DomainResult<alkemio_matrix::FetchedEventInfo>>,
+        ),
+    }
+
+    let mut pending_ids: HashSet<MessageId> = HashSet::new();
+    let mut lookups: Vec<InlineLookup> =
+        Vec::with_capacity(in_page_candidates.len() + cross_page_targets.len());
+    for (idx, id, sender) in in_page_candidates {
+        pending_ids.insert(id);
+        lookups.push(InlineLookup::InPage(idx, id, sender));
+    }
+    for tid in cross_page_targets {
+        pending_ids.insert(tid);
+        lookups.push(InlineLookup::CrossPage(tid));
+    }
+
+    let mut applied_edit_ids: HashMap<MessageId, MessageId> = HashMap::new();
+    let mut edit_checked_ids: HashSet<MessageId> = HashSet::new();
+    let mut failed_edit_targets: Vec<MessageId> = Vec::new();
     let mut extra_items: Vec<TimelineItem> = Vec::new();
-    for target_id in cross_page_targets {
-        match tokio::time::timeout(
-            INLINE_EDIT_LOOKUP_TIMEOUT,
-            matrix.fetch_event_authoritative(room_id, target_id),
-        )
-        .await
-        {
-            Ok(Ok(info)) => {
-                let Some(mut authoritative) = info.item else {
-                    continue;
-                };
-                if let Some(root_id) = default_thread_root
-                    && authoritative.id != root_id
-                    && authoritative.thread_root_id.is_none()
-                {
-                    authoritative.thread_root_id = Some(root_id);
+
+    if !lookups.is_empty() {
+        let mut stream = stream::iter(lookups)
+            .map(|lookup| async move {
+                match lookup {
+                    InlineLookup::InPage(idx, id, sender) => InlineLookupResult::InPage(
+                        idx,
+                        id,
+                        Box::new(matrix.fetch_latest_replacement(room_id, id, sender).await),
+                    ),
+                    InlineLookup::CrossPage(tid) => InlineLookupResult::CrossPage(
+                        tid,
+                        Box::new(matrix.fetch_event_authoritative(room_id, tid).await),
+                    ),
                 }
-                if let Some(edit_id) = info.applied_edit_event_id {
-                    applied_edit_ids.insert(authoritative.id, edit_id);
+            })
+            .buffer_unordered(CONCURRENT_REPLACEMENT_LOOKUPS);
+
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut sleep => {
+                    warn!(
+                        room = %room_id.0,
+                        remaining = pending_ids.len(),
+                        "inline edit page budget elapsed; returning page and queuing remaining targets"
+                    );
+                    break;
                 }
-                extra_items.push(authoritative);
-            }
-            Ok(Err(DomainError::NotFound(_))) => continue,
-            Ok(Err(err)) => {
-                warn!(
-                    room = %room_id.0,
-                    event = %target_id.0,
-                    error = %err,
-                    "inline cross-page edit fetch failed; queuing background retry"
-                );
-                failed_edit_targets.push(target_id);
-            }
-            Err(_) => {
-                warn!(
-                    room = %room_id.0,
-                    event = %target_id.0,
-                    "inline cross-page edit fetch timed out; queuing background retry"
-                );
-                failed_edit_targets.push(target_id);
+                next = stream.next() => {
+                    let Some(result) = next else {
+                        break;
+                    };
+                    match result {
+                        InlineLookupResult::InPage(idx, id, boxed_res) => match *boxed_res {
+                            Ok(Some((edit_id, new_content))) => {
+                                pending_ids.remove(&id);
+                                items[idx].content = new_content;
+                                items[idx].is_edited = true;
+                                applied_edit_ids.insert(id, edit_id);
+                                edit_checked_ids.insert(id);
+                            }
+                            Ok(None) => {
+                                pending_ids.remove(&id);
+                                edit_checked_ids.insert(id);
+                            }
+                            Err(err) => {
+                                pending_ids.remove(&id);
+                                warn!(
+                                    room = %room_id.0,
+                                    event = %id.0,
+                                    error = %err,
+                                    "inline /m.replace lookup failed; returning page and queuing background retry"
+                                );
+                                failed_edit_targets.push(id);
+                            }
+                        },
+                        InlineLookupResult::CrossPage(tid, boxed_res) => match *boxed_res {
+                            Ok(info) => {
+                                pending_ids.remove(&tid);
+                                let Some(mut authoritative) = info.item else {
+                                    continue;
+                                };
+                                if let Some(root_id) = default_thread_root
+                                    && authoritative.id != root_id
+                                    && authoritative.thread_root_id.is_none()
+                                {
+                                    authoritative.thread_root_id = Some(root_id);
+                                }
+                                if let Some(edit_id) = info.applied_edit_event_id {
+                                    applied_edit_ids.insert(authoritative.id, edit_id);
+                                }
+                                edit_checked_ids.insert(authoritative.id);
+                                extra_items.push(authoritative);
+                            }
+                            Err(DomainError::NotFound(_)) => {
+                                pending_ids.remove(&tid);
+                            }
+                            Err(err) => {
+                                pending_ids.remove(&tid);
+                                warn!(
+                                    room = %room_id.0,
+                                    event = %tid.0,
+                                    error = %err,
+                                    "inline cross-page edit fetch failed; queuing background retry"
+                                );
+                                failed_edit_targets.push(tid);
+                            }
+                        },
+                    }
+                }
             }
         }
+        // Any lookup still incomplete when `deadline` expired degrades cleanly to background retry.
+        failed_edit_targets.extend(pending_ids);
     }
 
     Ok(AuthoritativeEditResolution {
         extra_items,
         applied_edit_ids,
         unedited_originals,
+        edit_checked_ids,
         failed_edit_targets,
     })
 }
 
-/// Drains `room_pending_edit_refreshes` strictly OUTSIDE `reconcile_lock` so a 503 or stalled
-/// `/relations/{id}/m.replace` lookup NEVER blocks timeline commits or delays other rooms.
+/// Drains `room_pending_edit_refreshes` strictly OUTSIDE `reconcile_lock` with bounded
+/// per-target timeout (`BACKGROUND_EDIT_REFRESH_TIMEOUT`) so a 503 or stalled `/m.replace`
+/// lookup NEVER blocks timeline commits or strands newly queued refreshes in other rooms.
 async fn refresh_pending_edits(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
     events: &broadcast::Sender<CoreEvent>,
+) -> ReconcileOutcome {
+    refresh_pending_edits_with_timeout(matrix, store, events, BACKGROUND_EDIT_REFRESH_TIMEOUT).await
+}
+
+async fn refresh_pending_edits_with_timeout(
+    matrix: &Arc<MatrixAdapter>,
+    store: &Arc<LocalStore>,
+    events: &broadcast::Sender<CoreEvent>,
+    per_target_timeout: Duration,
 ) -> ReconcileOutcome {
     let Ok(targets) = store.snapshot_pending_edit_refreshes() else {
         return ReconcileOutcome {
@@ -5015,7 +5097,9 @@ async fn refresh_pending_edits(
     let mut had_failures = false;
     let mut any_completed = false;
     let mut stream = stream::iter(targets)
-        .map(|target| refresh_single_pending_edit(matrix, store, events, target))
+        .map(|target| {
+            refresh_single_pending_edit(matrix, store, events, target, per_target_timeout)
+        })
         .buffer_unordered(CONCURRENT_RECONCILE_ROOMS);
     while let Some(status) = stream.next().await {
         match status {
@@ -5039,11 +5123,25 @@ async fn refresh_single_pending_edit(
     store: &LocalStore,
     events: &broadcast::Sender<CoreEvent>,
     target: PendingEditRefresh,
+    per_target_timeout: Duration,
 ) -> RoomReconcileStatus {
-    match matrix
-        .fetch_event_authoritative(target.room_id, target.event_id)
-        .await
+    let fetch_res = match tokio::time::timeout(
+        per_target_timeout,
+        matrix.fetch_event_authoritative(target.room_id, target.event_id),
+    )
+    .await
     {
+        Ok(res) => res,
+        Err(_) => {
+            warn!(
+                room = %target.room_id.0,
+                event = %target.event_id.0,
+                "out-of-lock authoritative edit refresh timed out; will retry"
+            );
+            return RoomReconcileStatus::Failed;
+        }
+    };
+    match fetch_res {
         Ok(info) => match store.complete_pending_edit_refresh(
             target,
             info.item.as_ref(),
@@ -6448,5 +6546,222 @@ mod tests {
         }
 
         engine.force_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn page_level_edit_budget_and_background_timeout_prevent_stalls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let actor = ActorId(Uuid::new_v4());
+        let room_a = RoomId(Uuid::new_v4());
+        let room_b = RoomId(Uuid::new_v4());
+        let ev_b = MessageId(Uuid::new_v4());
+        let edit_b = MessageId(Uuid::new_v4());
+        let ev_b_str = ev_b.0.to_string();
+        let codec_srv = codec.clone();
+
+        // Mock HTTP server:
+        // - Requests for `ev_b` respond immediately with the edited event.
+        // - All other `/relations/.../m.replace` or `/event/...` requests stall for 10s!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let ev_b_str = ev_b_str.clone();
+                let codec_srv = codec_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+                    if first_line.contains(&ev_b_str) && first_line.contains("/event/") {
+                        let body = serde_json::json!({
+                            "type": "m.room.message",
+                            "event_id": codec_srv.format_event(ev_b),
+                            "sender": codec_srv.format_user(actor),
+                            "origin_server_ts": 2000,
+                            "content": { "msgtype": "m.text", "body": "room b original" }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains(&ev_b_str) && first_line.contains("/m.replace") {
+                        let body = serde_json::json!({
+                            "chunk": [{
+                                "type": "m.room.message",
+                                "event_id": codec_srv.format_event(edit_b),
+                                "sender": codec_srv.format_user(actor),
+                                "origin_server_ts": 3000,
+                                "content": {
+                                    "msgtype": "m.text",
+                                    "body": "* room b edited",
+                                    "m.new_content": { "msgtype": "m.text", "body": "room b edited" },
+                                    "m.relates_to": {
+                                        "rel_type": "m.replace",
+                                        "event_id": codec_srv.format_event(ev_b)
+                                    }
+                                }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Url::parse(&format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        let store = Arc::new(LocalStore::open(dir.path(), 1024 * 1024).unwrap());
+        let session = AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: actor,
+            matrix_user_id: codec.format_user(actor),
+            device_id: DeviceId("dev-budget".into()),
+            access_token: "at-budget".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        };
+        let tokens: Arc<dyn TokenProvider> = Arc::new(StaticTokenProvider::new("at-budget"));
+        let matrix = Arc::new(
+            MatrixAdapter::connect(
+                &session,
+                &dir.path().join("matrix-sdk"),
+                reqwest::Client::new(),
+                tokens,
+            )
+            .await
+            .unwrap(),
+        );
+        let (events_tx, _) = broadcast::channel(16);
+
+        // 1. Page-level budget (Finding #4): 20 stalled lookups with a 60ms shared page budget
+        //    MUST finish in << 1s (not 20 * 60ms) and queue ALL 20 IDs in `failed_edit_targets`!
+        let mut items: Vec<TimelineItem> = (0..20)
+            .map(|i| {
+                let id = MessageId(Uuid::new_v4());
+                TimelineItem {
+                    id,
+                    matrix_event_id: codec.format_event(id),
+                    room_id: room_a,
+                    sender_id: actor,
+                    sender_name: None,
+                    sender_avatar_mxc: None,
+                    timestamp_ms: 1000 + i,
+                    content: MessageContent::Text(MessageBody {
+                        plain: format!("reply {i}"),
+                        html: None,
+                        mentions: Default::default(),
+                    }),
+                    is_edited: false,
+                    reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: vec![],
+                    send_state: SendState::Sent,
+                }
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let res = refresh_edited_items_with_budget(
+            &matrix,
+            &store,
+            room_a,
+            &mut items,
+            &[],
+            true,
+            None,
+            Duration::from_millis(60),
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "shared page budget must bound 20 stalled lookups cleanly"
+        );
+        assert_eq!(res.failed_edit_targets.len(), 20);
+        assert!(res.edit_checked_ids.is_empty());
+
+        // 2. Background worker per-target timeout (Finding #5): stalled Room A edit refresh times
+        //    out promptly so Room B's newly queued refresh is NOT stranded!
+        let make_room = |id: RoomId| RoomSummary {
+            id,
+            matrix_room_id: codec.format_room(id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+        store
+            .sync_rooms(&[make_room(room_a), make_room(room_b)])
+            .unwrap();
+        let stalled_ev_a = MessageId(Uuid::new_v4());
+        store
+            .enqueue_pending_edit_refreshes(room_a, &[stalled_ev_a])
+            .unwrap();
+
+        let bg_started = std::time::Instant::now();
+        let out1 = refresh_pending_edits_with_timeout(
+            &matrix,
+            &store,
+            &events_tx,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(
+            bg_started.elapsed() < Duration::from_secs(1),
+            "stalled background edit refresh must time out promptly"
+        );
+        assert!(out1.had_failures);
+
+        // Queue Room B after Room A stalled: next pass MUST complete Room B promptly!
+        store
+            .enqueue_pending_edit_refreshes(room_b, &[ev_b])
+            .unwrap();
+        let out2 = refresh_pending_edits_with_timeout(
+            &matrix,
+            &store,
+            &events_tx,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(out2.any_completed);
+        let stored_b = store.get_message(room_b, ev_b).unwrap().unwrap();
+        assert!(stored_b.is_edited);
+        assert!(matches!(
+            &stored_b.content,
+            MessageContent::Text(b) if b.plain == "room b edited"
+        ));
     }
 }
