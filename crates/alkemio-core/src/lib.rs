@@ -25,8 +25,8 @@ mod url_preview;
 use alkemio_graphql::AlkemioGraphqlClient;
 use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
 use alkemio_store::{
-    EditRefreshCommitOutcome, FullyReadRecheckCommitOutcome, LocalStore, PendingEditRefresh,
-    ReconcileCommitOutcome,
+    EditRefreshCommitOutcome, FullyReadRecheckCommitOutcome, LocalEditOutcome, LocalStore,
+    PendingEditRefresh, ReconcileCommitOutcome,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
@@ -2852,20 +2852,29 @@ impl MessengerEngine {
         if new_body.html.is_none() {
             new_body.html = format_message_markdown(&new_body.plain);
         }
+        let baseline_write_seq = rt.store.snapshot_room_read_fence(room_id)?.write_seq;
         let edit_id = rt
             .matrix
             .edit_text_with_txn(room_id, Uuid::new_v4(), target, &new_body)
             .await?;
-        let (_, summary_updated) = rt
+        let outcome = rt
             .store
-            .apply_local_edit(room_id, target, edit_id, &new_body)
-            .unwrap_or((false, false));
+            .apply_local_edit(room_id, target, edit_id, &new_body, baseline_write_seq)
+            .unwrap_or(LocalEditOutcome::Ignored);
         if self.ensure_same_runtime(&rt).await.is_ok() {
-            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
-            if summary_updated
-                && let Ok(rooms) = rt.store.list_conversations(&ChatFilter::All, false)
-            {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
+            match outcome {
+                LocalEditOutcome::Applied { summary_updated } => {
+                    let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+                    if summary_updated
+                        && let Ok(rooms) = rt.store.list_conversations(&ChatFilter::All, false)
+                    {
+                        let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
+                    }
+                }
+                LocalEditOutcome::DeferredToReconcile => {
+                    self.edit_refresh_notify.notify_one();
+                }
+                LocalEditOutcome::Ignored => {}
             }
         }
         Ok(edit_id)
@@ -4813,14 +4822,15 @@ async fn spawn_outbox_worker(
             if shut_down_bg.load(Ordering::Acquire) {
                 break;
             }
-            tokio::select! {
-                _ = drain_outbox_once(&rt, &events, &retry_backoffs_ms) => {}
+            let next_retry_at_ms = tokio::select! {
+                next = drain_outbox_once(&rt, &events, &retry_backoffs_ms) => next,
                 _ = wait_for_shutdown(&mut stop_rx) => {
                     break;
                 }
-            }
+            };
             tokio::select! {
                 _ = notify.notified() => {}
+                _ = wait_until_retry_at(next_retry_at_ms) => {}
                 _ = wait_for_shutdown(&mut stop_rx) => {
                     break;
                 }
@@ -5770,16 +5780,38 @@ fn parse_retry_after_hint_ms(msg: &str) -> Option<u64> {
     Some(secs.saturating_mul(1000).min(30_000))
 }
 
+struct OutboxDispatchError {
+    error: DomainError,
+    /// Only `true` for Matrix `PUT .../{txn_id}` send phases where retrying with the exact
+    /// same `txn_id` is idempotent. Non-idempotent `POST /_matrix/media/v3/upload` failures
+    /// MUST NEVER be auto-retried.
+    idempotent_retryable: bool,
+}
+
+async fn wait_until_retry_at(next_retry_at_ms: Option<i64>) {
+    match next_retry_at_ms {
+        Some(target_ms) => {
+            let wait_ms = target_ms.saturating_sub(now_ms()).max(0) as u64;
+            if wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn drain_outbox_once(
     rt: &ActiveRuntime,
     events: &broadcast::Sender<CoreEvent>,
     retry_backoffs_ms: &[u64],
-) {
-    let Ok(pending) = rt.store.list_pending_outbox() else {
-        return;
+) -> Option<i64> {
+    let Ok(batch) = rt.store.list_due_pending_outbox(now_ms()) else {
+        return None;
     };
+    let due_items = batch.due_items;
+    let mut earliest_future_retry_ms = batch.earliest_future_retry_ms;
 
-    for mut item in pending {
+    for (mut item, retry_count) in due_items {
         let claim_attempt = match rt.store.claim_outbox_item(item.txn_id) {
             Ok(Some(attempt)) => attempt,
             Ok(None) => continue,
@@ -5789,43 +5821,7 @@ async fn drain_outbox_once(
             }
         };
 
-        let mut retry_idx = 0usize;
-        let mut cancelled_during_retry = false;
-        let result = loop {
-            match dispatch_outbox_item(rt, &mut item, claim_attempt).await {
-                Ok(ok) => break Ok(ok),
-                Err(err) => {
-                    let Some(delay_ms) =
-                        transient_outbox_retry_delay_ms(&err, retry_idx, retry_backoffs_ms)
-                    else {
-                        break Err(err);
-                    };
-                    retry_idx += 1;
-                    info!(
-                        txn_id = %item.txn_id,
-                        retry = retry_idx,
-                        max_retries = retry_backoffs_ms.len(),
-                        delay_ms,
-                        error = %err,
-                        "transient outbox send error; retrying with same idempotent txn_id"
-                    );
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    if !rt
-                        .store
-                        .is_outbox_item_claimed(item.txn_id, claim_attempt)
-                        .unwrap_or(false)
-                    {
-                        cancelled_during_retry = true;
-                        break Err(err);
-                    }
-                }
-            }
-        };
-
-        if cancelled_during_retry {
-            continue;
-        }
-
+        let result = dispatch_outbox_item(rt, &mut item, claim_attempt).await;
         match result {
             Ok((confirmed_id, confirmed_content)) => {
                 if let Some(content) = confirmed_content {
@@ -5878,18 +5874,61 @@ async fn drain_outbox_once(
                     rt.store.remove_staged_outbox_media(local_path);
                 }
             }
-            Err(err) => {
-                warn!(txn_id = %item.txn_id, error = %err, "outbox send failed");
+            Err(dispatch_err) => {
+                if dispatch_err.idempotent_retryable
+                    && let Some(delay_ms) = transient_outbox_retry_delay_ms(
+                        &dispatch_err.error,
+                        retry_count as usize,
+                        retry_backoffs_ms,
+                    )
+                {
+                    let retry_at_ms = now_ms().saturating_add(delay_ms as i64);
+                    info!(
+                        txn_id = %item.txn_id,
+                        retry = retry_count + 1,
+                        max_retries = retry_backoffs_ms.len(),
+                        delay_ms,
+                        error = %dispatch_err.error,
+                        "transient outbox send error; scheduling non-blocking retry with same idempotent txn_id"
+                    );
+                    match rt.store.schedule_outbox_retry(
+                        item.txn_id,
+                        claim_attempt,
+                        retry_at_ms,
+                        &dispatch_err.error.to_string(),
+                    ) {
+                        Ok(true) => {
+                            earliest_future_retry_ms = Some(match earliest_future_retry_ms {
+                                Some(cur) => cur.min(retry_at_ms),
+                                None => retry_at_ms,
+                            });
+                            let _ = events.send(CoreEvent::OutboxUpdated {
+                                room_id: item.room_id,
+                            });
+                            continue;
+                        }
+                        Ok(false) => continue,
+                        Err(store_err) => {
+                            warn!(
+                                txn_id = %item.txn_id,
+                                error = %store_err,
+                                "failed to schedule outbox retry; marking failed"
+                            );
+                        }
+                    }
+                }
+
+                warn!(txn_id = %item.txn_id, error = %dispatch_err.error, "outbox send failed");
                 if let Err(store_err) = rt.store.mark_outbox_failed_with_echo(
                     item.txn_id,
                     claim_attempt,
                     item.local_echo_id,
-                    &err.to_string(),
+                    &dispatch_err.error.to_string(),
                 ) {
                     warn!(txn_id = %item.txn_id, error = %store_err, "failed to persist outbox failure");
                 }
                 let _ = events.send(CoreEvent::Error {
-                    message: format!("Failed to send message: {err}"),
+                    message: format!("Failed to send message: {}", dispatch_err.error),
                 });
             }
         }
@@ -5901,13 +5940,23 @@ async fn drain_outbox_once(
             room_id: item.room_id,
         });
     }
+
+    earliest_future_retry_ms
 }
 
 async fn dispatch_outbox_item(
     rt: &ActiveRuntime,
     item: &mut OutboxItem,
     claim_attempt: u32,
-) -> DomainResult<(MessageId, Option<MessageContent>)> {
+) -> Result<(MessageId, Option<MessageContent>), OutboxDispatchError> {
+    let retryable = |error: DomainError| OutboxDispatchError {
+        error,
+        idempotent_retryable: true,
+    };
+    let non_retryable = |error: DomainError| OutboxDispatchError {
+        error,
+        idempotent_retryable: false,
+    };
     match &mut item.payload {
         OutboxPayload::Text {
             body,
@@ -5917,7 +5966,8 @@ async fn dispatch_outbox_item(
             let id = rt
                 .matrix
                 .send_text_with_txn(item.room_id, item.txn_id, body, *reply_to, *thread_root)
-                .await?;
+                .await
+                .map_err(retryable)?;
             Ok((id, Some(MessageContent::Text(body.clone()))))
         }
         OutboxPayload::Edit {
@@ -5927,7 +5977,8 @@ async fn dispatch_outbox_item(
             let id = rt
                 .matrix
                 .edit_text_with_txn(item.room_id, item.txn_id, *target_message_id, new_body)
-                .await?;
+                .await
+                .map_err(retryable)?;
             Ok((id, None))
         }
         OutboxPayload::Reaction {
@@ -5937,7 +5988,8 @@ async fn dispatch_outbox_item(
             let id = rt
                 .matrix
                 .send_reaction_with_txn(item.room_id, item.txn_id, *target_message_id, key)
-                .await?;
+                .await
+                .map_err(retryable)?;
             Ok((id, None))
         }
         OutboxPayload::Redaction {
@@ -5952,7 +6004,8 @@ async fn dispatch_outbox_item(
                     *target_message_id,
                     reason.as_deref(),
                 )
-                .await?;
+                .await
+                .map_err(retryable)?;
             Ok((id, None))
         }
         OutboxPayload::Media {
@@ -5970,10 +6023,18 @@ async fn dispatch_outbox_item(
                 (Some(uri), Some(sz)) => (uri.clone(), *sz),
                 _ => {
                     let bytes = tokio::fs::read(local_path.as_str()).await.map_err(|e| {
-                        DomainError::Storage(format!("read upload file {local_path}: {e}"))
+                        non_retryable(DomainError::Storage(format!(
+                            "read upload file {local_path}: {e}"
+                        )))
                     })?;
                     let sz = bytes.len() as u64;
-                    let uri = rt.matrix.upload_media(filename, mime_type, bytes).await?;
+                    // `POST /_matrix/media/v3/upload` is NOT idempotent: never auto-retry
+                    // upload failures (only the subsequent `txn_id`-protected send retries).
+                    let uri = rt
+                        .matrix
+                        .upload_media(filename, mime_type, bytes)
+                        .await
+                        .map_err(non_retryable)?;
                     let persisted_payload = OutboxPayload::Media {
                         local_path: local_path.clone(),
                         filename: filename.clone(),
@@ -5985,15 +6046,14 @@ async fn dispatch_outbox_item(
                         uploaded_mxc: Some(uri.clone()),
                         uploaded_size: Some(sz),
                     };
-                    let persisted = rt.store.update_outbox_payload(
-                        item.txn_id,
-                        claim_attempt,
-                        &persisted_payload,
-                    )?;
+                    let persisted = rt
+                        .store
+                        .update_outbox_payload(item.txn_id, claim_attempt, &persisted_payload)
+                        .map_err(non_retryable)?;
                     if !persisted {
-                        return Err(DomainError::Forbidden(
+                        return Err(non_retryable(DomainError::Forbidden(
                             "outbox claim lost before media send".into(),
-                        ));
+                        )));
                     }
                     *uploaded_mxc = Some(uri.clone());
                     *uploaded_size = Some(sz);
@@ -6032,7 +6092,8 @@ async fn dispatch_outbox_item(
                     reply_to: *reply_to,
                     thread_root: *thread_root,
                 })
-                .await?;
+                .await
+                .map_err(retryable)?;
 
             let confirmed_content =
                 media_content_for_mime(mime_type, *is_voice_note, caption.clone(), attachment);

@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     local_echo_id TEXT NOT NULL,
     state TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at_ms INTEGER,
     last_error TEXT,
     payload_json TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL
@@ -276,6 +278,19 @@ pub enum EditRefreshCommitOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalEditOutcome {
+    Applied { summary_updated: bool },
+    DeferredToReconcile,
+    Ignored,
+}
+
+#[derive(Debug, Clone)]
+pub struct DueOutboxBatch {
+    pub due_items: Vec<(OutboxItem, u32)>,
+    pub earliest_future_retry_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FullyReadRecheckOutcome {
     /// No `m.fully_read` probe was requested during this reconciliation pass.
     NotRequested,
@@ -406,6 +421,8 @@ impl LocalStore {
             "is_reaction",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        ensure_column(&conn, "outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "outbox", "next_retry_at_ms", "INTEGER")?;
         // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
         // holding a pending probe (e.g. `recheck_rev = 1`, no `kv_meta` row yet) can never
         // reuse revision 1 if 403/404 cleanup deletes `room_sync_state` before the first allocation.
@@ -509,7 +526,7 @@ impl LocalStore {
     pub fn recover_in_flight_outbox(&self) -> DomainResult<usize> {
         let conn = self.lock()?;
         conn.execute(
-            "UPDATE outbox SET state = 'pending' WHERE state = 'sending'",
+            "UPDATE outbox SET state = 'pending', next_retry_at_ms = NULL WHERE state = 'sending'",
             [],
         )
         .map_err(sql_err)
@@ -3113,16 +3130,22 @@ impl LocalStore {
 
     /// Atomically records `(room_id, edit_id, target)` AND updates the cached target message row
     /// (plus `rooms.last_message_preview` when `target` is the room's latest message) right after
-    /// `edit_text_with_txn` succeeds, respecting redaction tombstones and bumping both
-    /// `write_rev` and `fg_edit_commit_rev` so older in-flight background refreshes never clobber it.
-    /// Returns `Ok((timeline_updated, summary_updated))`.
+    /// `edit_text_with_txn` succeeds, provided no newer write touched `target` since
+    /// `baseline_write_seq` (captured before sending the edit) and neither `target` nor `edit_id`
+    /// is tombstoned.
+    ///
+    /// When a concurrent write (e.g. another device's newer edit via Sliding Sync reconciliation)
+    /// already bumped `target`'s `write_rev` past `baseline_write_seq`, returns
+    /// [`LocalEditOutcome::DeferredToReconcile`] and queues an authoritative `/relations/.../m.replace`
+    /// refresh instead of risking overwriting a newer edit with a delayed acknowledgment.
     pub fn apply_local_edit(
         &self,
         room_id: RoomId,
         target: MessageId,
         edit_id: MessageId,
         new_body: &MessageBody,
-    ) -> DomainResult<(bool, bool)> {
+        baseline_write_seq: i64,
+    ) -> DomainResult<LocalEditOutcome> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
@@ -3144,7 +3167,13 @@ impl LocalStore {
             || is_event_redacted_on(&tx, &room_key, &edit_key)?
         {
             tx.commit().map_err(sql_err)?;
-            return Ok((false, false));
+            return Ok(LocalEditOutcome::Ignored);
+        }
+
+        if event_write_rev_exceeds(&tx, &room_key, &target_key, baseline_write_seq)? {
+            enqueue_pending_edit_refresh_on(&tx, &room_key, target)?;
+            tx.commit().map_err(sql_err)?;
+            return Ok(LocalEditOutcome::DeferredToReconcile);
         }
 
         let existing_raw: Option<String> = tx
@@ -3158,13 +3187,13 @@ impl LocalStore {
 
         let Some(raw) = existing_raw else {
             tx.commit().map_err(sql_err)?;
-            return Ok((false, false));
+            return Ok(LocalEditOutcome::Ignored);
         };
 
         let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
         if item.content == MessageContent::Redacted {
             tx.commit().map_err(sql_err)?;
-            return Ok((false, false));
+            return Ok(LocalEditOutcome::Ignored);
         }
 
         item.content = MessageContent::Text(new_body.clone());
@@ -3203,7 +3232,7 @@ impl LocalStore {
         }
 
         tx.commit().map_err(sql_err)?;
-        Ok((true, summary_updated))
+        Ok(LocalEditOutcome::Applied { summary_updated })
     }
 
     // ---- Actor Profile Cache & Sender Hydration ----
@@ -3590,6 +3619,50 @@ impl LocalStore {
         self.query_outbox_by_state("pending")
     }
 
+    /// Returns all currently due `pending` outbox items (`(item, retry_count)`) whose
+    /// `next_retry_at_ms` is `NULL` or `<= now_ms`, together with the earliest future
+    /// `next_retry_at_ms` (if any `pending` item is waiting in backoff) so the outbox worker
+    /// drains unrelated rooms immediately without head-of-line sleeping.
+    pub fn list_due_pending_outbox(&self, now_ms: i64) -> DomainResult<DueOutboxBatch> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms, retry_count
+                FROM outbox
+                WHERE state = 'pending'
+                  AND (next_retry_at_ms IS NULL OR next_retry_at_ms <= ?1)
+                ORDER BY created_at_ms ASC
+                "#,
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![now_ms], |row| {
+                let item = decode_outbox_row(row)?;
+                let retry_count: i64 = row.get(8)?;
+                Ok((item, retry_count.max(0) as u32))
+            })
+            .map_err(sql_err)?;
+        let mut due_items = Vec::new();
+        for res in rows {
+            let (item_res, retry_count) = res.map_err(sql_err)?;
+            due_items.push((item_res?, retry_count));
+        }
+
+        let earliest_future_retry_ms: Option<i64> = conn
+            .query_row(
+                "SELECT MIN(next_retry_at_ms) FROM outbox WHERE state = 'pending' AND next_retry_at_ms > ?1",
+                params![now_ms],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+
+        Ok(DueOutboxBatch {
+            due_items,
+            earliest_future_retry_ms,
+        })
+    }
+
     pub fn list_outbox_for_room(&self, room_id: RoomId) -> DomainResult<Vec<OutboxItem>> {
         let conn = self.lock()?;
         let mut stmt = conn
@@ -3617,7 +3690,7 @@ impl LocalStore {
         let conn = self.lock()?;
         let attempt: Option<i64> = conn
             .query_row(
-                "UPDATE outbox SET state = 'sending', attempts = attempts + 1 WHERE txn_id = ?1 AND state = 'pending' RETURNING attempts",
+                "UPDATE outbox SET state = 'sending', attempts = attempts + 1, next_retry_at_ms = NULL WHERE txn_id = ?1 AND state = 'pending' RETURNING attempts",
                 params![txn_id.to_string()],
                 |r| r.get(0),
             )
@@ -3626,19 +3699,37 @@ impl LocalStore {
         Ok(attempt.map(|n| n as u32))
     }
 
-    /// Returns `true` while `txn_id` is still actively claimed under `claim_attempt`
-    /// (`state = 'sending' AND attempts = claim_attempt`). Used between transient outbox
-    /// retry backoff sleeps so a cancelled or displaced outbox item is never re-sent.
-    pub fn is_outbox_item_claimed(&self, txn_id: Uuid, claim_attempt: u32) -> DomainResult<bool> {
+    /// Releases a claimed `sending` outbox item back to `pending` with an explicit backoff
+    /// deadline (`next_retry_at_ms`) and incremented `retry_count`, keeping its local echo in
+    /// `SendState::LocalEcho` so unrelated rooms drain without blocking and the user can cancel
+    /// the waiting item at any time during backoff.
+    pub fn schedule_outbox_retry(
+        &self,
+        txn_id: Uuid,
+        claim_attempt: u32,
+        next_retry_at_ms: i64,
+        error: &str,
+    ) -> DomainResult<bool> {
         let conn = self.lock()?;
-        let found: i64 = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE txn_id = ?1 AND state = 'sending' AND attempts = ?2)",
-                params![txn_id.to_string(), claim_attempt as i64],
-                |r| r.get(0),
+        let updated = conn
+            .execute(
+                r#"
+                UPDATE outbox
+                SET state = 'pending',
+                    retry_count = retry_count + 1,
+                    next_retry_at_ms = ?3,
+                    last_error = ?4
+                WHERE txn_id = ?1 AND state = 'sending' AND attempts = ?2
+                "#,
+                params![
+                    txn_id.to_string(),
+                    claim_attempt as i64,
+                    next_retry_at_ms,
+                    error
+                ],
             )
             .map_err(sql_err)?;
-        Ok(found != 0)
+        Ok(updated == 1)
     }
 
     /// Updates an in-flight outbox item's payload (e.g. persisting an uploaded `mxc://` URI
@@ -3766,7 +3857,7 @@ impl LocalStore {
         }
 
         tx.execute(
-            "UPDATE outbox SET state = 'pending', last_error = NULL WHERE txn_id = ?1 AND state = 'failed'",
+            "UPDATE outbox SET state = 'pending', retry_count = 0, next_retry_at_ms = NULL, last_error = NULL WHERE txn_id = ?1 AND state = 'failed'",
             params![item.txn_id.to_string()],
         )
         .map_err(sql_err)?;
@@ -5956,14 +6047,54 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
     if items.is_empty() {
         return Ok(());
     }
-    let mut actor_ids = Vec::with_capacity(items.len());
+    // Resolve quoted reply authors strictly from `reply.target_message_id` (first within the
+    // current slice, then via `messages` in SQLite). Never attribute `reply.sender_id`'s
+    // decoder placeholder (which holds the replier's ID) as the quoted message author.
+    let mut slice_senders: HashMap<(RoomId, MessageId), ActorId> =
+        HashMap::with_capacity(items.len());
     for item in items.iter() {
-        actor_ids.push(item.sender_id);
+        slice_senders.insert((item.room_id, item.id), item.sender_id);
+    }
+
+    let mut resolved_reply_authors: HashMap<(RoomId, MessageId), ActorId> = HashMap::new();
+    let mut target_stmt = conn
+        .prepare("SELECT item_json FROM messages WHERE room_id = ?1 AND id = ?2")
+        .map_err(sql_err)?;
+    for item in items.iter() {
         if let Some(ref reply) = item.reply_to {
-            actor_ids.push(reply.sender_id);
+            let key = (item.room_id, reply.target_message_id);
+            if resolved_reply_authors.contains_key(&key) {
+                continue;
+            }
+            if let Some(&author) = slice_senders.get(&key) {
+                resolved_reply_authors.insert(key, author);
+                continue;
+            }
+            let raw: Option<String> = target_stmt
+                .query_row(
+                    params![
+                        item.room_id.0.to_string(),
+                        reply.target_message_id.0.to_string()
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if let Some(json) = raw
+                && let Ok(target_item) = serde_json::from_str::<TimelineItem>(&json)
+            {
+                resolved_reply_authors.insert(key, target_item.sender_id);
+            }
         }
     }
+
+    let mut actor_ids = Vec::with_capacity(items.len() + resolved_reply_authors.len());
+    for item in items.iter() {
+        actor_ids.push(item.sender_id);
+    }
+    actor_ids.extend(resolved_reply_authors.values().copied());
     let profiles = load_actor_profiles_on(conn, &actor_ids)?;
+
     for item in items.iter_mut() {
         if let Some(profile) = profiles.get(&item.sender_id) {
             if profile.display_name.is_some() {
@@ -5983,11 +6114,15 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
         item.sender_avatar_color_index = compute_avatar_color_index(&sender_seed);
 
         if let Some(ref mut reply) = item.reply_to
-            && reply.sender_name.is_none()
-            && let Some(profile) = profiles.get(&reply.sender_id)
-            && profile.display_name.is_some()
+            && let Some(&author_id) =
+                resolved_reply_authors.get(&(item.room_id, reply.target_message_id))
         {
-            reply.sender_name = profile.display_name.clone();
+            reply.sender_id = author_id;
+            if let Some(profile) = profiles.get(&author_id)
+                && profile.display_name.is_some()
+            {
+                reply.sender_name = profile.display_name.clone();
+            }
         }
     }
     Ok(())
@@ -9019,16 +9154,30 @@ mod tests {
         let sender = ActorId(Uuid::new_v4());
         let msg_id = MessageId(Uuid::new_v4());
 
-        // Pre-upgrade unnamed dynamic group row (empty avatar_monogram) gets computed on read.
+        // Pre-upgrade unnamed dynamic group row (empty avatar_monogram) gets computed on read,
+        // including multibyte UTF-8 titles without panicking on byte boundaries.
         let mut legacy_group = sample_room(room_id.0, RoomKind::Group, false, 1000, 0);
         legacy_group.title = "Evgeni Dimitrov, Polina Boneva".into();
         legacy_group.avatar_monogram = String::new();
         store.upsert_room(&legacy_group).unwrap();
+
+        let cjk_room_id = RoomId(Uuid::new_v4());
+        let mut cjk_group = sample_room(cjk_room_id.0, RoomKind::Group, false, 900, 0);
+        cjk_group.title = "张伟, 李娜".into();
+        cjk_group.avatar_monogram = String::new();
+        store.upsert_room(&cjk_group).unwrap();
+
         let rooms = store.list_conversations(&ChatFilter::All, false).unwrap();
+        assert_eq!(rooms.len(), 2);
         assert_eq!(rooms[0].avatar_monogram, "EP");
         assert_eq!(
             rooms[0].avatar_color_index,
             compute_avatar_color_index(&room_id.0.to_string())
+        );
+        assert_eq!(rooms[1].avatar_monogram, "张李");
+        assert_eq!(
+            rooms[1].avatar_color_index,
+            compute_avatar_color_index(&cjk_room_id.0.to_string())
         );
 
         let mut msg = sample_echo(room_id, msg_id, "hi");
@@ -9081,10 +9230,63 @@ mod tests {
             after.sender_avatar_mxc.as_deref(),
             Some("mxc://alkem.io/dc")
         );
+
+        // Reply hydration must attribute the quoted message to its ACTUAL target author (Dan Carter),
+        // never to the replier's placeholder `reply_to.sender_id` (Bob), and leave `sender_name`
+        // unset when the quoted target message is not cached.
+        let bob = ActorId(Uuid::new_v4());
+        store
+            .upsert_actor_profiles(&[ObservedActorProfile {
+                actor_id: bob,
+                display_name: Some("Bob Replier".into()),
+                avatar_mxc: None,
+            }])
+            .unwrap();
+        let reply_to_cached_id = MessageId(Uuid::new_v4());
+        let mut reply_to_cached = sample_echo(room_id, reply_to_cached_id, "replying to Dan");
+        reply_to_cached.sender_id = bob;
+        reply_to_cached.timestamp_ms = 2000;
+        reply_to_cached.reply_to = Some(alkemio_domain::ReplyPreview {
+            target_message_id: msg_id,
+            sender_id: bob, // decoder placeholder
+            sender_name: None,
+            snippet: String::new(),
+        });
+        let missing_target_id = MessageId(Uuid::new_v4());
+        let reply_to_missing_id = MessageId(Uuid::new_v4());
+        let mut reply_to_missing = sample_echo(room_id, reply_to_missing_id, "replying to missing");
+        reply_to_missing.sender_id = bob;
+        reply_to_missing.timestamp_ms = 3000;
+        reply_to_missing.reply_to = Some(alkemio_domain::ReplyPreview {
+            target_message_id: missing_target_id,
+            sender_id: bob, // decoder placeholder
+            sender_name: None,
+            snippet: String::new(),
+        });
+        store.upsert_message(&reply_to_cached).unwrap();
+        store.upsert_message(&reply_to_missing).unwrap();
+
+        let loaded_cached_reply = store
+            .get_message(room_id, reply_to_cached_id)
+            .unwrap()
+            .unwrap();
+        let cached_preview = loaded_cached_reply.reply_to.as_ref().unwrap();
+        assert_eq!(cached_preview.sender_id, sender);
+        assert_eq!(cached_preview.sender_name.as_deref(), Some("Dan Carter"));
+
+        let loaded_missing_reply = store
+            .get_message(room_id, reply_to_missing_id)
+            .unwrap()
+            .unwrap();
+        let missing_preview = loaded_missing_reply.reply_to.as_ref().unwrap();
+        assert_eq!(
+            missing_preview.sender_name, None,
+            "uncached reply target must never inherit the replier's display name"
+        );
     }
 
     #[test]
-    fn apply_local_edit_updates_message_and_preview_and_respects_tombstones() {
+    fn apply_local_edit_updates_message_and_preview_and_fences_stale_acks_and_tombstones() {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
         let room_id = RoomId(Uuid::new_v4());
@@ -9099,7 +9301,8 @@ mod tests {
             .upsert_message(&sample_echo(room_id, msg_id, "before"))
             .unwrap();
 
-        let (timeline_changed, summary_changed) = store
+        let baseline_before_a = store.snapshot_room_read_fence(room_id).unwrap().write_seq;
+        let outcome = store
             .apply_local_edit(
                 room_id,
                 msg_id,
@@ -9109,10 +9312,15 @@ mod tests {
                     html: None,
                     mentions: Mentions::default(),
                 },
+                baseline_before_a,
             )
             .unwrap();
-        assert!(timeline_changed);
-        assert!(summary_changed);
+        assert_eq!(
+            outcome,
+            LocalEditOutcome::Applied {
+                summary_updated: true
+            }
+        );
 
         let updated = store.get_message(room_id, msg_id).unwrap().unwrap();
         assert!(updated.is_edited);
@@ -9120,9 +9328,34 @@ mod tests {
         let rooms = store.list_conversations(&ChatFilter::All, false).unwrap();
         assert_eq!(rooms[0].last_message_preview.as_deref(), Some("after edit"));
 
+        // A delayed edit ack captured under an older `baseline_write_seq` (before another
+        // device's edit bumped `write_rev`) MUST NOT overwrite the newer cached edit and
+        // MUST queue a background edit refresh to confirm authoritative server ordering.
+        let delayed_outcome = store
+            .apply_local_edit(
+                room_id,
+                msg_id,
+                MessageId(Uuid::new_v4()),
+                &MessageBody {
+                    plain: "stale delayed edit A".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                baseline_before_a,
+            )
+            .unwrap();
+        assert_eq!(delayed_outcome, LocalEditOutcome::DeferredToReconcile);
+        let still_newer = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert!(
+            matches!(&still_newer.content, MessageContent::Text(b) if b.plain == "after edit"),
+            "delayed edit ack must never overwrite a newer cached edit"
+        );
+        assert!(store.has_pending_edit_refreshes().unwrap());
+
         // Redacting the message prevents any subsequent local edit from resurrecting it.
         store.record_redactions(&[(room_id, msg_id)]).unwrap();
-        let (tl2, sum2) = store
+        let baseline_after_redact = store.snapshot_room_read_fence(room_id).unwrap().write_seq;
+        let redacted_outcome = store
             .apply_local_edit(
                 room_id,
                 msg_id,
@@ -9132,10 +9365,10 @@ mod tests {
                     html: None,
                     mentions: Mentions::default(),
                 },
+                baseline_after_redact,
             )
             .unwrap();
-        assert!(!tl2);
-        assert!(!sum2);
+        assert_eq!(redacted_outcome, LocalEditOutcome::Ignored);
         let after_redact = store.get_message(room_id, msg_id).unwrap().unwrap();
         assert_eq!(after_redact.content, MessageContent::Redacted);
     }

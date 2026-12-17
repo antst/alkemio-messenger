@@ -130,7 +130,11 @@ fn find_ascii_and_separator(s: &str) -> Option<usize> {
 
 fn strip_leading_and(s: &str) -> &str {
     let trimmed = s.trim();
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("and ") {
+    if trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"and "))
+    {
         trimmed[4..].trim()
     } else {
         trimmed
@@ -169,6 +173,9 @@ mod tests {
             compute_group_avatar_monogram(&[], "Alice, Sam, Bob and 2 others"),
             "ASB"
         );
+        assert_eq!(compute_group_avatar_monogram(&[], "张伟, 李娜"), "张李");
+        assert_eq!(compute_group_avatar_monogram(&[], "Иван, Мария"), "ИМ");
+        assert_eq!(compute_group_avatar_monogram(&[], "Alice, and Bob"), "AB");
         assert_eq!(compute_group_avatar_monogram(&[], "Design Team"), "DT");
     }
 

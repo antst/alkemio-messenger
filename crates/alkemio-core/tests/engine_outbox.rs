@@ -16951,3 +16951,339 @@ async fn edit_message_updates_cache_and_list_message_reactions_hydrates_profiles
     engine.shutdown().await.unwrap();
     srv.abort();
 }
+
+#[tokio::test]
+async fn media_upload_503_is_never_auto_retried_while_post_upload_send_503_retries_idempotently() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let upload_calls = Arc::new(AtomicUsize::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let send_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fail_upload = Arc::new(AtomicBool::new(true));
+    let confirmed_media_id = MessageId(Uuid::new_v4());
+
+    let upload_srv = upload_calls.clone();
+    let send_srv = send_calls.clone();
+    let paths_srv = send_paths.clone();
+    let fail_upload_srv = fail_upload.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let upload_calls = upload_srv.clone();
+            let send_calls = send_srv.clone();
+            let send_paths = paths_srv.clone();
+            let fail_upload = fail_upload_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let resp = if path.contains("/_matrix/media/v3/upload") {
+                    upload_calls.fetch_add(1, Ordering::SeqCst);
+                    if fail_upload.load(Ordering::SeqCst) {
+                        let body = "<!doctype html><html data-alkemio-maintenance></html>";
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = r#"{"content_uri":"mxc://alkem.io/media-idempotent"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                } else if path.contains("/send/m.room.message/") {
+                    send_paths.lock().unwrap().push(path);
+                    let attempt = send_calls.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        let body = "<!doctype html><html data-alkemio-maintenance></html>";
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = format!("{{\"event_id\":\"${}\"}}", confirmed_media_id.0);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let sample_file = dir.path().join("photo.png");
+    std::fs::write(&sample_file, b"fake-png-bytes").unwrap();
+
+    let mut cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        format!("127.0.0.1:{port}"),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    cfg.outbox_retry_backoffs_ms = vec![15, 30, 50];
+    let engine = MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", actor.0),
+            device_id: DeviceId("dev-media-retry".into()),
+            access_token: "at-media".into(),
+            refresh_token: Some("rt-media".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+
+    // 1. Non-idempotent POST /upload returning 503 MUST fail immediately after 1 attempt.
+    let first = engine
+        .enqueue_media_message(alkemio_core::EnqueueMediaRequest {
+            room_id,
+            local_path: sample_file.to_string_lossy().to_string(),
+            filename: "photo.png".into(),
+            mime_type: "image/png".into(),
+            caption: None,
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: None,
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Ok(items) = engine.cached_timeline(room_id, None, 10)
+            && items
+                .iter()
+                .any(|m| m.id == first.local_echo_id && m.send_state == SendState::Failed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        upload_calls.load(Ordering::SeqCst),
+        1,
+        "non-idempotent media upload must never be auto-retried"
+    );
+
+    // 2. Once POST /upload succeeds, transient 503 on PUT /send MUST retry ONLY the send
+    //    using the exact same txn_id without re-uploading bytes!
+    fail_upload.store(false, Ordering::SeqCst);
+    let second = engine
+        .enqueue_media_message(alkemio_core::EnqueueMediaRequest {
+            room_id,
+            local_path: sample_file.to_string_lossy().to_string(),
+            filename: "photo.png".into(),
+            mime_type: "image/png".into(),
+            caption: None,
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: None,
+        })
+        .await
+        .unwrap();
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(items) = engine.cached_timeline(room_id, None, 10)
+            && items
+                .iter()
+                .any(|m| m.id == confirmed_media_id && m.send_state == SendState::Sent)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline2);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        upload_calls.load(Ordering::SeqCst),
+        2,
+        "second media item must upload once and reuse uploaded_mxc across send retries"
+    );
+    let paths = send_paths.lock().unwrap().clone();
+    assert_eq!(paths.len(), 2);
+    assert!(
+        paths
+            .iter()
+            .all(|p| p.ends_with(&second.txn_id.to_string())),
+        "post-upload media send retry must reuse exact txn_id: {paths:?}"
+    );
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn outbox_backoff_does_not_block_other_rooms_and_allows_cancellation_during_backoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let room_a = RoomId(Uuid::new_v4());
+    let room_b = RoomId(Uuid::new_v4());
+    let confirmed_b = MessageId(Uuid::new_v4());
+    let room_a_attempts = Arc::new(AtomicUsize::new(0));
+    let room_a_attempted = Arc::new(tokio::sync::Notify::new());
+
+    let room_a_hex = room_a.0.to_string();
+    let attempts_srv = room_a_attempts.clone();
+    let attempted_srv = room_a_attempted.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let room_a_hex = room_a_hex.clone();
+            let attempts = attempts_srv.clone();
+            let attempted = attempted_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let resp = if path.contains(&room_a_hex) {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    attempted.notify_one();
+                    let body = "<!doctype html><html data-alkemio-maintenance></html>";
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = format!("{{\"event_id\":\"${}\"}}", confirmed_b.0);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        format!("127.0.0.1:{port}"),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    // Long 5-second backoff for room A so any head-of-line sleep would immediately fail our 1s assertion.
+    cfg.outbox_retry_backoffs_ms = vec![5_000];
+    let engine = MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", actor.0),
+            device_id: DeviceId("dev-nonblocking".into()),
+            access_token: "at-nb".into(),
+            refresh_token: Some("rt-nb".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+
+    // 1. Enqueue room A (hits 503 and enters 5s scheduled backoff).
+    let item_a = engine
+        .enqueue_text_message(
+            room_a,
+            MessageBody {
+                plain: "delayed in room A".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        room_a_attempted.notified(),
+    )
+    .await
+    .expect("room A initial attempt should fire");
+    // Give the worker a brief moment to schedule retry & release claim back to pending.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 2. Enqueue room B while room A is waiting in its 5s backoff: room B MUST send immediately!
+    let started_b = tokio::time::Instant::now();
+    engine
+        .enqueue_text_message(
+            room_b,
+            MessageBody {
+                plain: "fast in room B".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let deadline_b = started_b + std::time::Duration::from_millis(1000);
+    loop {
+        if let Ok(items) = engine.cached_timeline(room_b, None, 10)
+            && items
+                .iter()
+                .any(|m| m.id == confirmed_b && m.send_state == SendState::Sent)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_b,
+            "room B send was blocked by room A's 5s backoff!"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    // 3. Cancelling room A's waiting item during backoff MUST succeed immediately!
+    engine
+        .cancel_outbox_item(item_a.txn_id)
+        .await
+        .expect("cancelling an outbox item waiting in backoff must succeed");
+    assert!(
+        engine.cached_timeline(room_a, None, 10).unwrap().is_empty(),
+        "cancelled local echo must be removed"
+    );
+    assert_eq!(room_a_attempts.load(Ordering::SeqCst), 1);
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}
