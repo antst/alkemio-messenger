@@ -291,6 +291,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     private var isCameraEnabled: Bool = false
     private var activeScreenShareSource: ScreenShareSourceDescriptor?
     private var activeScreenSharePublication: LocalTrackPublication?
+    /// Live screen-share publications whose late superseded `unpublish` threw an error; retained so
+    /// the UI never falsely shows sharing stopped while capture is still live, and retried on
+    /// subsequent `stopScreenShare()` / `disconnect()`.
+    private var pendingStopScreenSharePublications: [(room: Room, publication: LocalTrackPublication, source: ScreenShareSourceDescriptor)] = []
 
     public override init() {
         super.init()
@@ -305,14 +309,19 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
 
         let oldRoom = self.room
         let oldPub = self.activeScreenSharePublication
+        let pendingPubs = self.pendingStopScreenSharePublications
         self.room = nil
         self.activeScreenSharePublication = nil
         self.activeScreenShareSource = nil
+        self.pendingStopScreenSharePublications = []
         self.isMicEnabled = false
         self.isCameraEnabled = false
         self.connectionState = .connecting
         emitSnapshot()
 
+        for entry in pendingPubs {
+            try? await entry.room.localParticipant.unpublish(publication: entry.publication)
+        }
         if let oldRoom {
             if let oldPub {
                 try? await oldRoom.localParticipant.unpublish(publication: oldPub)
@@ -381,14 +390,19 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         screenShareEpoch &+= 1
         let oldRoom = self.room
         let oldPub = self.activeScreenSharePublication
+        let pendingPubs = self.pendingStopScreenSharePublications
         self.room = nil
         self.activeScreenSharePublication = nil
         self.activeScreenShareSource = nil
+        self.pendingStopScreenSharePublications = []
         self.isMicEnabled = false
         self.isCameraEnabled = false
         self.connectionState = .disconnected
         emitSnapshot()
 
+        for entry in pendingPubs {
+            try? await entry.room.localParticipant.unpublish(publication: entry.publication)
+        }
         if let oldRoom {
             if let oldPub {
                 try? await oldRoom.localParticipant.unpublish(publication: oldPub)
@@ -399,14 +413,18 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
 
     public func setMicrophone(enabled: Bool) async throws {
         guard let room else { return }
+        let gen = transportGeneration
         _ = try await room.localParticipant.setMicrophone(enabled: enabled)
+        guard self.transportGeneration == gen, self.room === room else { return }
         isMicEnabled = enabled
         emitSnapshot()
     }
 
     public func setCamera(enabled: Bool) async throws {
         guard let room else { return }
+        let gen = transportGeneration
         _ = try await room.localParticipant.setCamera(enabled: enabled)
+        guard self.transportGeneration == gen, self.room === room else { return }
         isCameraEnabled = enabled
         emitSnapshot()
     }
@@ -463,39 +481,64 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
               self.screenShareEpoch == shareEpoch
         else { return }
 
+        let descriptor = source ?? ScreenShareSourceDescriptor(
+            id: "main-display",
+            kind: .display,
+            title: "Main Display"
+        )
         let pub = try await room.localParticipant.publish(videoTrack: track)
         guard self.transportGeneration == gen,
               self.room === room,
               self.screenShareEpoch == shareEpoch
         else {
             // Superseded (e.g. `stopScreenShare()` or a newer switch ran while publishing):
-            // immediately unpublish the late track and leave current state untouched.
-            try? await room.localParticipant.unpublish(publication: pub)
+            // immediately unpublish the late track. If `unpublish` throws, retain the live
+            // publication so UI never falsely shows sharing stopped and retry can stop it.
+            do {
+                try await room.localParticipant.unpublish(publication: pub)
+            } catch {
+                if self.transportGeneration == gen, self.room === room, activeScreenSharePublication == nil {
+                    activeScreenSharePublication = pub
+                    activeScreenShareSource = descriptor
+                } else {
+                    pendingStopScreenSharePublications.append((room: room, publication: pub, source: descriptor))
+                }
+                emitSnapshot()
+                throw error
+            }
             return
         }
         activeScreenSharePublication = pub
-        activeScreenShareSource = source ?? ScreenShareSourceDescriptor(
-            id: "main-display",
-            kind: .display,
-            title: "Main Display"
-        )
+        activeScreenShareSource = descriptor
         #else
+        let descriptor = source ?? ScreenShareSourceDescriptor(
+            id: "ios-screen",
+            kind: .display,
+            title: "Screen"
+        )
         let pub = try await room.localParticipant.setScreenShare(enabled: true)
         guard self.transportGeneration == gen,
               self.room === room,
               self.screenShareEpoch == shareEpoch
         else {
             if let pub {
-                try? await room.localParticipant.unpublish(publication: pub)
+                do {
+                    try await room.localParticipant.unpublish(publication: pub)
+                } catch {
+                    if self.transportGeneration == gen, self.room === room, activeScreenSharePublication == nil {
+                        activeScreenSharePublication = pub
+                        activeScreenShareSource = descriptor
+                    } else {
+                        pendingStopScreenSharePublications.append((room: room, publication: pub, source: descriptor))
+                    }
+                    emitSnapshot()
+                    throw error
+                }
             }
             return
         }
         activeScreenSharePublication = pub
-        activeScreenShareSource = source ?? ScreenShareSourceDescriptor(
-            id: "ios-screen",
-            kind: .display,
-            title: "Screen"
-        )
+        activeScreenShareSource = descriptor
         #endif
         emitSnapshot()
     }
@@ -503,32 +546,59 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     public func stopScreenShare() async throws {
         screenShareEpoch &+= 1
         let gen = transportGeneration
+        var firstError: Error?
+
+        if !pendingStopScreenSharePublications.isEmpty {
+            var remaining: [(room: Room, publication: LocalTrackPublication, source: ScreenShareSourceDescriptor)] = []
+            for entry in pendingStopScreenSharePublications {
+                do {
+                    try await entry.room.localParticipant.unpublish(publication: entry.publication)
+                } catch {
+                    remaining.append(entry)
+                    if firstError == nil { firstError = error }
+                }
+            }
+            pendingStopScreenSharePublications = remaining
+        }
+
         guard let room else {
             activeScreenSharePublication = nil
             activeScreenShareSource = nil
             emitSnapshot()
+            if let firstError { throw firstError }
             return
         }
         if let pub = activeScreenSharePublication {
             // Do NOT clear tracked publication/source if `unpublish` throws so the UI still
             // reflects the live shared track and allows retrying stop.
-            try await room.localParticipant.unpublish(publication: pub)
-            if self.transportGeneration == gen,
-               self.room === room,
-               activeScreenSharePublication === pub
-            {
-                activeScreenSharePublication = nil
-                activeScreenShareSource = nil
+            do {
+                try await room.localParticipant.unpublish(publication: pub)
+                if self.transportGeneration == gen,
+                   self.room === room,
+                   activeScreenSharePublication === pub
+                {
+                    activeScreenSharePublication = nil
+                    activeScreenShareSource = nil
+                }
+            } catch {
+                if firstError == nil { firstError = error }
             }
-        } else {
-            _ = try await room.localParticipant.setScreenShare(enabled: false)
-            if self.transportGeneration == gen, self.room === room {
-                activeScreenSharePublication = nil
-                activeScreenShareSource = nil
+        } else if firstError == nil {
+            do {
+                _ = try await room.localParticipant.setScreenShare(enabled: false)
+                if self.transportGeneration == gen, self.room === room {
+                    activeScreenSharePublication = nil
+                    activeScreenShareSource = nil
+                }
+            } catch {
+                firstError = error
             }
         }
         if self.transportGeneration == gen {
             emitSnapshot()
+        }
+        if let firstError {
+            throw firstError
         }
     }
 
@@ -573,7 +643,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             participants: participants,
             isMicEnabled: isMicEnabled,
             isCameraEnabled: isCameraEnabled,
-            activeScreenShareSource: activeScreenShareSource,
+            activeScreenShareSource: activeScreenShareSource ?? pendingStopScreenSharePublications.last?.source,
             audioInputDevices: inputs,
             audioOutputDevices: outputs,
             selectedAudioInputId: selectedInput,
@@ -715,6 +785,9 @@ extension LiveKitCallTransport: RoomDelegate {
             {
                 self.activeScreenSharePublication = nil
                 self.activeScreenShareSource = nil
+            }
+            self.pendingStopScreenSharePublications.removeAll { entry in
+                entry.publication === publication || entry.publication.sid == publication.sid
             }
             self.emitSnapshot()
         }

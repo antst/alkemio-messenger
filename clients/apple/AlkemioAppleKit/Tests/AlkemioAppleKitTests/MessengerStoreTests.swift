@@ -153,7 +153,8 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var joinCallGate: AsyncGate?
     var leftCalls: [String] = []
     var leftCallAttempts: [(roomId: String, joinToken: String)] = []
-    var callNotifies: [(roomId: String, callId: String, isVideo: Bool)] = []
+    var callNotifies: [(roomId: String, callId: String, joinToken: String, isVideo: Bool)] = []
+    var searchMessagesGate: AsyncGate?
     var declinedCalls: [(roomId: String, notificationEventUuid: String, callId: String?)] = []
     var leftRooms: [String] = []
     var resetVCRooms: [String] = []
@@ -443,8 +444,8 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         resetVCRooms.append(roomUuid)
         timelines[roomUuid] = []
     }
-    func sendCallNotify(roomUuid: String, callId: String, isVideo: Bool) async throws -> String {
-        callNotifies.append((roomUuid, callId, isVideo))
+    func sendCallNotify(roomUuid: String, callId: String, joinToken: String, isVideo: Bool) async throws -> String {
+        callNotifies.append((roomUuid, callId, joinToken, isVideo))
         return "notify-evt-1"
     }
     func declineCall(roomUuid: String, notificationEventUuid: String, callId: String?) async throws -> String {
@@ -457,7 +458,10 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         savedDrafts[roomUuid] = text
     }
     func searchMessages(term: String, roomUuids: [String]?, limit: UInt32, nextBatch: String?) async throws -> FfiSearchResults {
-        searchResults
+        if let searchMessagesGate {
+            await searchMessagesGate.enterAndWait()
+        }
+        return searchResults
     }
     func searchUsers(term: String, limit: UInt32) async throws -> [FfiUserDirectoryEntry] { [] }
     func sendMediaFile(req: FfiSendMediaRequest) async throws -> FfiOutboxReceipt {
@@ -4792,6 +4796,7 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertTrue(store.isCallCameraEnabled)
         XCTAssertEqual(mockClient.callNotifies.count, 1)
         XCTAssertTrue(mockClient.callNotifies[0].isVideo)
+        XCTAssertFalse(mockClient.callNotifies[0].joinToken.isEmpty)
 
         // 4. Mic/Camera toggles + Teams-style screen-share source start, switch, and stop.
         await store.toggleCallMic()
@@ -5260,6 +5265,88 @@ final class MessengerStoreTests: XCTestCase {
             )
         )
         XCTAssertNil(store.incomingCall)
+
+        // Round 4 Finding #1: `leaveActiveCall()` while `joinCall` is still in flight
+        // (`joinToken == nil`) MUST NOT call unconditional `leaveCall(roomUuid:)`; once `joinCall`
+        // resolves, its stale-rollback branch calls `leaveCallAttempt(roomUuid:joinToken:)`.
+        mockClient.leftCalls.removeAll()
+        mockClient.leftCallAttempts.removeAll()
+        let pendingJoinGate = AsyncGate()
+        mockClient.joinCallGate = pendingJoinGate
+        let pendingJoinTask = Task {
+            await store.startOrJoinCall(roomId: "room-a", isVideo: false)
+        }
+        await pendingJoinGate.waitUntilEntered()
+        XCTAssertEqual(store.activeCall?.roomId, "room-a")
+        XCTAssertNil(store.activeCall?.joinToken)
+        await store.leaveActiveCall()
+        XCTAssertTrue(mockClient.leftCalls.isEmpty)
+        XCTAssertNil(store.activeCall)
+        mockClient.joinCallGate = nil
+        await pendingJoinGate.release()
+        await pendingJoinTask.value
+        XCTAssertTrue(mockClient.leftCalls.isEmpty)
+        XCTAssertEqual(mockClient.leftCallAttempts.count, 1)
+        XCTAssertEqual(mockClient.leftCallAttempts[0].roomId, "room-a")
+
+        // Round 4 Finding #7: An in-flight pre-reset `runMessageSearch` that completes after
+        // `resetVirtualContributorConversation` MUST NOT repopulate `searchResults`.
+        let preResetHit = FfiTimelineItem(
+            id: "evt-pre-reset-search",
+            matrixEventId: "$evt-pre-reset-search",
+            roomId: "room-a",
+            senderId: "actor-vc",
+            senderName: "VC",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "VC",
+            senderAvatarColorIndex: 1,
+            timestampMs: nowMs - 5_000,
+            bodyPlain: "pre-reset secret",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.searchResults = FfiSearchResults(
+            hits: [
+                FfiSearchHit(
+                    roomId: "room-a",
+                    message: preResetHit,
+                    rank: 1.0,
+                    eventsBefore: [],
+                    eventsAfter: []
+                )
+            ],
+            approximateCount: 1,
+            nextBatch: nil
+        )
+        let searchGate = AsyncGate()
+        mockClient.searchMessagesGate = searchGate
+        let searchTask = Task {
+            await store.runMessageSearch(term: "pre-reset", scopedToCurrentRoom: false)
+        }
+        await searchGate.waitUntilEntered()
+        XCTAssertTrue(store.isSearching)
+        let resetOk2 = await store.resetVirtualContributorConversation(roomId: "room-a")
+        XCTAssertTrue(resetOk2)
+        XCTAssertFalse(store.isSearching)
+        XCTAssertNil(store.searchResults)
+        mockClient.searchMessagesGate = nil
+        await searchGate.release()
+        await searchTask.value
+        XCTAssertFalse(store.isSearching)
+        XCTAssertNil(store.searchResults)
 
         await store.signOut()
     }

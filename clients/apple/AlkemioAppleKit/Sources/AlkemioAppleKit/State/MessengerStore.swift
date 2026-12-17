@@ -2889,10 +2889,12 @@ public final class MessengerStore {
 
             activeCallRoomIds.insert(roomId)
             if !hadExistingParticipants && explicitCallId == nil {
-                // Best-effort ring notification to peers when starting a fresh call.
+                // Best-effort ring notification to peers when starting a fresh call,
+                // bound to this exact join attempt's `joinToken`.
                 _ = try? await client.sendCallNotify(
                     roomUuid: roomId,
                     callId: callId,
+                    joinToken: join.joinToken,
                     isVideo: isVideo
                 )
             }
@@ -2943,12 +2945,13 @@ public final class MessengerStore {
         activeCallRoomIds.remove(current.roomId)
 
         await callTransport.disconnect()
-        if let client {
-            if let token = current.joinToken {
-                try? await client.leaveCallAttempt(roomUuid: current.roomId, joinToken: token)
-            } else {
-                try? await client.leaveCall(roomUuid: current.roomId)
-            }
+        // Only roll back membership directly when `joinToken` was already acquired. If `joinCall`
+        // is still in flight (`joinToken == nil`), bumping `callSessionEpoch` above ensures its
+        // stale-rollback branch calls `leaveCallAttempt(roomUuid:joinToken:)` once the token
+        // arrives — never issuing an unconditional `leaveCall(roomUuid:)` that could clobber a
+        // replacement attempt.
+        if let client, let token = current.joinToken {
+            try? await client.leaveCallAttempt(roomUuid: current.roomId, joinToken: token)
         }
     }
 
@@ -3228,16 +3231,18 @@ public final class MessengerStore {
         do {
             try await client.resetVirtualContributorConversation(roomUuid: roomId)
             guard self.sessionEpoch == capturedEpoch else { return false }
-            // Bump `roomSelectionEpoch` and clear loading/search/pinned state so neither an
-            // in-flight pre-reset `hydrateRoomHistory` nor a stale `pinnedSearchMessage` can
-            // freeze history loading or reinsert deleted messages into `timeline`.
+            // Bump `searchRequestEpoch` and clear search/pinned state unconditionally so an
+            // in-flight pre-reset `runMessageSearch` cannot repopulate `searchResults` with
+            // pre-reset hits or let a stale hit be selected back into `timeline`.
+            searchRequestEpoch &+= 1
+            isSearching = false
+            searchResults = nil
             if pinnedSearchMessage?.roomId == roomId {
                 pinnedSearchMessage = nil
             }
             if selectedRoomId == roomId {
                 roomSelectionEpoch &+= 1
                 isLoadingHistory = false
-                searchResults = nil
                 scrollToMessageId = nil
                 timeline = []
                 historyNextBatch = nil
