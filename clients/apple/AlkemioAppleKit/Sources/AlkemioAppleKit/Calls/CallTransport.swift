@@ -286,6 +286,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     private var room: Room?
     private var transportGeneration: UInt64 = 0
     private var screenShareEpoch: UInt64 = 0
+    private var isScreenShareDesired: Bool = false
     private var connectionState: CallConnectionState = .disconnected
     private var isMicEnabled: Bool = false
     private var isCameraEnabled: Bool = false
@@ -314,6 +315,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.activeScreenSharePublication = nil
         self.activeScreenShareSource = nil
         self.pendingStopScreenSharePublications = []
+        self.isScreenShareDesired = false
         self.isMicEnabled = false
         self.isCameraEnabled = false
         self.connectionState = .connecting
@@ -327,8 +329,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 try? await oldRoom.localParticipant.unpublish(publication: oldPub)
             }
             await oldRoom.disconnect()
-            guard self.transportGeneration == gen else { return }
         }
+        // Unconditionally re-check generation after awaiting any pending publication or old-room
+        // cleanup so a superseded `connect()` NEVER installs a stale room.
+        guard self.transportGeneration == gen else { return }
 
         let newRoom = Room(delegate: self)
         self.room = newRoom
@@ -395,6 +399,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.activeScreenSharePublication = nil
         self.activeScreenShareSource = nil
         self.pendingStopScreenSharePublications = []
+        self.isScreenShareDesired = false
         self.isMicEnabled = false
         self.isCameraEnabled = false
         self.connectionState = .disconnected
@@ -436,6 +441,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         guard let room else { return }
         let gen = transportGeneration
         screenShareEpoch &+= 1
+        isScreenShareDesired = true
         let shareEpoch = screenShareEpoch
 
         let lkOptions = ScreenShareCaptureOptions(
@@ -522,6 +528,15 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
               self.screenShareEpoch == shareEpoch
         else {
             if let pub {
+                // On iOS, `setScreenShare(enabled: true)` can return the same shared
+                // `LocalTrackPublication` to two concurrent `startScreenShare` calls. Never
+                // unpublish it if we are still on the same room and a newer share owns/wants it.
+                let ownedByNewerShare = self.transportGeneration == gen
+                    && self.room === room
+                    && (self.isScreenShareDesired
+                        || self.activeScreenSharePublication === pub
+                        || (self.activeScreenSharePublication?.sid == pub.sid))
+                guard !ownedByNewerShare else { return }
                 do {
                     try await room.localParticipant.unpublish(publication: pub)
                 } catch {
@@ -544,38 +559,50 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     public func stopScreenShare() async throws {
+        // Capture all stop targets BEFORE any `await` so a delayed stop can NEVER clear a
+        // replacement call's share or drop publications appended to `pendingStopScreenSharePublications`
+        // while an earlier `unpublish` is in flight.
         screenShareEpoch &+= 1
-        let gen = transportGeneration
+        isScreenShareDesired = false
+        let targetGen = transportGeneration
+        let targetRoom = self.room
+        let targetActive = self.activeScreenSharePublication
+        let pendingSnapshot = self.pendingStopScreenSharePublications
         var firstError: Error?
+        var removedPending = false
 
-        if !pendingStopScreenSharePublications.isEmpty {
-            var remaining: [(room: Room, publication: LocalTrackPublication, source: ScreenShareSourceDescriptor)] = []
-            for entry in pendingStopScreenSharePublications {
-                do {
-                    try await entry.room.localParticipant.unpublish(publication: entry.publication)
-                } catch {
-                    remaining.append(entry)
-                    if firstError == nil { firstError = error }
+        for entry in pendingSnapshot {
+            do {
+                try await entry.room.localParticipant.unpublish(publication: entry.publication)
+                self.pendingStopScreenSharePublications.removeAll { existing in
+                    existing.publication === entry.publication
                 }
+                removedPending = true
+            } catch {
+                if firstError == nil { firstError = error }
             }
-            pendingStopScreenSharePublications = remaining
         }
 
-        guard let room else {
-            activeScreenSharePublication = nil
-            activeScreenShareSource = nil
-            emitSnapshot()
+        guard let targetRoom else {
+            if self.transportGeneration == targetGen, self.room == nil {
+                activeScreenSharePublication = nil
+                activeScreenShareSource = nil
+                emitSnapshot()
+            } else if removedPending {
+                emitSnapshot()
+            }
             if let firstError { throw firstError }
             return
         }
-        if let pub = activeScreenSharePublication {
+
+        if let targetActive {
             // Do NOT clear tracked publication/source if `unpublish` throws so the UI still
             // reflects the live shared track and allows retrying stop.
             do {
-                try await room.localParticipant.unpublish(publication: pub)
-                if self.transportGeneration == gen,
-                   self.room === room,
-                   activeScreenSharePublication === pub
+                try await targetRoom.localParticipant.unpublish(publication: targetActive)
+                if self.transportGeneration == targetGen,
+                   self.room === targetRoom,
+                   self.activeScreenSharePublication === targetActive
                 {
                     activeScreenSharePublication = nil
                     activeScreenShareSource = nil
@@ -583,10 +610,17 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             } catch {
                 if firstError == nil { firstError = error }
             }
-        } else if firstError == nil {
+        } else if firstError == nil,
+                  self.transportGeneration == targetGen,
+                  self.room === targetRoom,
+                  self.activeScreenSharePublication == nil
+        {
             do {
-                _ = try await room.localParticipant.setScreenShare(enabled: false)
-                if self.transportGeneration == gen, self.room === room {
+                _ = try await targetRoom.localParticipant.setScreenShare(enabled: false)
+                if self.transportGeneration == targetGen,
+                   self.room === targetRoom,
+                   self.activeScreenSharePublication == nil
+                {
                     activeScreenSharePublication = nil
                     activeScreenShareSource = nil
                 }
@@ -594,7 +628,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 firstError = error
             }
         }
-        if self.transportGeneration == gen {
+
+        if self.transportGeneration == targetGen || removedPending {
             emitSnapshot()
         }
         if let firstError {
