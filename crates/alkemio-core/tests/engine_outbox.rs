@@ -629,6 +629,7 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
             items: &[],
             event_timestamps: &[],
             missing_events: &[],
+            rechecked_fully_read: None,
             relation_links: &[],
             redacted_reactions: &[],
             newest_event_id: Some(ev1),
@@ -12773,6 +12774,234 @@ async fn reconcile_resolves_non_message_reaction_fully_read_marker_timestamp_via
         }
     }
     assert!(saw_rooms_updated);
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_marker_a() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let ev_b = MessageId(Uuid::new_v4());
+    let ev_a_404 = MessageId(Uuid::new_v4());
+    let ev_c = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+    let codec_srv = codec.clone();
+
+    let encoded_room: String =
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes()).collect();
+    let encoded_user: String =
+        url::form_urlencoded::byte_serialize(codec.format_user(me).as_bytes()).collect();
+    let encoded_a: String =
+        url::form_urlencoded::byte_serialize(codec.format_event(ev_a_404).as_bytes()).collect();
+    let event_a_path = format!("/_matrix/client/v3/rooms/{encoded_room}/event/{encoded_a}");
+    let fully_read_path = format!(
+        "/_matrix/client/v3/user/{encoded_user}/rooms/{encoded_room}/account_data/m.fully_read"
+    );
+
+    // Server's authoritative `m.fully_read` starts at `ev_a_404` and later advances to `ev_c`.
+    let server_marker = Arc::new(Mutex::new(ev_a_404));
+    let server_marker_srv = server_marker.clone();
+    let get_fully_read_hits = Arc::new(AtomicUsize::new(0));
+    let get_fully_read_hits_srv = get_fully_read_hits.clone();
+    let event_a_hits = Arc::new(AtomicUsize::new(0));
+    let event_a_hits_srv = event_a_hits.clone();
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req.method == "GET" && req.path == event_a_path {
+            event_a_hits_srv.fetch_add(1, Ordering::SeqCst);
+            return (404, b"{\"errcode\":\"M_NOT_FOUND\"}".to_vec());
+        }
+        if req.method == "GET" && req.path == fully_read_path {
+            get_fully_read_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let cur = *server_marker_srv.lock().unwrap();
+            return (
+                200,
+                serde_json::to_vec(&json!({ "event_id": codec_srv.format_event(cur) })).unwrap(),
+            );
+        }
+        (200, b"{\"chunk\":[]}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-404-recheck".into()),
+            access_token: "tok-404-recheck".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+
+    let make_sync_room = |marker: Option<MessageId>| alkemio_domain::RoomSummary {
+        id: room_id,
+        matrix_room_id: codec.format_room(room_id),
+        kind: alkemio_domain::RoomKind::Direct,
+        title: "Peer".into(),
+        topic: None,
+        avatar_mxc: None,
+        unread_count: 1,
+        highlight_count: 0,
+        last_message_id: Some(ev_c),
+        last_message_preview: Some("C".into()),
+        last_message_ts_ms: Some(6000),
+        typing_actors: vec![],
+        is_pinned: false,
+        is_muted: false,
+        is_archived: false,
+        draft_text: None,
+        peer_presence: None,
+        fully_read_event_id: marker,
+        fully_read_up_to_ts_ms: None,
+        peer_read_event_id: None,
+        peer_read_up_to_ts_ms: None,
+        context: None,
+        capabilities: alkemio_domain::RoomCapabilities::default(),
+    };
+
+    // 1. Room starts synced with `None`, messages `B (2000)` and `C (6000)` cached; HTTP read-back
+    //    installs `ev_a_404` which returns 404 on reconcile.
+    acct_store.sync_rooms(&[make_sync_room(None)]).unwrap();
+    let _ = acct_store
+        .upsert_messages_batch(&[
+            alkemio_domain::TimelineItem {
+                id: ev_b,
+                matrix_event_id: codec.format_event(ev_b),
+                room_id,
+                sender_id: peer,
+                sender_name: Some("Peer".into()),
+                sender_avatar_mxc: None,
+                timestamp_ms: 2000,
+                content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+                    plain: "B".into(),
+                    html: None,
+                    mentions: Default::default(),
+                }),
+                is_edited: false,
+                reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: vec![],
+                send_state: alkemio_domain::SendState::Sent,
+            },
+            alkemio_domain::TimelineItem {
+                id: ev_c,
+                matrix_event_id: codec.format_event(ev_c),
+                room_id,
+                sender_id: peer,
+                sender_name: Some("Peer".into()),
+                sender_avatar_mxc: None,
+                timestamp_ms: 6000,
+                content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+                    plain: "C".into(),
+                    html: None,
+                    mentions: Default::default(),
+                }),
+                is_edited: false,
+                reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: vec![],
+                send_state: alkemio_domain::SendState::Sent,
+            },
+        ])
+        .unwrap();
+    // 1. HTTP read-back installs `ev_a_404` (sync NEVER observes `ev_a_404`!); reconcile hits 404
+    //    on `/event/ev_a_404` and fresh GET confirms server is at `ev_a_404`.
+    acct_store
+        .set_room_fully_read(room_id, ev_a_404, None)
+        .unwrap();
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert_eq!(event_a_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        acct_store
+            .get_room(room_id)
+            .unwrap()
+            .unwrap()
+            .fully_read_event_id,
+        Some(ev_a_404)
+    );
+
+    // 2. Stale sync tick replays cached `ev_b` while server is still at `ev_a_404` -> fresh GET
+    //    keeps `ev_a_404`, and repeated replays of `ev_b` are deduped with zero extra HTTP calls!
+    acct_store
+        .sync_rooms(&[make_sync_room(Some(ev_b))])
+        .unwrap();
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert_eq!(event_a_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        acct_store
+            .get_room(room_id)
+            .unwrap()
+            .unwrap()
+            .fully_read_event_id,
+        Some(ev_a_404)
+    );
+    acct_store
+        .sync_rooms(&[make_sync_room(Some(ev_b))])
+        .unwrap();
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert_eq!(
+        get_fully_read_hits.load(Ordering::SeqCst),
+        2,
+        "repeated stale sync B must not re-probe"
+    );
+
+    // 3. Server advances to `ev_c`, and sync skips `ev_a_404` directly (`B -> C`) -> fresh GET
+    //    returns `ev_c` and advances `fully_read_event_id` + `fully_read_up_to_ts_ms` cleanly!
+    *server_marker.lock().unwrap() = ev_c;
+    acct_store
+        .sync_rooms(&[make_sync_room(Some(ev_c))])
+        .unwrap();
+    engine.reconcile_pending_rooms().await.unwrap();
+    assert_eq!(event_a_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(get_fully_read_hits.load(Ordering::SeqCst), 3);
+    let final_room = acct_store.get_room(room_id).unwrap().unwrap();
+    assert_eq!(final_room.fully_read_event_id, Some(ev_c));
+    assert_eq!(final_room.fully_read_up_to_ts_ms, Some(6000));
 
     engine.shutdown().await.unwrap();
 }

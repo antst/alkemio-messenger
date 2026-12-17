@@ -4418,11 +4418,29 @@ async fn reconcile_single_room(
         return RoomReconcileStatus::Failed;
     }
 
+    let rechecked_fully_read = if snapshot.needs_fully_read_recheck
+        || snapshot
+            .current_fully_read_event_id
+            .is_some_and(|fr| missing_events.contains(&fr))
+    {
+        match matrix.fetch_fully_read(room_id).await {
+            Ok(server_marker) => Some((snapshot.current_fully_read_event_id, server_marker)),
+            Err(DomainError::NotFound(_)) => Some((snapshot.current_fully_read_event_id, None)),
+            Err(err) => {
+                warn!(room = %room_id.0, error = %err, "authoritative m.fully_read recheck failed; will retry");
+                return RoomReconcileStatus::Failed;
+            }
+        }
+    } else {
+        None
+    };
+
     let summary_updated = match store.complete_room_reconcile(alkemio_store::RoomReconcileCommit {
         room_id,
         items: &collected,
         event_timestamps: &fetched_event_timestamps,
         missing_events: &missing_events,
+        rechecked_fully_read,
         relation_links: &backfill_links,
         redacted_reactions: &discovered_redacted_reactions,
         newest_event_id,
