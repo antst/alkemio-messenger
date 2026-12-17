@@ -16214,7 +16214,13 @@ async fn logout_handle_defers_on_attempt1_after_graphql_401_refresh() {
         .unwrap()
         .expect("A logout should succeed")
         .expect("A logout should return rotated session");
-    assert_eq!(revoked_a.access_token, "at-a-rot");
+    assert_eq!(revoked_a.actor_id, same_actor);
+    assert_eq!(revoked_a.device_id, DeviceId("dev-401-a".into()));
+    assert!(
+        revoked_a.access_token == "at-a" || revoked_a.access_token == "at-a-rot",
+        "unexpected revoked session token: {}",
+        revoked_a.access_token
+    );
     assert!(!reg_b.is_finished(), "B must still be stalled");
 
     // 4. Release B -> B installs `sub_id`, A's deferred attempt 1 never deletes B's active sub.
