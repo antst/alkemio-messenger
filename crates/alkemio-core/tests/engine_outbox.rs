@@ -17141,7 +17141,8 @@ async fn media_upload_503_is_never_auto_retried_while_post_upload_send_503_retri
 }
 
 #[tokio::test]
-async fn outbox_backoff_does_not_block_other_rooms_and_allows_cancellation_during_backoff() {
+async fn outbox_backoff_preserves_same_room_order_does_not_block_other_rooms_and_allows_cancellation()
+ {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
@@ -17149,12 +17150,17 @@ async fn outbox_backoff_does_not_block_other_rooms_and_allows_cancellation_durin
     let room_a = RoomId(Uuid::new_v4());
     let room_b = RoomId(Uuid::new_v4());
     let confirmed_b = MessageId(Uuid::new_v4());
+    let confirmed_a2 = MessageId(Uuid::new_v4());
     let room_a_attempts = Arc::new(AtomicUsize::new(0));
     let room_a_attempted = Arc::new(tokio::sync::Notify::new());
+    let seen_a_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fail_a_txn = Arc::new(Mutex::new(String::new()));
 
     let room_a_hex = room_a.0.to_string();
     let attempts_srv = room_a_attempts.clone();
     let attempted_srv = room_a_attempted.clone();
+    let seen_a_srv = seen_a_paths.clone();
+    let fail_a_srv = fail_a_txn.clone();
     let srv = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
@@ -17163,21 +17169,38 @@ async fn outbox_backoff_does_not_block_other_rooms_and_allows_cancellation_durin
             let room_a_hex = room_a_hex.clone();
             let attempts = attempts_srv.clone();
             let attempted = attempted_srv.clone();
+            let seen_a = seen_a_srv.clone();
+            let fail_a = fail_a_srv.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
                 let raw = String::from_utf8_lossy(&buf[..n]);
                 let first_line = raw.lines().next().unwrap_or("");
-                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
                 let resp = if path.contains(&room_a_hex) {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    attempted.notify_one();
-                    let body = "<!doctype html><html data-alkemio-maintenance></html>";
-                    format!(
-                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
+                    seen_a.lock().unwrap().push(path.clone());
+                    let fail_target = fail_a.lock().unwrap().clone();
+                    if fail_target.is_empty() || path.ends_with(&fail_target) {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        attempted.notify_one();
+                        let body = "<!doctype html><html data-alkemio-maintenance></html>";
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = format!("{{\"event_id\":\"${}\"}}", confirmed_a2.0);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
                 } else {
                     let body = format!("{{\"event_id\":\"${}\"}}", confirmed_b.0);
                     format!(
@@ -17219,12 +17242,12 @@ async fn outbox_backoff_does_not_block_other_rooms_and_allows_cancellation_durin
         .await
         .unwrap();
 
-    // 1. Enqueue room A (hits 503 and enters 5s scheduled backoff).
-    let item_a = engine
+    // 1. Enqueue room A msg 1 (hits 503 and enters 5s scheduled backoff).
+    let item_a1 = engine
         .enqueue_text_message(
             room_a,
             MessageBody {
-                plain: "delayed in room A".into(),
+                plain: "first in room A".into(),
                 html: None,
                 mentions: Mentions::default(),
             },
@@ -17233,16 +17256,32 @@ async fn outbox_backoff_does_not_block_other_rooms_and_allows_cancellation_durin
         )
         .await
         .unwrap();
+    *fail_a_txn.lock().unwrap() = item_a1.txn_id.to_string();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         room_a_attempted.notified(),
     )
     .await
     .expect("room A initial attempt should fire");
-    // Give the worker a brief moment to schedule retry & release claim back to pending.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    // 2. Enqueue room B while room A is waiting in its 5s backoff: room B MUST send immediately!
+    // 2. Enqueue a SECOND message in the SAME room A while msg 1 is waiting in backoff:
+    //    msg 2 MUST wait behind msg 1 (never reversing message order in room A!).
+    let item_a2 = engine
+        .enqueue_text_message(
+            room_a,
+            MessageBody {
+                plain: "second in room A".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 3. Enqueue room B while room A is waiting in its 5s backoff: room B MUST send immediately!
     let started_b = tokio::time::Instant::now();
     engine
         .enqueue_text_message(
@@ -17273,17 +17312,129 @@ async fn outbox_backoff_does_not_block_other_rooms_and_allows_cancellation_durin
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
 
-    // 3. Cancelling room A's waiting item during backoff MUST succeed immediately!
+    // Confirm room A's msg 2 has STILL not bypassed msg 1!
+    {
+        let a_paths = seen_a_paths.lock().unwrap();
+        assert_eq!(
+            a_paths.len(),
+            1,
+            "msg 2 in room A must wait behind backed-off msg 1: {a_paths:?}"
+        );
+        assert!(a_paths[0].ends_with(&item_a1.txn_id.to_string()));
+    }
+
+    // 4. Cancelling msg 1 during backoff MUST succeed immediately AND unblock msg 2 right away!
     engine
-        .cancel_outbox_item(item_a.txn_id)
+        .cancel_outbox_item(item_a1.txn_id)
         .await
         .expect("cancelling an outbox item waiting in backoff must succeed");
+
+    let deadline_a2 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Ok(items) = engine.cached_timeline(room_a, None, 10)
+            && items
+                .iter()
+                .any(|m| m.id == confirmed_a2 && m.send_state == SendState::Sent)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_a2,
+            "msg 2 in room A did not send promptly after cancelling msg 1"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let a_items = engine.cached_timeline(room_a, None, 10).unwrap();
+    assert_eq!(a_items.len(), 1);
+    assert_eq!(a_items[0].id, confirmed_a2);
     assert!(
-        engine.cached_timeline(room_a, None, 10).unwrap().is_empty(),
-        "cancelled local echo must be removed"
+        seen_a_paths
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|p| p.ends_with(&item_a2.txn_id.to_string()))
     );
     assert_eq!(room_a_attempts.load(Ordering::SeqCst), 1);
 
     engine.shutdown().await.unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn stalled_list_message_reactions_is_cancelled_immediately_by_shutdown() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let rxn_started = Arc::new(tokio::sync::Notify::new());
+    let rxn_started_srv = rxn_started.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let started = rxn_started_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                if raw.contains("/m.annotation/m.reaction") {
+                    started.notify_one();
+                    // Hold connection open indefinitely until cancelled.
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                } else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        format!("127.0.0.1:{port}"),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    let actor = ActorId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", actor.0),
+            device_id: DeviceId("dev-rxn-cancel".into()),
+            access_token: "at-rxn-cancel".into(),
+            refresh_token: Some("rt-rxn-cancel".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+
+    let engine_task = engine.clone();
+    let lookup = tokio::spawn(async move {
+        engine_task
+            .list_message_reactions(RoomId(Uuid::new_v4()), MessageId(Uuid::new_v4()))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), rxn_started.notified())
+        .await
+        .expect("reaction request should reach mock server");
+
+    engine.shutdown().await.unwrap();
+    let res = tokio::time::timeout(std::time::Duration::from_secs(1), lookup)
+        .await
+        .expect("stalled list_message_reactions must abort immediately on shutdown")
+        .unwrap();
+    assert!(
+        matches!(res, Err(alkemio_domain::DomainError::Unavailable(_))),
+        "expected Unavailable cancellation error, got {res:?}"
+    );
     srv.abort();
 }

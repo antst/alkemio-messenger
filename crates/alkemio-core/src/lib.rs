@@ -2835,6 +2835,9 @@ impl MessengerEngine {
             let _ = self.events.send(CoreEvent::OutboxUpdated {
                 room_id: removed.room_id,
             });
+            // Wake the outbox worker immediately in case cancelling a backed-off head item
+            // unblocked a newer queued message in the same room.
+            self.outbox_notify.notify_one();
         }
         Ok(())
     }
@@ -2852,14 +2855,14 @@ impl MessengerEngine {
         if new_body.html.is_none() {
             new_body.html = format_message_markdown(&new_body.plain);
         }
-        let baseline_write_seq = rt.store.snapshot_room_read_fence(room_id)?.write_seq;
+        let baseline_fence = rt.store.snapshot_local_edit_fence()?;
         let edit_id = rt
             .matrix
             .edit_text_with_txn(room_id, Uuid::new_v4(), target, &new_body)
             .await?;
         let outcome = rt
             .store
-            .apply_local_edit(room_id, target, edit_id, &new_body, baseline_write_seq)
+            .apply_local_edit(room_id, target, edit_id, &new_body, baseline_fence)
             .unwrap_or(LocalEditOutcome::Ignored);
         if self.ensure_same_runtime(&rt).await.is_ok() {
             match outcome {
@@ -2883,32 +2886,62 @@ impl MessengerEngine {
     /// Queries every non-redacted reaction on `target` (`GET /relations/{target}/m.annotation/m.reaction`)
     /// enriched with cached actor profiles (best-effort loading room members if any reactor's
     /// profile is not yet cached) so native UI shells can display "who reacted" tooltips/popovers.
+    ///
+    /// Interruptible by `logout()`, account switch, `shutdown()`, and `force_shutdown()` so a
+    /// stalled reaction or member lookup never pins the engine or its `EngineDirLock`.
     pub async fn list_message_reactions(
         &self,
         room_id: RoomId,
         target: MessageId,
     ) -> DomainResult<Vec<ReactionSender>> {
         let rt = self.require_runtime().await?;
-        let raw = rt.matrix.fetch_reaction_events(room_id, target).await?;
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        let raw = tokio::select! {
+            res = rt.matrix.fetch_reaction_events(room_id, target) => res?,
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                return Err(DomainError::Unavailable(
+                    "reaction lookup cancelled by session change".into(),
+                ));
+            }
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                return Err(DomainError::Unavailable(
+                    "reaction lookup cancelled by shutdown".into(),
+                ));
+            }
+        };
         if raw.is_empty() {
             return Ok(Vec::new());
         }
         let sender_ids: Vec<ActorId> = raw.iter().map(|ev| ev.sender_id).collect();
         let mut profiles = rt.store.get_actor_profiles(&sender_ids)?;
-        if sender_ids.iter().any(|id| !profiles.contains_key(id))
-            && let Ok(members) = rt.matrix.list_members(room_id).await
-        {
-            let observed: Vec<ObservedActorProfile> = members
-                .iter()
-                .map(|m| ObservedActorProfile {
-                    actor_id: m.actor_id,
-                    display_name: m.display_name.clone(),
-                    avatar_mxc: m.avatar_mxc.clone(),
-                })
-                .collect();
-            let _ = rt.store.upsert_actor_profiles(&observed);
-            if let Ok(refreshed) = rt.store.get_actor_profiles(&sender_ids) {
-                profiles = refreshed;
+        if sender_ids.iter().any(|id| !profiles.contains_key(id)) {
+            let members_res = tokio::select! {
+                res = rt.matrix.list_members(room_id) => Some(res),
+                _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                    return Err(DomainError::Unavailable(
+                        "reaction lookup cancelled by session change".into(),
+                    ));
+                }
+                _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                    return Err(DomainError::Unavailable(
+                        "reaction lookup cancelled by shutdown".into(),
+                    ));
+                }
+            };
+            if let Some(Ok(members)) = members_res {
+                let observed: Vec<ObservedActorProfile> = members
+                    .iter()
+                    .map(|m| ObservedActorProfile {
+                        actor_id: m.actor_id,
+                        display_name: m.display_name.clone(),
+                        avatar_mxc: m.avatar_mxc.clone(),
+                    })
+                    .collect();
+                let _ = rt.store.upsert_actor_profiles(&observed);
+                if let Ok(refreshed) = rt.store.get_actor_profiles(&sender_ids) {
+                    profiles = refreshed;
+                }
             }
         }
 
@@ -5810,8 +5843,14 @@ async fn drain_outbox_once(
     };
     let due_items = batch.due_items;
     let mut earliest_future_retry_ms = batch.earliest_future_retry_ms;
+    // Track rooms whose head item entered retry backoff during THIS drain pass so any later
+    // item in the same room from the same `due_items` snapshot never bypasses it out of order.
+    let mut blocked_rooms: HashSet<RoomId> = HashSet::new();
 
     for (mut item, retry_count) in due_items {
+        if blocked_rooms.contains(&item.room_id) {
+            continue;
+        }
         let claim_attempt = match rt.store.claim_outbox_item(item.txn_id) {
             Ok(Some(attempt)) => attempt,
             Ok(None) => continue,
@@ -5898,6 +5937,7 @@ async fn drain_outbox_once(
                         &dispatch_err.error.to_string(),
                     ) {
                         Ok(true) => {
+                            blocked_rooms.insert(item.room_id);
                             earliest_future_retry_ms = Some(match earliest_future_retry_ms {
                                 Some(cur) => cur.min(retry_at_ms),
                                 None => retry_at_ms,
