@@ -25,7 +25,7 @@ public struct TimelineView: View {
     @State private var hasCompletedInitialPositioningForRoomId: String?
     @State private var snappedUnreadDividerForRoomId: String?
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
-    @State private var showResetVCConfirmation: Bool = false
+    @State private var pendingResetTarget: (roomId: String, sessionEpoch: UInt64)?
 
     private static let unreadDividerAnchorId = "__alkemio_unread_divider__"
     private static let bottomAnchorId = "__alkemio_timeline_bottom__"
@@ -181,22 +181,41 @@ public struct TimelineView: View {
                     .help("Start Video Call")
                 } else if room.canResetConversation {
                     Button {
-                        showResetVCConfirmation = true
+                        pendingResetTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
                             .frame(width: 28, height: 28)
                     }
                     .buttonStyle(.plain)
                     .help("Reset AI Conversation")
+                    .onChange(of: store.selectedRoomId) { _, _ in
+                        pendingResetTarget = nil
+                    }
+                    .onChange(of: store.sessionEpoch) { _, _ in
+                        pendingResetTarget = nil
+                    }
                     .confirmationDialog(
                         "Reset AI Conversation?",
-                        isPresented: $showResetVCConfirmation,
+                        isPresented: Binding(
+                            get: { pendingResetTarget != nil },
+                            set: { if !$0 { pendingResetTarget = nil } }
+                        ),
                         titleVisibility: .visible
                     ) {
                         Button("Reset Conversation", role: .destructive) {
-                            Task { await store.resetVirtualContributorConversation(roomId: room.id) }
+                            if let target = pendingResetTarget {
+                                pendingResetTarget = nil
+                                Task {
+                                    await store.resetVirtualContributorConversation(
+                                        roomId: target.roomId,
+                                        expectedSessionEpoch: target.sessionEpoch
+                                    )
+                                }
+                            }
                         }
-                        Button("Cancel", role: .cancel) {}
+                        Button("Cancel", role: .cancel) {
+                            pendingResetTarget = nil
+                        }
                     } message: {
                         Text("This clears the conversation history and resets the AI assistant's context.")
                     }

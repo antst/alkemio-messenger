@@ -166,14 +166,16 @@ public struct CallParticipantState: Identifiable, @unchecked Sendable {
 
 /// Incoming call ring notification received via `FfiCoreEvent.incomingCall`.
 public struct IncomingCallRing: Identifiable, Equatable, Sendable {
-    public var id: String { "\(roomId)|\(callId)" }
+    public var id: String { "\(roomId)|\(eventId)" }
     public let roomId: String
     public let roomTitle: String
     public let callerId: String
     public let callerName: String
     public let callId: String
+    public let eventId: String
     public let isVideo: Bool
     public let timestampMs: Int64
+    public let expiresAtMs: Int64
 
     public init(
         roomId: String,
@@ -181,16 +183,20 @@ public struct IncomingCallRing: Identifiable, Equatable, Sendable {
         callerId: String,
         callerName: String,
         callId: String,
+        eventId: String,
         isVideo: Bool,
-        timestampMs: Int64
+        timestampMs: Int64,
+        expiresAtMs: Int64
     ) {
         self.roomId = roomId
         self.roomTitle = roomTitle
         self.callerId = callerId
         self.callerName = callerName
         self.callId = callId
+        self.eventId = eventId
         self.isVideo = isVideo
         self.timestampMs = timestampMs
+        self.expiresAtMs = expiresAtMs
     }
 }
 
@@ -364,17 +370,19 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         )
 
         #if os(macOS)
-        // Stop any existing screen share cleanly before switching sources.
-        if let existingPub = activeScreenSharePublication {
-            try? await room.localParticipant.unpublish(publication: existingPub)
-            activeScreenSharePublication = nil
-        }
-
         let resolvedSource: any MacOSScreenCaptureSource
         if let explicit = source?.captureSource {
             resolvedSource = explicit
         } else {
             resolvedSource = try await MacOSScreenCapturer.mainDisplaySource()
+        }
+
+        let previousPub = activeScreenSharePublication
+        if let previousPub {
+            try await room.localParticipant.unpublish(publication: previousPub)
+            if activeScreenSharePublication === previousPub {
+                activeScreenSharePublication = nil
+            }
         }
 
         let track = await LocalVideoTrack.createMacOSScreenShareTrack(
@@ -408,12 +416,18 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             return
         }
         if let pub = activeScreenSharePublication {
-            try? await room.localParticipant.unpublish(publication: pub)
+            // Do NOT clear tracked publication/source if `unpublish` throws so the UI still
+            // reflects the live shared track and allows retrying stop.
+            try await room.localParticipant.unpublish(publication: pub)
+            if activeScreenSharePublication === pub {
+                activeScreenSharePublication = nil
+                activeScreenShareSource = nil
+            }
         } else {
-            _ = try? await room.localParticipant.setScreenShare(enabled: false)
+            _ = try await room.localParticipant.setScreenShare(enabled: false)
+            activeScreenSharePublication = nil
+            activeScreenShareSource = nil
         }
-        activeScreenSharePublication = nil
-        activeScreenShareSource = nil
         emitSnapshot()
     }
 
@@ -595,7 +609,9 @@ extension LiveKitCallTransport: RoomDelegate {
     nonisolated public func room(_ room: Room, participant: LocalParticipant, didUnpublishTrack publication: LocalTrackPublication) {
         Task { @MainActor [weak self] in
             guard let self, self.room === room else { return }
-            if publication.source == .screenShareVideo {
+            if let activePub = self.activeScreenSharePublication,
+               activePub === publication || activePub.sid == publication.sid
+            {
                 self.activeScreenSharePublication = nil
                 self.activeScreenShareSource = nil
             }

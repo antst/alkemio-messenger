@@ -13,13 +13,14 @@ public struct InspectorView: View {
     @State private var isEditingRoomName: Bool = false
     @State private var editedRoomName: String = ""
     @State private var showAvatarFileImporter: Bool = false
+    @State private var pendingAvatarTarget: (roomId: String, sessionEpoch: UInt64)?
     @State private var showAddMembersSheet: Bool = false
     @State private var showBannedSection: Bool = false
-    @State private var pendingKickMember: FfiRoomMember?
-    @State private var pendingBanMember: FfiRoomMember?
+    @State private var pendingKickTarget: (member: FfiRoomMember, roomId: String, sessionEpoch: UInt64)?
+    @State private var pendingBanTarget: (member: FfiRoomMember, roomId: String, sessionEpoch: UInt64)?
     @State private var banReasonText: String = ""
-    @State private var showLeaveConfirmation: Bool = false
-    @State private var showResetVCConfirmation: Bool = false
+    @State private var pendingLeaveTarget: (roomId: String, sessionEpoch: UInt64)?
+    @State private var pendingResetTarget: (roomId: String, sessionEpoch: UInt64)?
 
     public init(store: MessengerStore) {
         self.store = store
@@ -332,6 +333,7 @@ public struct InspectorView: View {
                         if room.canEditInfo {
                             HStack(spacing: 8) {
                                 Button("Change Photo…") {
+                                    pendingAvatarTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
                                     showAvatarFileImporter = true
                                 }
                                 .buttonStyle(.bordered)
@@ -521,11 +523,19 @@ public struct InspectorView: View {
                                         if room.canKickBan && member.role != .admin {
                                             if room.canManageRoles { Divider() }
                                             Button("Remove from Group", role: .destructive) {
-                                                pendingKickMember = member
+                                                pendingKickTarget = (
+                                                    member: member,
+                                                    roomId: room.id,
+                                                    sessionEpoch: store.sessionEpoch
+                                                )
                                             }
                                             Button("Ban from Group…", role: .destructive) {
                                                 banReasonText = ""
-                                                pendingBanMember = member
+                                                pendingBanTarget = (
+                                                    member: member,
+                                                    roomId: room.id,
+                                                    sessionEpoch: store.sessionEpoch
+                                                )
                                             }
                                         }
                                     } label: {
@@ -603,7 +613,7 @@ public struct InspectorView: View {
                     if room.canResetConversation {
                         Divider()
                         Button(role: .destructive) {
-                            showResetVCConfirmation = true
+                            pendingResetTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
                         } label: {
                             Label("Reset Conversation", systemImage: "arrow.counterclockwise")
                                 .frame(maxWidth: .infinity)
@@ -615,7 +625,7 @@ public struct InspectorView: View {
                     Divider()
 
                     Button(role: .destructive) {
-                        showLeaveConfirmation = true
+                        pendingLeaveTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
                     } label: {
                         Label("Leave Conversation", systemImage: "rectangle.portrait.and.arrow.right")
                             .frame(maxWidth: .infinity)
@@ -628,21 +638,40 @@ public struct InspectorView: View {
         .onChange(of: store.selectedRoomId) { _, _ in
             isEditingRoomName = false
             showBannedSection = false
-            pendingKickMember = nil
-            pendingBanMember = nil
-            showLeaveConfirmation = false
-            showResetVCConfirmation = false
+            pendingAvatarTarget = nil
+            pendingKickTarget = nil
+            pendingBanTarget = nil
+            pendingLeaveTarget = nil
+            pendingResetTarget = nil
+        }
+        .onChange(of: store.sessionEpoch) { _, _ in
+            isEditingRoomName = false
+            showBannedSection = false
+            pendingAvatarTarget = nil
+            pendingKickTarget = nil
+            pendingBanTarget = nil
+            pendingLeaveTarget = nil
+            pendingResetTarget = nil
         }
         .fileImporter(
             isPresented: $showAvatarFileImporter,
             allowedContentTypes: [.image],
             allowsMultipleSelection: false
         ) { result in
-            guard let roomId = store.selectedRoomId,
+            let target = pendingAvatarTarget
+            pendingAvatarTarget = nil
+            guard let target,
+                  target.sessionEpoch == store.sessionEpoch,
                   case .success(let urls) = result,
                   let url = urls.first
             else { return }
-            Task { await store.setRoomAvatarFromFile(roomId: roomId, fileURL: url) }
+            Task {
+                await store.setRoomAvatarFromFile(
+                    roomId: target.roomId,
+                    fileURL: url,
+                    expectedSessionEpoch: target.sessionEpoch
+                )
+            }
         }
         .sheet(isPresented: $showAddMembersSheet) {
             if let roomId = store.selectedRoomId {
@@ -652,47 +681,54 @@ public struct InspectorView: View {
             }
         }
         .confirmationDialog(
-            "Remove \(pendingKickMember?.displayName ?? "member") from group?",
+            "Remove \(pendingKickTarget?.member.displayName ?? "member") from group?",
             isPresented: Binding(
-                get: { pendingKickMember != nil },
-                set: { if !$0 { pendingKickMember = nil } }
+                get: { pendingKickTarget != nil },
+                set: { if !$0 { pendingKickTarget = nil } }
             ),
             titleVisibility: .visible
         ) {
             Button("Remove", role: .destructive) {
-                if let member = pendingKickMember, let roomId = store.selectedRoomId {
-                    pendingKickMember = nil
-                    Task { await store.kickMember(roomId: roomId, actorId: member.actorId) }
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingKickMember = nil
-            }
-        }
-        .alert(
-            "Ban \(pendingBanMember?.displayName ?? "member")?",
-            isPresented: Binding(
-                get: { pendingBanMember != nil },
-                set: { if !$0 { pendingBanMember = nil } }
-            )
-        ) {
-            TextField("Reason (optional)", text: $banReasonText)
-            Button("Ban", role: .destructive) {
-                if let member = pendingBanMember, let roomId = store.selectedRoomId {
-                    let reason = banReasonText
-                    pendingBanMember = nil
-                    banReasonText = ""
+                if let target = pendingKickTarget {
+                    pendingKickTarget = nil
                     Task {
-                        await store.banMember(
-                            roomId: roomId,
-                            actorId: member.actorId,
-                            reason: reason
+                        await store.kickMember(
+                            roomId: target.roomId,
+                            actorId: target.member.actorId,
+                            expectedSessionEpoch: target.sessionEpoch
                         )
                     }
                 }
             }
             Button("Cancel", role: .cancel) {
-                pendingBanMember = nil
+                pendingKickTarget = nil
+            }
+        }
+        .alert(
+            "Ban \(pendingBanTarget?.member.displayName ?? "member")?",
+            isPresented: Binding(
+                get: { pendingBanTarget != nil },
+                set: { if !$0 { pendingBanTarget = nil } }
+            )
+        ) {
+            TextField("Reason (optional)", text: $banReasonText)
+            Button("Ban", role: .destructive) {
+                if let target = pendingBanTarget {
+                    let reason = banReasonText
+                    pendingBanTarget = nil
+                    banReasonText = ""
+                    Task {
+                        await store.banMember(
+                            roomId: target.roomId,
+                            actorId: target.member.actorId,
+                            reason: reason,
+                            expectedSessionEpoch: target.sessionEpoch
+                        )
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingBanTarget = nil
                 banReasonText = ""
             }
         } message: {
@@ -700,27 +736,51 @@ public struct InspectorView: View {
         }
         .confirmationDialog(
             "Leave this conversation?",
-            isPresented: $showLeaveConfirmation,
+            isPresented: Binding(
+                get: { pendingLeaveTarget != nil },
+                set: { if !$0 { pendingLeaveTarget = nil } }
+            ),
             titleVisibility: .visible
         ) {
             Button("Leave Conversation", role: .destructive) {
-                Task { await store.leaveCurrentRoom() }
+                if let target = pendingLeaveTarget {
+                    pendingLeaveTarget = nil
+                    Task {
+                        await store.leaveRoom(
+                            roomId: target.roomId,
+                            expectedSessionEpoch: target.sessionEpoch
+                        )
+                    }
+                }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingLeaveTarget = nil
+            }
         } message: {
             Text("You will stop receiving messages from this conversation.")
         }
         .confirmationDialog(
             "Reset AI Conversation?",
-            isPresented: $showResetVCConfirmation,
+            isPresented: Binding(
+                get: { pendingResetTarget != nil },
+                set: { if !$0 { pendingResetTarget = nil } }
+            ),
             titleVisibility: .visible
         ) {
             Button("Reset Conversation", role: .destructive) {
-                if let roomId = store.selectedRoomId {
-                    Task { await store.resetVirtualContributorConversation(roomId: roomId) }
+                if let target = pendingResetTarget {
+                    pendingResetTarget = nil
+                    Task {
+                        await store.resetVirtualContributorConversation(
+                            roomId: target.roomId,
+                            expectedSessionEpoch: target.sessionEpoch
+                        )
+                    }
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingResetTarget = nil
+            }
         } message: {
             Text("This clears the conversation history and resets the AI assistant's context.")
         }

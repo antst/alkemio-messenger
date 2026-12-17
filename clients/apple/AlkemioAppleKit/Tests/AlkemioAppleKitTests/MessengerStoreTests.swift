@@ -150,9 +150,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var bannedMembersResult: [FfiUserDirectoryEntry] = []
     var refreshedDirectPeerRooms: [String] = []
     var joinedCalls: [(roomId: String, callId: String)] = []
+    var joinCallGate: AsyncGate?
     var leftCalls: [String] = []
+    var leftCallAttempts: [(roomId: String, joinToken: String)] = []
     var callNotifies: [(roomId: String, callId: String, isVideo: Bool)] = []
-    var declinedCalls: [(roomId: String, callId: String)] = []
+    var declinedCalls: [(roomId: String, notificationEventUuid: String, callId: String?)] = []
+    var leftRooms: [String] = []
     var resetVCRooms: [String] = []
 
     func banMember(roomUuid: String, actorUuid: String, reason: String?) async throws {
@@ -340,7 +343,17 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func joinCall(roomUuid: String, callId: String) async throws -> FfiLiveKitJoin {
         joinedCalls.append((roomUuid, callId))
-        return FfiLiveKitJoin(roomId: roomUuid, callId: callId, livekitUrl: "wss://lk.test", jwt: "jwt-\(callId)")
+        let token = "join-token-\(joinedCalls.count)"
+        if let joinCallGate {
+            await joinCallGate.enterAndWait()
+        }
+        return FfiLiveKitJoin(
+            roomId: roomUuid,
+            callId: callId,
+            livekitUrl: "wss://lk.test",
+            jwt: "jwt-\(callId)",
+            joinToken: token
+        )
     }
     func kickMember(roomUuid: String, actorUuid: String, reason: String?) async throws {
         kickedCalls.append((roomUuid, actorUuid, reason))
@@ -348,7 +361,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func leaveCall(roomUuid: String) async throws {
         leftCalls.append(roomUuid)
     }
-    func leaveRoom(roomUuid: String) async throws {}
+    func leaveCallAttempt(roomUuid: String, joinToken: String) async throws {
+        leftCallAttempts.append((roomUuid, joinToken))
+    }
+    func leaveRoom(roomUuid: String) async throws {
+        leftRooms.append(roomUuid)
+    }
     func listBannedMembers(roomUuid: String) async throws -> [FfiUserDirectoryEntry] {
         bannedMembersResult
     }
@@ -428,8 +446,8 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         callNotifies.append((roomUuid, callId, isVideo))
         return "notify-evt-1"
     }
-    func declineCall(roomUuid: String, callId: String) async throws -> String {
-        declinedCalls.append((roomUuid, callId))
+    func declineCall(roomUuid: String, notificationEventUuid: String, callId: String?) async throws -> String {
+        declinedCalls.append((roomUuid, notificationEventUuid, callId))
         return "decline-evt-1"
     }
     func restoreSession() async throws -> Bool { restoreResult }
@@ -4693,7 +4711,9 @@ final class MessengerStoreTests: XCTestCase {
         )
         await store.signIn(with: AppConnectionConfig())
 
-        // 1. Incoming call ring -> Decline sends `declineCall` and clears banner.
+        let futureExpiryMs = Int64(Date().timeIntervalSince1970 * 1000.0) + 60_000
+
+        // 1. Incoming call ring -> Decline sends `declineCall(notificationEventUuid:)` and clears banner.
         store.handleCoreEvent(
             .incomingCall(
                 roomId: "room-call-1",
@@ -4702,17 +4722,20 @@ final class MessengerStoreTests: XCTestCase {
                 callId: "call-ring-1",
                 isVideo: true,
                 eventId: "evt-ring-1",
-                timestampMs: 1_000
+                timestampMs: 1_000,
+                expiresAtMs: futureExpiryMs
             )
         )
         XCTAssertEqual(store.incomingCall?.callId, "call-ring-1")
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-ring-1")
         XCTAssertEqual(store.incomingCall?.callerName, "Polina")
         await store.declineIncomingCall()
         XCTAssertNil(store.incomingCall)
         XCTAssertEqual(mockClient.declinedCalls.count, 1)
+        XCTAssertEqual(mockClient.declinedCalls[0].notificationEventUuid, "evt-ring-1")
         XCTAssertEqual(mockClient.declinedCalls[0].callId, "call-ring-1")
 
-        // 2. Incoming call auto-dismisses on `.callDeclined`.
+        // 2. Incoming call auto-dismisses on `.callDeclined` matching `notificationEventId`.
         store.handleCoreEvent(
             .incomingCall(
                 roomId: "room-call-1",
@@ -4721,11 +4744,30 @@ final class MessengerStoreTests: XCTestCase {
                 callId: "call-ring-2",
                 isVideo: false,
                 eventId: "evt-ring-2",
-                timestampMs: 2_000
+                timestampMs: 2_000,
+                expiresAtMs: futureExpiryMs
             )
         )
         XCTAssertNotNil(store.incomingCall)
-        store.handleCoreEvent(.callDeclined(roomId: "room-call-1", declinerId: "actor-other", callId: "call-ring-2"))
+        // Mismatched `notificationEventId` must NOT dismiss the ring.
+        store.handleCoreEvent(
+            .callDeclined(
+                roomId: "room-call-1",
+                declinerId: "actor-other",
+                notificationEventId: "evt-wrong",
+                callId: "call-ring-2"
+            )
+        )
+        XCTAssertNotNil(store.incomingCall)
+        // Matching `notificationEventId` dismisses the ring.
+        store.handleCoreEvent(
+            .callDeclined(
+                roomId: "room-call-1",
+                declinerId: "actor-other",
+                notificationEventId: "evt-ring-2",
+                callId: "call-ring-2"
+            )
+        )
         XCTAssertNil(store.incomingCall)
 
         // 3. Starting a fresh call connects LiveKit, fires `sendCallNotify`, and opens Call Stage.
@@ -4944,6 +4986,162 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testWPM3Round2FixesStaleJoinRollbackRingExpiryScreenShareTabAndSessionScopedRoomActions() async {
+        let mockClient = MockAlkemioClient()
+        let mockTransport = MockCallTransport()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!room-a:alkem.io",
+                kind: .group,
+                title: "Room A",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+            FfiRoomSummary(
+                id: "room-b",
+                matrixRoomId: "!room-b:alkem.io",
+                kind: .group,
+                title: "Room B",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+        ]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-wpm3-r2-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            callTransport: mockTransport,
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+
+        // Finding #1: Superseded join attempt rolls back via `leaveCallAttempt(roomUuid:joinToken:)`
+        // and NEVER disconnects the newer join attempt's `callTransport`.
+        let joinGate = AsyncGate()
+        mockClient.joinCallGate = joinGate
+        let staleJoinTask = Task { @MainActor in
+            await store.startOrJoinCall(roomId: "room-a", isVideo: false)
+        }
+        await joinGate.waitUntilEntered()
+        mockClient.joinCallGate = nil
+
+        // Start replacement call in room-b while room-a's joinCall is still in flight.
+        await store.startOrJoinCall(roomId: "room-b", isVideo: true)
+        XCTAssertEqual(store.activeCall?.roomId, "room-b")
+        XCTAssertEqual(store.callConnectionState, .connected)
+        let disconnectsBeforeStaleFinish = mockTransport.disconnectCount
+
+        // Release stale joinCall for room-a: must call `leaveCallAttempt` with token 1 and MUST NOT
+        // disconnect `mockTransport` (owned by room-b).
+        await joinGate.release()
+        await staleJoinTask.value
+        XCTAssertEqual(mockClient.leftCallAttempts.count, 1)
+        XCTAssertEqual(mockClient.leftCallAttempts[0].roomId, "room-a")
+        XCTAssertEqual(mockClient.leftCallAttempts[0].joinToken, "join-token-1")
+        XCTAssertEqual(mockTransport.disconnectCount, disconnectsBeforeStaleFinish)
+        XCTAssertEqual(store.activeCall?.roomId, "room-b")
+
+        // Finding #3: Failed `stopScreenShare` keeps active source tracked and surfaces error.
+        let disp = ScreenShareSourceDescriptor(id: "disp-1", kind: .display, title: "Main")
+        await store.startScreenShare(source: disp, options: ScreenShareOptions())
+        XCTAssertEqual(store.activeScreenShareSource?.id, "disp-1")
+        mockTransport.stopScreenShareError = FfiError.Network(message: "unpublish failed")
+        await store.stopScreenShare()
+        XCTAssertEqual(store.activeScreenShareSource?.id, "disp-1")
+        XCTAssertNotNil(store.errorBanner)
+        mockTransport.stopScreenShareError = nil
+        await store.stopScreenShare()
+        XCTAssertNil(store.activeScreenShareSource)
+
+        // Finding #4: ScreenSharePickerSheet resolves selection strictly within the active tab.
+        let win = ScreenShareSourceDescriptor(id: "win-1", kind: .window, title: "Xcode")
+        XCTAssertEqual(ScreenSharePickerSheet.resolveSelectedSource(id: "disp-1", in: [disp])?.id, "disp-1")
+        XCTAssertNil(ScreenSharePickerSheet.resolveSelectedSource(id: "disp-1", in: [win]))
+        XCTAssertNil(ScreenSharePickerSheet.resolveSelectedSource(id: "disp-1", in: []))
+
+        // Finding #6: Expired rings are dropped on arrival and short-lived rings auto-expire;
+        // accepting an expired ring dismisses without joining.
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-a",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-expired",
+                isVideo: false,
+                eventId: "evt-expired",
+                timestampMs: nowMs - 60_000,
+                expiresAtMs: nowMs - 1_000
+            )
+        )
+        XCTAssertNil(store.incomingCall)
+
+        // Short-lived ring auto-dismisses after expiry.
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-a",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-short",
+                isVideo: false,
+                eventId: "evt-short",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 40
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-short")
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertNil(store.incomingCall)
+
+        // Finding #8: Room actions with stale `expectedSessionEpoch` are rejected without touching the room.
+        let staleEpoch = store.sessionEpoch &+ 99
+        let kickedStale = await store.kickMember(
+            roomId: "room-a",
+            actorId: "actor-x",
+            expectedSessionEpoch: staleEpoch
+        )
+        XCTAssertFalse(kickedStale)
+        XCTAssertTrue(mockClient.kickedCalls.isEmpty)
+
+        let bannedStale = await store.banMember(
+            roomId: "room-a",
+            actorId: "actor-x",
+            expectedSessionEpoch: staleEpoch
+        )
+        XCTAssertFalse(bannedStale)
+        XCTAssertTrue(mockClient.bannedCalls.isEmpty)
+
+        await store.leaveRoom(roomId: "room-a", expectedSessionEpoch: staleEpoch)
+        XCTAssertTrue(mockClient.leftRooms.isEmpty)
+
+        let resetStale = await store.resetVirtualContributorConversation(
+            roomId: "room-a",
+            expectedSessionEpoch: staleEpoch
+        )
+        XCTAssertFalse(resetStale)
+        XCTAssertTrue(mockClient.resetVCRooms.isEmpty)
+
+        await store.signOut()
+    }
 }
 
 @MainActor
@@ -4954,6 +5152,7 @@ private final class MockCallTransport: CallTransport {
     var isCameraEnabled: Bool = false
     var activeScreenShareSource: ScreenShareSourceDescriptor?
     var lastScreenShareOptions: ScreenShareOptions?
+    var stopScreenShareError: Error?
     var disconnectCount: Int = 0
 
     func connect(url: String, token: String, enableVideo: Bool) async throws {
@@ -4989,6 +5188,9 @@ private final class MockCallTransport: CallTransport {
     }
 
     func stopScreenShare() async throws {
+        if let stopScreenShareError {
+            throw stopScreenShareError
+        }
         activeScreenShareSource = nil
         emit()
     }

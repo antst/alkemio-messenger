@@ -160,12 +160,22 @@ public struct ScreenSharePickerSheet: View {
         .background(Color.orange.opacity(0.12))
     }
 
+    /// Resolves `selectedSourceId` strictly within the currently visible tab's sources so
+    /// switching to an empty tab or a tab with no selection never shares a hidden-tab item.
+    public static func resolveSelectedSource(
+        id: String?,
+        in visibleSources: [ScreenShareSourceDescriptor]
+    ) -> ScreenShareSourceDescriptor? {
+        guard let id else { return nil }
+        return visibleSources.first(where: { $0.id == id })
+    }
+
     private var activeSources: [ScreenShareSourceDescriptor] {
         selectedTab == .displays ? displays : windows
     }
 
     private var selectedSource: ScreenShareSourceDescriptor? {
-        (displays + windows).first(where: { $0.id == selectedSourceId })
+        Self.resolveSelectedSource(id: selectedSourceId, in: activeSources)
     }
 
     private var contentArea: some View {
@@ -321,7 +331,8 @@ public struct ScreenSharePickerSheet: View {
                 Spacer()
 
                 Button(isSwitching ? "Switch Share" : "Share") {
-                    onSelect(selectedSource, options)
+                    guard let chosen = selectedSource else { return }
+                    onSelect(chosen, options)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)

@@ -240,6 +240,7 @@ public final class MessengerStore {
     private let clientFactory: ClientFactory
     private let callTransport: any CallTransport
     private var callSessionEpoch: UInt64 = 0
+    private var incomingCallExpiryTask: Task<Void, Never>?
 
     private var client: AlkemioClientProtocol?
     private var eventSubscription: FfiSubscriptionProtocol?
@@ -971,6 +972,8 @@ public final class MessengerStore {
                 await transport.disconnect()
             }
         }
+        incomingCallExpiryTask?.cancel()
+        incomingCallExpiryTask = nil
         incomingCall = nil
         bannedMembers = []
         isLoadingBannedMembers = false
@@ -1035,11 +1038,14 @@ public final class MessengerStore {
             let callerName,
             let callId,
             let isVideo,
-            _,
-            let timestampMs
+            let eventId,
+            let timestampMs,
+            let expiresAtMs
         ):
-            // Ignore self-originated rings or rings for a call we are already in.
+            // Ignore self-originated rings, already-expired rings, or rings for a call we are already in.
             guard callerId != myActorId else { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            guard nowMs < expiresAtMs else { return }
             if activeCall?.roomId == roomId && activeCall?.callId == callId {
                 return
             }
@@ -1048,18 +1054,30 @@ public final class MessengerStore {
                 ?? "Conversation"
             let resolvedCaller = (callerName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
                 ?? displayName(for: callerId)
-            incomingCall = IncomingCallRing(
+            let ring = IncomingCallRing(
                 roomId: roomId,
                 roomTitle: roomTitle,
                 callerId: callerId,
                 callerName: resolvedCaller,
                 callId: callId,
+                eventId: eventId,
                 isVideo: isVideo,
-                timestampMs: timestampMs
+                timestampMs: timestampMs,
+                expiresAtMs: expiresAtMs
             )
-        case .callDeclined(let roomId, _, let callId):
-            if let ring = incomingCall, ring.roomId == roomId && ring.callId == callId {
-                incomingCall = nil
+            incomingCall = ring
+            scheduleIncomingCallExpiry(for: ring)
+        case .callDeclined(let roomId, _, let notificationEventId, let callId):
+            if let ring = incomingCall, ring.roomId == roomId {
+                let matches: Bool
+                if let notificationEventId {
+                    matches = (ring.eventId == notificationEventId)
+                } else {
+                    matches = (ring.callId == callId)
+                }
+                if matches {
+                    dismissIncomingCall()
+                }
             }
         case .error(let message):
             errorBanner = message
@@ -2699,10 +2717,19 @@ public final class MessengerStore {
     }
 
     public func leaveCurrentRoom() async {
-        guard let client, let roomId = selectedRoomId else { return }
+        guard let roomId = selectedRoomId else { return }
+        await leaveRoom(roomId: roomId, expectedSessionEpoch: sessionEpoch)
+    }
+
+    public func leaveRoom(roomId: String, expectedSessionEpoch: UInt64? = nil) async {
+        if let expectedSessionEpoch, sessionEpoch != expectedSessionEpoch {
+            return
+        }
+        guard let client else { return }
         let capturedEpoch = sessionEpoch
         if activeCall?.roomId == roomId {
             await leaveActiveCall()
+            guard self.sessionEpoch == capturedEpoch else { return }
         }
         do {
             try await client.leaveRoom(roomUuid: roomId)
@@ -2714,11 +2741,39 @@ public final class MessengerStore {
             }
             refreshCachedRooms()
         } catch {
-            errorBanner = describeError(error)
+            if self.sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
         }
     }
 
     // MARK: - LiveKit Audio/Video Calls & Teams-Style Screen Sharing (WP-M3)
+
+    private func dismissIncomingCall() {
+        incomingCallExpiryTask?.cancel()
+        incomingCallExpiryTask = nil
+        incomingCall = nil
+    }
+
+    private func scheduleIncomingCallExpiry(for ring: IncomingCallRing) {
+        incomingCallExpiryTask?.cancel()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let remainingMs = max(0, ring.expiresAtMs - nowMs)
+        let targetEventId = ring.eventId
+        let targetRoomId = ring.roomId
+        incomingCallExpiryTask = Task { @MainActor [weak self] in
+            if remainingMs > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(remainingMs) &* 1_000_000)
+            }
+            guard !Task.isCancelled, let self else { return }
+            if let current = self.incomingCall,
+               current.roomId == targetRoomId && current.eventId == targetEventId
+            {
+                self.incomingCall = nil
+                self.incomingCallExpiryTask = nil
+            }
+        }
+    }
 
     private func applyCallTransportSnapshot(_ snapshot: CallTransportSnapshot) {
         callConnectionState = snapshot.connectionState
@@ -2735,6 +2790,9 @@ public final class MessengerStore {
     /// Starts a new LiveKit call or joins an existing active call in `roomId`.
     /// Reuses `room.activeCallId` if a call is already active; otherwise generates a fresh call ID
     /// and sends a best-effort `m.call.notify` ring (`sendCallNotify`) to room peers.
+    ///
+    /// Stale/superseded join attempts roll back strictly via `leaveCallAttempt(roomUuid:joinToken:)`
+    /// and NEVER disconnect a newer join attempt's `callTransport`.
     public func startOrJoinCall(roomId: String, isVideo: Bool, explicitCallId: String? = nil) async {
         guard let client else { return }
         let capturedSession = sessionEpoch
@@ -2742,18 +2800,25 @@ public final class MessengerStore {
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
         guard room?.isVirtualContributor != true else { return }
 
-        // If already in another call, leave it cleanly first.
-        if let existing = activeCall, existing.roomId != roomId {
-            await leaveActiveCall()
-            guard self.sessionEpoch == capturedSession else { return }
+        // Claim the next call-session epoch immediately so any in-flight older join knows it was
+        // superseded and will NOT disconnect our transport or clobber our membership.
+        callSessionEpoch &+= 1
+        let capturedCallEpoch = callSessionEpoch
+
+        // If already in another call (or disconnecting a previous one), tear it down cleanly first.
+        if let existing = activeCall {
+            activeCall = nil
+            activeCallRoomIds.remove(existing.roomId)
+            await callTransport.disconnect()
+            try? await client.leaveCall(roomUuid: existing.roomId)
+            guard self.sessionEpoch == capturedSession,
+                  self.callSessionEpoch == capturedCallEpoch
+            else { return }
         }
 
         let hadExistingParticipants = !(room?.activeCallParticipants.isEmpty ?? true)
         let callId = explicitCallId ?? room?.activeCallId ?? UUID().uuidString.lowercased()
         let roomTitle = room?.title ?? "Conversation"
-
-        callSessionEpoch &+= 1
-        let capturedCallEpoch = callSessionEpoch
 
         activeCall = ActiveCallSession(
             roomId: roomId,
@@ -2763,15 +2828,19 @@ public final class MessengerStore {
         )
         showCallStage = true
         if incomingCall?.roomId == roomId {
-            incomingCall = nil
+            dismissIncomingCall()
         }
 
+        var acquiredJoinToken: String?
         do {
             let join = try await client.joinCall(roomUuid: roomId, callId: callId)
+            acquiredJoinToken = join.joinToken
             guard self.sessionEpoch == capturedSession,
                   self.callSessionEpoch == capturedCallEpoch
             else {
-                try? await client.leaveCall(roomUuid: roomId)
+                // Superseded before connecting LiveKit: roll back ONLY this join attempt's token
+                // and NEVER touch `callTransport` (owned by the newer attempt!).
+                try? await client.leaveCallAttempt(roomUuid: roomId, joinToken: join.joinToken)
                 return
             }
 
@@ -2783,8 +2852,12 @@ public final class MessengerStore {
             guard self.sessionEpoch == capturedSession,
                   self.callSessionEpoch == capturedCallEpoch
             else {
-                await callTransport.disconnect()
-                try? await client.leaveCall(roomUuid: roomId)
+                // Only roll back this specific join attempt's membership; do NOT call
+                // `callTransport.disconnect()` if a newer join attempt now owns `callTransport`.
+                try? await client.leaveCallAttempt(roomUuid: roomId, joinToken: join.joinToken)
+                if activeCall == nil {
+                    await callTransport.disconnect()
+                }
                 return
             }
 
@@ -2798,11 +2871,13 @@ public final class MessengerStore {
                 )
             }
         } catch {
+            if let token = acquiredJoinToken {
+                try? await client.leaveCallAttempt(roomUuid: roomId, joinToken: token)
+            }
             guard self.sessionEpoch == capturedSession,
                   self.callSessionEpoch == capturedCallEpoch
             else { return }
             await callTransport.disconnect()
-            try? await client.leaveCall(roomUuid: roomId)
             activeCall = nil
             showCallStage = false
             showScreenSharePicker = false
@@ -2812,16 +2887,22 @@ public final class MessengerStore {
 
     public func acceptIncomingCall(asVideo: Bool) async {
         guard let ring = incomingCall else { return }
-        incomingCall = nil
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        dismissIncomingCall()
+        guard nowMs < ring.expiresAtMs else { return }
         selectRoom(ring.roomId)
         await startOrJoinCall(roomId: ring.roomId, isVideo: asVideo, explicitCallId: ring.callId)
     }
 
     public func declineIncomingCall() async {
         guard let ring = incomingCall else { return }
-        incomingCall = nil
+        dismissIncomingCall()
         guard let client else { return }
-        _ = try? await client.declineCall(roomUuid: ring.roomId, callId: ring.callId)
+        _ = try? await client.declineCall(
+            roomUuid: ring.roomId,
+            notificationEventUuid: ring.eventId,
+            callId: ring.callId
+        )
     }
 
     public func leaveActiveCall() async {
@@ -2920,7 +3001,14 @@ public final class MessengerStore {
     }
 
     @discardableResult
-    public func setRoomAvatarFromFile(roomId: String, fileURL: URL) async -> Bool {
+    public func setRoomAvatarFromFile(
+        roomId: String,
+        fileURL: URL,
+        expectedSessionEpoch: UInt64? = nil
+    ) async -> Bool {
+        if let expectedSessionEpoch, sessionEpoch != expectedSessionEpoch {
+            return false
+        }
         guard let client else { return false }
         let capturedEpoch = sessionEpoch
         isMutatingRoomInfo = true
@@ -3006,7 +3094,15 @@ public final class MessengerStore {
     }
 
     @discardableResult
-    public func kickMember(roomId: String, actorId: String, reason: String? = nil) async -> Bool {
+    public func kickMember(
+        roomId: String,
+        actorId: String,
+        reason: String? = nil,
+        expectedSessionEpoch: UInt64? = nil
+    ) async -> Bool {
+        if let expectedSessionEpoch, sessionEpoch != expectedSessionEpoch {
+            return false
+        }
         guard let client else { return false }
         let capturedEpoch = sessionEpoch
         do {
@@ -3025,7 +3121,15 @@ public final class MessengerStore {
     }
 
     @discardableResult
-    public func banMember(roomId: String, actorId: String, reason: String? = nil) async -> Bool {
+    public func banMember(
+        roomId: String,
+        actorId: String,
+        reason: String? = nil,
+        expectedSessionEpoch: UInt64? = nil
+    ) async -> Bool {
+        if let expectedSessionEpoch, sessionEpoch != expectedSessionEpoch {
+            return false
+        }
         guard let client else { return false }
         let capturedEpoch = sessionEpoch
         do {
@@ -3080,7 +3184,13 @@ public final class MessengerStore {
     }
 
     @discardableResult
-    public func resetVirtualContributorConversation(roomId: String) async -> Bool {
+    public func resetVirtualContributorConversation(
+        roomId: String,
+        expectedSessionEpoch: UInt64? = nil
+    ) async -> Bool {
+        if let expectedSessionEpoch, sessionEpoch != expectedSessionEpoch {
+            return false
+        }
         guard let client else { return false }
         let capturedEpoch = sessionEpoch
         isMutatingRoomInfo = true
@@ -3088,8 +3198,12 @@ public final class MessengerStore {
         do {
             try await client.resetVirtualContributorConversation(roomUuid: roomId)
             guard self.sessionEpoch == capturedEpoch else { return false }
+            // Bump `roomSelectionEpoch` so any in-flight pre-reset `hydrateRoomHistory` /
+            // `loadOlderMessages` task awaiting MainActor cannot merge deleted messages back.
             if selectedRoomId == roomId {
+                roomSelectionEpoch &+= 1
                 timeline = []
+                historyNextBatch = nil
                 unreadDividerBeforeEventId = nil
                 pendingUnreadOpenState = nil
                 refreshCachedTimeline(for: roomId)
@@ -3097,7 +3211,9 @@ public final class MessengerStore {
             refreshCachedRooms()
             return true
         } catch {
-            errorBanner = describeError(error)
+            if self.sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
             return false
         }
     }
