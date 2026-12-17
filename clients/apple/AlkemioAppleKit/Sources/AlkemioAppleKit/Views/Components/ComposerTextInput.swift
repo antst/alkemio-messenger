@@ -744,6 +744,46 @@ private final class AlkemioComposerNSTextView: NSTextView {
     }
 }
 
+@MainActor
+private final class AlkemioComposerScrollView: NSScrollView {
+    override func layout() {
+        super.layout()
+        syncDocumentWidth()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncDocumentWidth()
+    }
+
+    func syncDocumentWidth() {
+        let width = contentSize.width
+        guard width > 0, let textView = documentView as? NSTextView else { return }
+        var changed = false
+        if abs(textView.frame.size.width - width) > 0.5 {
+            textView.frame.size.width = width
+            changed = true
+        }
+        if let container = textView.textContainer,
+           abs(container.containerSize.width - width) > 0.5
+        {
+            container.containerSize = NSSize(
+                width: width,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+            changed = true
+        }
+        if changed {
+            if let container = textView.textContainer {
+                textView.layoutManager?.ensureLayout(for: container)
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.invalidateIntrinsicContentSize()
+            }
+        }
+    }
+}
+
 private struct MacComposerTextView: NSViewRepresentable {
     @Binding var text: String
     let contextID: String
@@ -761,8 +801,8 @@ private struct MacComposerTextView: NSViewRepresentable {
         Coordinator(parent: self)
     }
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+    func makeNSView(context: Context) -> AlkemioComposerScrollView {
+        let scrollView = AlkemioComposerScrollView(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
@@ -779,7 +819,10 @@ private struct MacComposerTextView: NSViewRepresentable {
         textContainer.lineFragmentPadding = 0
         layoutManager.addTextContainer(textContainer)
 
-        let textView = AlkemioComposerNSTextView(frame: .zero, textContainer: textContainer)
+        let textView = AlkemioComposerNSTextView(
+            frame: NSRect(x: 0, y: 0, width: 240, height: 24),
+            textContainer: textContainer
+        )
         textView.delegate = context.coordinator
         textView.isRichText = false
         textView.importsGraphics = false
@@ -812,11 +855,12 @@ private struct MacComposerTextView: NSViewRepresentable {
         return scrollView
     }
 
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+    func updateNSView(_ scrollView: AlkemioComposerScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? AlkemioComposerNSTextView else {
             return
         }
+        scrollView.syncDocumentWidth()
         textView.sendKeyBehavior = sendKeyBehavior
         textView.onSend = onSend
         textView.onPasteAttachments = onPasteAttachments
@@ -852,7 +896,7 @@ private struct MacComposerTextView: NSViewRepresentable {
 
     func sizeThatFits(
         _ proposal: ProposedViewSize,
-        nsView scrollView: NSScrollView,
+        nsView scrollView: AlkemioComposerScrollView,
         context: Context
     ) -> CGSize? {
         guard let textView = scrollView.documentView as? NSTextView,
@@ -861,11 +905,20 @@ private struct MacComposerTextView: NSViewRepresentable {
         else {
             return nil
         }
-        let fallbackWidth = scrollView.bounds.width > 40 ? scrollView.bounds.width : 240
-        let targetWidth = max(proposal.width ?? fallbackWidth, 40)
-        if abs(textContainer.containerSize.width - targetWidth) > 0.5 {
+        let currentWidth = scrollView.contentSize.width > 40
+            ? scrollView.contentSize.width
+            : (scrollView.bounds.width > 40 ? scrollView.bounds.width : 240)
+        let proposedWidth: CGFloat
+        if let w = proposal.width, w.isFinite, w > 40 {
+            proposedWidth = w
+        } else {
+            proposedWidth = currentWidth
+        }
+
+        let previousContainerWidth = textContainer.containerSize.width
+        if abs(previousContainerWidth - proposedWidth) > 0.5 {
             textContainer.containerSize = NSSize(
-                width: targetWidth,
+                width: proposedWidth,
                 height: CGFloat.greatestFiniteMagnitude
             )
         }
@@ -882,7 +935,17 @@ private struct MacComposerTextView: NSViewRepresentable {
         let minHeight = ceil(lineHeight + textView.textContainerInset.height * 2)
         let maxHeight = ceil(lineHeight * CGFloat(maxLines) + textView.textContainerInset.height * 2)
         let clampedHeight = min(max(ceil(contentHeight), minHeight), maxHeight)
-        return CGSize(width: targetWidth, height: clampedHeight)
+
+        // Restore the live document width if SwiftUI probed with a different width.
+        if scrollView.contentSize.width > 0,
+           abs(textContainer.containerSize.width - scrollView.contentSize.width) > 0.5
+        {
+            textContainer.containerSize = NSSize(
+                width: scrollView.contentSize.width,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+        }
+        return CGSize(width: proposedWidth, height: clampedHeight)
     }
 
     @MainActor
