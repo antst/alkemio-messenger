@@ -1801,13 +1801,24 @@ impl LocalStore {
                 }
             }
             // Protect concurrently committed live edited rows (e.g. from a foreground read whose
-            // `fg_edit_commit_rev` does not bump `write_rev`): never clobber a verified live edit
-            // with an unbundled raw `/messages` item; enqueue a background edit refresh instead.
+            // `fg_edit_commit_rev` does not bump `write_rev`): preserve the verified edit body
+            // AND `applied_edit_id`, while STILL applying fresh server `reactions` and
+            // `thread_summary` independently of edit-body resolution, and queue a background
+            // edit refresh to confirm/update the edit body.
             if item.content != MessageContent::Redacted
                 && !item.is_edited
                 && !applied_edit_ids.contains_key(&item.id)
-                && load_live_cached_edited_on(&tx, &room_key, &event_key)?.is_some()
+                && let Some((mut fresh, existing_edit_id)) =
+                    load_live_cached_edited_with_id_on(&tx, &room_key, &event_key)?
             {
+                fresh.reactions = item.reactions.clone();
+                fresh.thread_summary = item.thread_summary.clone();
+                let (stored, cleared) =
+                    upsert_message_with_edit_on(&tx, &fresh, Some(existing_edit_id))?;
+                if stored.is_some() {
+                    let _ = bump_event_write_rev_on(&tx, &room_key, &event_key)?;
+                }
+                preview_cleared |= cleared;
                 enqueue_pending_edit_refresh_on(&tx, &room_key, item.id)?;
                 continue;
             }
@@ -2646,9 +2657,10 @@ impl LocalStore {
                 // commit bumped `fg_edit_commit_rev` or `write_rev`.
                 return Ok(EditRefreshCommitOutcome::RetryStaleConflict);
             }
-            // If a fresher foreground history read committed newer reaction aggregates while
-            // this worker was waiting on `/m.replace` (`read_rev > target.history_read_ticket`),
-            // preserve those fresher cached reactions while applying the resolved edit body!
+            // If a fresher foreground history read committed newer reaction aggregates or thread
+            // metadata while this worker was waiting on `/m.replace` (`read_rev > target.history_read_ticket`),
+            // preserve BOTH fresher cached `reactions` AND `thread_summary` while applying the
+            // resolved edit body!
             let mut item_to_store = it.clone();
             if item_to_store.content != MessageContent::Redacted
                 && event_read_rev_exceeds(&tx, &room_key, &event_key, target.history_read_ticket)?
@@ -2664,6 +2676,7 @@ impl LocalStore {
                 && cached_item.content != MessageContent::Redacted
             {
                 item_to_store.reactions = cached_item.reactions;
+                item_to_store.thread_summary = cached_item.thread_summary;
             }
             let (stored, preview_cleared) =
                 upsert_message_with_edit_on(&tx, &item_to_store, applied_edit_id)?;
@@ -2979,16 +2992,6 @@ impl LocalStore {
                 }
                 continue;
             }
-            if failed_set.contains(&item.id) && item.content != MessageContent::Redacted {
-                // Inline `/m.replace` failed or timed out: if SQLite STILL holds a live
-                // non-tombstoned edited row with a verified `applied_edit_id`, leave SQLite
-                // untouched and return that cached row; if absent (cold load, legacy untagged
-                // row, or scrubbed by redaction), fall through to persist the unedited wire item.
-                if let Some(fresh) = load_live_cached_edited_on(&tx, &item_room_key, &event_key)? {
-                    sanitized.push(fresh);
-                    continue;
-                }
-            }
             if item.content != MessageContent::Redacted
                 && let Some(f) = fence
                 && event_read_or_write_rev_exceeds(
@@ -3019,6 +3022,40 @@ impl LocalStore {
                     sanitized.push(fallback);
                 }
                 continue;
+            }
+            if failed_set.contains(&item.id) && item.content != MessageContent::Redacted {
+                // Inline `/m.replace` failed or timed out on a fresh read: if SQLite STILL holds
+                // a live non-tombstoned edited row with a verified `applied_edit_id`, preserve its
+                // edit body AND exact `applied_edit_id` while applying the fresh server `reactions`
+                // and `thread_summary` independently of edit-body resolution!
+                if let Some((mut fresh, existing_edit_id)) =
+                    load_live_cached_edited_with_id_on(&tx, &item_room_key, &event_key)?
+                {
+                    fresh.reactions = item.reactions.clone();
+                    fresh.thread_summary = item.thread_summary.clone();
+                    let (stored, cleared) =
+                        upsert_message_with_edit_on(&tx, &fresh, Some(existing_edit_id))?;
+                    if stored.is_some()
+                        && let Some(f) = fence
+                    {
+                        record_event_read_ticket_on(
+                            &tx,
+                            &item_room_key,
+                            &event_key,
+                            f.read_ticket,
+                        )?;
+                        if rxn_mutated_ids.contains(&item.id) {
+                            let _ = bump_event_write_rev_on(&tx, &item_room_key, &event_key)?;
+                            bumped_rxn_ids.insert(item.id);
+                        }
+                    }
+                    touched_rooms.insert(item.room_id);
+                    if let Some(clean) = stored {
+                        sanitized.push(clean);
+                    }
+                    preview_cleared |= cleared;
+                    continue;
+                }
             }
             let (stored, cleared) = upsert_message_with_edit_on(&tx, item, applied_edit_id)?;
             if stored.is_some()
@@ -5143,13 +5180,47 @@ fn load_safe_cached_message_on(
     Ok(Some(item))
 }
 
+fn load_live_cached_edited_with_id_on(
+    conn: &Connection,
+    room_key: &str,
+    event_key: &str,
+) -> DomainResult<Option<(TimelineItem, MessageId)>> {
+    let cached: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT item_json, applied_edit_id, edit_body_suppressed FROM messages WHERE id = ?1 AND room_id = ?2",
+            params![event_key, room_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((raw, Some(eid_str), edit_body_suppressed)) = cached else {
+        return Ok(None);
+    };
+    if edit_body_suppressed != 0 {
+        return Ok(None);
+    }
+    let Ok(edit_uuid) = Uuid::parse_str(&eid_str) else {
+        return Ok(None);
+    };
+    let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) else {
+        return Ok(None);
+    };
+    if !item.is_edited
+        || item.content == MessageContent::Redacted
+        || is_event_redacted_on(conn, room_key, event_key)?
+        || is_event_redacted_on(conn, room_key, &eid_str)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((item, MessageId(edit_uuid))))
+}
+
 fn load_live_cached_edited_on(
     conn: &Connection,
     room_key: &str,
     event_key: &str,
 ) -> DomainResult<Option<TimelineItem>> {
-    Ok(load_safe_cached_message_on(conn, room_key, event_key)?
-        .filter(|it| it.is_edited && it.content != MessageContent::Redacted))
+    Ok(load_live_cached_edited_with_id_on(conn, room_key, event_key)?.map(|(it, _)| it))
 }
 
 fn sanitize_slice_on(
@@ -5173,8 +5244,10 @@ fn sanitize_slice_on(
             orig.clone()
         } else if failed_set.contains(&item.id)
             && item.content != MessageContent::Redacted
-            && let Some(fresh) = load_live_cached_edited_on(conn, &room_key, &event_key)?
+            && let Some(mut fresh) = load_live_cached_edited_on(conn, &room_key, &event_key)?
         {
+            fresh.reactions = item.reactions.clone();
+            fresh.thread_summary = item.thread_summary.clone();
             fresh
         } else {
             item.clone()
@@ -7304,9 +7377,9 @@ mod tests {
             "sanitize_timeline_items_with_edits must preserve verified cached edit on lookup failure"
         );
 
-        // 1c3. Reconcile transaction protects concurrently committed foreground edits: an
-        //      unbundled raw `/messages` item (`!is_edited`) snapshotted at `event_write_seq`
-        //      MUST NOT overwrite the verified live edited row, and MUST queue a pending refresh!
+        // 1c3. Reconcile transaction protects concurrently committed foreground edits while STILL
+        //      applying fresh server `reactions` and `thread_summary` independently of edit-body
+        //      resolution, and queues a pending edit refresh!
         let pending_before_rec = store.snapshot_pending_edit_refreshes().unwrap();
         let _ = store
             .complete_pending_edit_refresh(pending_before_rec[0], None, None)
@@ -7314,7 +7387,13 @@ mod tests {
         assert!(!store.has_pending_edit_refreshes().unwrap());
         store.mark_rooms_dirty(&[room_id]).unwrap();
         let raw_snap = store.snapshot_dirty_room(room_id).unwrap().unwrap();
-        let raw_unbundled = sample_echo(room_id, msg_id, "raw unbundled reconcile original");
+        let mut raw_unbundled = sample_echo(room_id, msg_id, "raw unbundled reconcile original");
+        raw_unbundled.reactions = vec![ReactionGroup {
+            key: "🎉".into(),
+            count: 3,
+            reacted_by_me: false,
+            my_reaction_event_id: None,
+        }];
         let _ = store
             .complete_room_reconcile(RoomReconcileCommit {
                 room_id,
@@ -7336,9 +7415,16 @@ mod tests {
                 && matches!(&stored_after_raw_rec.content, MessageContent::Text(b) if b.plain == "newer foreground edit"),
             "unbundled reconcile item must not clobber concurrently committed verified live edit"
         );
+        assert_eq!(
+            stored_after_raw_rec.reactions.len(),
+            1,
+            "reconcile must apply fresh reaction counts onto live edited row independently of edit-body resolution"
+        );
+        assert_eq!(stored_after_raw_rec.reactions[0].key, "🎉");
+        assert_eq!(stored_after_raw_rec.reactions[0].count, 3);
         assert!(
             store.has_pending_edit_refreshes().unwrap(),
-            "skipping raw reconcile overwrite of live edit must queue a pending edit refresh"
+            "preserving live edit during raw reconcile must queue a pending edit refresh"
         );
 
         // 1c4. Legacy pre-migration edited rows with `applied_edit_id IS NULL`:
@@ -7910,8 +7996,15 @@ mod tests {
             .unwrap();
         let older_sp_fence = store.snapshot_room_read_fence(room_id).unwrap();
         let cur_sp_fence = store.snapshot_room_read_fence(room_id).unwrap();
-        let wire_sp_parent = sample_echo(room_id, sp_rxn_parent_id, "unedited wire original");
-        let _ = store
+        let mut wire_sp_parent = sample_echo(room_id, sp_rxn_parent_id, "unedited wire original");
+        // Fresh history page carries corrected reaction count (`count = 1`) even though `/m.replace` failed!
+        wire_sp_parent.reactions = vec![ReactionGroup {
+            key: "👍".into(),
+            count: 1,
+            reacted_by_me: false,
+            my_reaction_event_id: None,
+        }];
+        let (cur_sp_out, _) = store
             .upsert_messages_batch_fenced_with_page_events(
                 room_id,
                 cur_sp_fence,
@@ -7925,6 +8018,16 @@ mod tests {
                 &[sp_rxn_event_id],
             )
             .unwrap();
+        assert!(
+            cur_sp_out[0].is_edited
+                && matches!(&cur_sp_out[0].content, MessageContent::Text(b) if b.plain == "verified edit + reaction"),
+            "failed /m.replace must preserve verified cached edit body"
+        );
+        assert_eq!(
+            cur_sp_out[0].reactions[0].count, 1,
+            "failed /m.replace must STILL apply fresh server reaction count independently of edit lookup"
+        );
+        assert!(!cur_sp_out[0].reactions[0].reacted_by_me);
         let mut stale_sp_parent = sample_echo(room_id, sp_rxn_parent_id, "unedited wire original");
         stale_sp_parent.reactions = vec![ReactionGroup {
             key: "👍".into(),
@@ -8153,6 +8256,12 @@ mod tests {
             reacted_by_me: false,
             my_reaction_event_id: None,
         }];
+        ew_fg_fresh_rxn.thread_summary = Some(alkemio_domain::ThreadSummary {
+            reply_count: 1,
+            latest_reply_id: Some(MessageId(Uuid::new_v4())),
+            latest_reply_ts_ms: Some(9000),
+            has_unread: true,
+        });
         let _ = store
             .upsert_messages_batch_fenced(
                 room_id,
@@ -8172,6 +8281,7 @@ mod tests {
             reacted_by_me: false,
             my_reaction_event_id: None,
         }];
+        ew_resolved.thread_summary = None;
         let _ = store
             .complete_pending_edit_refresh(ew_pending, Some(&ew_resolved), Some(ew_edit_id))
             .unwrap();
@@ -8184,6 +8294,11 @@ mod tests {
         assert_eq!(
             ew_after.reactions[0].count, 4,
             "edit worker must preserve fresher reaction aggregates committed by a newer foreground history read"
+        );
+        assert_eq!(
+            ew_after.thread_summary.as_ref().map(|t| t.reply_count),
+            Some(1),
+            "edit worker must preserve fresher thread_summary committed by a newer foreground history read"
         );
         store.delete_message(ew_msg_id).unwrap();
         store.delete_message(rxn_parent_id).unwrap();
