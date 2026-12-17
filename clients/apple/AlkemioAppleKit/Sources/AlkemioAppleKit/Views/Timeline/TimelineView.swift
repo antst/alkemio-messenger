@@ -614,9 +614,14 @@ public struct TimelineView: View {
                                 composerInsertion = nil
                             }
                         },
-                        isInsertionStillValid: { req in
-                            composerInsertion?.id == req.id
-                                && req.contextID == "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")"
+                        isInsertionStillValid: { req, nativeText in
+                            guard composerInsertion?.id == req.id,
+                                  let roomId = store.selectedRoomId,
+                                  req.contextID == "\(store.sessionEpoch)|\(roomId)",
+                                  store.currentDraftRevision(roomId: roomId) == req.draftRevision,
+                                  nativeText == store.composerText
+                            else { return false }
+                            return true
                         },
                         onTextEdited: { newValue, edit in
                             store.onComposerTextChanged(newValue, edit: edit)
@@ -646,10 +651,13 @@ public struct TimelineView: View {
                     .help("Insert emoji")
                     .popover(isPresented: $showComposerEmojiPicker, arrowEdge: .top) {
                         EmojiPickerView { emoji in
-                            composerInsertion = ComposerInsertionRequest(
-                                text: emoji,
-                                contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")"
-                            )
+                            if let roomId = store.selectedRoomId {
+                                composerInsertion = ComposerInsertionRequest(
+                                    text: emoji,
+                                    contextID: "\(store.sessionEpoch)|\(roomId)",
+                                    draftRevision: store.currentDraftRevision(roomId: roomId)
+                                )
+                            }
                             showComposerEmojiPicker = false
                         }
                     }

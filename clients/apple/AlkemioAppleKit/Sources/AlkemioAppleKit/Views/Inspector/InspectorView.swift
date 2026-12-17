@@ -203,12 +203,16 @@ public struct InspectorView: View {
                                 threadInsertion = nil
                             }
                         },
-                        isInsertionStillValid: { req in
+                        isInsertionStillValid: { req, nativeText in
                             guard threadInsertion?.id == req.id,
+                                  let roomId = store.selectedRoomId,
                                   case .thread(let activeRoot) = store.inspectorMode,
-                                  activeRoot == rootId
+                                  activeRoot == rootId,
+                                  req.contextID == "\(store.sessionEpoch)|\(roomId)|\(rootId)",
+                                  store.currentDraftRevision(roomId: roomId, threadRootId: rootId) == req.draftRevision,
+                                  nativeText == store.threadComposerText
                             else { return false }
-                            return req.contextID == "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")|\(rootId)"
+                            return true
                         },
                         onTextEdited: { newValue, edit in
                             store.onThreadComposerTextChanged(newValue, edit: edit)
@@ -237,10 +241,13 @@ public struct InspectorView: View {
                     .help("Insert emoji")
                     .popover(isPresented: $showThreadEmojiPicker, arrowEdge: .top) {
                         EmojiPickerView { emoji in
-                            threadInsertion = ComposerInsertionRequest(
-                                text: emoji,
-                                contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")|\(rootId)"
-                            )
+                            if let roomId = store.selectedRoomId {
+                                threadInsertion = ComposerInsertionRequest(
+                                    text: emoji,
+                                    contextID: "\(store.sessionEpoch)|\(roomId)|\(rootId)",
+                                    draftRevision: store.currentDraftRevision(roomId: roomId, threadRootId: rootId)
+                                )
+                            }
                             showThreadEmojiPicker = false
                         }
                     }

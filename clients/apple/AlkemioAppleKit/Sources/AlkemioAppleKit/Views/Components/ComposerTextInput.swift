@@ -305,16 +305,24 @@ public enum ComposerFormatting {
 }
 
 /// Token triggering insertion of a string (e.g., picked emoji) at the composer's current caret,
-/// bound to `contextID` so remounting a different room or thread can never replay a stale token.
+/// bound to `contextID` and `draftRevision` so remounting, sending, or editing can never replay
+/// a stale token onto a newer draft.
 public struct ComposerInsertionRequest: Equatable, Sendable {
     public let id: UUID
     public let text: String
     public let contextID: String
+    public let draftRevision: UInt64
 
-    public init(id: UUID = UUID(), text: String, contextID: String = "") {
+    public init(
+        id: UUID = UUID(),
+        text: String,
+        contextID: String = "",
+        draftRevision: UInt64 = 0
+    ) {
         self.id = id
         self.text = text
         self.contextID = contextID
+        self.draftRevision = draftRevision
     }
 }
 
@@ -342,7 +350,7 @@ public struct ComposerTextInput: View {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onConsumeInsertion: ((UUID) -> Void)?
-    let isInsertionStillValid: ((ComposerInsertionRequest) -> Bool)?
+    let isInsertionStillValid: ((ComposerInsertionRequest, String) -> Bool)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
@@ -362,7 +370,7 @@ public struct ComposerTextInput: View {
         fontSize: CGFloat = 14,
         insertionRequest: ComposerInsertionRequest? = nil,
         onConsumeInsertion: ((UUID) -> Void)? = nil,
-        isInsertionStillValid: ((ComposerInsertionRequest) -> Bool)? = nil,
+        isInsertionStillValid: ((ComposerInsertionRequest, String) -> Bool)? = nil,
         onTextChanged: ((String) -> Void)? = nil,
         onTextEdited: ((String, TextEditRange?) -> Void)? = nil,
         onPasteAttachments: (([PastedAttachment]) -> Void)? = nil,
@@ -864,7 +872,7 @@ private struct MacComposerTextView: NSViewRepresentable {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onConsumeInsertion: ((UUID) -> Void)?
-    let isInsertionStillValid: ((ComposerInsertionRequest) -> Bool)?
+    let isInsertionStillValid: ((ComposerInsertionRequest, String) -> Bool)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
@@ -992,15 +1000,18 @@ private struct MacComposerTextView: NSViewRepresentable {
             let coordinator = context.coordinator
             coordinator.pendingInsertionTask?.cancel()
             coordinator.pendingInsertionTask = Task { @MainActor [weak textView] in
+                defer { coordinator.pendingInsertionTask = nil }
                 guard !Task.isCancelled,
                       !coordinator.isDismantled,
                       let textView,
-                      coordinator.lastContextID == expectedContextID,
-                      coordinator.parent.isInsertionStillValid?(req) ?? true
+                      coordinator.lastContextID == expectedContextID
                 else { return }
+                guard coordinator.parent.isInsertionStillValid?(req, textView.string) ?? true else {
+                    coordinator.parent.onConsumeInsertion?(req.id)
+                    return
+                }
                 textView.insertTextAtCaret(req.text)
                 coordinator.parent.onConsumeInsertion?(req.id)
-                coordinator.pendingInsertionTask = nil
             }
         }
         scrollView.syncDocumentWidthAndHeight()
@@ -1085,7 +1096,7 @@ private struct IOSComposerTextView: UIViewRepresentable {
     let fontSize: CGFloat
     let insertionRequest: ComposerInsertionRequest?
     let onConsumeInsertion: ((UUID) -> Void)?
-    let isInsertionStillValid: ((ComposerInsertionRequest) -> Bool)?
+    let isInsertionStillValid: ((ComposerInsertionRequest, String) -> Bool)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
 
@@ -1135,13 +1146,17 @@ private struct IOSComposerTextView: UIViewRepresentable {
             let coordinator = context.coordinator
             coordinator.pendingInsertionTask?.cancel()
             coordinator.pendingInsertionTask = Task { @MainActor [weak textView] in
+                defer { coordinator.pendingInsertionTask = nil }
                 guard !Task.isCancelled,
                       !coordinator.isDismantled,
                       let textView,
-                      coordinator.lastContextID == expectedContextID,
-                      coordinator.parent.isInsertionStillValid?(req) ?? true
+                      coordinator.lastContextID == expectedContextID
                 else { return }
                 let current = textView.text ?? ""
+                guard coordinator.parent.isInsertionStillValid?(req, current) ?? true else {
+                    coordinator.parent.onConsumeInsertion?(req.id)
+                    return
+                }
                 let targetRange = textView.selectedTextRange
                     ?? textView.textRange(from: textView.endOfDocument, to: textView.endOfDocument)
                 let editRange: TextEditRange
@@ -1171,7 +1186,6 @@ private struct IOSComposerTextView: UIViewRepresentable {
                 coordinator.commitChange(newValue: updated, edit: editRange)
                 coordinator.parent.onConsumeInsertion?(req.id)
                 textView.invalidateIntrinsicContentSize()
-                coordinator.pendingInsertionTask = nil
             }
         }
         textView.invalidateIntrinsicContentSize()

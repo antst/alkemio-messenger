@@ -1410,6 +1410,15 @@ public final class MessengerStore {
 
     // MARK: - Composer, Drafts & Messaging
 
+    /// Monotonic draft revision for a room's main or thread composer, incremented on every text
+    /// change, send, edit, or mode transition so deferred UI insertions can detect stale drafts.
+    public func currentDraftRevision(roomId: String, threadRootId: String? = nil) -> UInt64 {
+        if let threadRootId {
+            return threadDraftRevisions[threadDraftKey(roomId: roomId, rootId: threadRootId)] ?? 0
+        }
+        return roomDraftRevisions[roomId] ?? 0
+    }
+
     public func onComposerTextChanged(_ newText: String, edit: TextEditRange? = nil) {
         let oldText = composerText
         composerText = newText
