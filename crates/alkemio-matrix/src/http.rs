@@ -191,9 +191,15 @@ impl MatrixHttp {
             .map_err(|e| DomainError::Network(format!("external POST {url} failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
             let text = resp.text().await.unwrap_or_default();
+            let summary = summarize_http_error(status, content_type.as_deref(), &text);
             return Err(DomainError::Protocol(format!(
-                "external POST {url} returned HTTP {status}: {text}"
+                "external POST {url} failed: {summary}"
             )));
         }
         resp.json::<T>()
@@ -237,6 +243,17 @@ async fn check_matrix_status(resp: reqwest::Response) -> DomainResult<reqwest::R
         return Ok(resp);
     }
 
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let header_retry_after_ms = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_ms);
+
     let body_text = resp.text().await.unwrap_or_default();
     let parsed: Option<MatrixErrorBody> = serde_json::from_str(&body_text).ok();
     let errcode = parsed
@@ -247,11 +264,14 @@ async fn check_matrix_status(resp: reqwest::Response) -> DomainResult<reqwest::R
         .as_ref()
         .and_then(|b| b.error.clone())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("HTTP {status}: {body_text}"));
+        .unwrap_or_else(|| summarize_http_error(status, content_type.as_deref(), &body_text));
 
     if status == StatusCode::TOO_MANY_REQUESTS || errcode == "M_LIMIT_EXCEEDED" {
         return Err(DomainError::RateLimited {
-            retry_after_ms: parsed.and_then(|b| b.retry_after_ms).unwrap_or(1000),
+            retry_after_ms: parsed
+                .and_then(|b| b.retry_after_ms)
+                .or(header_retry_after_ms)
+                .unwrap_or(1000),
         });
     }
 
@@ -259,9 +279,64 @@ async fn check_matrix_status(resp: reqwest::Response) -> DomainResult<reqwest::R
         StatusCode::UNAUTHORIZED => DomainError::Unauthenticated(message),
         StatusCode::FORBIDDEN => DomainError::Forbidden(message),
         StatusCode::NOT_FOUND => DomainError::NotFound(message),
-        StatusCode::SERVICE_UNAVAILABLE => DomainError::Unavailable(message),
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => {
+            if let Some(ms) = header_retry_after_ms {
+                let secs = ms.div_ceil(1000).max(1);
+                DomainError::Unavailable(format!("{message} (retry after {secs}s)"))
+            } else {
+                DomainError::Unavailable(message)
+            }
+        }
         _ => DomainError::Protocol(format!("{errcode} {message}").trim().to_string()),
     })
+}
+
+/// Parses an integer-seconds `Retry-After` HTTP header value into milliseconds (clamped to 60s).
+fn parse_retry_after_ms(raw: &str) -> Option<u64> {
+    let secs: u64 = raw.trim().parse().ok()?;
+    Some(secs.saturating_mul(1000).min(60_000))
+}
+
+/// Summarizes non-JSON HTTP error bodies cleanly so raw HTML pages (e.g. Traefik/Alkemio
+/// `<!doctype html><html lang="en" data-alkemio-maintenance>`) never leak into UI banners.
+pub(crate) fn summarize_http_error(
+    status: StatusCode,
+    content_type: Option<&str>,
+    body: &str,
+) -> String {
+    let trimmed = body.trim();
+    let lower_ct = content_type.map(str::to_ascii_lowercase);
+    let prefix: String = trimmed
+        .chars()
+        .take(15)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let is_html = lower_ct
+        .as_deref()
+        .is_some_and(|ct| ct.contains("text/html") || ct.contains("application/xhtml"))
+        || prefix.starts_with("<!doctype html")
+        || prefix.starts_with("<html");
+
+    if is_html {
+        if body.contains("data-alkemio-maintenance") {
+            return format!(
+                "Server temporarily unavailable (HTTP {} — maintenance)",
+                status.as_u16()
+            );
+        }
+        return format!("Server error (HTTP {status})");
+    }
+
+    if trimmed.is_empty() {
+        return format!("HTTP {status}");
+    }
+
+    if trimmed.chars().count() > 512 {
+        let truncated: String = trimmed.chars().take(512).collect();
+        format!("HTTP {status}: {truncated}…")
+    } else {
+        format!("HTTP {status}: {trimmed}")
+    }
 }
 
 async fn parse_json_response<T: DeserializeOwned>(resp: reqwest::Response) -> DomainResult<T> {

@@ -7,9 +7,10 @@ use std::time::Duration;
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{
     ActorId, AuthSession, DeviceId, DomainError, DomainResult, LiveKitJoinCredentials,
-    MatrixIdCodec, MediaVariant, MessageBody, MessageId, PresenceState, RoomCapabilities, RoomId,
-    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SyncStatus, TimelineItem,
-    TimelinePage, UserDirectoryEntry,
+    MatrixIdCodec, MediaVariant, MessageBody, MessageId, ObservedActorProfile, PresenceState,
+    RoomCapabilities, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults,
+    SyncStatus, TimelineItem, TimelinePage, UserDirectoryEntry, compute_avatar_color_index,
+    compute_avatar_monogram, compute_group_avatar_monogram,
 };
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::authentication::matrix::MatrixSession;
@@ -19,7 +20,7 @@ use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::ruma::events::{AnySyncTimelineEvent, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{DeviceId as RumaDeviceId, OwnedUserId};
-use matrix_sdk::{Client, Room, RoomState, SessionMeta, SessionTokens};
+use matrix_sdk::{Client, Room, RoomDisplayName, RoomState, SessionMeta, SessionTokens};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 use tracing::{debug, info, warn};
@@ -37,7 +38,7 @@ pub mod search;
 pub use calls::PreparedCallJoin;
 pub use events::FetchedEventInfo;
 pub use http::{WhoAmI, fetch_whoami};
-pub use messaging::{MessagesBackfillPage, SendMediaRequest};
+pub use messaging::{MessagesBackfillPage, RawReactionEvent, SendMediaRequest};
 
 pub type RoomRelationLink = (RoomId, MessageId, MessageId, bool);
 
@@ -53,6 +54,9 @@ pub struct SyncUpdateBatch {
     /// Main-timeline `m.read` receipt event IDs from other room members (`user != self`)
     /// observed via Sliding Sync `extensions.receipts`, keyed by `RoomId`.
     pub peer_read_events_by_room: HashMap<RoomId, Vec<MessageId>>,
+    /// Actor display names and Matrix `mxc://` avatars observed from Sliding Sync `heroes`
+    /// and `m.room.member` events so `alkemio-store` hydrates timeline senders immediately.
+    pub observed_profiles: Vec<ObservedActorProfile>,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
@@ -106,6 +110,8 @@ pub struct MatrixAdapter {
     /// Collects `(RoomId, redacted_reaction_event_id)` for redacted `m.reaction` events
     /// observed in Sliding Sync whose parent link was already stripped by the server.
     pending_redacted_reactions: Arc<AsyncMutex<Vec<(RoomId, MessageId)>>>,
+    /// Collects actor profile observations from live `m.room.member` events.
+    pending_observed_profiles: Arc<AsyncMutex<Vec<ObservedActorProfile>>>,
 }
 
 impl MatrixAdapter {
@@ -182,6 +188,7 @@ impl MatrixAdapter {
             pending_relation_links: Arc::new(AsyncMutex::new(Vec::new())),
             pending_redactions: Arc::new(AsyncMutex::new(Vec::new())),
             pending_redacted_reactions: Arc::new(AsyncMutex::new(Vec::new())),
+            pending_observed_profiles: Arc::new(AsyncMutex::new(Vec::new())),
         }
     }
 
@@ -314,6 +321,7 @@ impl MatrixAdapter {
         let relation_links = self.pending_relation_links.clone();
         let pending_redactions = self.pending_redactions.clone();
         let pending_redacted_reactions = self.pending_redacted_reactions.clone();
+        let pending_observed_profiles = self.pending_observed_profiles.clone();
         let latest_previews = self.latest_preview_by_room.clone();
         let codec_targets = self.codec.clone();
         client.add_event_handler(move |raw: Raw<AnySyncTimelineEvent>, room: Room| {
@@ -321,6 +329,7 @@ impl MatrixAdapter {
             let relation_links = relation_links.clone();
             let pending_redactions = pending_redactions.clone();
             let pending_redacted_reactions = pending_redacted_reactions.clone();
+            let pending_observed_profiles = pending_observed_profiles.clone();
             let latest_previews = latest_previews.clone();
             let codec = codec_targets.clone();
             async move {
@@ -330,6 +339,39 @@ impl MatrixAdapter {
                 let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
                     return;
                 };
+                if val.get("type").and_then(Value::as_str) == Some("m.room.member")
+                    && val
+                        .get("unsigned")
+                        .and_then(|u| u.get("redacted_because"))
+                        .is_none()
+                    && let Some(state_key) = val.get("state_key").and_then(Value::as_str)
+                    && let Ok(actor_id) = codec.parse_user(state_key)
+                    && let Some(content) = val.get("content")
+                    && content.get("membership").and_then(Value::as_str) == Some("join")
+                {
+                    let display_name = content
+                        .get("displayname")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let avatar_mxc = content
+                        .get("avatar_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    if display_name.is_some() || avatar_mxc.is_some() {
+                        pending_observed_profiles
+                            .lock()
+                            .await
+                            .push(ObservedActorProfile {
+                                actor_id,
+                                display_name,
+                                avatar_mxc,
+                            });
+                    }
+                }
                 if let Some((rel_id, target_id, is_reaction)) =
                     events::extract_relation_link(&codec, &val)
                 {
@@ -695,7 +737,7 @@ impl MatrixAdapter {
                                         guard.drain().collect()
                                     };
                                     dirty_projection.extend(receipt_dirty.iter().copied());
-                                    let (rooms, sdk_rooms_count) = self
+                                    let (rooms, sdk_rooms_count, mut observed_profiles) = self
                                         .snapshot_rooms_incremental(
                                             &client,
                                             &mut projected_cache,
@@ -703,6 +745,10 @@ impl MatrixAdapter {
                                             false,
                                         )
                                         .await;
+                                    {
+                                        let mut guard = self.pending_observed_profiles.lock().await;
+                                        observed_profiles.extend(guard.drain(..));
+                                    }
                                     let snapshot_ms = snap_started.elapsed().as_millis();
                                     let joined_set: HashSet<RoomId> =
                                         rooms.iter().map(|r| r.id).collect();
@@ -777,6 +823,7 @@ impl MatrixAdapter {
                                         redacted_events,
                                         redacted_reactions,
                                         peer_read_events_by_room,
+                                        observed_profiles,
                                     })
                                     .await;
                                     if *shutdown.borrow() {
@@ -840,10 +887,11 @@ impl MatrixAdapter {
         cache: &mut HashMap<RoomId, Option<RoomSummary>>,
         dirty_rooms: &HashSet<RoomId>,
         include_non_conversations: bool,
-    ) -> (Vec<RoomSummary>, usize) {
+    ) -> (Vec<RoomSummary>, usize, Vec<ObservedActorProfile>) {
         let all_sdk_rooms = client.rooms();
         let sdk_count = all_sdk_rooms.len();
         let mut live_joined = HashSet::with_capacity(sdk_count);
+        let mut observed_profiles = Vec::new();
 
         for room in all_sdk_rooms {
             if room.state() != RoomState::Joined || room.is_space() {
@@ -854,8 +902,15 @@ impl MatrixAdapter {
             };
             live_joined.insert(id);
             if !cache.contains_key(&id) || dirty_rooms.contains(&id) {
-                let projected = self.project_room(&room).await;
-                cache.insert(id, projected);
+                match self.project_room(&room).await {
+                    Some((projected, profiles)) => {
+                        observed_profiles.extend(profiles);
+                        cache.insert(id, Some(projected));
+                    }
+                    None => {
+                        cache.insert(id, None);
+                    }
+                }
             }
         }
         cache.retain(|rid, _| live_joined.contains(rid));
@@ -871,10 +926,10 @@ impl MatrixAdapter {
                 .cmp(&a.is_pinned)
                 .then_with(|| b.last_message_ts_ms.cmp(&a.last_message_ts_ms))
         });
-        (out, sdk_count)
+        (out, sdk_count, observed_profiles)
     }
 
-    async fn project_room(&self, room: &Room) -> Option<RoomSummary> {
+    async fn project_room(&self, room: &Room) -> Option<(RoomSummary, Vec<ObservedActorProfile>)> {
         let raw_id = room.room_id().as_str();
         let id = self.codec.parse_room(raw_id).ok()?;
 
@@ -897,11 +952,71 @@ impl MatrixAdapter {
             RoomKind::Group
         };
 
-        let title = room
-            .display_name()
-            .await
-            .map(|n| n.to_string())
-            .unwrap_or_else(|_| raw_id.to_string());
+        let display_name = room.display_name().await.ok();
+        let title = display_name
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| raw_id.to_string());
+
+        let heroes = room.heroes();
+        let mut observed_profiles = Vec::with_capacity(heroes.len());
+        for hero in &heroes {
+            if let Ok(actor_id) = self.codec.parse_user(hero.user_id.as_str()) {
+                let display_name = hero
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let avatar_mxc = hero
+                    .avatar_url
+                    .as_ref()
+                    .map(|u| u.as_str().trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if display_name.is_some() || avatar_mxc.is_some() {
+                    observed_profiles.push(ObservedActorProfile {
+                        actor_id,
+                        display_name,
+                        avatar_mxc,
+                    });
+                }
+            }
+        }
+
+        // For direct conversations, `alkem-io/server-go` has no `m.room.avatar` state event;
+        // instead Sliding Sync populates `heroes[].avatar_url` with the peer's Matrix profile
+        // avatar. Fall back to the peer hero's avatar so DMs show real photos on launch.
+        let mut avatar_mxc = room.avatar_url().map(|u| u.to_string());
+        if avatar_mxc.is_none() && kind == RoomKind::Direct {
+            avatar_mxc = heroes
+                .iter()
+                .find(|h| h.user_id.as_str() != self.matrix_user_id && h.avatar_url.is_some())
+                .or_else(|| heroes.iter().find(|h| h.avatar_url.is_some()))
+                .and_then(|h| h.avatar_url.as_ref().map(|u| u.to_string()));
+        }
+
+        // Unnamed dynamic groups compute their monogram from the first letter of each hero's
+        // first name (up to 3 letters, e.g. "EP" / "ASB"); DMs and named groups use standard
+        // 1–2 letter initials.
+        let is_calculated_group =
+            kind == RoomKind::Group && matches!(display_name, Some(RoomDisplayName::Calculated(_)));
+        let avatar_monogram = if is_calculated_group {
+            let hero_names: Vec<&str> = heroes
+                .iter()
+                .filter(|h| h.user_id.as_str() != self.matrix_user_id)
+                .map(|h| {
+                    h.display_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| h.user_id.localpart())
+                })
+                .collect();
+            compute_group_avatar_monogram(&hero_names, &title)
+        } else {
+            compute_avatar_monogram(&title)
+        };
+        let avatar_color_index = compute_avatar_color_index(&id.0.to_string());
 
         let unread = room.unread_notification_counts();
         let preview = self.latest_preview_by_room.read().await.get(&id).cloned();
@@ -932,35 +1047,40 @@ impl MatrixAdapter {
             .and_then(|raw| raw.deserialize().ok())
             .and_then(|ev| self.codec.parse_event(ev.content.event_id.as_str()).ok());
 
-        Some(RoomSummary {
-            id,
-            matrix_room_id: raw_id.to_string(),
-            kind,
-            title,
-            topic: room.topic(),
-            avatar_mxc: room.avatar_url().map(|u| u.to_string()),
-            unread_count: unread.notification_count as u32,
-            highlight_count: unread.highlight_count as u32,
-            last_message_id: preview.as_ref().map(|p| p.id),
-            last_message_preview: preview.map(|p| p.preview),
-            last_message_ts_ms,
-            typing_actors,
-            is_pinned: room.is_favourite(),
-            is_muted: false,
-            is_archived: room.is_low_priority(),
-            draft_text: None,
-            peer_presence: None,
-            fully_read_event_id,
-            fully_read_up_to_ts_ms: None,
-            peer_read_event_id: None,
-            peer_read_up_to_ts_ms: None,
-            context: None,
-            capabilities: RoomCapabilities {
-                can_send_message: true,
-                can_react: true,
-                ..RoomCapabilities::default()
+        Some((
+            RoomSummary {
+                id,
+                matrix_room_id: raw_id.to_string(),
+                kind,
+                title,
+                topic: room.topic(),
+                avatar_mxc,
+                avatar_monogram,
+                avatar_color_index,
+                unread_count: unread.notification_count as u32,
+                highlight_count: unread.highlight_count as u32,
+                last_message_id: preview.as_ref().map(|p| p.id),
+                last_message_preview: preview.map(|p| p.preview),
+                last_message_ts_ms,
+                typing_actors,
+                is_pinned: room.is_favourite(),
+                is_muted: false,
+                is_archived: room.is_low_priority(),
+                draft_text: None,
+                peer_presence: None,
+                fully_read_event_id,
+                fully_read_up_to_ts_ms: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
+                context: None,
+                capabilities: RoomCapabilities {
+                    can_send_message: true,
+                    can_react: true,
+                    ..RoomCapabilities::default()
+                },
             },
-        })
+            observed_profiles,
+        ))
     }
 
     // Convenience forwarding helpers used by `alkemio-core`
@@ -1096,6 +1216,16 @@ impl MatrixAdapter {
     ) -> DomainResult<TimelinePage> {
         self.messaging()
             .fetch_thread_replies(room_id, root_id, from, limit)
+            .await
+    }
+
+    pub async fn fetch_reaction_events(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+    ) -> DomainResult<Vec<messaging::RawReactionEvent>> {
+        self.messaging()
+            .fetch_reaction_events(room_id, target_id)
             .await
     }
 

@@ -1,6 +1,7 @@
 use alkemio_domain::{
     ActorId, CallSummary, MatrixIdCodec, MediaAttachment, Mentions, MessageBody, MessageContent,
     MessageId, ReactionGroup, ReplyPreview, RoomId, SendState, ThreadSummary, TimelineItem,
+    compute_avatar_color_index, compute_avatar_monogram,
 };
 use serde_json::Value;
 
@@ -97,6 +98,7 @@ pub fn decode_timeline_event(
     let thread_summary = decode_thread_summary(codec, unsigned);
     let reactions = decode_reactions(codec, my_actor_id, unsigned);
 
+    let sender_seed = sender_id.0.to_string();
     Some(TimelineItem {
         id,
         matrix_event_id: event_id_str.to_string(),
@@ -104,6 +106,8 @@ pub fn decode_timeline_event(
         sender_id,
         sender_name: None,
         sender_avatar_mxc: None,
+        sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
+        sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
         timestamp_ms: ts_ms,
         content,
         is_edited,

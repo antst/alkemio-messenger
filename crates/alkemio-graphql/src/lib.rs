@@ -4,7 +4,7 @@ use alkemio_auth::TokenProvider;
 use alkemio_domain::{
     ActorCapabilities, ActorId, ActorKind, ActorLink, ActorLocation, ActorProfile, AgentKind,
     DomainError, DomainResult, PushSubscriptionInfo, PushTransport, RoomCapabilities, RoomId,
-    UpdateActorProfileInput, ViewerProfile,
+    UpdateActorProfileInput, ViewerProfile, compute_avatar_color_index, compute_avatar_monogram,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -611,11 +611,15 @@ impl AlkemioGraphqlClient {
                     ));
                 }
                 403 => return Err((DomainError::SecondFactorRequired, Some(token))),
-                503 => {
-                    return Err((
-                        DomainError::Unavailable("graphql backend unavailable".into()),
-                        Some(token),
-                    ));
+                502..=504 => {
+                    let status_code = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    let msg = if body.contains("data-alkemio-maintenance") {
+                        format!("Server temporarily unavailable (HTTP {status_code} — maintenance)")
+                    } else {
+                        format!("Server temporarily unavailable (HTTP {status_code})")
+                    };
+                    return Err((DomainError::Unavailable(msg), Some(token)));
                 }
                 s if !(200..300).contains(&s) => {
                     return Err((
@@ -805,6 +809,15 @@ impl WireActorNode {
             })
             .collect();
 
+        let id_str = id.to_string();
+        let label = display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.handle.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(&id_str);
+        let avatar_monogram = compute_avatar_monogram(label);
+        let avatar_color_index = compute_avatar_color_index(&id_str);
+
         Ok(ActorProfile {
             id: ActorId(id),
             is_self: false,
@@ -816,6 +829,8 @@ impl WireActorNode {
             description,
             avatar_file_id,
             avatar_mxc_uri: None,
+            avatar_monogram,
+            avatar_color_index,
             location,
             first_name: self.first_name,
             last_name: self.last_name,

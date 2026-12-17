@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use alkemio_domain::{
     ActorId, DomainError, DomainResult, MatrixIdCodec, PresenceState, RoomId, RoomMember,
-    RoomMemberRole, UserDirectoryEntry,
+    RoomMemberRole, UserDirectoryEntry, compute_avatar_color_index, compute_avatar_monogram,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,11 +68,20 @@ impl<'a> RoomOps<'a> {
             .into_iter()
             .filter_map(|row| {
                 let actor_id = self.codec.parse_user(&row.user_id).ok()?;
+                let label = row
+                    .display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&row.user_id);
+                let avatar_monogram = compute_avatar_monogram(label);
+                let avatar_color_index = compute_avatar_color_index(&actor_id.0.to_string());
                 Some(UserDirectoryEntry {
                     actor_id,
                     matrix_user_id: row.user_id,
                     display_name: row.display_name,
                     avatar_mxc: row.avatar_url,
+                    avatar_monogram,
+                    avatar_color_index,
                 })
             })
             .collect())
@@ -172,11 +181,20 @@ impl<'a> RoomOps<'a> {
                     .and_then(|m| m.get(&user_id))
                     .and_then(Value::as_i64)
                     .unwrap_or(default_pl);
+                let label = profile
+                    .display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&user_id);
+                let avatar_monogram = compute_avatar_monogram(label);
+                let avatar_color_index = compute_avatar_color_index(&actor_id.0.to_string());
                 Some(RoomMember {
                     actor_id,
                     matrix_user_id: user_id,
                     display_name: profile.display_name,
                     avatar_mxc: profile.avatar_url,
+                    avatar_monogram,
+                    avatar_color_index,
                     role: RoomMemberRole::from_power_level(level),
                     presence: PresenceState::Offline,
                 })

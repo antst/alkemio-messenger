@@ -40,10 +40,10 @@
 - **Why:** `internal/adapter/matrixclient/send_content.go` currently rejects `org.matrix.msc3245.voice` and `format`/`formatted_body` on media messages (`DecodeStrictJSON`).
 - **Behavior in `amsg` until merged:** `alkemio-matrix` strictly omits those fields on media sends so every upload/send succeeds against pinned `server-go`.
 
-## 5. Unified Mentions (`alkem-io/server-go#232`) (Waiting on Alkemio)
+## 5. Unified Mentions (`alkem-io/server-go#232`)
 
-- **Status:** Tracked at `https://github.com/alkem-io/server-go/issues/232`.
-- **Plan:** `amsg` waits for `#232` to standardize on `m.mentions.user_ids` + `https://matrix.to/#/@<uuid>:<server>` pills; no legacy `[@Name](/user/slug)` compatibility code will be built into `amsg`.
+- **Status:** Shipped on `alkem-io/server-go develop` (verified against `internal/adapter/matrixclient/send_content.go` `1b8768b` — accepts `m.mentions` with strict JSON fields `user_ids` and `room` on `sendText`, `sendMedia`, and `editText` `m.new_content`, rejecting unknown fields, `null`s, non-UUIDs, and duplicate `user_ids`).
+- **Behavior in `alkemio`:** `alkemio-matrix` deduplicates `user_ids`, omits `"user_ids"` when empty and `"room"` when `false`, and omits `"m.mentions"` completely when empty so older production servers without `#232` remain 100% compatible; incoming `"m.mentions"` is decoded into `MessageBody.mentions` and exposed on `FfiTimelineItem`. No legacy `[@Name](/user/slug)` compatibility code is built into `amsg`.
 
 ## 6. Push Subscription Atomic Logout Cleanup (`alkem-io/server-go#270`) (Needed for M3/M4 — Native Push Release Gate)
 

@@ -110,6 +110,10 @@ pub struct RoomMember {
     pub matrix_user_id: String,
     pub display_name: Option<String>,
     pub avatar_mxc: Option<String>,
+    #[serde(default)]
+    pub avatar_monogram: String,
+    #[serde(default)]
+    pub avatar_color_index: u8,
     pub role: RoomMemberRole,
     pub presence: crate::PresenceState,
 }
@@ -120,6 +124,10 @@ pub struct UserDirectoryEntry {
     pub matrix_user_id: String,
     pub display_name: Option<String>,
     pub avatar_mxc: Option<String>,
+    #[serde(default)]
+    pub avatar_monogram: String,
+    #[serde(default)]
+    pub avatar_color_index: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

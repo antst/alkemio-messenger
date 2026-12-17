@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+
 use alkemio_domain::{
-    ActorId, DomainError, DomainResult, MatrixIdCodec, MediaAttachment, MessageBody,
+    ActorId, DomainError, DomainResult, MatrixIdCodec, MediaAttachment, Mentions, MessageBody,
     MessageContent, MessageId, PresenceState, RoomId, TimelineItem, TimelinePage,
 };
 use serde::Deserialize;
@@ -46,6 +48,16 @@ struct ThreadsResp {
     next_batch: Option<String>,
 }
 
+/// Non-redacted reaction event returned by
+/// `GET /_matrix/client/v1/rooms/{room}/relations/{event}/m.annotation/m.reaction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawReactionEvent {
+    pub emoji_key: String,
+    pub sender_id: ActorId,
+    pub event_id: MessageId,
+    pub timestamp_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SendMediaRequest<'a> {
     pub room_id: RoomId,
@@ -75,7 +87,7 @@ impl<'a> MessagingOps<'a> {
         reply_to: Option<MessageId>,
         thread_root: Option<MessageId>,
     ) -> DomainResult<MessageId> {
-        let mut content = build_text_content(body);
+        let mut content = build_text_content(self.codec, body);
         attach_relations(self.codec, &mut content, reply_to, thread_root);
         self.send_event(room_id, "m.room.message", txn_id, &content)
             .await
@@ -117,10 +129,16 @@ impl<'a> MessagingOps<'a> {
         if let Some(ref filename) = req.media.filename {
             content["filename"] = json!(filename);
         }
-        // Note: `alkem-io/server-go`'s strict media decoder (`send_content.go`) currently rejects
-        // `format`, `formatted_body`, and `org.matrix.msc3245.voice` (tracked in server-go#266).
-        // Omit them so media sends always conform to the pinned backend allowlist.
+        // Note: `alkem-io/server-go`'s strict media decoder (`send_content.go`) on older prod
+        // deployments rejects `format`, `formatted_body`, and `org.matrix.msc3245.voice`
+        // (tracked in server-go#266). Omit them for backward compatibility while emitting
+        // `m.mentions` only when explicitly present (server-go#232).
         let _ = req.is_voice_note;
+        if let Some(caption) = req.caption
+            && let Some(mentions) = build_mentions_value(self.codec, &caption.mentions)
+        {
+            content["m.mentions"] = mentions;
+        }
         attach_relations(self.codec, &mut content, req.reply_to, req.thread_root);
         self.send_event(req.room_id, "m.room.message", req.txn_id, &content)
             .await
@@ -133,7 +151,7 @@ impl<'a> MessagingOps<'a> {
         target_message_id: MessageId,
         new_body: &MessageBody,
     ) -> DomainResult<MessageId> {
-        let new_content = build_text_content(new_body);
+        let new_content = build_text_content(self.codec, new_body);
         let content = json!({
             "msgtype": "m.text",
             "body": format!("* {}", new_body.plain),
@@ -433,21 +451,21 @@ impl<'a> MessagingOps<'a> {
     }
 
     /// Queries `GET /_matrix/client/v1/rooms/{room}/relations/{event}/m.annotation/m.reaction`
-    /// to obtain the authoritative list of `(emoji_key, reaction_event_id)` reactions authored
-    /// by the current user on `target_id`.
+    /// to obtain every non-redacted reaction event (all senders) on `target_id`.
     ///
-    /// Required because `alkem-io/server-go` (following MSC2677) aggregates `m.annotation`
-    /// chunks as `{type, key, count}` without per-sender `event_id`s.
-    pub async fn fetch_my_reaction_events(
+    /// Required both for accurate per-sender reaction lists ("who reacted") and for toggling
+    /// reactions placed from other clients, because `alkem-io/server-go` (following MSC2677)
+    /// aggregates `m.annotation` chunks as `{type, key, count}` without per-sender `event_id`s.
+    pub async fn fetch_reaction_events(
         &self,
         room_id: RoomId,
         target_id: MessageId,
-    ) -> DomainResult<Vec<(String, MessageId)>> {
+    ) -> DomainResult<Vec<RawReactionEvent>> {
         let room = self.codec.format_room(room_id);
         let target = self.codec.format_event(target_id);
-        let mut results: Vec<(String, MessageId)> = Vec::new();
+        let mut results: Vec<RawReactionEvent> = Vec::new();
         let mut from: Option<String> = None;
-        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_tokens: HashSet<String> = HashSet::new();
 
         loop {
             let mut path = format!(
@@ -469,9 +487,9 @@ impl<'a> MessagingOps<'a> {
                 let Some(sender_raw) = ev.get("sender").and_then(Value::as_str) else {
                     continue;
                 };
-                if self.codec.parse_user(sender_raw).ok() != Some(self.my_actor_id) {
+                let Ok(sender_id) = self.codec.parse_user(sender_raw) else {
                     continue;
-                }
+                };
                 let Some(event_id_raw) = ev.get("event_id").and_then(Value::as_str) else {
                     continue;
                 };
@@ -487,7 +505,16 @@ impl<'a> MessagingOps<'a> {
                 else {
                     continue;
                 };
-                results.push((key.to_string(), rxn_id));
+                let timestamp_ms = ev
+                    .get("origin_server_ts")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                results.push(RawReactionEvent {
+                    emoji_key: key.to_string(),
+                    sender_id,
+                    event_id: rxn_id,
+                    timestamp_ms,
+                });
             }
 
             match resp.next_batch {
@@ -499,6 +526,22 @@ impl<'a> MessagingOps<'a> {
         }
 
         Ok(results)
+    }
+
+    /// Queries `GET /_matrix/client/v1/rooms/{room}/relations/{event}/m.annotation/m.reaction`
+    /// to obtain the authoritative list of `(emoji_key, reaction_event_id)` reactions authored
+    /// by the current user on `target_id`.
+    pub async fn fetch_my_reaction_events(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+    ) -> DomainResult<Vec<(String, MessageId)>> {
+        let all = self.fetch_reaction_events(room_id, target_id).await?;
+        Ok(all
+            .into_iter()
+            .filter(|ev| ev.sender_id == self.my_actor_id)
+            .map(|ev| (ev.emoji_key, ev.event_id))
+            .collect())
     }
 
     pub async fn set_typing(
@@ -630,7 +673,7 @@ impl<'a> MessagingOps<'a> {
     }
 }
 
-fn build_text_content(body: &MessageBody) -> Value {
+fn build_text_content(codec: &MatrixIdCodec, body: &MessageBody) -> Value {
     let mut content = json!({
         "msgtype": "m.text",
         "body": body.plain,
@@ -639,7 +682,36 @@ fn build_text_content(body: &MessageBody) -> Value {
         content["format"] = json!("org.matrix.custom.html");
         content["formatted_body"] = json!(html);
     }
+    if let Some(mentions) = build_mentions_value(codec, &body.mentions) {
+        content["m.mentions"] = mentions;
+    }
     content
+}
+
+/// Builds a strict MSC3952 `m.mentions` payload conforming to `alkem-io/server-go#232`:
+/// - Deduplicates `user_ids` preserving order (`server-go` rejects duplicates with 400).
+/// - Omits `user_ids` when empty and omits `room` when `false`.
+/// - Returns `None` when both are empty so `"m.mentions"` is completely omitted on the wire
+///   (preserving full compatibility with older servers).
+fn build_mentions_value(codec: &MatrixIdCodec, mentions: &Mentions) -> Option<Value> {
+    let mut seen = HashSet::with_capacity(mentions.user_ids.len());
+    let mut formatted_users = Vec::with_capacity(mentions.user_ids.len());
+    for uid in &mentions.user_ids {
+        if seen.insert(*uid) {
+            formatted_users.push(codec.format_user(*uid));
+        }
+    }
+    if formatted_users.is_empty() && !mentions.room {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    if !formatted_users.is_empty() {
+        map.insert("user_ids".into(), json!(formatted_users));
+    }
+    if mentions.room {
+        map.insert("room".into(), json!(true));
+    }
+    Some(Value::Object(map))
 }
 
 fn attach_relations(

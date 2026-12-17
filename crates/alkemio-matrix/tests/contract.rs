@@ -1230,3 +1230,286 @@ async fn fetch_my_reaction_events_paginates_filters_sender_and_skips_redacted() 
     assert_eq!(reqs[0].path, page1_path);
     assert_eq!(reqs[1].path, page2_path);
 }
+
+#[tokio::test]
+async fn fetch_reaction_events_returns_all_senders_with_timestamps_and_skips_redacted() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let target_id = MessageId(Uuid::new_v4());
+    let r1 = MessageId(Uuid::new_v4());
+    let r2 = MessageId(Uuid::new_v4());
+    let r_redacted = MessageId(Uuid::new_v4());
+
+    let codec_c = codec.clone();
+    let (base, _) = spawn_mock_server(move |req| {
+        if req.method == "GET" && req.path.contains("/m.annotation/m.reaction") {
+            let body = serde_json::to_vec(&json!({
+                "chunk": [
+                    {
+                        "type": "m.reaction",
+                        "event_id": codec_c.format_event(r1),
+                        "sender": codec_c.format_user(me),
+                        "origin_server_ts": 1001,
+                        "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": codec_c.format_event(target_id), "key": "👍" } }
+                    },
+                    {
+                        "type": "m.reaction",
+                        "event_id": codec_c.format_event(r_redacted),
+                        "sender": codec_c.format_user(peer),
+                        "origin_server_ts": 1002,
+                        "content": {},
+                        "unsigned": { "redacted_because": { "type": "m.room.redaction" } }
+                    },
+                    {
+                        "type": "m.reaction",
+                        "event_id": codec_c.format_event(r2),
+                        "sender": codec_c.format_user(peer),
+                        "origin_server_ts": 1003,
+                        "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": codec_c.format_event(target_id), "key": "❤️" } }
+                    }
+                ]
+            }))
+            .unwrap();
+            (200, "application/json", body)
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-rxn-all".into())),
+    );
+    let ops = MessagingOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: me,
+    };
+    let all = ops.fetch_reaction_events(room_id, target_id).await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].emoji_key, "👍");
+    assert_eq!(all[0].sender_id, me);
+    assert_eq!(all[0].event_id, r1);
+    assert_eq!(all[0].timestamp_ms, 1001);
+    assert_eq!(all[1].emoji_key, "❤️");
+    assert_eq!(all[1].sender_id, peer);
+    assert_eq!(all[1].event_id, r2);
+    assert_eq!(all[1].timestamp_ms, 1003);
+}
+
+#[tokio::test]
+async fn mentions_wire_contract_deduplicates_omits_empty_and_supports_text_edit_media() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let alice = ActorId(Uuid::new_v4());
+    let bob = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let target_id = MessageId(Uuid::new_v4());
+
+    let codec_c = codec.clone();
+    let (base, recorded) = spawn_mock_server(move |_req| {
+        let ev = codec_c.format_event(MessageId(Uuid::new_v4()));
+        (
+            200,
+            "application/json",
+            serde_json::to_vec(&json!({ "event_id": ev })).unwrap(),
+        )
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-mentions".into())),
+    );
+    let ops = MessagingOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: me,
+    };
+
+    // 1. Plain send with empty mentions MUST omit `m.mentions` completely (older server compat).
+    ops.send_text(
+        room_id,
+        Uuid::new_v4(),
+        &MessageBody {
+            plain: "no mentions".into(),
+            html: None,
+            mentions: Mentions::default(),
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 2. Send with duplicate user_ids + room=true MUST deduplicate preserving order.
+    ops.send_text(
+        room_id,
+        Uuid::new_v4(),
+        &MessageBody {
+            plain: "Hi @Alice @Bob".into(),
+            html: None,
+            mentions: Mentions {
+                user_ids: vec![alice, bob, alice],
+                room: true,
+            },
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 3. Edit with user mention & room=false MUST omit `room` inside `m.new_content["m.mentions"]`.
+    ops.edit_text(
+        room_id,
+        Uuid::new_v4(),
+        target_id,
+        &MessageBody {
+            plain: "Edited @Alice".into(),
+            html: None,
+            mentions: Mentions {
+                user_ids: vec![alice],
+                room: false,
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    // 4. Media with caption mention emits `m.mentions`.
+    ops.send_media(SendMediaRequest {
+        room_id,
+        txn_id: Uuid::new_v4(),
+        msgtype: "m.image",
+        media: &MediaAttachment {
+            mxc_uri: "mxc://alkem.io/pic1".into(),
+            filename: Some("pic.png".into()),
+            mime_type: Some("image/png".into()),
+            size_bytes: Some(123),
+            width: None,
+            height: None,
+            duration_ms: None,
+            thumbnail_mxc_uri: None,
+        },
+        caption: Some(&MessageBody {
+            plain: "Look @Bob".into(),
+            html: None,
+            mentions: Mentions {
+                user_ids: vec![bob],
+                room: false,
+            },
+        }),
+        is_voice_note: false,
+        reply_to: None,
+        thread_root: None,
+    })
+    .await
+    .unwrap();
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+
+    let b0: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert!(
+        b0.get("m.mentions").is_none(),
+        "empty mentions must be omitted: {b0}"
+    );
+
+    let b1: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(
+        b1["m.mentions"],
+        json!({
+            "user_ids": [codec.format_user(alice), codec.format_user(bob)],
+            "room": true,
+        })
+    );
+
+    let b2: Value = serde_json::from_str(&reqs[2].body).unwrap();
+    assert!(b2.get("m.mentions").is_none());
+    assert_eq!(
+        b2["m.new_content"]["m.mentions"],
+        json!({
+            "user_ids": [codec.format_user(alice)],
+        })
+    );
+
+    let b3: Value = serde_json::from_str(&reqs[3].body).unwrap();
+    assert_eq!(
+        b3["m.mentions"],
+        json!({
+            "user_ids": [codec.format_user(bob)],
+        })
+    );
+}
+
+#[tokio::test]
+async fn http_503_maintenance_html_is_summarized_and_retry_after_header_is_parsed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let resp = if first_line.contains("/maint") {
+                    let body = "<!doctype html><html lang=\"en\" data-alkemio-maintenance><body>Maintenance</body></html>";
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html; charset=utf-8\r\nRetry-After: 4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"slow down\"}";
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-err".into())),
+    );
+
+    let err_503 = http.get_json::<Value>("/maint").await.unwrap_err();
+    match err_503 {
+        DomainError::Unavailable(msg) => {
+            assert!(msg.contains("HTTP 503 — maintenance"), "got {msg}");
+            assert!(msg.contains("retry after 4s"), "got {msg}");
+            assert!(!msg.contains("<!doctype"), "raw HTML leaked: {msg}");
+            assert!(!msg.contains("<html"), "raw HTML leaked: {msg}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+
+    let err_429 = http.get_json::<Value>("/limited").await.unwrap_err();
+    assert!(
+        matches!(
+            err_429,
+            DomainError::RateLimited {
+                retry_after_ms: 3000
+            }
+        ),
+        "expected RateLimited 3000ms from Retry-After header, got {err_429:?}"
+    );
+}

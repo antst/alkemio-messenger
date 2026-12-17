@@ -8,8 +8,8 @@ use alkemio_domain::{
     ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile, AgentKind, BreadcrumbItem,
     ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode, HierarchyScope,
     InlineSpan, LiveKitJoinCredentials, MediaVariant, Mentions, MessageBody, MessageContent,
-    MessageId, OutboxItem, PresenceState, PushTransport, ReactionGroup, RichBlock, RoomId,
-    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchHit, SendState, SyncStatus,
+    MessageId, OutboxItem, PresenceState, PushTransport, ReactionGroup, ReactionSender, RichBlock,
+    RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchHit, SendState, SyncStatus,
     TimelineItem, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, parse_message_blocks,
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -347,6 +347,33 @@ impl From<ReactionGroup> for FfiReactionGroup {
     }
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiReactionSender {
+    pub emoji_key: String,
+    pub actor_id: String,
+    pub display_name: Option<String>,
+    pub avatar_mxc: Option<String>,
+    pub avatar_monogram: String,
+    pub avatar_color_index: u8,
+    pub event_id: String,
+    pub timestamp_ms: i64,
+}
+
+impl From<ReactionSender> for FfiReactionSender {
+    fn from(r: ReactionSender) -> Self {
+        Self {
+            emoji_key: r.emoji_key,
+            actor_id: r.actor_id.0.to_string(),
+            display_name: r.display_name,
+            avatar_mxc: r.avatar_mxc,
+            avatar_monogram: r.avatar_monogram,
+            avatar_color_index: r.avatar_color_index,
+            event_id: r.event_id.0.to_string(),
+            timestamp_ms: r.timestamp_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiInlineSpan {
     Text { text: String },
@@ -516,6 +543,8 @@ pub struct FfiActorProfile {
     pub description: Option<String>,
     pub avatar_file_id: Option<String>,
     pub avatar_mxc_uri: Option<String>,
+    pub avatar_monogram: String,
+    pub avatar_color_index: u8,
     pub location_city: Option<String>,
     pub location_country: Option<String>,
     pub location_display: Option<String>,
@@ -553,6 +582,8 @@ impl From<ActorProfile> for FfiActorProfile {
             description: p.description,
             avatar_file_id: p.avatar_file_id.map(|id| id.to_string()),
             avatar_mxc_uri: p.avatar_mxc_uri,
+            avatar_monogram: p.avatar_monogram,
+            avatar_color_index: p.avatar_color_index,
             location_city,
             location_country,
             location_display,
@@ -606,10 +637,15 @@ pub struct FfiTimelineItem {
     pub room_id: String,
     pub sender_id: String,
     pub sender_name: Option<String>,
+    pub sender_avatar_mxc: Option<String>,
+    pub sender_avatar_monogram: String,
+    pub sender_avatar_color_index: u8,
     pub timestamp_ms: i64,
     pub body_plain: String,
     pub body_html: Option<String>,
     pub rich_blocks: Vec<FfiRichBlock>,
+    pub mentioned_user_ids: Vec<String>,
+    pub mentions_room: bool,
     pub media_mxc_uri: Option<String>,
     pub media_mime_type: Option<String>,
     pub media_filename: Option<String>,
@@ -629,6 +665,8 @@ impl From<TimelineItem> for FfiTimelineItem {
             body_plain,
             body_html,
             rich_blocks,
+            mentioned_user_ids,
+            mentions_room,
             media_mxc_uri,
             media_mime_type,
             media_filename,
@@ -640,7 +678,24 @@ impl From<TimelineItem> for FfiTimelineItem {
                     .into_iter()
                     .map(Into::into)
                     .collect();
-                (b.plain, b.html, blocks, None, None, None, false, false)
+                let mentioned_user_ids = b
+                    .mentions
+                    .user_ids
+                    .into_iter()
+                    .map(|id| id.0.to_string())
+                    .collect();
+                (
+                    b.plain,
+                    b.html,
+                    blocks,
+                    mentioned_user_ids,
+                    b.mentions.room,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                )
             }
             MessageContent::Image { caption, media }
             | MessageContent::File { caption, media }
@@ -654,13 +709,25 @@ impl From<TimelineItem> for FfiTimelineItem {
                             .collect()
                     })
                     .unwrap_or_default();
+                let (plain, html, mentioned_user_ids, mentions_room) = match caption {
+                    Some(c) => (
+                        c.plain,
+                        c.html,
+                        c.mentions
+                            .user_ids
+                            .into_iter()
+                            .map(|id| id.0.to_string())
+                            .collect(),
+                        c.mentions.room,
+                    ),
+                    None => (String::new(), None, Vec::new(), false),
+                };
                 (
-                    caption
-                        .as_ref()
-                        .map(|c| c.plain.clone())
-                        .unwrap_or_default(),
-                    caption.and_then(|c| c.html),
+                    plain,
+                    html,
                     blocks,
+                    mentioned_user_ids,
+                    mentions_room,
                     Some(media.mxc_uri),
                     media.mime_type,
                     media.filename,
@@ -682,13 +749,25 @@ impl From<TimelineItem> for FfiTimelineItem {
                             .collect()
                     })
                     .unwrap_or_default();
+                let (plain, html, mentioned_user_ids, mentions_room) = match caption {
+                    Some(c) => (
+                        c.plain,
+                        c.html,
+                        c.mentions
+                            .user_ids
+                            .into_iter()
+                            .map(|id| id.0.to_string())
+                            .collect(),
+                        c.mentions.room,
+                    ),
+                    None => (String::new(), None, Vec::new(), false),
+                };
                 (
-                    caption
-                        .as_ref()
-                        .map(|c| c.plain.clone())
-                        .unwrap_or_default(),
-                    caption.and_then(|c| c.html),
+                    plain,
+                    html,
                     blocks,
+                    mentioned_user_ids,
+                    mentions_room,
                     Some(media.mxc_uri),
                     media.mime_type,
                     media.filename,
@@ -700,6 +779,8 @@ impl From<TimelineItem> for FfiTimelineItem {
                 format!("Call {}", c.call_id),
                 None,
                 Vec::new(),
+                Vec::new(),
+                false,
                 None,
                 None,
                 None,
@@ -710,6 +791,8 @@ impl From<TimelineItem> for FfiTimelineItem {
                 String::new(),
                 None,
                 Vec::new(),
+                Vec::new(),
+                false,
                 None,
                 None,
                 None,
@@ -724,10 +807,15 @@ impl From<TimelineItem> for FfiTimelineItem {
             room_id: t.room_id.0.to_string(),
             sender_id: t.sender_id.0.to_string(),
             sender_name: t.sender_name,
+            sender_avatar_mxc: t.sender_avatar_mxc,
+            sender_avatar_monogram: t.sender_avatar_monogram,
+            sender_avatar_color_index: t.sender_avatar_color_index,
             timestamp_ms: t.timestamp_ms,
             body_plain,
             body_html,
             rich_blocks,
+            mentioned_user_ids,
+            mentions_room,
             media_mxc_uri,
             media_mime_type,
             media_filename,
@@ -785,6 +873,8 @@ pub struct FfiRoomSummary {
     pub title: String,
     pub topic: Option<String>,
     pub avatar_mxc: Option<String>,
+    pub avatar_monogram: String,
+    pub avatar_color_index: u8,
     pub unread_count: u32,
     pub highlight_count: u32,
     pub last_message_preview: Option<String>,
@@ -809,6 +899,8 @@ impl From<RoomSummary> for FfiRoomSummary {
             title: r.title,
             topic: r.topic,
             avatar_mxc: r.avatar_mxc,
+            avatar_monogram: r.avatar_monogram,
+            avatar_color_index: r.avatar_color_index,
             unread_count: r.unread_count,
             highlight_count: r.highlight_count,
             last_message_preview: r.last_message_preview,
@@ -924,6 +1016,8 @@ pub struct FfiRoomMember {
     pub matrix_user_id: String,
     pub display_name: Option<String>,
     pub avatar_mxc: Option<String>,
+    pub avatar_monogram: String,
+    pub avatar_color_index: u8,
     pub role: FfiMemberRole,
     pub presence: FfiPresenceState,
 }
@@ -935,6 +1029,8 @@ impl From<RoomMember> for FfiRoomMember {
             matrix_user_id: m.matrix_user_id,
             display_name: m.display_name,
             avatar_mxc: m.avatar_mxc,
+            avatar_monogram: m.avatar_monogram,
+            avatar_color_index: m.avatar_color_index,
             role: m.role.into(),
             presence: m.presence.into(),
         }
@@ -947,6 +1043,8 @@ pub struct FfiUserDirectoryEntry {
     pub matrix_user_id: String,
     pub display_name: Option<String>,
     pub avatar_mxc: Option<String>,
+    pub avatar_monogram: String,
+    pub avatar_color_index: u8,
 }
 
 impl From<UserDirectoryEntry> for FfiUserDirectoryEntry {
@@ -956,6 +1054,8 @@ impl From<UserDirectoryEntry> for FfiUserDirectoryEntry {
             matrix_user_id: u.matrix_user_id,
             display_name: u.display_name,
             avatar_mxc: u.avatar_mxc,
+            avatar_monogram: u.avatar_monogram,
+            avatar_color_index: u.avatar_color_index,
         }
     }
 }
@@ -970,6 +1070,8 @@ pub struct FfiSendMediaRequest {
     pub is_voice_note: bool,
     pub reply_to_uuid: Option<String>,
     pub thread_root_uuid: Option<String>,
+    pub mention_user_ids: Vec<String>,
+    pub mention_room: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1252,6 +1354,7 @@ impl AlkemioClient {
 
     // ---- Messaging, Threads, Outbox & Ephemeral State ----
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_text_message(
         &self,
         room_uuid: String,
@@ -1259,6 +1362,8 @@ impl AlkemioClient {
         html: Option<String>,
         reply_to_uuid: Option<String>,
         thread_root_uuid: Option<String>,
+        mention_user_ids: Vec<String>,
+        mention_room: bool,
     ) -> Result<FfiOutboxReceipt, FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         let reply_to = reply_to_uuid
@@ -1269,11 +1374,12 @@ impl AlkemioClient {
             .as_deref()
             .map(|s| parse_uuid(s, "thread_root_uuid").map(MessageId))
             .transpose()?;
+        let mentions = parse_mentions(&mention_user_ids, mention_room)?;
 
         let body = MessageBody {
             plain,
             html,
-            mentions: Mentions::default(),
+            mentions,
         };
         let item = self
             .engine
@@ -1297,10 +1403,11 @@ impl AlkemioClient {
             .as_deref()
             .map(|s| parse_uuid(s, "thread_root_uuid").map(MessageId))
             .transpose()?;
+        let mentions = parse_mentions(&req.mention_user_ids, req.mention_room)?;
         let caption = req.caption_plain.map(|plain| MessageBody {
             plain,
             html: None,
-            mentions: Mentions::default(),
+            mentions,
         });
 
         let item = self
@@ -1337,9 +1444,12 @@ impl AlkemioClient {
         target_uuid: String,
         plain: String,
         html: Option<String>,
+        mention_user_ids: Vec<String>,
+        mention_room: bool,
     ) -> Result<String, FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         let target = MessageId(parse_uuid(&target_uuid, "target_uuid")?);
+        let mentions = parse_mentions(&mention_user_ids, mention_room)?;
         let id = self
             .engine
             .edit_message(
@@ -1348,11 +1458,24 @@ impl AlkemioClient {
                 MessageBody {
                     plain,
                     html,
-                    mentions: Mentions::default(),
+                    mentions,
                 },
             )
             .await?;
         Ok(id.0.to_string())
+    }
+
+    /// Lists every non-redacted reaction on `target_uuid` with reactor profile metadata
+    /// (`display_name`, `avatar_mxc`, `avatar_monogram`, `avatar_color_index`).
+    pub async fn list_message_reactions(
+        &self,
+        room_uuid: String,
+        target_uuid: String,
+    ) -> Result<Vec<FfiReactionSender>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let target = MessageId(parse_uuid(&target_uuid, "target_uuid")?);
+        let reactions = self.engine.list_message_reactions(room_id, target).await?;
+        Ok(reactions.into_iter().map(Into::into).collect())
     }
 
     pub async fn send_reaction(
@@ -1760,6 +1883,17 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
         CoreEvent::Error { message } => Some(FfiCoreEvent::Error { message }),
         CoreEvent::HierarchyUpdated(_) => None,
     }
+}
+
+fn parse_mentions(user_ids: &[String], room: bool) -> Result<Mentions, FfiError> {
+    let parsed_users = user_ids
+        .iter()
+        .map(|s| parse_uuid(s, "mention_user_id").map(ActorId))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Mentions {
+        user_ids: parsed_users,
+        room,
+    })
 }
 
 fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, FfiError> {

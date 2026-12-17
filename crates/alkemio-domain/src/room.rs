@@ -45,6 +45,13 @@ pub struct RoomSummary {
     pub title: String,
     pub topic: Option<String>,
     pub avatar_mxc: Option<String>,
+    /// Rust-computed fallback monogram when `avatar_mxc` is absent (1–2 letters for DMs/named
+    /// rooms; up to 3 letters from hero first names for unnamed dynamic groups).
+    #[serde(default)]
+    pub avatar_monogram: String,
+    /// Deterministic palette slot (`0..AVATAR_PALETTE_SIZE`) derived from `id`.
+    #[serde(default)]
+    pub avatar_color_index: u8,
     pub unread_count: u32,
     pub highlight_count: u32,
     pub last_message_id: Option<MessageId>,

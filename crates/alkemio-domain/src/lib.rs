@@ -1,3 +1,4 @@
+pub mod avatar;
 pub mod error;
 pub mod formatting;
 pub mod hierarchy;
@@ -9,6 +10,10 @@ pub mod room;
 pub mod session;
 pub mod url_preview;
 
+pub use avatar::{
+    AVATAR_PALETTE_SIZE, compute_avatar_color_index, compute_avatar_monogram,
+    compute_group_avatar_monogram,
+};
 pub use error::{DomainError, DomainResult};
 pub use formatting::{
     InlineSpan, RichBlock, format_message_markdown, format_preview_text, parse_message_blocks,
@@ -19,7 +24,8 @@ pub use hierarchy::{
 pub use ids::{ActorId, DeviceId, MatrixIdCodec, MediaId, MessageId, RoomId};
 pub use message::{
     CallSummary, MediaAttachment, Mentions, MessageBody, MessageContent, ReactionGroup,
-    ReplyPreview, SearchHit, SearchResults, SendState, ThreadSummary, TimelineItem, TimelinePage,
+    ReactionSender, ReplyPreview, SearchHit, SearchResults, SendState, ThreadSummary, TimelineItem,
+    TimelinePage,
 };
 pub use ops::{
     CallParticipant, Draft, HierarchyScope, LiveKitJoinCredentials, MediaVariant, OutboxItem,
@@ -28,7 +34,7 @@ pub use ops::{
 };
 pub use profile::{
     ActorCapabilities, ActorKind, ActorLink, ActorLocation, ActorProfile, AgentKind,
-    UpdateActorProfileInput,
+    ObservedActorProfile, UpdateActorProfileInput,
 };
 pub use room::{PresenceState, RoomCapabilities, RoomKind, RoomSummary};
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};

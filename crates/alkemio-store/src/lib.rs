@@ -5,10 +5,11 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
-    BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode,
-    HierarchyScope, MediaVariant, MessageBody, MessageContent, MessageId, OutboxItem,
-    OutboxPayload, OutboxState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState,
-    TimelineItem, UrlPreview,
+    ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
+    HierarchyNode, HierarchyScope, MediaVariant, MessageBody, MessageContent, MessageId,
+    ObservedActorProfile, OutboxItem, OutboxPayload, OutboxState, ReactionGroup, RoomId, RoomKind,
+    RoomSummary, SendState, TimelineItem, UrlPreview, compute_avatar_color_index,
+    compute_avatar_monogram, compute_group_avatar_monogram, format_preview_text,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -193,6 +194,13 @@ CREATE TABLE IF NOT EXISTS room_rechecked_markers (
     missing_event_id TEXT NOT NULL,
     candidate_event_id TEXT NOT NULL,
     PRIMARY KEY (room_id, missing_event_id, candidate_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS actor_profiles (
+    actor_id TEXT PRIMARY KEY,
+    display_name TEXT,
+    avatar_mxc TEXT,
+    updated_at_ms INTEGER NOT NULL
 );
 "#;
 
@@ -2528,6 +2536,13 @@ impl LocalStore {
         for item in rows {
             let (summary_json, draft_json) = item.map_err(sql_err)?;
             let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
+            if room.avatar_monogram.is_empty() {
+                room.avatar_monogram = match room.kind {
+                    RoomKind::Group => compute_group_avatar_monogram(&[], &room.title),
+                    _ => compute_avatar_monogram(&room.title),
+                };
+                room.avatar_color_index = compute_avatar_color_index(&room.id.0.to_string());
+            }
             if let Some(dj) = draft_json {
                 let draft: Draft = serde_json::from_str(&dj).map_err(ser_err)?;
                 room.draft_text = Some(draft.text);
@@ -2923,6 +2938,7 @@ impl LocalStore {
                         }
                     }
                 }
+                hydrate_timeline_items_on(&tx, &mut sanitized)?;
                 return Ok((sanitized, false));
             }
         }
@@ -3090,8 +3106,220 @@ impl LocalStore {
         for rid in touched_rooms {
             preview_cleared |= resolve_pending_receipts_on(&tx, rid)?;
         }
+        hydrate_timeline_items_on(&tx, &mut sanitized)?;
         tx.commit().map_err(sql_err)?;
         Ok((sanitized, preview_cleared))
+    }
+
+    /// Atomically records `(room_id, edit_id, target)` AND updates the cached target message row
+    /// (plus `rooms.last_message_preview` when `target` is the room's latest message) right after
+    /// `edit_text_with_txn` succeeds, respecting redaction tombstones and bumping both
+    /// `write_rev` and `fg_edit_commit_rev` so older in-flight background refreshes never clobber it.
+    /// Returns `Ok((timeline_updated, summary_updated))`.
+    pub fn apply_local_edit(
+        &self,
+        room_id: RoomId,
+        target: MessageId,
+        edit_id: MessageId,
+        new_body: &MessageBody,
+    ) -> DomainResult<(bool, bool)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let target_key = target.0.to_string();
+        let edit_key = edit_id.0.to_string();
+
+        tx.execute(
+            r#"
+            INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id, is_reaction)
+            VALUES (?1, ?2, ?3, 0)
+            ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
+                target_event_id = excluded.target_event_id
+            "#,
+            params![room_key, edit_key, target_key],
+        )
+        .map_err(sql_err)?;
+
+        if is_event_redacted_on(&tx, &room_key, &target_key)?
+            || is_event_redacted_on(&tx, &room_key, &edit_key)?
+        {
+            tx.commit().map_err(sql_err)?;
+            return Ok((false, false));
+        }
+
+        let existing_raw: Option<String> = tx
+            .query_row(
+                "SELECT item_json FROM messages WHERE room_id = ?1 AND id = ?2",
+                params![room_key, target_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+
+        let Some(raw) = existing_raw else {
+            tx.commit().map_err(sql_err)?;
+            return Ok((false, false));
+        };
+
+        let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
+        if item.content == MessageContent::Redacted {
+            tx.commit().map_err(sql_err)?;
+            return Ok((false, false));
+        }
+
+        item.content = MessageContent::Text(new_body.clone());
+        item.is_edited = true;
+        let updated_json = serde_json::to_string(&item).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE messages SET item_json = ?1, applied_edit_id = ?2, edit_body_suppressed = 0 WHERE room_id = ?3 AND id = ?4",
+            params![updated_json, edit_key, room_key, target_key],
+        )
+        .map_err(sql_err)?;
+        let _ = bump_event_write_rev_on(&tx, &room_key, &target_key)?;
+        let _ = bump_fg_edit_commit_rev_on(&tx, &room_key, &target_key)?;
+
+        let mut summary_updated = false;
+        let room_raw: Option<String> = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some(rjson) = room_raw
+            && let Ok(mut room) = serde_json::from_str::<RoomSummary>(&rjson)
+            && room.last_message_id == Some(target)
+        {
+            room.last_message_preview =
+                format_preview_text(&new_body.plain, new_body.html.as_deref());
+            let updated_room_json = serde_json::to_string(&room).map_err(ser_err)?;
+            tx.execute(
+                "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![updated_room_json, now_ms(), room_key],
+            )
+            .map_err(sql_err)?;
+            summary_updated = true;
+        }
+
+        tx.commit().map_err(sql_err)?;
+        Ok((true, summary_updated))
+    }
+
+    // ---- Actor Profile Cache & Sender Hydration ----
+
+    /// Authoritatively upserts Matrix actor profiles (e.g. from Sliding Sync `heroes`,
+    /// `m.room.member`, `joined_members`, user directory search, or `/profile/{userId}`).
+    /// Returns `Ok(true)` if at least one stored `(display_name, avatar_mxc)` changed.
+    pub fn upsert_actor_profiles(&self, profiles: &[ObservedActorProfile]) -> DomainResult<bool> {
+        if profiles.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_ms();
+        let mut changed = false;
+        for profile in profiles {
+            let key = profile.actor_id.0.to_string();
+            let norm_name = profile
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let norm_mxc = profile
+                .avatar_mxc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let existing: Option<(Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT display_name, avatar_mxc FROM actor_profiles WHERE actor_id = ?1",
+                    params![key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let differs = match existing {
+                Some((old_name, old_mxc)) => {
+                    old_name.as_deref() != norm_name || old_mxc.as_deref() != norm_mxc
+                }
+                None => true,
+            };
+            if differs {
+                tx.execute(
+                    r#"
+                    INSERT INTO actor_profiles (actor_id, display_name, avatar_mxc, updated_at_ms)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(actor_id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        avatar_mxc = excluded.avatar_mxc,
+                        updated_at_ms = excluded.updated_at_ms
+                    "#,
+                    params![key, norm_name, norm_mxc, now],
+                )
+                .map_err(sql_err)?;
+                changed = true;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(changed)
+    }
+
+    /// Updates a cached actor's `display_name` while preserving any existing Matrix `avatar_mxc`
+    /// (used after GraphQL profile reads/updates which do not carry Matrix avatar locators).
+    pub fn upsert_actor_display_name(
+        &self,
+        actor_id: ActorId,
+        display_name: Option<&str>,
+    ) -> DomainResult<bool> {
+        let norm_name = display_name.map(str::trim).filter(|s| !s.is_empty());
+        let Some(name) = norm_name else {
+            return Ok(false);
+        };
+        let conn = self.lock()?;
+        let key = actor_id.0.to_string();
+        let existing: Option<Option<String>> = conn
+            .query_row(
+                "SELECT display_name FROM actor_profiles WHERE actor_id = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if matches!(existing.as_ref().and_then(|o| o.as_deref()), Some(prev) if prev == name) {
+            return Ok(false);
+        }
+        conn.execute(
+            r#"
+            INSERT INTO actor_profiles (actor_id, display_name, avatar_mxc, updated_at_ms)
+            VALUES (?1, ?2, NULL, ?3)
+            ON CONFLICT(actor_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![key, name, now_ms()],
+        )
+        .map_err(sql_err)?;
+        Ok(true)
+    }
+
+    pub fn get_actor_profiles(
+        &self,
+        actor_ids: &[ActorId],
+    ) -> DomainResult<HashMap<ActorId, ObservedActorProfile>> {
+        if actor_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.lock()?;
+        load_actor_profiles_on(&conn, actor_ids)
+    }
+
+    pub fn hydrate_timeline_items(&self, items: &mut [TimelineItem]) -> DomainResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        hydrate_timeline_items_on(&conn, items)
     }
 
     /// Applies persisted event-level redaction tombstones (for both parent events and any
@@ -3109,13 +3337,15 @@ impl LocalStore {
             return Ok(Vec::new());
         }
         let conn = self.lock()?;
-        sanitize_slice_on(
+        let mut sanitized = sanitize_slice_on(
             &conn,
             items,
             applied_edit_ids,
             unedited_originals,
             failed_edit_targets,
-        )
+        )?;
+        hydrate_timeline_items_on(&conn, &mut sanitized)?;
+        Ok(sanitized)
     }
 
     /// Applies persisted event-level redaction tombstones to a slice of timeline items
@@ -3171,6 +3401,7 @@ impl LocalStore {
             .collect::<DomainResult<Vec<_>>>()?;
 
         items.reverse();
+        hydrate_timeline_items_on(&conn, &mut items)?;
         Ok(items)
     }
 
@@ -3189,8 +3420,13 @@ impl LocalStore {
             )
             .optional()
             .map_err(sql_err)?;
-        raw.map(|s| serde_json::from_str(&s).map_err(ser_err))
-            .transpose()
+        let mut item = raw
+            .map(|s| serde_json::from_str::<TimelineItem>(&s).map_err(ser_err))
+            .transpose()?;
+        if let Some(ref mut it) = item {
+            hydrate_timeline_items_on(&conn, std::slice::from_mut(it))?;
+        }
+        Ok(item)
     }
 
     /// Returns replies in a thread ordered oldest-to-newest.
@@ -3212,36 +3448,57 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
 
-        stmt.query_map(
-            params![
-                room_id.0.to_string(),
-                thread_root_id.0.to_string(),
-                limit as i64
-            ],
-            |r| r.get::<_, String>(0),
-        )
-        .map_err(sql_err)?
-        .map(|res| {
-            let raw = res.map_err(sql_err)?;
-            serde_json::from_str(&raw).map_err(ser_err)
-        })
-        .collect()
+        let mut items: Vec<TimelineItem> = stmt
+            .query_map(
+                params![
+                    room_id.0.to_string(),
+                    thread_root_id.0.to_string(),
+                    limit as i64
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(sql_err)?
+            .map(|res| {
+                let raw = res.map_err(sql_err)?;
+                serde_json::from_str(&raw).map_err(ser_err)
+            })
+            .collect::<DomainResult<Vec<_>>>()?;
+        hydrate_timeline_items_on(&conn, &mut items)?;
+        Ok(items)
     }
 
     // ---- Drafts ----
 
-    pub fn save_draft(&self, draft: &Draft) -> DomainResult<()> {
+    /// Saves or clears a room draft, returning `Ok(true)` only when stored draft state actually
+    /// changed so callers skip redundant SQLite writes and `RoomsUpdated` broadcasts on no-ops.
+    pub fn save_draft(&self, draft: &Draft) -> DomainResult<bool> {
         let conn = self.lock()?;
+        let room_key = draft.room_id.0.to_string();
         if draft.text.trim().is_empty()
             && draft.reply_to_message_id.is_none()
             && draft.editing_message_id.is_none()
         {
-            conn.execute(
-                "DELETE FROM drafts WHERE room_id = ?1",
-                params![draft.room_id.0.to_string()],
+            let deleted = conn
+                .execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
+                .map_err(sql_err)?;
+            return Ok(deleted > 0);
+        }
+        let existing_raw: Option<String> = conn
+            .query_row(
+                "SELECT draft_json FROM drafts WHERE room_id = ?1",
+                params![room_key],
+                |r| r.get(0),
             )
+            .optional()
             .map_err(sql_err)?;
-            return Ok(());
+        if let Some(raw) = existing_raw
+            && let Ok(prev) = serde_json::from_str::<Draft>(&raw)
+            && prev.text == draft.text
+            && prev.reply_to_message_id == draft.reply_to_message_id
+            && prev.thread_root_id == draft.thread_root_id
+            && prev.editing_message_id == draft.editing_message_id
+        {
+            return Ok(false);
         }
         let json = serde_json::to_string(draft).map_err(ser_err)?;
         conn.execute(
@@ -3252,10 +3509,10 @@ impl LocalStore {
                 draft_json = excluded.draft_json,
                 updated_at_ms = excluded.updated_at_ms
             "#,
-            params![draft.room_id.0.to_string(), json, draft.updated_at_ms],
+            params![room_key, json, draft.updated_at_ms],
         )
         .map_err(sql_err)?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn get_draft(&self, room_id: RoomId) -> DomainResult<Option<Draft>> {
@@ -3272,14 +3529,16 @@ impl LocalStore {
             .transpose()
     }
 
-    pub fn clear_draft(&self, room_id: RoomId) -> DomainResult<()> {
+    /// Clears a room draft, returning `Ok(true)` only if a draft actually existed.
+    pub fn clear_draft(&self, room_id: RoomId) -> DomainResult<bool> {
         let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM drafts WHERE room_id = ?1",
-            params![room_id.0.to_string()],
-        )
-        .map_err(sql_err)?;
-        Ok(())
+        let deleted = conn
+            .execute(
+                "DELETE FROM drafts WHERE room_id = ?1",
+                params![room_id.0.to_string()],
+            )
+            .map_err(sql_err)?;
+        Ok(deleted > 0)
     }
 
     // ---- Atomic Persistent Optimistic Outbox ----
@@ -3365,6 +3624,21 @@ impl LocalStore {
             .optional()
             .map_err(sql_err)?;
         Ok(attempt.map(|n| n as u32))
+    }
+
+    /// Returns `true` while `txn_id` is still actively claimed under `claim_attempt`
+    /// (`state = 'sending' AND attempts = claim_attempt`). Used between transient outbox
+    /// retry backoff sleeps so a cancelled or displaced outbox item is never re-sent.
+    pub fn is_outbox_item_claimed(&self, txn_id: Uuid, claim_attempt: u32) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        let found: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE txn_id = ?1 AND state = 'sending' AND attempts = ?2)",
+                params![txn_id.to_string(), claim_attempt as i64],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        Ok(found != 0)
     }
 
     /// Updates an in-flight outbox item's payload (e.g. persisting an uploaded `mxc://` URI
@@ -5642,6 +5916,83 @@ fn preview_for_timeline_item(item: &TimelineItem) -> Option<String> {
     }
 }
 
+fn load_actor_profiles_on(
+    conn: &Connection,
+    actor_ids: &[ActorId],
+) -> DomainResult<HashMap<ActorId, ObservedActorProfile>> {
+    let mut map = HashMap::new();
+    if actor_ids.is_empty() {
+        return Ok(map);
+    }
+    let mut stmt = conn
+        .prepare("SELECT display_name, avatar_mxc FROM actor_profiles WHERE actor_id = ?1")
+        .map_err(sql_err)?;
+    let mut seen = HashSet::with_capacity(actor_ids.len());
+    for &actor_id in actor_ids {
+        if !seen.insert(actor_id) {
+            continue;
+        }
+        let row: Option<(Option<String>, Option<String>)> = stmt
+            .query_row(params![actor_id.0.to_string()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(sql_err)?;
+        if let Some((display_name, avatar_mxc)) = row {
+            map.insert(
+                actor_id,
+                ObservedActorProfile {
+                    actor_id,
+                    display_name,
+                    avatar_mxc,
+                },
+            );
+        }
+    }
+    Ok(map)
+}
+
+fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> DomainResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut actor_ids = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        actor_ids.push(item.sender_id);
+        if let Some(ref reply) = item.reply_to {
+            actor_ids.push(reply.sender_id);
+        }
+    }
+    let profiles = load_actor_profiles_on(conn, &actor_ids)?;
+    for item in items.iter_mut() {
+        if let Some(profile) = profiles.get(&item.sender_id) {
+            if profile.display_name.is_some() {
+                item.sender_name = profile.display_name.clone();
+            }
+            if profile.avatar_mxc.is_some() {
+                item.sender_avatar_mxc = profile.avatar_mxc.clone();
+            }
+        }
+        let sender_seed = item.sender_id.0.to_string();
+        let label = item
+            .sender_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&sender_seed);
+        item.sender_avatar_monogram = compute_avatar_monogram(label);
+        item.sender_avatar_color_index = compute_avatar_color_index(&sender_seed);
+
+        if let Some(ref mut reply) = item.reply_to
+            && reply.sender_name.is_none()
+            && let Some(profile) = profiles.get(&reply.sender_id)
+            && profile.display_name.is_some()
+        {
+            reply.sender_name = profile.display_name.clone();
+        }
+    }
+    Ok(())
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5670,6 +6021,8 @@ mod tests {
             title: format!("Room {ts}"),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: unread,
             highlight_count: 0,
             last_message_id: None,
@@ -5698,6 +6051,8 @@ mod tests {
             sender_id: ActorId(Uuid::new_v4()),
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1000,
             content: MessageContent::Text(MessageBody {
                 plain: text.into(),
@@ -6051,6 +6406,8 @@ mod tests {
                 title: "Peer".into(),
                 topic: None,
                 avatar_mxc: None,
+                avatar_monogram: String::new(),
+                avatar_color_index: 0,
                 unread_count: 1,
                 highlight_count: 0,
                 last_message_id: None,
@@ -6085,6 +6442,8 @@ mod tests {
                     sender_id: actor_id,
                     sender_name: Some("Alice".into()),
                     sender_avatar_mxc: None,
+                    sender_avatar_monogram: String::new(),
+                    sender_avatar_color_index: 0,
                     timestamp_ms: 1000,
                     content: MessageContent::Text(alkemio_domain::MessageBody {
                         plain: "reacted".into(),
@@ -6132,6 +6491,8 @@ mod tests {
                         sender_id: actor_id,
                         sender_name: Some("Alice".into()),
                         sender_avatar_mxc: None,
+                        sender_avatar_monogram: String::new(),
+                        sender_avatar_color_index: 0,
                         timestamp_ms: 1000,
                         content: MessageContent::Text(alkemio_domain::MessageBody {
                             plain: "reacted 1".into(),
@@ -6461,6 +6822,8 @@ mod tests {
             sender_id: ActorId(Uuid::new_v4()),
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1000,
             content: MessageContent::Redacted,
             is_edited: false,
@@ -6564,6 +6927,8 @@ mod tests {
             sender_id: ActorId(Uuid::new_v4()),
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 5000,
             content: MessageContent::Redacted,
             is_edited: false,
@@ -6657,6 +7022,8 @@ mod tests {
             sender_id: ActorId(Uuid::new_v4()),
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 3000,
             content: MessageContent::Redacted,
             is_edited: false,
@@ -8598,5 +8965,178 @@ mod tests {
             store.get_message(room_id, msg2.id).unwrap().is_none(),
             "stale pre-departure history batch must not write into rejoined room"
         );
+    }
+
+    #[test]
+    fn noop_save_draft_and_clear_draft_return_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+
+        assert!(!store.clear_draft(room_id).unwrap());
+        let empty = Draft {
+            room_id,
+            text: "   ".into(),
+            reply_to_message_id: None,
+            thread_root_id: None,
+            editing_message_id: None,
+            updated_at_ms: 100,
+        };
+        assert!(!store.save_draft(&empty).unwrap());
+
+        let d1 = Draft {
+            room_id,
+            text: "hello".into(),
+            reply_to_message_id: None,
+            thread_root_id: None,
+            editing_message_id: None,
+            updated_at_ms: 200,
+        };
+        assert!(store.save_draft(&d1).unwrap());
+
+        // Same semantic draft with newer timestamp must be a no-op.
+        let d1_same = Draft {
+            updated_at_ms: 300,
+            ..d1.clone()
+        };
+        assert!(!store.save_draft(&d1_same).unwrap());
+
+        let d2 = Draft {
+            text: "hello world".into(),
+            updated_at_ms: 400,
+            ..d1
+        };
+        assert!(store.save_draft(&d2).unwrap());
+        assert!(store.clear_draft(room_id).unwrap());
+        assert!(!store.clear_draft(room_id).unwrap());
+    }
+
+    #[test]
+    fn actor_profiles_hydrate_messages_and_preserve_avatar_on_display_name_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let sender = ActorId(Uuid::new_v4());
+        let msg_id = MessageId(Uuid::new_v4());
+
+        // Pre-upgrade unnamed dynamic group row (empty avatar_monogram) gets computed on read.
+        let mut legacy_group = sample_room(room_id.0, RoomKind::Group, false, 1000, 0);
+        legacy_group.title = "Evgeni Dimitrov, Polina Boneva".into();
+        legacy_group.avatar_monogram = String::new();
+        store.upsert_room(&legacy_group).unwrap();
+        let rooms = store.list_conversations(&ChatFilter::All, false).unwrap();
+        assert_eq!(rooms[0].avatar_monogram, "EP");
+        assert_eq!(
+            rooms[0].avatar_color_index,
+            compute_avatar_color_index(&room_id.0.to_string())
+        );
+
+        let mut msg = sample_echo(room_id, msg_id, "hi");
+        msg.sender_id = sender;
+        msg.sender_name = None;
+        msg.sender_avatar_mxc = None;
+        store.upsert_message(&msg).unwrap();
+
+        assert!(
+            store
+                .upsert_actor_profiles(&[ObservedActorProfile {
+                    actor_id: sender,
+                    display_name: Some("Daniel Carter".into()),
+                    avatar_mxc: Some("mxc://alkem.io/dc".into()),
+                }])
+                .unwrap()
+        );
+        // Repeat identical profile must return false (no-op).
+        assert!(
+            !store
+                .upsert_actor_profiles(&[ObservedActorProfile {
+                    actor_id: sender,
+                    display_name: Some("Daniel Carter".into()),
+                    avatar_mxc: Some("mxc://alkem.io/dc".into()),
+                }])
+                .unwrap()
+        );
+
+        let hydrated = store.list_timeline(room_id, None, 10).unwrap();
+        assert_eq!(hydrated[0].sender_name.as_deref(), Some("Daniel Carter"));
+        assert_eq!(
+            hydrated[0].sender_avatar_mxc.as_deref(),
+            Some("mxc://alkem.io/dc")
+        );
+        assert_eq!(hydrated[0].sender_avatar_monogram, "DC");
+        assert_eq!(
+            hydrated[0].sender_avatar_color_index,
+            compute_avatar_color_index(&sender.0.to_string())
+        );
+
+        // GraphQL display_name update must preserve cached Matrix avatar_mxc.
+        assert!(
+            store
+                .upsert_actor_display_name(sender, Some("Dan Carter"))
+                .unwrap()
+        );
+        let after = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert_eq!(after.sender_name.as_deref(), Some("Dan Carter"));
+        assert_eq!(
+            after.sender_avatar_mxc.as_deref(),
+            Some("mxc://alkem.io/dc")
+        );
+    }
+
+    #[test]
+    fn apply_local_edit_updates_message_and_preview_and_respects_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let msg_id = MessageId(Uuid::new_v4());
+        let edit_id = MessageId(Uuid::new_v4());
+
+        let mut room = sample_room(room_id.0, RoomKind::Direct, false, 1000, 0);
+        room.last_message_id = Some(msg_id);
+        room.last_message_preview = Some("before".into());
+        store.upsert_room(&room).unwrap();
+        store
+            .upsert_message(&sample_echo(room_id, msg_id, "before"))
+            .unwrap();
+
+        let (timeline_changed, summary_changed) = store
+            .apply_local_edit(
+                room_id,
+                msg_id,
+                edit_id,
+                &MessageBody {
+                    plain: "after edit".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+            )
+            .unwrap();
+        assert!(timeline_changed);
+        assert!(summary_changed);
+
+        let updated = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert!(updated.is_edited);
+        assert!(matches!(&updated.content, MessageContent::Text(b) if b.plain == "after edit"));
+        let rooms = store.list_conversations(&ChatFilter::All, false).unwrap();
+        assert_eq!(rooms[0].last_message_preview.as_deref(), Some("after edit"));
+
+        // Redacting the message prevents any subsequent local edit from resurrecting it.
+        store.record_redactions(&[(room_id, msg_id)]).unwrap();
+        let (tl2, sum2) = store
+            .apply_local_edit(
+                room_id,
+                msg_id,
+                MessageId(Uuid::new_v4()),
+                &MessageBody {
+                    plain: "should not resurrect".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+            )
+            .unwrap();
+        assert!(!tl2);
+        assert!(!sum2);
+        let after_redact = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert_eq!(after_redact.content, MessageContent::Redacted);
     }
 }

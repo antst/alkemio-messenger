@@ -82,6 +82,22 @@ pub struct ReactionGroup {
     pub my_reaction_event_id: Option<MessageId>,
 }
 
+/// Individual reaction event returned by `GET /relations/{event}/m.annotation/m.reaction`
+/// enriched with cached actor profile metadata so native UI shells can render "who reacted".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionSender {
+    pub emoji_key: String,
+    pub actor_id: ActorId,
+    pub display_name: Option<String>,
+    pub avatar_mxc: Option<String>,
+    #[serde(default)]
+    pub avatar_monogram: String,
+    #[serde(default)]
+    pub avatar_color_index: u8,
+    pub event_id: MessageId,
+    pub timestamp_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendState {
     LocalEcho,
@@ -97,6 +113,10 @@ pub struct TimelineItem {
     pub sender_id: ActorId,
     pub sender_name: Option<String>,
     pub sender_avatar_mxc: Option<String>,
+    #[serde(default)]
+    pub sender_avatar_monogram: String,
+    #[serde(default)]
+    pub sender_avatar_color_index: u8,
     pub timestamp_ms: i64,
     pub content: MessageContent,
     pub is_edited: bool,

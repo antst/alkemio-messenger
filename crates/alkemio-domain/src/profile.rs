@@ -66,6 +66,15 @@ pub struct ActorCapabilities {
     pub invite: bool,
 }
 
+/// Lightweight Matrix/GraphQL profile observation cached in `alkemio-store` to hydrate
+/// timeline senders, reply previews, and reaction tooltips without repeated network calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedActorProfile {
+    pub actor_id: ActorId,
+    pub display_name: Option<String>,
+    pub avatar_mxc: Option<String>,
+}
+
 /// Rich Alkemio actor profile returned via native Alkemio GraphQL (ADR-0007).
 ///
 /// Matrix Sliding Sync (`m.room.member`) stays lightweight (`displayName`, `avatarMxc`) for fast
@@ -86,6 +95,10 @@ pub struct ActorProfile {
     /// from `/_matrix/client/v3/profile/{userId}` so native shells download avatars by the exact
     /// media locator ID `server-go` resolves (which may differ from GraphQL `avatar_file_id`).
     pub avatar_mxc_uri: Option<String>,
+    #[serde(default)]
+    pub avatar_monogram: String,
+    #[serde(default)]
+    pub avatar_color_index: u8,
     pub location: Option<ActorLocation>,
     // User fields (`email` and `phone` are PII-gated by server-go `READ_USER_PII`)
     pub first_name: Option<String>,

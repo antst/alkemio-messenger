@@ -14,11 +14,11 @@ use alkemio_auth::{
 use alkemio_domain::{
     ActorId, ActorProfile, AuthSession, ChatFilter, DeviceId, DomainError, DomainResult, Draft,
     HierarchyNode, HierarchyScope, LiveKitJoinCredentials, MatrixIdCodec, MediaAttachment,
-    MediaVariant, MessageBody, MessageContent, MessageId, OutboxItem, OutboxPayload, OutboxState,
-    PresenceState, PushSubscriptionInfo, PushTransport, RoomId, RoomMember, RoomMemberRole,
-    RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
-    UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
-    format_message_markdown,
+    MediaVariant, MessageBody, MessageContent, MessageId, ObservedActorProfile, OutboxItem,
+    OutboxPayload, OutboxState, PresenceState, PushSubscriptionInfo, PushTransport, ReactionSender,
+    RoomId, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SendState, SyncStatus,
+    TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry,
+    ViewerProfile, compute_avatar_color_index, compute_avatar_monogram, format_message_markdown,
 };
 
 mod url_preview;
@@ -39,6 +39,14 @@ const DEFAULT_MEDIA_CACHE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 const CALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const RECONCILE_PAGE_LIMIT: u32 = 50;
 const CONCURRENT_RECONCILE_ROOMS: usize = 4;
+/// Bounded transient retry schedule for idempotent (`txn_id`) outbox sends (~11s total window),
+/// covering brief Core readiness drops / rolling restarts (ADR-0011) without hanging indefinitely.
+const DEFAULT_OUTBOX_RETRY_BACKOFFS_MS: &[u64] = &[500, 1_500, 3_000, 6_000];
+const ALKEMIO_USER_AGENT: &str = concat!(
+    "AlkemioMessenger/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://alkem.io)"
+);
 
 /// Granular reactive events pushed from `MessengerEngine` to native UI shells.
 #[derive(Debug, Clone)]
@@ -74,6 +82,9 @@ pub struct EngineConfig {
     pub oidc: OidcConfig,
     pub media_cache_max_bytes: u64,
     pub call_heartbeat_interval: Duration,
+    /// Backoff delays (ms) for automatic idempotent `txn_id` outbox retries on transient
+    /// `Unavailable` (502/503/504), `Network`, or `RateLimited` (429) responses.
+    pub outbox_retry_backoffs_ms: Vec<u64>,
 }
 
 impl EngineConfig {
@@ -92,8 +103,17 @@ impl EngineConfig {
             oidc,
             media_cache_max_bytes: DEFAULT_MEDIA_CACHE_BYTES,
             call_heartbeat_interval: CALL_HEARTBEAT_INTERVAL,
+            outbox_retry_backoffs_ms: DEFAULT_OUTBOX_RETRY_BACKOFFS_MS.to_vec(),
         }
     }
+}
+
+fn build_core_http_client() -> DomainResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(ALKEMIO_USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| DomainError::InvalidConfig(format!("build http client: {e}")))
 }
 
 /// Canonical deployment identity key (`homeserver_url\0graphql_url\0server_name`)
@@ -1116,7 +1136,7 @@ impl Drop for EngineDirLock {
 impl MessengerEngine {
     pub fn new(config: EngineConfig, secure_store: Arc<dyn SecureStore>) -> DomainResult<Self> {
         let dir_lock = EngineDirLock::acquire(&config.data_dir)?;
-        let http = reqwest::Client::new();
+        let http = build_core_http_client()?;
         let oidc = OidcClient::hardened()?;
         let tokens = Arc::new(TokenManager::new(
             oidc.clone(),
@@ -1506,6 +1526,7 @@ impl MessengerEngine {
         let events = self.events.clone();
         let http = self.http.clone();
         let graphql_url = self.config.graphql_url.clone();
+        let outbox_retry_backoffs_ms = self.config.outbox_retry_backoffs_ms.clone();
 
         let commit_task = tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
@@ -1843,7 +1864,16 @@ impl MessengerEngine {
                     let _ = hb.join.await;
                 }
             }
-            if !spawn_outbox_worker(&outbox_worker, &outbox_notify, &events, rt, &shut_down).await {
+            if !spawn_outbox_worker(
+                &outbox_worker,
+                &outbox_notify,
+                &events,
+                rt,
+                &shut_down,
+                outbox_retry_backoffs_ms,
+            )
+            .await
+            {
                 return Err(DomainError::Unavailable("engine is shut down".into()));
             }
 
@@ -2118,6 +2148,11 @@ impl MessengerEngine {
                             // then return immediately so Sliding Sync never stalls behind `/messages`.
                             if let Err(err) = store_inner.sync_rooms(&batch.rooms) {
                                 warn!(error = %err, "failed to reconcile synced rooms");
+                            }
+                            if let Err(err) =
+                                store_inner.upsert_actor_profiles(&batch.observed_profiles)
+                            {
+                                warn!(error = %err, "failed to cache observed actor profiles");
                             }
                             for (room_id, peer_events) in &batch.peer_read_events_by_room {
                                 if let Err(err) =
@@ -2597,8 +2632,9 @@ impl MessengerEngine {
 
     pub fn save_draft(&self, draft: &Draft) -> DomainResult<()> {
         let store = self.require_store()?;
-        store.save_draft(draft)?;
-        if let Ok(rooms) = store.list_conversations(&ChatFilter::All, false) {
+        if store.save_draft(draft)?
+            && let Ok(rooms) = store.list_conversations(&ChatFilter::All, false)
+        {
             let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
         }
         Ok(())
@@ -2606,8 +2642,9 @@ impl MessengerEngine {
 
     pub fn clear_draft(&self, room_id: RoomId) -> DomainResult<()> {
         let store = self.require_store()?;
-        store.clear_draft(room_id)?;
-        if let Ok(rooms) = store.list_conversations(&ChatFilter::All, false) {
+        if store.clear_draft(room_id)?
+            && let Ok(rooms) = store.list_conversations(&ChatFilter::All, false)
+        {
             let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
         }
         Ok(())
@@ -2630,6 +2667,7 @@ impl MessengerEngine {
         let txn_id = Uuid::new_v4();
         let echo_id = MessageId(Uuid::now_v7());
 
+        let sender_seed = rt.actor_id.0.to_string();
         let echo = TimelineItem {
             id: echo_id,
             matrix_event_id: format!("${}", echo_id.0),
@@ -2637,6 +2675,8 @@ impl MessengerEngine {
             sender_id: rt.actor_id,
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
+            sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
             timestamp_ms: now,
             content: MessageContent::Text(body.clone()),
             is_edited: false,
@@ -2712,6 +2752,7 @@ impl MessengerEngine {
                 placeholder_media,
             );
 
+            let sender_seed = actor_id.0.to_string();
             let echo = TimelineItem {
                 id: echo_id,
                 matrix_event_id: format!("${}", echo_id.0),
@@ -2719,6 +2760,8 @@ impl MessengerEngine {
                 sender_id: actor_id,
                 sender_name: None,
                 sender_avatar_mxc: None,
+                sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
+                sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
                 timestamp_ms: now,
                 content: echo_content,
                 is_edited: false,
@@ -2803,6 +2846,9 @@ impl MessengerEngine {
         mut new_body: MessageBody,
     ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
+        let mutation_lock = self.reaction_toggle_lock(room_id, target);
+        let _mutation_guard = mutation_lock.lock().await;
+        self.ensure_same_runtime(&rt).await?;
         if new_body.html.is_none() {
             new_body.html = format_message_markdown(&new_body.plain);
         }
@@ -2810,10 +2856,78 @@ impl MessengerEngine {
             .matrix
             .edit_text_with_txn(room_id, Uuid::new_v4(), target, &new_body)
             .await?;
-        let _ = rt
+        let (_, summary_updated) = rt
             .store
-            .record_relation_targets(&[(room_id, edit_id, target, false)]);
+            .apply_local_edit(room_id, target, edit_id, &new_body)
+            .unwrap_or((false, false));
+        if self.ensure_same_runtime(&rt).await.is_ok() {
+            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+            if summary_updated
+                && let Ok(rooms) = rt.store.list_conversations(&ChatFilter::All, false)
+            {
+                let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
+            }
+        }
         Ok(edit_id)
+    }
+
+    /// Queries every non-redacted reaction on `target` (`GET /relations/{target}/m.annotation/m.reaction`)
+    /// enriched with cached actor profiles (best-effort loading room members if any reactor's
+    /// profile is not yet cached) so native UI shells can display "who reacted" tooltips/popovers.
+    pub async fn list_message_reactions(
+        &self,
+        room_id: RoomId,
+        target: MessageId,
+    ) -> DomainResult<Vec<ReactionSender>> {
+        let rt = self.require_runtime().await?;
+        let raw = rt.matrix.fetch_reaction_events(room_id, target).await?;
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sender_ids: Vec<ActorId> = raw.iter().map(|ev| ev.sender_id).collect();
+        let mut profiles = rt.store.get_actor_profiles(&sender_ids)?;
+        if sender_ids.iter().any(|id| !profiles.contains_key(id))
+            && let Ok(members) = rt.matrix.list_members(room_id).await
+        {
+            let observed: Vec<ObservedActorProfile> = members
+                .iter()
+                .map(|m| ObservedActorProfile {
+                    actor_id: m.actor_id,
+                    display_name: m.display_name.clone(),
+                    avatar_mxc: m.avatar_mxc.clone(),
+                })
+                .collect();
+            let _ = rt.store.upsert_actor_profiles(&observed);
+            if let Ok(refreshed) = rt.store.get_actor_profiles(&sender_ids) {
+                profiles = refreshed;
+            }
+        }
+
+        Ok(raw
+            .into_iter()
+            .map(|ev| {
+                let profile = profiles.get(&ev.sender_id);
+                let display_name = profile.and_then(|p| p.display_name.clone());
+                let avatar_mxc = profile.and_then(|p| p.avatar_mxc.clone());
+                let seed = ev.sender_id.0.to_string();
+                let label = display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&seed);
+                let avatar_monogram = compute_avatar_monogram(label);
+                let avatar_color_index = compute_avatar_color_index(&seed);
+                ReactionSender {
+                    emoji_key: ev.emoji_key,
+                    actor_id: ev.sender_id,
+                    display_name,
+                    avatar_mxc,
+                    avatar_monogram,
+                    avatar_color_index,
+                    event_id: ev.event_id,
+                    timestamp_ms: ev.timestamp_ms,
+                }
+            })
+            .collect())
     }
 
     pub async fn send_reaction(
@@ -3358,9 +3472,18 @@ impl MessengerEngine {
         next_batch: Option<&str>,
     ) -> DomainResult<SearchResults> {
         let rt = self.require_runtime().await?;
-        rt.matrix
+        let mut results = rt
+            .matrix
             .search_messages(term, rooms, limit, next_batch)
-            .await
+            .await?;
+        for hit in &mut results.hits {
+            let _ = rt
+                .store
+                .hydrate_timeline_items(std::slice::from_mut(&mut hit.message));
+            let _ = rt.store.hydrate_timeline_items(&mut hit.events_before);
+            let _ = rt.store.hydrate_timeline_items(&mut hit.events_after);
+        }
+        Ok(results)
     }
 
     // ---- Media Pipeline (Account-Scoped LRU Cache + Authenticated Fetch) ----
@@ -3400,7 +3523,17 @@ impl MessengerEngine {
         limit: u32,
     ) -> DomainResult<Vec<UserDirectoryEntry>> {
         let rt = self.require_runtime().await?;
-        rt.matrix.search_users(term, limit).await
+        let users = rt.matrix.search_users(term, limit).await?;
+        let observed: Vec<ObservedActorProfile> = users
+            .iter()
+            .map(|u| ObservedActorProfile {
+                actor_id: u.actor_id,
+                display_name: u.display_name.clone(),
+                avatar_mxc: u.avatar_mxc.clone(),
+            })
+            .collect();
+        let _ = rt.store.upsert_actor_profiles(&observed);
+        Ok(users)
     }
 
     pub async fn create_direct(&self, peer: ActorId) -> DomainResult<RoomId> {
@@ -3423,7 +3556,21 @@ impl MessengerEngine {
 
     pub async fn list_members(&self, room_id: RoomId) -> DomainResult<Vec<RoomMember>> {
         let rt = self.require_runtime().await?;
-        rt.matrix.list_members(room_id).await
+        let members = rt.matrix.list_members(room_id).await?;
+        let observed: Vec<ObservedActorProfile> = members
+            .iter()
+            .map(|m| ObservedActorProfile {
+                actor_id: m.actor_id,
+                display_name: m.display_name.clone(),
+                avatar_mxc: m.avatar_mxc.clone(),
+            })
+            .collect();
+        if rt.store.upsert_actor_profiles(&observed).unwrap_or(false)
+            && self.ensure_same_runtime(&rt).await.is_ok()
+        {
+            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+        }
+        Ok(members)
     }
 
     pub async fn invite_member(&self, room_id: RoomId, actor_id: ActorId) -> DomainResult<()> {
@@ -3719,6 +3866,9 @@ impl MessengerEngine {
             res = rt.graphql.actor_profile(actor_id) => {
                 let mut profile = res?;
                 profile.is_self = profile.id == rt.actor_id;
+                let _ = rt
+                    .store
+                    .upsert_actor_display_name(profile.id, profile.display_name.as_deref());
                 Ok(profile)
             }
             _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
@@ -3738,6 +3888,9 @@ impl MessengerEngine {
             res = rt.graphql.actor_profile(rt.actor_id) => {
                 let mut profile = res?;
                 profile.is_self = true;
+                let _ = rt
+                    .store
+                    .upsert_actor_display_name(profile.id, profile.display_name.as_deref());
                 Ok(profile)
             }
             _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
@@ -3766,6 +3919,9 @@ impl MessengerEngine {
             res = rt.graphql.update_actor_profile(rt.actor_id, &input) => {
                 let mut profile = res?;
                 profile.is_self = true;
+                let _ = rt
+                    .store
+                    .upsert_actor_display_name(profile.id, profile.display_name.as_deref());
                 Ok(profile)
             }
             _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
@@ -3793,7 +3949,12 @@ impl MessengerEngine {
         let mut engine_cancel = self.shutdown_tx.subscribe();
         tokio::select! {
             res = rt.matrix.get_profile(actor_id) => {
-                let (_, avatar_url) = res?;
+                let (display_name, avatar_url) = res?;
+                let _ = rt.store.upsert_actor_profiles(&[ObservedActorProfile {
+                    actor_id,
+                    display_name,
+                    avatar_mxc: avatar_url.clone(),
+                }]);
                 Ok(avatar_url)
             }
             _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
@@ -4621,6 +4782,7 @@ async fn spawn_outbox_worker(
     events: &broadcast::Sender<CoreEvent>,
     rt: Arc<ActiveRuntime>,
     shut_down: &Arc<AtomicBool>,
+    retry_backoffs_ms: Vec<u64>,
 ) -> bool {
     let prev = outbox_worker.write().await.take();
     if let Some(prev) = prev {
@@ -4652,7 +4814,7 @@ async fn spawn_outbox_worker(
                 break;
             }
             tokio::select! {
-                _ = drain_outbox_once(&rt, &events) => {}
+                _ = drain_outbox_once(&rt, &events, &retry_backoffs_ms) => {}
                 _ = wait_for_shutdown(&mut stop_rx) => {
                     break;
                 }
@@ -5577,12 +5739,47 @@ async fn recheck_single_room_fully_read(
     }
 }
 
-async fn drain_outbox_once(rt: &ActiveRuntime, events: &broadcast::Sender<CoreEvent>) {
+fn transient_outbox_retry_delay_ms(
+    err: &DomainError,
+    retry_index: usize,
+    backoffs_ms: &[u64],
+) -> Option<u64> {
+    let &base = backoffs_ms.get(retry_index)?;
+    match err {
+        DomainError::RateLimited { retry_after_ms } => {
+            Some((*retry_after_ms).max(base).min(30_000))
+        }
+        DomainError::Unavailable(msg) => {
+            let hint_ms = parse_retry_after_hint_ms(msg);
+            Some(base.max(hint_ms.unwrap_or(0)).min(30_000))
+        }
+        DomainError::Network(_) => Some(base),
+        _ => None,
+    }
+}
+
+fn parse_retry_after_hint_ms(msg: &str) -> Option<u64> {
+    let marker = "retry after ";
+    let idx = msg.find(marker)?;
+    let rest = &msg[idx + marker.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let secs: u64 = digits.parse().ok()?;
+    Some(secs.saturating_mul(1000).min(30_000))
+}
+
+async fn drain_outbox_once(
+    rt: &ActiveRuntime,
+    events: &broadcast::Sender<CoreEvent>,
+    retry_backoffs_ms: &[u64],
+) {
     let Ok(pending) = rt.store.list_pending_outbox() else {
         return;
     };
 
-    for item in pending {
+    for mut item in pending {
         let claim_attempt = match rt.store.claim_outbox_item(item.txn_id) {
             Ok(Some(attempt)) => attempt,
             Ok(None) => continue,
@@ -5592,11 +5789,48 @@ async fn drain_outbox_once(rt: &ActiveRuntime, events: &broadcast::Sender<CoreEv
             }
         };
 
-        let result = dispatch_outbox_item(rt, &item, claim_attempt).await;
+        let mut retry_idx = 0usize;
+        let mut cancelled_during_retry = false;
+        let result = loop {
+            match dispatch_outbox_item(rt, &mut item, claim_attempt).await {
+                Ok(ok) => break Ok(ok),
+                Err(err) => {
+                    let Some(delay_ms) =
+                        transient_outbox_retry_delay_ms(&err, retry_idx, retry_backoffs_ms)
+                    else {
+                        break Err(err);
+                    };
+                    retry_idx += 1;
+                    info!(
+                        txn_id = %item.txn_id,
+                        retry = retry_idx,
+                        max_retries = retry_backoffs_ms.len(),
+                        delay_ms,
+                        error = %err,
+                        "transient outbox send error; retrying with same idempotent txn_id"
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if !rt
+                        .store
+                        .is_outbox_item_claimed(item.txn_id, claim_attempt)
+                        .unwrap_or(false)
+                    {
+                        cancelled_during_retry = true;
+                        break Err(err);
+                    }
+                }
+            }
+        };
+
+        if cancelled_during_retry {
+            continue;
+        }
+
         match result {
             Ok((confirmed_id, confirmed_content)) => {
                 if let Some(content) = confirmed_content {
                     let (reply_to, thread_root) = extract_item_relations(&item.payload);
+                    let sender_seed = rt.actor_id.0.to_string();
                     let confirmed = TimelineItem {
                         id: confirmed_id,
                         matrix_event_id: rt.matrix.codec().format_event(confirmed_id),
@@ -5604,6 +5838,8 @@ async fn drain_outbox_once(rt: &ActiveRuntime, events: &broadcast::Sender<CoreEv
                         sender_id: rt.actor_id,
                         sender_name: None,
                         sender_avatar_mxc: None,
+                        sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
+                        sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
                         timestamp_ms: now_ms(),
                         content,
                         is_edited: false,
@@ -5669,10 +5905,10 @@ async fn drain_outbox_once(rt: &ActiveRuntime, events: &broadcast::Sender<CoreEv
 
 async fn dispatch_outbox_item(
     rt: &ActiveRuntime,
-    item: &OutboxItem,
+    item: &mut OutboxItem,
     claim_attempt: u32,
 ) -> DomainResult<(MessageId, Option<MessageContent>)> {
-    match &item.payload {
+    match &mut item.payload {
         OutboxPayload::Text {
             body,
             reply_to,
@@ -5730,10 +5966,10 @@ async fn dispatch_outbox_item(
             uploaded_mxc,
             uploaded_size,
         } => {
-            let (mxc_uri, size) = match (uploaded_mxc, uploaded_size) {
+            let (mxc_uri, size) = match (uploaded_mxc.as_ref(), uploaded_size.as_ref()) {
                 (Some(uri), Some(sz)) => (uri.clone(), *sz),
                 _ => {
-                    let bytes = tokio::fs::read(local_path).await.map_err(|e| {
+                    let bytes = tokio::fs::read(local_path.as_str()).await.map_err(|e| {
                         DomainError::Storage(format!("read upload file {local_path}: {e}"))
                     })?;
                     let sz = bytes.len() as u64;
@@ -5759,6 +5995,8 @@ async fn dispatch_outbox_item(
                             "outbox claim lost before media send".into(),
                         ));
                     }
+                    *uploaded_mxc = Some(uri.clone());
+                    *uploaded_size = Some(sz);
                     (uri, sz)
                 }
             };
@@ -6695,6 +6933,8 @@ mod tests {
             sender_id: actor,
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1_000,
             content: MessageContent::Redacted,
             is_edited: false,
@@ -7057,6 +7297,8 @@ mod tests {
                 title: "Account A Room".into(),
                 topic: None,
                 avatar_mxc: None,
+                avatar_monogram: String::new(),
+                avatar_color_index: 0,
                 unread_count: 1,
                 highlight_count: 0,
                 last_message_id: Some(ev_a),
@@ -7229,6 +7471,8 @@ mod tests {
                     sender_id: actor,
                     sender_name: None,
                     sender_avatar_mxc: None,
+                    sender_avatar_monogram: String::new(),
+                    sender_avatar_color_index: 0,
                     timestamp_ms: 1000 + i,
                     content: MessageContent::Text(MessageBody {
                         plain: format!("reply {i}"),
@@ -7273,6 +7517,8 @@ mod tests {
             title: "Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: None,

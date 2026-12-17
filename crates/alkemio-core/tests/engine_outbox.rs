@@ -602,6 +602,8 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
             title: "Reconcile Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: None,
@@ -1223,6 +1225,8 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             title: "Cascade Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: None,
@@ -1254,6 +1258,8 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             sender_id: sender,
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1000,
             content: MessageContent::Text(MessageBody {
                 plain: "was reacted".into(),
@@ -1281,6 +1287,8 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             sender_id: sender,
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1200,
             content: MessageContent::Text(MessageBody {
                 plain: "other user reacted".into(),
@@ -1308,6 +1316,8 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             sender_id: sender,
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1500,
             content: MessageContent::Text(MessageBody {
                 plain: "original".into(),
@@ -8808,6 +8818,8 @@ async fn reconcile_preserves_concurrent_dirty_room_and_target_revisions() {
             title: "CAS Race Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: None,
@@ -9430,6 +9442,8 @@ async fn stale_reconcile_cannot_clear_or_overwrite_rejoined_room_membership_gene
         title: "Rejoin Room".into(),
         topic: None,
         avatar_mxc: None,
+        avatar_monogram: String::new(),
+        avatar_color_index: 0,
         unread_count: 0,
         highlight_count: 0,
         last_message_id: None,
@@ -9644,6 +9658,8 @@ async fn overlapping_reconcile_pending_rooms_passes_are_serialized() {
             title: "Serial Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: None,
@@ -9955,6 +9971,8 @@ async fn pre_redaction_messages_response_cannot_restore_redacted_preview_or_body
             title: "Tombstone Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: Some(ev1),
@@ -10091,6 +10109,8 @@ async fn late_forbidden_cannot_erase_newer_dirty_target_in_same_membership_gener
             title: "Same Gen 403".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: None,
@@ -10257,6 +10277,8 @@ async fn manual_reconcile_cancels_on_same_actor_relogin_and_cannot_commit_stale_
             title: "Relogin Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: None,
@@ -10483,6 +10505,8 @@ async fn redaction_tombstones_govern_upsert_room_history_apis_and_timeline_event
             sender_id: actor,
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "classified".into(),
@@ -10703,6 +10727,8 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             title: "Thread Redact Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: Some(cold_unresolved_ev),
@@ -10732,6 +10758,8 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             sender_id: actor,
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "root message".into(),
@@ -10754,6 +10782,8 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             sender_id: actor,
             sender_name: None,
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 2000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "thread reply".into(),
@@ -11019,6 +11049,8 @@ async fn toggle_reaction_works_against_server_go_key_count_aggregates_and_cross_
             sender_id: actor,
             sender_name: Some("Alice".into()),
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "react to me".into(),
@@ -11380,6 +11412,8 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             title: "Peer".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: Some(target_id),
@@ -11411,6 +11445,8 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             sender_id: me,
             sender_name: Some("Alice".into()),
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "two people reacted".into(),
@@ -11458,6 +11494,8 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             sender_id: me,
             sender_name: Some("Alice".into()),
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "two people reacted".into(),
@@ -11853,6 +11891,8 @@ async fn stale_background_reconcile_does_not_overwrite_newer_reaction_toggle_agg
             title: "Peer".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: Some(target_id),
@@ -12085,6 +12125,8 @@ async fn stalled_reaction_toggle_refresh_does_not_overwrite_newer_reconciliation
             title: "Peer".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: Some(target_id),
@@ -12319,6 +12361,8 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             title: "Peer".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: Some(target_id),
@@ -12346,6 +12390,8 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             sender_id: me,
             sender_name: Some("Alice".into()),
             sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "cancel toggle test".into(),
@@ -12475,6 +12521,8 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
             title: "Bob".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 5,
             highlight_count: 1,
             last_message_id: Some(read_event_id),
@@ -12503,6 +12551,8 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
                 sender_id: alkemio_domain::ActorId(Uuid::new_v4()),
                 sender_name: Some("Bob".into()),
                 sender_avatar_mxc: None,
+                sender_avatar_monogram: String::new(),
+                sender_avatar_color_index: 0,
                 timestamp_ms: 1000,
                 content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                     plain: "older msg".into(),
@@ -12523,6 +12573,8 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
                 sender_id: alkemio_domain::ActorId(Uuid::new_v4()),
                 sender_name: Some("Bob".into()),
                 sender_avatar_mxc: None,
+                sender_avatar_monogram: String::new(),
+                sender_avatar_color_index: 0,
                 timestamp_ms: 2000,
                 content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                     plain: "unread msg".into(),
@@ -12724,6 +12776,8 @@ async fn reconcile_resolves_non_message_reaction_fully_read_marker_timestamp_via
             title: "Peer".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 1,
             highlight_count: 0,
             last_message_id: Some(unread_msg_id),
@@ -12968,6 +13022,8 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         title: "Peer".into(),
         topic: None,
         avatar_mxc: None,
+        avatar_monogram: String::new(),
+        avatar_color_index: 0,
         unread_count: 1,
         highlight_count: 0,
         last_message_id: Some(ev_c),
@@ -12999,6 +13055,8 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
                 sender_id: peer,
                 sender_name: Some("Peer".into()),
                 sender_avatar_mxc: None,
+                sender_avatar_monogram: String::new(),
+                sender_avatar_color_index: 0,
                 timestamp_ms: 2000,
                 content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                     plain: "B".into(),
@@ -13019,6 +13077,8 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
                 sender_id: peer,
                 sender_name: Some("Peer".into()),
                 sender_avatar_mxc: None,
+                sender_avatar_monogram: String::new(),
+                sender_avatar_color_index: 0,
                 timestamp_ms: 6000,
                 content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                     plain: "C".into(),
@@ -13092,6 +13152,8 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         title: "Other Room".into(),
         topic: None,
         avatar_mxc: None,
+        avatar_monogram: String::new(),
+        avatar_color_index: 0,
         unread_count: 1,
         highlight_count: 0,
         last_message_id: None,
@@ -13289,6 +13351,8 @@ async fn dual_503_reconciler_and_recheck_workers_respect_backoff() {
         title: "Backoff Room".into(),
         topic: None,
         avatar_mxc: None,
+        avatar_monogram: String::new(),
+        avatar_color_index: 0,
         unread_count: 1,
         highlight_count: 0,
         last_message_id: None,
@@ -13668,6 +13732,8 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
             title: "Peer".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 1,
             highlight_count: 0,
             last_message_id: None,
@@ -13943,6 +14009,8 @@ async fn failing_replace_lookup_does_not_block_timeline_commit_and_retries_out_o
             title: "Peer".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 1,
             highlight_count: 0,
             last_message_id: None,
@@ -14125,6 +14193,8 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
             title: "Redaction 503 Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: Some(parent_id),
@@ -14152,6 +14222,8 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
         sender_id: peer,
         sender_name: None,
         sender_avatar_mxc: None,
+        sender_avatar_monogram: String::new(),
+        sender_avatar_color_index: 0,
         timestamp_ms: 2000,
         content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
             plain: "SECRET EDITED BODY".into(),
@@ -14358,6 +14430,8 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
             title: "Meta 503 Room".into(),
             topic: None,
             avatar_mxc: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
             unread_count: 0,
             highlight_count: 0,
             last_message_id: Some(msg_in_page_id),
@@ -14385,6 +14459,8 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
         sender_id: peer,
         sender_name: None,
         sender_avatar_mxc: None,
+        sender_avatar_monogram: String::new(),
+        sender_avatar_color_index: 0,
         timestamp_ms: ts,
         content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
             plain: text.into(),
@@ -16470,5 +16546,408 @@ async fn logout_handle_lookup_not_found_does_not_wedge_shutdown() {
         *unsub_auths.lock().unwrap(),
         vec!["Bearer at-a".to_string()]
     );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn outbox_retries_transient_503_maintenance_with_same_txn_id_and_sends_user_agent() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_user_agents = Arc::new(Mutex::new(Vec::<String>::new()));
+    let confirmed_event_id = MessageId(Uuid::new_v4());
+
+    let attempts_srv = attempts.clone();
+    let paths_srv = seen_paths.clone();
+    let uas_srv = seen_user_agents.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let attempts = attempts_srv.clone();
+            let paths = paths_srv.clone();
+            let uas = uas_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let ua = raw
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("user-agent")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                if path.contains("/send/m.room.message/") {
+                    paths.lock().unwrap().push(path.clone());
+                    uas.lock().unwrap().push(ua);
+                    let n_attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    let resp = if n_attempt < 2 {
+                        let body = "<!doctype html><html lang=\"en\" data-alkemio-maintenance><body>Maintenance</body></html>";
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = format!("{{\"event_id\":\"${}\"}}", confirmed_event_id.0);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                } else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        format!("127.0.0.1:{port}"),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    cfg.outbox_retry_backoffs_ms = vec![15, 30, 50];
+    let engine = MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", actor.0),
+            device_id: DeviceId("dev-503".into()),
+            access_token: "at-503".into(),
+            refresh_token: Some("rt-503".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+
+    let mut rx = engine.subscribe();
+    let outbox_item = engine
+        .enqueue_text_message(
+            room_id,
+            MessageBody {
+                plain: "survives brief 503".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Wait for outbox promotion to confirmed server event.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(items) = engine.cached_timeline(room_id, None, 10)
+            && items
+                .iter()
+                .any(|m| m.id == confirmed_event_id && m.send_state == SendState::Sent)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for retried outbox message promotion"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Drain events and assert NO CoreEvent::Error was emitted!
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(ev, CoreEvent::Error { .. }),
+            "unexpected error event during recovered 503 retry: {ev:?}"
+        );
+    }
+
+    let paths = seen_paths.lock().unwrap().clone();
+    assert_eq!(paths.len(), 3, "expected 2 transient 503s + 1 success");
+    assert!(
+        paths
+            .iter()
+            .all(|p| p.ends_with(&outbox_item.txn_id.to_string())),
+        "all retries MUST reuse the exact same idempotent txn_id: {paths:?}"
+    );
+    let uas = seen_user_agents.lock().unwrap().clone();
+    assert!(
+        uas.iter().all(|ua| ua.starts_with("AlkemioMessenger/")),
+        "expected AlkemioMessenger User-Agent on all requests, got {uas:?}"
+    );
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn edit_message_updates_cache_and_list_message_reactions_hydrates_profiles_and_draft_noop_skips_broadcast()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    let server_name = format!("127.0.0.1:{port}");
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let msg_id = MessageId(Uuid::new_v4());
+    let edit_event_id = MessageId(Uuid::new_v4());
+    let rxn_event_id = MessageId(Uuid::new_v4());
+
+    let codec_srv = codec.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let codec = codec_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body = if path.contains("/send/m.room.message/") {
+                    serde_json::json!({ "event_id": codec.format_event(edit_event_id) }).to_string()
+                } else if path.contains("/m.annotation/m.reaction") {
+                    serde_json::json!({
+                        "chunk": [{
+                            "type": "m.reaction",
+                            "event_id": codec.format_event(rxn_event_id),
+                            "sender": codec.format_user(peer),
+                            "origin_server_ts": 4242,
+                            "content": {
+                                "m.relates_to": {
+                                    "rel_type": "m.annotation",
+                                    "event_id": codec.format_event(msg_id),
+                                    "key": "🚀"
+                                }
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else if path.contains("/joined_members") {
+                    serde_json::json!({
+                        "joined": {
+                            codec.format_user(peer): {
+                                "display_name": "Elena Petrova",
+                                "avatar_url": "mxc://alkem.io/ep"
+                            }
+                        }
+                    })
+                    .to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine = MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-edit-rxn".into()),
+            access_token: "at-edit-rxn".into(),
+            refresh_token: Some("rt-edit-rxn".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+
+    // Seed cached room + message.
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        me,
+    );
+    let acct_store = alkemio_store::LocalStore::open(&acct_dir, 1024 * 1024).unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Elena Petrova".into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "EP".into(),
+            avatar_color_index: 1,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: Some(msg_id),
+            last_message_preview: Some("original text".into()),
+            last_message_ts_ms: Some(1000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    acct_store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: msg_id,
+            matrix_event_id: codec.format_event(msg_id),
+            room_id,
+            sender_id: me,
+            sender_name: None,
+            sender_avatar_mxc: None,
+            sender_avatar_monogram: String::new(),
+            sender_avatar_color_index: 0,
+            timestamp_ms: 1000,
+            content: MessageContent::Text(MessageBody {
+                plain: "original text".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: SendState::Sent,
+        })
+        .unwrap();
+
+    let mut rx = engine.subscribe();
+
+    // 1. `edit_message` immediately updates SQLite timeline + room preview and emits events.
+    let returned_edit_id = engine
+        .edit_message(
+            room_id,
+            msg_id,
+            MessageBody {
+                plain: "updated text".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(returned_edit_id, edit_event_id);
+
+    let timeline = engine.cached_timeline(room_id, None, 10).unwrap();
+    assert!(timeline[0].is_edited);
+    assert!(matches!(&timeline[0].content, MessageContent::Text(b) if b.plain == "updated text"));
+    let rooms = engine
+        .cached_conversations(&alkemio_domain::ChatFilter::All, false)
+        .unwrap();
+    assert_eq!(
+        rooms[0].last_message_preview.as_deref(),
+        Some("updated text")
+    );
+
+    let mut saw_tl = false;
+    let mut saw_rooms = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            CoreEvent::TimelineUpdated { room_id: rid } if rid == room_id => saw_tl = true,
+            CoreEvent::RoomsUpdated(_) => saw_rooms = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_tl && saw_rooms,
+        "edit_message must emit TimelineUpdated and RoomsUpdated"
+    );
+
+    // 2. `list_message_reactions` fetches unknown reactor via `/joined_members` and returns hydrated profile.
+    let reactors = engine
+        .list_message_reactions(room_id, msg_id)
+        .await
+        .unwrap();
+    assert_eq!(reactors.len(), 1);
+    assert_eq!(reactors[0].emoji_key, "🚀");
+    assert_eq!(reactors[0].actor_id, peer);
+    assert_eq!(reactors[0].display_name.as_deref(), Some("Elena Petrova"));
+    assert_eq!(reactors[0].avatar_mxc.as_deref(), Some("mxc://alkem.io/ep"));
+    assert_eq!(reactors[0].avatar_monogram, "EP");
+    assert_eq!(reactors[0].event_id, rxn_event_id);
+    assert_eq!(reactors[0].timestamp_ms, 4242);
+
+    // 3. No-op `save_draft` / `clear_draft` must not broadcast redundant `RoomsUpdated`.
+    while rx.try_recv().is_ok() {}
+    engine.clear_draft(room_id).unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "clearing an already-absent draft must not broadcast RoomsUpdated"
+    );
+    let draft = alkemio_domain::Draft {
+        room_id,
+        text: "typing...".into(),
+        reply_to_message_id: None,
+        thread_root_id: None,
+        editing_message_id: None,
+        updated_at_ms: 100,
+    };
+    engine.save_draft(&draft).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(CoreEvent::RoomsUpdated(_))));
+    engine
+        .save_draft(&alkemio_domain::Draft {
+            updated_at_ms: 200,
+            ..draft
+        })
+        .unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "saving identical draft text must not broadcast RoomsUpdated"
+    );
+
+    engine.shutdown().await.unwrap();
     srv.abort();
 }
