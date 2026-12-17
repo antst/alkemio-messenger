@@ -395,26 +395,48 @@ pub fn decode_replacement_relation_event(
     Some((ts_ms, edit_id, decoded))
 }
 
-/// Extracts `(relation_event_id, target_event_id)` for any relation event (`m.replace`,
-/// `m.annotation`, `m.thread`) so the local store can remember parent associations before
-/// a future redaction strips `content` to `{}`.
-pub fn extract_relation_link(codec: &MatrixIdCodec, ev: &Value) -> Option<(MessageId, MessageId)> {
+/// Extracts `(relation_event_id, target_event_id, is_reaction)` for any relation event
+/// (`m.replace`, `m.annotation`, `m.thread`) so the local store can remember both the parent
+/// association AND whether the relation was a reaction before a future redaction strips
+/// `content` to `{}`.
+pub fn extract_relation_link(
+    codec: &MatrixIdCodec,
+    ev: &Value,
+) -> Option<(MessageId, MessageId, bool)> {
     let rel_id = codec.parse_event(ev.get("event_id")?.as_str()?).ok()?;
     let target_id = extract_relation_parent_event(codec, ev)?;
-    (rel_id != target_id).then_some((rel_id, target_id))
+    if rel_id == target_id {
+        return None;
+    }
+    let is_reaction = ev.get("type").and_then(Value::as_str) == Some("m.reaction")
+        || ev
+            .get("content")
+            .and_then(|c| c.get("m.relates_to"))
+            .and_then(|r| r.get("rel_type"))
+            .and_then(Value::as_str)
+            == Some("m.annotation");
+    Some((rel_id, target_id, is_reaction))
+}
+
+/// Extracts the redacted target `MessageId` from an explicit `m.room.redaction` event
+/// (`redacts` or `content.redacts`).
+pub fn extract_redaction_target_event(codec: &MatrixIdCodec, ev: &Value) -> Option<MessageId> {
+    if ev.get("type")?.as_str()? != "m.room.redaction" {
+        return None;
+    }
+    let target = ev
+        .get("redacts")
+        .or_else(|| ev.get("content").and_then(|c| c.get("redacts")))
+        .and_then(Value::as_str)?;
+    codec.parse_event(target).ok()
 }
 
 /// Extracts the target `MessageId` mutated by an incoming Matrix event:
 /// - `m.room.redaction`: returns the redacted event ID (`redacts` or `content.redacts`).
 /// - Relation events (`m.replace`, `m.annotation`, `m.thread`): returns `content.m.relates_to.event_id`.
 pub fn extract_mutated_target_event(codec: &MatrixIdCodec, ev: &Value) -> Option<MessageId> {
-    let ev_type = ev.get("type")?.as_str()?;
-    if ev_type == "m.room.redaction" {
-        let target = ev
-            .get("redacts")
-            .or_else(|| ev.get("content").and_then(|c| c.get("redacts")))
-            .and_then(Value::as_str)?;
-        return codec.parse_event(target).ok();
+    if let Some(target) = extract_redaction_target_event(codec, ev) {
+        return Some(target);
     }
     extract_relation_parent_event(codec, ev)
 }
@@ -524,5 +546,41 @@ mod tests {
         });
         assert_eq!(extract_edit_target_event(&codec, &edit_raw), Some(msg_id));
         assert_eq!(extract_edit_target_event(&codec, &redacted_edit_raw), None);
+        assert_eq!(
+            extract_relation_link(&codec, &edit_raw),
+            Some((edit_id, msg_id, false))
+        );
+
+        let peer_rxn_id = MessageId(Uuid::new_v4());
+        let peer_rxn_raw = json!({
+            "type": "m.reaction",
+            "event_id": codec.format_event(peer_rxn_id),
+            "sender": codec.format_user(ActorId(Uuid::new_v4())),
+            "origin_server_ts": 4000,
+            "content": {
+                "m.relates_to": {
+                    "rel_type": "m.annotation",
+                    "event_id": codec.format_event(msg_id),
+                    "key": "👍"
+                }
+            }
+        });
+        assert_eq!(
+            extract_relation_link(&codec, &peer_rxn_raw),
+            Some((peer_rxn_id, msg_id, true))
+        );
+
+        let redaction_raw = json!({
+            "type": "m.room.redaction",
+            "event_id": codec.format_event(MessageId(Uuid::new_v4())),
+            "sender": codec.format_user(alice),
+            "origin_server_ts": 5000,
+            "redacts": codec.format_event(edit_id),
+            "content": {}
+        });
+        assert_eq!(
+            extract_redaction_target_event(&codec, &redaction_raw),
+            Some(edit_id)
+        );
     }
 }

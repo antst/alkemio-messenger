@@ -39,13 +39,15 @@ pub use events::FetchedEventInfo;
 pub use http::{WhoAmI, fetch_whoami};
 pub use messaging::{MessagesBackfillPage, SendMediaRequest};
 
+pub type RoomRelationLink = (RoomId, MessageId, MessageId, bool);
+
 /// Snapshot delivered by each Simplified Sliding Sync tick to `alkemio-core`.
 #[derive(Debug, Clone)]
 pub struct SyncUpdateBatch {
     pub rooms: Vec<RoomSummary>,
     pub changed_rooms: Vec<RoomId>,
     pub dirty_targets: Vec<(RoomId, MessageId)>,
-    pub relation_links: Vec<(RoomId, MessageId, MessageId)>,
+    pub relation_links: Vec<RoomRelationLink>,
     pub redacted_events: Vec<(RoomId, MessageId)>,
     /// Main-timeline `m.read` receipt event IDs from other room members (`user != self`)
     /// observed via Sliding Sync `extensions.receipts`, keyed by `RoomId`.
@@ -95,7 +97,7 @@ pub struct MatrixAdapter {
     pending_target_refreshes: Arc<AsyncMutex<HashSet<(RoomId, MessageId)>>>,
     /// Collects `(RoomId, relation_event_id, target_event_id)` observed in Sliding Sync
     /// before any future redaction strips the relation event's content to `{}`.
-    pending_relation_links: Arc<AsyncMutex<Vec<(RoomId, MessageId, MessageId)>>>,
+    pending_relation_links: Arc<AsyncMutex<Vec<RoomRelationLink>>>,
     /// Collects `(RoomId, redacted_event_id)` observed in Sliding Sync so persisted room
     /// previews referencing a redacted message are cleared immediately even if reconciliation
     /// is stalled or failing.
@@ -321,11 +323,13 @@ impl MatrixAdapter {
                 let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
                     return;
                 };
-                if let Some((rel_id, target_id)) = events::extract_relation_link(&codec, &val) {
+                if let Some((rel_id, target_id, is_reaction)) =
+                    events::extract_relation_link(&codec, &val)
+                {
                     relation_links
                         .lock()
                         .await
-                        .push((room_id, rel_id, target_id));
+                        .push((room_id, rel_id, target_id, is_reaction));
                 }
                 let event_type = val.get("type").and_then(Value::as_str);
                 if event_type == Some("m.room.message")
@@ -715,11 +719,11 @@ impl MatrixAdapter {
                                             .filter(|(rid, _)| joined_set.contains(rid))
                                             .collect()
                                     };
-                                    let relation_links: Vec<(RoomId, MessageId, MessageId)> = {
+                                    let relation_links: Vec<RoomRelationLink> = {
                                         let mut guard = self.pending_relation_links.lock().await;
                                         guard
                                             .drain(..)
-                                            .filter(|(rid, _, _)| joined_set.contains(rid))
+                                            .filter(|(rid, _, _, _)| joined_set.contains(rid))
                                             .collect()
                                     };
                                     let redacted_events: Vec<(RoomId, MessageId)> = {

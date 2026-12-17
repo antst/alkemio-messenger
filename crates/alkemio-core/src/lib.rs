@@ -2669,7 +2669,7 @@ impl MessengerEngine {
             .await?;
         let _ = rt
             .store
-            .record_relation_targets(&[(room_id, edit_id, target)]);
+            .record_relation_targets(&[(room_id, edit_id, target, false)]);
         Ok(edit_id)
     }
 
@@ -2872,7 +2872,7 @@ impl MessengerEngine {
         // Persist fetched history pages fenced by `(membership_gen, write_seq, read_ticket)`
         // without touching `room_sync_state`, `room_dirty_targets`, or `write_rev`, and return
         // only main-timeline (non-thread-reply) tombstone-sanitized items from this page.
-        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch_fenced(
+        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch_fenced_with_page_events(
             room_id,
             read_fence,
             &to_persist,
@@ -2880,6 +2880,8 @@ impl MessengerEngine {
             &edit_resolution.unedited_originals,
             &edit_resolution.edit_checked_ids,
             &edit_resolution.failed_edit_targets,
+            &backfill.relation_links,
+            &backfill.redacted_targets,
         )?;
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
             self.edit_refresh_notify.notify_one();
@@ -4561,8 +4563,9 @@ async fn reconcile_single_room(
     let stop_at = snapshot.last_synced_event_id;
     let mut collected: Vec<TimelineItem> = Vec::new();
     let mut backfill_targets: Vec<MessageId> = Vec::new();
-    let mut backfill_links: Vec<(RoomId, MessageId, MessageId)> = Vec::new();
+    let mut backfill_links: Vec<(RoomId, MessageId, MessageId, bool)> = Vec::new();
     let mut backfill_redacted_reactions: Vec<MessageId> = Vec::new();
+    let mut backfill_redacted_targets: Vec<MessageId> = Vec::new();
     let mut backfill_edit_targets: Vec<MessageId> = Vec::new();
     let mut from_token: Option<String> = None;
     let mut newest_event_id: Option<MessageId> = None;
@@ -4582,13 +4585,11 @@ async fn reconcile_single_room(
                     .is_some_and(|anchor| backfill.page.items.iter().any(|m| m.id == anchor));
                 collected.extend(backfill.page.items);
                 backfill_targets.extend(backfill.mutated_targets);
-                backfill_links.extend(
-                    backfill
-                        .relation_links
-                        .into_iter()
-                        .map(|(rel_id, target_id)| (room_id, rel_id, target_id)),
-                );
+                backfill_links.extend(backfill.relation_links.into_iter().map(
+                    |(rel_id, target_id, is_reaction)| (room_id, rel_id, target_id, is_reaction),
+                ));
                 backfill_redacted_reactions.extend(backfill.redacted_reactions);
+                backfill_redacted_targets.extend(backfill.redacted_targets);
                 backfill_edit_targets.extend(backfill.edit_targets);
 
                 // Cold initial discovery (`stop_at == None`) fetches only the latest page so
@@ -4631,7 +4632,7 @@ async fn reconcile_single_room(
     // generation fence passes so a rejected stale pass leaves no stale links behind.
     let backfill_link_map: HashMap<MessageId, MessageId> = backfill_links
         .iter()
-        .map(|&(_, rel_id, target_id)| (rel_id, target_id))
+        .map(|&(_, rel_id, target_id, _)| (rel_id, target_id))
         .collect();
     let resolve_parent = |rel_id: MessageId| -> Option<MessageId> {
         backfill_link_map.get(&rel_id).copied().or_else(|| {
@@ -4806,6 +4807,7 @@ async fn reconcile_single_room(
         },
         &pending_edit_refreshes,
         &applied_edit_ids,
+        &backfill_redacted_targets,
     ) {
         Ok(ReconcileCommitOutcome::Committed { summary_updated }) => summary_updated,
         Ok(ReconcileCommitOutcome::RejectedStaleGeneration) => {

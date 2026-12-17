@@ -9,19 +9,21 @@ use uuid::Uuid;
 use crate::events::{
     FetchedEventInfo, decode_fetched_event_info, decode_replacement_relation_event,
     decode_timeline_event, extract_edit_target_event, extract_mutated_target_event,
-    extract_relation_link, is_redacted_reaction_event,
+    extract_redaction_target_event, extract_relation_link, is_redacted_reaction_event,
 };
 use crate::http::MatrixHttp;
 
 /// Result of a `/messages` catch-up backfill page, carrying decoded timeline messages,
-/// mutated target IDs (edits/reactions/redactions), observed `(relation_id, target_id)` links,
-/// any redacted `m.reaction` event IDs, and targets of unbundled `m.replace` edits in the chunk.
+/// mutated target IDs (edits/reactions/redactions), observed `(relation_id, target_id, is_reaction)`
+/// links, redacted `m.reaction` event IDs, targets of explicit `m.room.redaction` events, and
+/// targets of unbundled `m.replace` edits in the chunk.
 #[derive(Debug, Clone)]
 pub struct MessagesBackfillPage {
     pub page: TimelinePage,
     pub mutated_targets: Vec<MessageId>,
-    pub relation_links: Vec<(MessageId, MessageId)>,
+    pub relation_links: Vec<(MessageId, MessageId, bool)>,
     pub redacted_reactions: Vec<MessageId>,
+    pub redacted_targets: Vec<MessageId>,
     pub edit_targets: Vec<MessageId>,
 }
 
@@ -318,11 +320,15 @@ impl<'a> MessagingOps<'a> {
         let mut mutated_targets = Vec::new();
         let mut relation_links = Vec::new();
         let mut redacted_reactions = Vec::new();
+        let mut redacted_targets = Vec::new();
         let mut edit_targets = Vec::new();
         let mut items: Vec<TimelineItem> = Vec::with_capacity(resp.chunk.len());
         for ev in &resp.chunk {
             if let Some(link) = extract_relation_link(self.codec, ev) {
                 relation_links.push(link);
+            }
+            if let Some(redacted_target) = extract_redaction_target_event(self.codec, ev) {
+                redacted_targets.push(redacted_target);
             }
             if let Some(target_id) = extract_mutated_target_event(self.codec, ev) {
                 mutated_targets.push(target_id);
@@ -350,6 +356,7 @@ impl<'a> MessagingOps<'a> {
             mutated_targets,
             relation_links,
             redacted_reactions,
+            redacted_targets,
             edit_targets,
         })
     }
