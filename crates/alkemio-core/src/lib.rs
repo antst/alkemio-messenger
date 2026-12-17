@@ -2010,6 +2010,11 @@ impl MessengerEngine {
                                     );
                                 }
                             }
+                            if let Err(err) =
+                                store_inner.record_relation_targets(&batch.relation_links)
+                            {
+                                warn!(error = %err, "failed to record relation target links");
+                            }
                             match store_inner.record_redactions(&batch.redacted_events) {
                                 Ok(mutated_rooms) => {
                                     for room_id in mutated_rooms {
@@ -2025,11 +2030,6 @@ impl MessengerEngine {
                                 store_inner.list_conversations(&ChatFilter::All, false)
                             {
                                 let _ = events_inner.send(CoreEvent::RoomsUpdated(cached));
-                            }
-                            if let Err(err) =
-                                store_inner.record_relation_targets(&batch.relation_links)
-                            {
-                                warn!(error = %err, "failed to record relation target links");
                             }
                             if let Err(err) = store_inner.mark_rooms_dirty(&batch.changed_rooms) {
                                 warn!(error = %err, "failed to mark changed rooms dirty");

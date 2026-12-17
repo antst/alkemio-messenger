@@ -6,8 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
     BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode,
-    HierarchyScope, MediaVariant, MessageContent, MessageId, OutboxItem, OutboxPayload,
-    OutboxState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, TimelineItem, UrlPreview,
+    HierarchyScope, MediaVariant, MessageBody, MessageContent, MessageId, OutboxItem,
+    OutboxPayload, OutboxState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState,
+    TimelineItem, UrlPreview,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -42,7 +43,8 @@ CREATE TABLE IF NOT EXISTS messages (
     timestamp_ms INTEGER NOT NULL,
     send_state TEXT NOT NULL,
     item_json TEXT NOT NULL,
-    applied_edit_id TEXT
+    applied_edit_id TEXT,
+    edit_body_suppressed INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_room_ts
@@ -367,6 +369,12 @@ impl LocalStore {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&conn, "messages", "applied_edit_id", "TEXT")?;
+        ensure_column(
+            &conn,
+            "messages",
+            "edit_body_suppressed",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
         // holding a pending probe (e.g. `recheck_rev = 1`, no `kv_meta` row yet) can never
         // reuse revision 1 if 403/404 cleanup deletes `room_sync_state` before the first allocation.
@@ -728,8 +736,15 @@ impl LocalStore {
                 params![room_key, event_key],
             )
             .map_err(sql_err)?;
+            let deleted_my_rxn = tx
+                .execute(
+                    "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
+                    params![room_key, event_key],
+                )
+                .map_err(sql_err)?
+                > 0;
             tx.execute(
-                "DELETE FROM room_my_reactions WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
+                "DELETE FROM room_my_reactions WHERE room_id = ?1 AND target_event_id = ?2",
                 params![room_key, event_key],
             )
             .map_err(sql_err)?;
@@ -747,9 +762,10 @@ impl LocalStore {
                 && item.content != MessageContent::Redacted
             {
                 item.content = MessageContent::Redacted;
+                item.is_edited = false;
                 let updated_msg = serde_json::to_string(&item).map_err(ser_err)?;
                 tx.execute(
-                    "UPDATE messages SET item_json = ?1 WHERE id = ?2",
+                    "UPDATE messages SET item_json = ?1, applied_edit_id = NULL, edit_body_suppressed = 0 WHERE id = ?2",
                     params![updated_msg, event_key],
                 )
                 .map_err(sql_err)?;
@@ -760,40 +776,19 @@ impl LocalStore {
 
             let _ = clear_room_preview_if_matching_on(&tx, &room_key, *event_id, now)?;
 
-            // If `event_id` was an `m.replace` edit currently applied to a cached parent message,
-            // scrub the stale edited row immediately (even after cold thread loads where no prior
-            // `/messages` relation link existed), clear any matching room preview, and queue an
-            // authoritative background edit refresh so the deleted edit body can never be served.
-            let affected_parents: Vec<String> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT id FROM messages
-                         WHERE room_id = ?1
-                           AND (
-                               applied_edit_id = ?2
-                               OR (applied_edit_id IS NULL AND item_json LIKE '%\"is_edited\":true%')
-                           )",
-                    )
-                    .map_err(sql_err)?;
-                let rows = stmt
-                    .query_map(params![room_key, event_key], |r| r.get::<_, String>(0))
-                    .map_err(sql_err)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
-            };
-            for parent_key in affected_parents {
-                tx.execute(
-                    "DELETE FROM messages WHERE room_id = ?1 AND id = ?2",
-                    params![room_key, parent_key],
-                )
-                .map_err(sql_err)?;
-                if let Ok(parent_uuid) = Uuid::parse_str(&parent_key) {
-                    let parent_id = MessageId(parent_uuid);
-                    let _ = clear_room_preview_if_matching_on(&tx, &room_key, parent_id, now)?;
-                    enqueue_pending_edit_refresh_on(&tx, &room_key, parent_id)?;
-                }
-                if seen_rooms.insert(*room_id) {
-                    mutated_timeline_rooms.push(*room_id);
-                }
+            // If `event_id` was an `m.replace` edit currently applied to a cached parent message
+            // (or an unverified legacy edited row), suppress the edit body IN PLACE (preserving
+            // the message row and its `thread_root_id` placement), clear any matching room
+            // preview, and queue an authoritative background edit refresh.
+            let (scrubbed_parents, _) = scrub_parents_for_redacted_edit_on(
+                &tx,
+                &room_key,
+                &event_key,
+                deleted_my_rxn,
+                now,
+            )?;
+            if scrubbed_parents && seen_rooms.insert(*room_id) {
+                mutated_timeline_rooms.push(*room_id);
             }
         }
         tx.commit().map_err(sql_err)?;
@@ -2658,7 +2653,21 @@ impl LocalStore {
                 if let Some(fresh) = load_safe_cached_message_on(&tx, &item_room_key, &event_key)? {
                     sanitized.push(fresh);
                 } else {
-                    sanitized.push(item.clone());
+                    let mut fallback = item.clone();
+                    if fallback.content != MessageContent::Redacted
+                        && is_event_redacted_on(&tx, &item_room_key, &event_key)?
+                    {
+                        fallback.content = MessageContent::Redacted;
+                        fallback.is_edited = false;
+                    } else if fallback.is_edited && applied_edit_id.is_none() {
+                        fallback.content = MessageContent::Text(MessageBody {
+                            plain: String::new(),
+                            html: None,
+                            mentions: Default::default(),
+                        });
+                        fallback.is_edited = false;
+                    }
+                    sanitized.push(fallback);
                 }
                 continue;
             }
@@ -3893,12 +3902,30 @@ fn upsert_message_with_edit_on(
             params![room_key, event_key],
         )
         .map_err(sql_err)?;
+        let deleted_my_rxn = conn
+            .execute(
+                "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
+                params![room_key, event_key],
+            )
+            .map_err(sql_err)?
+            > 0;
+        conn.execute(
+            "DELETE FROM room_my_reactions WHERE room_id = ?1 AND target_event_id = ?2",
+            params![room_key, event_key],
+        )
+        .map_err(sql_err)?;
+        let now = now_ms();
         preview_cleared =
-            clear_room_preview_if_matching_on(conn, &room_key, effective_item.id, now_ms())?;
+            clear_room_preview_if_matching_on(conn, &room_key, effective_item.id, now)?;
+        let (_, parent_preview_cleared) =
+            scrub_parents_for_redacted_edit_on(conn, &room_key, &event_key, deleted_my_rxn, now)?;
+        preview_cleared |= parent_preview_cleared;
+        effective_item.is_edited = false;
     } else if is_event_redacted_on(conn, &room_key, &event_key)? {
         // Honor persisted redaction tombstones so an in-flight pre-redaction `/messages` or
         // `/event` response can never resurrect deleted message text or previews.
         effective_item.content = MessageContent::Redacted;
+        effective_item.is_edited = false;
         preview_cleared =
             clear_room_preview_if_matching_on(conn, &room_key, effective_item.id, now_ms())?;
     }
@@ -3997,14 +4024,15 @@ fn upsert_message_with_edit_on(
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
     conn.execute(
         r#"
-        INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json, applied_edit_id)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json, applied_edit_id, edit_body_suppressed)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
         ON CONFLICT(id) DO UPDATE SET
             thread_root_id = COALESCE(excluded.thread_root_id, messages.thread_root_id),
             timestamp_ms = excluded.timestamp_ms,
             send_state = excluded.send_state,
             item_json = excluded.item_json,
-            applied_edit_id = excluded.applied_edit_id
+            applied_edit_id = excluded.applied_edit_id,
+            edit_body_suppressed = 0
         "#,
         params![
             event_key,
@@ -4222,12 +4250,12 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
 }
 
 fn enqueue_pending_edit_refresh_on(
-    tx: &rusqlite::Transaction<'_>,
+    conn: &Connection,
     room_key: &str,
     event_id: MessageId,
 ) -> DomainResult<()> {
-    let rev = allocate_dirty_target_rev_on(tx)?;
-    tx.execute(
+    let rev = allocate_dirty_target_rev_on(conn)?;
+    conn.execute(
         r#"
         INSERT INTO room_pending_edit_refreshes (room_id, event_id, dirty_rev)
         VALUES (?1, ?2, ?3)
@@ -4239,32 +4267,155 @@ fn enqueue_pending_edit_refresh_on(
     Ok(())
 }
 
+/// Suppresses unverified edit bodies on any cached parent message affected by a redacted event
+/// (`redacted_event_key`) IN PLACE — preserving the message row, `thread_root_id`, timestamp,
+/// reactions, and timeline placement — while clearing matching room previews and queueing
+/// authoritative background edit refreshes.
+fn scrub_parents_for_redacted_edit_on(
+    conn: &Connection,
+    room_key: &str,
+    redacted_event_key: &str,
+    is_known_reaction: bool,
+    now: i64,
+) -> DomainResult<(bool, bool)> {
+    let known_target: Option<String> = conn
+        .query_row(
+            "SELECT target_event_id FROM room_relation_targets WHERE room_id = ?1 AND relation_event_id = ?2",
+            params![room_key, redacted_event_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+
+    let affected_parents: Vec<(String, String)> = if is_known_reaction {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, item_json FROM messages WHERE room_id = ?1 AND applied_edit_id = ?2",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![room_key, redacted_event_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+    } else if let Some(ref target_key) = known_target {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, item_json FROM messages
+                 WHERE room_id = ?1
+                   AND (
+                       applied_edit_id = ?2
+                       OR (id = ?3 AND applied_edit_id IS NULL AND item_json LIKE '%\"is_edited\":true%')
+                   )",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![room_key, redacted_event_key, target_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, item_json FROM messages
+                 WHERE room_id = ?1
+                   AND (
+                       applied_edit_id = ?2
+                       OR (applied_edit_id IS NULL AND item_json LIKE '%\"is_edited\":true%')
+                   )",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![room_key, redacted_event_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+    };
+
+    let mut mutated = false;
+    let mut preview_cleared = false;
+    for (parent_key, raw_json) in affected_parents {
+        let Ok(mut item) = serde_json::from_str::<TimelineItem>(&raw_json) else {
+            continue;
+        };
+        if item.content == MessageContent::Redacted {
+            if item.is_edited {
+                item.is_edited = false;
+                let updated = serde_json::to_string(&item).map_err(ser_err)?;
+                conn.execute(
+                    "UPDATE messages SET item_json = ?1, applied_edit_id = NULL, edit_body_suppressed = 0 WHERE room_id = ?2 AND id = ?3",
+                    params![updated, room_key, parent_key],
+                )
+                .map_err(sql_err)?;
+            } else {
+                conn.execute(
+                    "UPDATE messages SET applied_edit_id = NULL, edit_body_suppressed = 0 WHERE room_id = ?1 AND id = ?2",
+                    params![room_key, parent_key],
+                )
+                .map_err(sql_err)?;
+            }
+            continue;
+        }
+        // Suppress ONLY the unverified/redacted edit body while preserving the message row,
+        // `thread_root_id`, timestamp, reactions, and thread placement on disk.
+        item.content = MessageContent::Text(MessageBody {
+            plain: String::new(),
+            html: None,
+            mentions: Default::default(),
+        });
+        item.is_edited = false;
+        let updated = serde_json::to_string(&item).map_err(ser_err)?;
+        conn.execute(
+            "UPDATE messages SET item_json = ?1, applied_edit_id = NULL, edit_body_suppressed = 1 WHERE room_id = ?2 AND id = ?3",
+            params![updated, room_key, parent_key],
+        )
+        .map_err(sql_err)?;
+        mutated = true;
+        if let Ok(parent_uuid) = Uuid::parse_str(&parent_key) {
+            let parent_id = MessageId(parent_uuid);
+            preview_cleared |= clear_room_preview_if_matching_on(conn, room_key, parent_id, now)?;
+            enqueue_pending_edit_refresh_on(conn, room_key, parent_id)?;
+        }
+    }
+    Ok((mutated, preview_cleared))
+}
+
 /// Loads a cached `TimelineItem` ONLY if it is safe to serve:
-/// - Parent `event_key` is not tombstoned (or the row itself is already `MessageContent::Redacted`).
-/// - Any edited row (`is_edited == true`) MUST carry a non-null `applied_edit_id` that is NOT
-///   tombstoned in `room_redacted_events` (refusing legacy pre-migration edited rows with
-///   `applied_edit_id IS NULL` so an unverified/redacted edit body can never be trusted).
+/// - A cached `MessageContent::Redacted` placeholder is always safe (normalized with
+///   `is_edited = false`) so stale pre-redaction reads never bypass the redacted placeholder.
+/// - Non-redacted rows are rejected if the parent `event_key` is tombstoned, if their edit body
+///   is currently suppressed awaiting refresh, or if `is_edited == true` without a non-tombstoned
+///   `applied_edit_id`.
 fn load_safe_cached_message_on(
     conn: &Connection,
     room_key: &str,
     event_key: &str,
 ) -> DomainResult<Option<TimelineItem>> {
-    let cached: Option<(String, Option<String>)> = conn
+    let cached: Option<(String, Option<String>, i64)> = conn
         .query_row(
-            "SELECT item_json, applied_edit_id FROM messages WHERE id = ?1 AND room_id = ?2",
+            "SELECT item_json, applied_edit_id, edit_body_suppressed FROM messages WHERE id = ?1 AND room_id = ?2",
             params![event_key, room_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((raw, cached_edit_id)) = cached else {
+    let Some((raw, cached_edit_id, edit_body_suppressed)) = cached else {
         return Ok(None);
     };
-    let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) else {
+    let Ok(mut item) = serde_json::from_str::<TimelineItem>(&raw) else {
         return Ok(None);
     };
-    if item.content != MessageContent::Redacted && is_event_redacted_on(conn, room_key, event_key)?
-    {
+    if item.content == MessageContent::Redacted {
+        item.is_edited = false;
+        return Ok(Some(item));
+    }
+    if is_event_redacted_on(conn, room_key, event_key)? {
+        return Ok(None);
+    }
+    if edit_body_suppressed != 0 {
         return Ok(None);
     }
     if item.is_edited {
@@ -4361,10 +4512,10 @@ fn current_dirty_target_rev_on(conn: &Connection) -> DomainResult<i64> {
     }
 }
 
-fn allocate_dirty_target_rev_on(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
-    let current = current_dirty_target_rev_on(tx)?;
+fn allocate_dirty_target_rev_on(conn: &Connection) -> DomainResult<i64> {
+    let current = current_dirty_target_rev_on(conn)?;
     let next = current + 1;
-    tx.execute(
+    conn.execute(
         r#"
         INSERT INTO kv_meta (key, value) VALUES ('dirty_target_rev_seq', ?1)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -6332,14 +6483,19 @@ mod tests {
             MessageContent::Text(b) if b.plain == "newer read 2 edit"
         ));
 
-        // 1b. Redacting `edit2_id` MUST immediately scrub the cached edited parent row from
-        //     `messages` (proving step 1a preserved `applied_edit_id`!) so neither cached reads
-        //     nor stale-read fallback can return deleted edit text!
+        // 1b. Redacting `edit2_id` MUST suppress the deleted edit body in place while preserving
+        //     the message row (proving step 1a preserved `applied_edit_id`!) so neither cached
+        //     reads nor stale-read fallback can return deleted edit text!
         let mutated_rooms = store.record_redactions(&[(room_id, edit2_id)]).unwrap();
         assert_eq!(mutated_rooms, vec![room_id]);
+        let suppressed_parent = store
+            .get_message(room_id, msg_id)
+            .unwrap()
+            .expect("redacting applied edit must preserve parent message row in SQLite");
         assert!(
-            store.get_message(room_id, msg_id).unwrap().is_none(),
-            "redacting applied edit must scrub stale edited parent row from SQLite"
+            !suppressed_parent.is_edited
+                && matches!(&suppressed_parent.content, MessageContent::Text(b) if b.plain.is_empty()),
+            "redacting applied edit must suppress deleted edit body in place"
         );
         assert!(store.has_pending_edit_refreshes().unwrap());
         let (fallback_after_redact, _) = store
@@ -6453,12 +6609,16 @@ mod tests {
             "skipping raw reconcile overwrite of live edit must queue a pending edit refresh"
         );
 
-        // 1c4. Legacy pre-migration edited rows with `applied_edit_id IS NULL` MUST NOT be trusted
-        //      by failed-edit fallback OR `sanitize_timeline_items_with_edits`, AND MUST be
-        //      scrubbed by `record_redactions` so unverified legacy edit bodies can never leak.
+        // 1c4. Legacy pre-migration edited rows with `applied_edit_id IS NULL`:
+        //      - Never trusted by failed-edit fallback or `sanitize_timeline_items_with_edits`.
+        //      - Unrelated known reaction redaction does NOT disturb them.
+        //      - Unknown redaction suppresses ONLY the unverified edit body IN PLACE while
+        //        preserving the message row AND its `thread_root_id` placement!
+        let thread_root_id = MessageId(Uuid::new_v4());
         let legacy_msg_id = MessageId(Uuid::new_v4());
         let mut legacy_edited = sample_echo(room_id, legacy_msg_id, "LEGACY UNTAGGED EDIT");
         legacy_edited.is_edited = true;
+        legacy_edited.thread_root_id = Some(thread_root_id);
         let _ = store
             .upsert_messages_batch(std::slice::from_ref(&legacy_edited))
             .unwrap();
@@ -6476,24 +6636,185 @@ mod tests {
                 && matches!(&legacy_thread_out[0].content, MessageContent::Text(b) if b.plain == "fresh wire original"),
             "legacy edited row with applied_edit_id=NULL must never be trusted on failed lookup"
         );
+        // A known reaction redaction MUST NOT suppress unrelated legacy edited messages!
+        let my_rxn_id = MessageId(Uuid::new_v4());
+        store
+            .record_my_reaction(room_id, msg_id, "👍", my_rxn_id)
+            .unwrap();
+        let rxn_mutated = store.record_redactions(&[(room_id, my_rxn_id)]).unwrap();
+        assert!(
+            rxn_mutated.is_empty(),
+            "known reaction redaction must not scrub unrelated legacy edited messages"
+        );
+        let still_present = store.get_message(room_id, legacy_msg_id).unwrap().unwrap();
+        assert!(matches!(
+            &still_present.content,
+            MessageContent::Text(b) if b.plain == "LEGACY UNTAGGED EDIT"
+        ));
+        // An unknown redaction suppresses ONLY the unverified edit body while keeping the row
+        // and its `thread_root_id` intact in `list_thread`!
         let unrelated_redacted_ev = MessageId(Uuid::new_v4());
         let scrubbed_rooms = store
             .record_redactions(&[(room_id, unrelated_redacted_ev)])
             .unwrap();
         assert_eq!(scrubbed_rooms, vec![room_id]);
-        assert!(
-            store.get_message(room_id, legacy_msg_id).unwrap().is_none(),
-            "record_redactions must scrub legacy edited rows with applied_edit_id=NULL"
+        let preserved_legacy = store
+            .get_message(room_id, legacy_msg_id)
+            .unwrap()
+            .expect("suppressing legacy edit body must preserve message row");
+        assert_eq!(
+            preserved_legacy.thread_root_id,
+            Some(thread_root_id),
+            "suppressing legacy edit body must preserve thread placement"
         );
+        assert!(
+            !preserved_legacy.is_edited
+                && matches!(&preserved_legacy.content, MessageContent::Text(b) if b.plain.is_empty()),
+            "suppressing legacy edit body must clear unverified edit text"
+        );
+        let thread_rows = store.list_thread(room_id, thread_root_id, 10).unwrap();
+        assert_eq!(thread_rows.len(), 1);
+        assert_eq!(thread_rows[0].id, legacy_msg_id);
         let legacy_pending = store
             .snapshot_pending_edit_refreshes()
             .unwrap()
             .into_iter()
             .find(|p| p.event_id == legacy_msg_id)
-            .expect("scrubbing legacy edited row must enqueue a pending edit refresh");
+            .expect("suppressing legacy edited row must enqueue a pending edit refresh");
         let _ = store
             .complete_pending_edit_refresh(legacy_pending, None, None)
             .unwrap();
+
+        // 1c5. History-first edit redaction (Finding #2): `/messages` returns ONLY the redacted
+        //      replacement event `hist_edit_id` without its parent `hist_parent_id`. Upserting
+        //      that wire-redacted replacement MUST immediately suppress the parent's cached edit
+        //      text in `messages`/`list_timeline`, clear matching room preview, and queue refresh!
+        let hist_parent_id = MessageId(Uuid::new_v4());
+        let hist_edit_id = MessageId(Uuid::new_v4());
+        let mut hist_parent = sample_echo(room_id, hist_parent_id, "DELETED HISTORY EDIT BODY");
+        hist_parent.is_edited = true;
+        hist_parent.timestamp_ms = 5000;
+        let mut room_with_preview = room.clone();
+        room_with_preview.last_message_id = Some(hist_parent_id);
+        room_with_preview.last_message_preview = Some("DELETED HISTORY EDIT BODY".into());
+        store.sync_rooms(&[room_with_preview]).unwrap();
+        let hist_fence = store.snapshot_room_read_fence(room_id).unwrap();
+        let hist_edits = HashMap::from([(hist_parent_id, hist_edit_id)]);
+        let _ = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                hist_fence,
+                std::slice::from_ref(&hist_parent),
+                &hist_edits,
+                &empty_origs,
+                &HashSet::from([hist_parent_id]),
+                &[],
+            )
+            .unwrap();
+        let mut wire_redacted_edit = sample_echo(room_id, hist_edit_id, "");
+        wire_redacted_edit.content = MessageContent::Redacted;
+        let hist_redact_fence = store.snapshot_room_read_fence(room_id).unwrap();
+        let (_, hist_preview_cleared) = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                hist_redact_fence,
+                std::slice::from_ref(&wire_redacted_edit),
+                &empty_edits,
+                &empty_origs,
+                &empty_checked,
+                &[],
+            )
+            .unwrap();
+        assert!(
+            hist_preview_cleared,
+            "history-first redacted replacement must clear matching parent room preview"
+        );
+        let hist_parent_after = store.get_message(room_id, hist_parent_id).unwrap().unwrap();
+        assert!(
+            !hist_parent_after.is_edited
+                && matches!(&hist_parent_after.content, MessageContent::Text(b) if b.plain.is_empty()),
+            "history-first redacted replacement must suppress deleted edit text in cached timeline"
+        );
+        let hist_pending = store
+            .snapshot_pending_edit_refreshes()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.event_id == hist_parent_id)
+            .expect("history-first redacted replacement must enqueue parent edit refresh");
+        let _ = store
+            .complete_pending_edit_refresh(hist_pending, None, None)
+            .unwrap();
+
+        // 1c6. Overlapping history reads vs redacted parent (Finding #1):
+        //      Read A starts BEFORE redaction, Read B commits a redacted placeholder (including
+        //      a legacy row that had `is_edited = true` & `applied_edit_id = NULL`), then delayed
+        //      Read A arrives with pre-redaction text -> Read A MUST return Redacted!
+        let overlap_id = MessageId(Uuid::new_v4());
+        let initial_overlap = sample_echo(room_id, overlap_id, "initial before redact");
+        let _ = store
+            .upsert_messages_batch(std::slice::from_ref(&initial_overlap))
+            .unwrap();
+        let overlap_fence_early = store.snapshot_room_read_fence(room_id).unwrap();
+        let overlap_fence_late = store.snapshot_room_read_fence(room_id).unwrap();
+        let mut legacy_redacted_placeholder = sample_echo(room_id, overlap_id, "");
+        legacy_redacted_placeholder.content = MessageContent::Redacted;
+        legacy_redacted_placeholder.is_edited = true;
+        let _ = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                overlap_fence_late,
+                std::slice::from_ref(&legacy_redacted_placeholder),
+                &empty_edits,
+                &empty_origs,
+                &empty_checked,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_message(room_id, overlap_id)
+                .unwrap()
+                .unwrap()
+                .content,
+            MessageContent::Redacted
+        );
+        // Also simulate a legacy pre-existing row in SQLite that had `is_edited: true` inside
+        // a redacted placeholder (`applied_edit_id = NULL`), plus parent tombstone in place.
+        let stale_pre_redact = sample_echo(room_id, overlap_id, "SECRET PRE-REDACTION BODY");
+        let (early_out, _) = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                overlap_fence_early,
+                std::slice::from_ref(&stale_pre_redact),
+                &empty_edits,
+                &empty_origs,
+                &empty_checked,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            early_out[0].content,
+            MessageContent::Redacted,
+            "delayed pre-redaction history read must return Redacted, never original body"
+        );
+        // Also verify tombstone fallback even when the cached row was deleted/missing:
+        store.delete_message(overlap_id).unwrap();
+        let (early_out_deleted_row, _) = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                overlap_fence_early,
+                std::slice::from_ref(&stale_pre_redact),
+                &empty_edits,
+                &empty_origs,
+                &empty_checked,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            early_out_deleted_row[0].content,
+            MessageContent::Redacted,
+            "stale-read fallback must enforce parent tombstone even if cached row is absent"
+        );
 
         // 1d. Unchecked unedited history write vs pending edit worker:
         //     An unedited history read that did NOT check `/m.replace` (`edit_checked_ids` empty)
