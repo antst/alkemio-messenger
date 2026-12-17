@@ -62,9 +62,13 @@ pub struct SyncUpdateBatch {
     /// Fresh incoming call ring notifications (`org.matrix.msc4075.rtc.notification` /
     /// `m.call.notify`) from other users observed during this sync tick.
     pub incoming_calls: Vec<IncomingCall>,
-    /// Call decline signals (`org.matrix.msc4310.rtc.decline`) from other users:
+    /// Call decline signals (`org.matrix.msc4310.rtc.decline`) from any actor (including
+    /// another device of the signed-in user so declining on one device silences other devices):
     /// `(room_id, decliner_id, referenced_notification_event_id, call_id)`.
     pub call_declines: Vec<CallDeclineSignal>,
+    /// Per-room conversation-reset epochs captured BEFORE this Sliding Sync tick started, so
+    /// `alkemio-core` can fence out pre-reset room previews when a reset races with sync.
+    pub pre_tick_reset_epochs: HashMap<RoomId, u64>,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
@@ -129,6 +133,9 @@ pub struct MatrixAdapter {
     pending_call_declines: Arc<AsyncMutex<Vec<CallDeclineSignal>>>,
     /// Deduplicates incoming call notification event IDs across sync reconnects.
     seen_call_notify_events: Arc<AsyncMutex<HashSet<MessageId>>>,
+    /// Monotonic per-room conversation-reset epoch bumped on `mark_room_reset` to fence
+    /// in-flight Sliding Sync ticks from writing back deleted pre-reset previews.
+    room_reset_epochs: Arc<RwLock<HashMap<RoomId, u64>>>,
 }
 
 impl MatrixAdapter {
@@ -209,6 +216,7 @@ impl MatrixAdapter {
             pending_incoming_calls: Arc::new(AsyncMutex::new(Vec::new())),
             pending_call_declines: Arc::new(AsyncMutex::new(Vec::new())),
             seen_call_notify_events: Arc::new(AsyncMutex::new(HashSet::new())),
+            room_reset_epochs: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -452,7 +460,6 @@ impl MatrixAdapter {
                         .is_none()
                     && let Some(sender_str) = val.get("sender").and_then(Value::as_str)
                     && let Ok(decliner_id) = codec.parse_user(sender_str)
-                    && decliner_id != my_actor_id
                 {
                     let content = val.get("content");
                     let notification_event_id = content
@@ -798,6 +805,7 @@ impl MatrixAdapter {
 
                 loop {
                     let wait_started = std::time::Instant::now();
+                    let pre_tick_reset_epochs = self.room_reset_epochs.read().await.clone();
                     tokio::select! {
                         changed = shutdown.changed() => {
                             if changed.is_err() || *shutdown.borrow() {
@@ -914,6 +922,16 @@ impl MatrixAdapter {
                                             .filter(|(rid, _, _, _)| joined_set.contains(rid))
                                             .collect()
                                     };
+                                    // Evict any room whose reset epoch advanced mid-tick from
+                                    // `projected_cache` so the next tick re-projects cleanly.
+                                    {
+                                        let cur_epochs = self.room_reset_epochs.read().await;
+                                        for (&rid, &cur) in cur_epochs.iter() {
+                                            if pre_tick_reset_epochs.get(&rid).copied().unwrap_or(0) != cur {
+                                                projected_cache.remove(&rid);
+                                            }
+                                        }
+                                    }
                                     info!(
                                         tick = tick_index,
                                         sync_wait_ms,
@@ -935,6 +953,7 @@ impl MatrixAdapter {
                                         observed_profiles,
                                         incoming_calls,
                                         call_declines,
+                                        pre_tick_reset_epochs,
                                     })
                                     .await;
                                     if *shutdown.borrow() {
@@ -1670,9 +1689,10 @@ impl MatrixAdapter {
         room_id: RoomId,
         call_id: &str,
         is_video: bool,
+        member_event_id: Option<&str>,
     ) -> DomainResult<MessageId> {
         self.calls()
-            .send_call_notify(room_id, call_id, is_video)
+            .send_call_notify(room_id, call_id, is_video, member_event_id)
             .await
     }
 
@@ -1691,6 +1711,31 @@ impl MatrixAdapter {
         self.latest_preview_by_room.write().await.remove(&room_id);
         self.typing_by_room.write().await.remove(&room_id);
         self.peer_read_by_room.write().await.remove(&room_id);
+    }
+
+    /// Bumps the room's reset epoch and clears in-memory previews so any Sliding Sync tick
+    /// already in flight before a VC conversation reset is deterministically fenced out.
+    pub async fn mark_room_reset(&self, room_id: RoomId) {
+        {
+            let mut epochs = self.room_reset_epochs.write().await;
+            let entry = epochs.entry(room_id).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        self.clear_room_in_memory_cache(room_id).await;
+    }
+
+    /// Returns the set of rooms whose reset epoch advanced since `pre_tick`.
+    pub async fn reset_fenced_rooms_since(
+        &self,
+        pre_tick: &HashMap<RoomId, u64>,
+    ) -> HashSet<RoomId> {
+        let current = self.room_reset_epochs.read().await;
+        current
+            .iter()
+            .filter_map(|(&rid, &cur)| {
+                (pre_tick.get(&rid).copied().unwrap_or(0) != cur).then_some(rid)
+            })
+            .collect()
     }
 
     pub async fn logout(&self) -> DomainResult<()> {

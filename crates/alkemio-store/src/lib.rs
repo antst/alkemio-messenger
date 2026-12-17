@@ -442,6 +442,7 @@ impl LocalStore {
         ensure_column(&conn, "outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "outbox", "next_retry_at_ms", "INTEGER")?;
         ensure_column(&conn, "actor_profiles", "actor_kind", "TEXT")?;
+        ensure_column(&conn, "rooms", "reset_cutoff_ts_ms", "INTEGER")?;
         // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
         // holding a pending probe (e.g. `recheck_rev = 1`, no `kv_meta` row yet) can never
         // reuse revision 1 if 403/404 cleanup deletes `room_sync_state` before the first allocation.
@@ -556,14 +557,29 @@ impl LocalStore {
     /// Atomically upserts all currently joined rooms and removes any cached room rows
     /// that are no longer joined (reconciling leaves, kicks, and bans).
     pub fn sync_rooms(&self, joined_rooms: &[RoomSummary]) -> DomainResult<usize> {
+        self.sync_rooms_fenced(joined_rooms, &HashSet::new())
+    }
+
+    /// Generation-fenced variant of [`LocalStore::sync_rooms`]: for any room in
+    /// `reset_fenced_rooms` (projected from a Sliding Sync tick that started before a
+    /// Virtual Contributor conversation reset) OR any room whose incoming preview timestamp
+    /// is at or before its persisted `reset_cutoff_ts_ms`, preserves the cleared post-reset
+    /// preview/unread/marker state instead of writing deleted pre-reset text back.
+    pub fn sync_rooms_fenced(
+        &self,
+        joined_rooms: &[RoomSummary],
+        reset_fenced_rooms: &HashSet<RoomId>,
+    ) -> DomainResult<usize> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
 
         let joined_ids: HashSet<String> = joined_rooms.iter().map(|r| r.id.0.to_string()).collect();
 
-        let existing_rows: HashMap<String, (RoomSummary, Option<i64>)> = {
+        let existing_rows: HashMap<String, (RoomSummary, Option<i64>, Option<i64>)> = {
             let mut stmt = tx
-                .prepare("SELECT id, summary_json, local_read_receipt_ts_ms FROM rooms")
+                .prepare(
+                    "SELECT id, summary_json, local_read_receipt_ts_ms, reset_cutoff_ts_ms FROM rooms",
+                )
                 .map_err(sql_err)?;
             let mut map = HashMap::new();
             let rows = stmt
@@ -572,13 +588,14 @@ impl LocalStore {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
                     ))
                 })
                 .map_err(sql_err)?;
             for row in rows {
-                let (id, raw_json, local_read_ts) = row.map_err(sql_err)?;
+                let (id, raw_json, local_read_ts, reset_cutoff_ts) = row.map_err(sql_err)?;
                 if let Ok(parsed) = serde_json::from_str::<RoomSummary>(&raw_json) {
-                    map.insert(id, (parsed, local_read_ts));
+                    map.insert(id, (parsed, local_read_ts, reset_cutoff_ts));
                 }
             }
             map
@@ -614,7 +631,25 @@ impl LocalStore {
             let room_key = room.id.0.to_string();
             let mut merged = room.clone();
             let existing = existing_rows.get(&room_key);
-            if let Some((prev, _)) = existing {
+            let is_reset_fenced = reset_fenced_rooms.contains(&room.id);
+            let reset_cutoff_ts = existing.and_then(|(_, _, cutoff)| *cutoff);
+            if is_reset_fenced
+                || reset_cutoff_ts
+                    .is_some_and(|cutoff| merged.last_message_ts_ms.is_some_and(|ts| ts <= cutoff))
+            {
+                merged.last_message_id = None;
+                merged.last_message_preview = None;
+                merged.last_message_ts_ms = None;
+                merged.unread_count = 0;
+                merged.highlight_count = 0;
+                if is_reset_fenced {
+                    merged.fully_read_event_id = None;
+                    merged.fully_read_up_to_ts_ms = None;
+                    merged.peer_read_event_id = None;
+                    merged.peer_read_up_to_ts_ms = None;
+                }
+            }
+            if let Some((prev, _, _)) = existing {
                 let incoming_is_same = merged.last_message_id.is_some()
                     && merged.last_message_id == prev.last_message_id;
                 let incoming_is_older = match (merged.last_message_ts_ms, prev.last_message_ts_ms) {
@@ -710,7 +745,7 @@ impl LocalStore {
             merged.fully_read_up_to_ts_ms = match merged.fully_read_event_id {
                 Some(fr_id) => {
                     let cached_ts = message_timestamp_on(&tx, &room_key, fr_id)?;
-                    let prev_ts = existing.and_then(|(prev, _)| {
+                    let prev_ts = existing.and_then(|(prev, _, _)| {
                         (prev.fully_read_event_id == Some(fr_id))
                             .then_some(prev.fully_read_up_to_ts_ms)
                             .flatten()
@@ -732,9 +767,10 @@ impl LocalStore {
             // confirmed `m.read` / `m.read.private` receipt (`local_read_receipt_ts_ms`) strictly
             // covers `merged.last_message_ts_ms`. Never suppress from `m.fully_read` alone because
             // `server-go` computes unread counters from `m.read` / `m.read.private`.
-            if let (Some(local_read_ts), Some(last_ts)) =
-                (existing.and_then(|(_, ts)| *ts), merged.last_message_ts_ms)
-                && local_read_ts >= last_ts
+            if let (Some(local_read_ts), Some(last_ts)) = (
+                existing.and_then(|(_, ts, _)| *ts),
+                merged.last_message_ts_ms,
+            ) && local_read_ts >= last_ts
             {
                 merged.unread_count = 0;
                 merged.highlight_count = 0;
@@ -2347,6 +2383,15 @@ impl LocalStore {
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let staged_paths = collect_room_outbox_media_paths_on(&tx, &room_key)?;
+        let max_msg_ts: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(timestamp_ms) FROM messages WHERE room_id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .flatten();
         tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
             .map_err(sql_err)?;
         tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
@@ -2373,16 +2418,20 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
 
-        if let Some(raw) = tx
+        if let Some((raw, prev_cutoff)) = tx
             .query_row(
-                "SELECT summary_json FROM rooms WHERE id = ?1",
+                "SELECT summary_json, reset_cutoff_ts_ms FROM rooms WHERE id = ?1",
                 params![room_key],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
             )
             .optional()
             .map_err(sql_err)?
         {
             let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+            let reset_cutoff_ts = [room.last_message_ts_ms, max_msg_ts, prev_cutoff]
+                .into_iter()
+                .flatten()
+                .max();
             room.unread_count = 0;
             room.highlight_count = 0;
             room.last_message_id = None;
@@ -2395,8 +2444,8 @@ impl LocalStore {
             let new_gen = allocate_membership_gen(&tx)?;
             let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
             tx.execute(
-                "UPDATE rooms SET unread_count = 0, last_message_ts_ms = NULL, local_read_receipt_ts_ms = NULL, summary_json = ?1, updated_at_ms = ?2, membership_gen = ?3 WHERE id = ?4",
-                params![updated_json, now_ms(), new_gen, room_key],
+                "UPDATE rooms SET unread_count = 0, last_message_ts_ms = NULL, local_read_receipt_ts_ms = NULL, reset_cutoff_ts_ms = ?1, summary_json = ?2, updated_at_ms = ?3, membership_gen = ?4 WHERE id = ?5",
+                params![reset_cutoff_ts, updated_json, now_ms(), new_gen, room_key],
             )
             .map_err(sql_err)?;
         }
@@ -10002,6 +10051,42 @@ mod tests {
         assert!(outcome.generation_stale);
         assert!(outcome.items.is_empty());
         assert!(store.list_timeline(dm_id, None, 20).unwrap().is_empty());
+
+        // Finding #5: both an in-flight reset-fenced `sync_rooms_fenced` tick (even with a newer
+        // ts) AND a post-restart replay with `ts <= reset_cutoff_ts_ms` MUST NOT restore the
+        // deleted pre-reset preview into the chat list, while a genuinely newer post-reset
+        // message (`ts > reset_cutoff_ts_ms`) IS accepted cleanly.
+        let mut stale_inflight = dm.clone();
+        stale_inflight.last_message_ts_ms = Some(9_000);
+        stale_inflight.last_message_preview = Some("deleted in-flight preview".into());
+        stale_inflight.unread_count = 3;
+        store
+            .sync_rooms_fenced(&[stale_inflight], &HashSet::from([dm_id]))
+            .unwrap();
+        let after_fenced = store.get_room(dm_id).unwrap().unwrap();
+        assert_eq!(after_fenced.last_message_preview, None);
+        assert_eq!(after_fenced.last_message_ts_ms, None);
+        assert_eq!(after_fenced.unread_count, 0);
+
+        // Unfenced replay at `ts == 5000 <= reset_cutoff_ts_ms (5000)` is also rejected.
+        store.sync_rooms(&[dm.clone()]).unwrap();
+        let after_cutoff_replay = store.get_room(dm_id).unwrap().unwrap();
+        assert_eq!(after_cutoff_replay.last_message_preview, None);
+        assert_eq!(after_cutoff_replay.last_message_ts_ms, None);
+        assert_eq!(after_cutoff_replay.unread_count, 0);
+
+        // Fresh post-reset message at `ts == 6000 > reset_cutoff_ts_ms (5000)` IS accepted.
+        let mut fresh = dm.clone();
+        fresh.last_message_id = Some(MessageId(Uuid::new_v4()));
+        fresh.last_message_ts_ms = Some(6_000);
+        fresh.last_message_preview = Some("Fresh post-reset message".into());
+        store.sync_rooms(&[fresh]).unwrap();
+        let after_fresh = store.get_room(dm_id).unwrap().unwrap();
+        assert_eq!(
+            after_fresh.last_message_preview.as_deref(),
+            Some("Fresh post-reset message")
+        );
+        assert_eq!(after_fresh.last_message_ts_ms, Some(6_000));
     }
 
     #[test]

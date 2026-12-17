@@ -154,7 +154,13 @@ impl<'a> CallOps<'a> {
                 "livekit_service_url": prepared.livekit_service_url,
             }]
         });
-        let _: Value = self.http.put_json(&state_path, &member_content).await?;
+        let member_resp: Value = self.http.put_json(&state_path, &member_content).await?;
+        let member_event_id = member_resp
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
         let delay_txn = Uuid::new_v4();
         let delay_path = format!(
@@ -192,6 +198,7 @@ impl<'a> CallOps<'a> {
             jwt: prepared.jwt,
             delayed_leave_id: Some(delay_resp.delay_id),
             member_state_key: state_key,
+            member_event_id,
             join_token: Uuid::new_v4().to_string(),
         })
     }
@@ -251,13 +258,16 @@ impl<'a> CallOps<'a> {
     }
 
     /// Sends an MSC4075-compliant `org.matrix.msc4075.rtc.notification` ring event (including
-    /// `sender_ts`, `notification_type`, `lifetime`, `m.call.intent`, and `m.mentions`) so peers
-    /// using Matrix JS SDK / Element X / Alkemio Messenger receive a valid incoming-call ring.
+    /// `sender_ts`, `notification_type`, `lifetime`, `m.call.intent`, `m.mentions`, and
+    /// `m.relates_to` (`m.reference`) pointing to the sender's published `call.member` event ID
+    /// when available) so Matrix JS SDK / Element X / Alkemio Messenger associate the ring
+    /// with the active MatrixRTC session.
     pub async fn send_call_notify(
         &self,
         room_id: RoomId,
         call_id: &str,
         is_video: bool,
+        member_event_id: Option<&str>,
     ) -> DomainResult<MessageId> {
         let matrix_room_id = self.codec.format_room(room_id);
         let txn_id = Uuid::new_v4();
@@ -272,7 +282,7 @@ impl<'a> CallOps<'a> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let body = json!({
+        let mut body = json!({
             "notification_type": "ring",
             "sender_ts": sender_ts,
             "m.mentions": { "room": true },
@@ -280,6 +290,12 @@ impl<'a> CallOps<'a> {
             "call_id": call_id,
             "lifetime": DEFAULT_RING_LIFETIME_MS,
         });
+        if let Some(ev_id) = member_event_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["m.relates_to"] = json!({
+                "rel_type": "m.reference",
+                "event_id": ev_id,
+            });
+        }
         let resp: SendEventResp = self.http.put_json(&path, &body).await?;
         self.codec.parse_event(&resp.event_id)
     }

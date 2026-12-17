@@ -1560,7 +1560,10 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
         device_id: &device,
     };
 
-    let sent_notify = ops.send_call_notify(room, "call-42", true).await.unwrap();
+    let sent_notify = ops
+        .send_call_notify(room, "call-42", true, Some("$member-state-evt-1"))
+        .await
+        .unwrap();
     assert_eq!(sent_notify, notify_ev);
     let sent_decline = ops
         .decline_call(room, notify_ev, Some("call-42"))
@@ -1583,6 +1586,11 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
     assert_eq!(notify_body["m.call.intent"], "video");
     assert_eq!(notify_body["m.mentions"]["room"], true);
     assert_eq!(notify_body["call_id"], "call-42");
+    assert_eq!(notify_body["m.relates_to"]["rel_type"], "m.reference");
+    assert_eq!(
+        notify_body["m.relates_to"]["event_id"],
+        "$member-state-evt-1"
+    );
 
     assert_eq!(reqs[1].method, "PUT");
     assert!(

@@ -1148,6 +1148,7 @@ pub struct FfiLiveKitJoin {
     pub call_id: String,
     pub livekit_url: String,
     pub jwt: String,
+    pub member_event_id: Option<String>,
     pub join_token: String,
 }
 
@@ -1158,6 +1159,7 @@ impl From<LiveKitJoinCredentials> for FfiLiveKitJoin {
             call_id: c.call_id,
             livekit_url: c.livekit_url,
             jwt: c.jwt,
+            member_event_id: c.member_event_id,
             join_token: c.join_token,
         }
     }

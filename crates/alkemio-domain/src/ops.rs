@@ -155,6 +155,11 @@ pub struct LiveKitJoinCredentials {
     pub jwt: String,
     pub delayed_leave_id: Option<String>,
     pub member_state_key: String,
+    /// Server-assigned Matrix event ID of the published `org.matrix.msc3401.call.member`
+    /// state event (`$...`), referenced via `m.relates_to` (`m.reference`) on outgoing
+    /// MSC4075 call ring notifications for MatrixRTC interoperability.
+    #[serde(default)]
+    pub member_event_id: Option<String>,
     /// Unique token identifying this specific `join_call` attempt so stale join rollbacks
     /// can leave ONLY their own attempt without tearing down a newer replacement join.
     #[serde(default)]

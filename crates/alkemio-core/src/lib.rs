@@ -199,6 +199,9 @@ struct ActiveRuntime {
     cancel_tx: watch::Sender<bool>,
     /// Single-flight deduplication for concurrent `fetch_url_preview` calls on the same URL.
     inflight_url_previews: InflightUrlPreviews,
+    /// Serializes `reset_virtual_contributor_conversation`'s epoch bump + cache clear against
+    /// Sliding Sync `sync_rooms_fenced` commits so a pre-reset preview can never slip back in.
+    room_reset_lock: Arc<Mutex<()>>,
 }
 
 struct LoginCommitContext {
@@ -1730,6 +1733,7 @@ impl MessengerEngine {
                 actor_id: committed_session.actor_id,
                 cancel_tx: watch::channel(false).0,
                 inflight_url_previews: Arc::new(StdMutex::new(HashMap::new())),
+                room_reset_lock: Arc::new(Mutex::new(())),
             });
 
             // Atomically replace `runtime` + `active_store`, drain any previous session's
@@ -1936,6 +1940,7 @@ impl MessengerEngine {
         let (start_tx, start_rx) = oneshot::channel::<()>();
         let matrix = rt.matrix.clone();
         let store = rt.store.clone();
+        let room_reset_lock = rt.room_reset_lock.clone();
         let reconcile_lock = self.reconcile_lock.clone();
         let recheck_lock = self.recheck_lock.clone();
         let edit_refresh_lock = self.edit_refresh_lock.clone();
@@ -2162,6 +2167,8 @@ impl MessengerEngine {
             let reconcile_notify_cb = reconcile_notify.clone();
             let recheck_notify_cb = recheck_notify.clone();
             let edit_notify_cb = edit_refresh_notify.clone();
+            let matrix_cb = matrix.clone();
+            let room_reset_lock_cb = room_reset_lock.clone();
             matrix
                 .run_sliding_sync_loop(
                     stop_rx,
@@ -2174,13 +2181,24 @@ impl MessengerEngine {
                         let notify_inner = reconcile_notify_cb.clone();
                         let recheck_notify_inner = recheck_notify_cb.clone();
                         let edit_notify_inner = edit_notify_cb.clone();
+                        let matrix_inner = matrix_cb.clone();
+                        let room_reset_lock_inner = room_reset_lock_cb.clone();
                         async move {
                             // Persist room state, relation links, and dirty markers synchronously
                             // FIRST so aborting reconciliation on shutdown preserves all pending work,
                             // then return immediately so Sliding Sync never stalls behind `/messages`.
-                            if let Err(err) = store_inner.sync_rooms(&batch.rooms) {
-                                warn!(error = %err, "failed to reconcile synced rooms");
-                            }
+                            let reset_fenced = {
+                                let _reset_guard = room_reset_lock_inner.lock().await;
+                                let fenced = matrix_inner
+                                    .reset_fenced_rooms_since(&batch.pre_tick_reset_epochs)
+                                    .await;
+                                if let Err(err) =
+                                    store_inner.sync_rooms_fenced(&batch.rooms, &fenced)
+                                {
+                                    warn!(error = %err, "failed to reconcile synced rooms");
+                                }
+                                fenced
+                            };
                             if let Err(err) =
                                 store_inner.upsert_actor_profiles(&batch.observed_profiles)
                             {
@@ -2249,7 +2267,13 @@ impl MessengerEngine {
                                     call_id,
                                 });
                             }
-                            if let Err(err) = store_inner.mark_rooms_dirty(&batch.changed_rooms) {
+                            let changed_for_reconcile: Vec<RoomId> = batch
+                                .changed_rooms
+                                .iter()
+                                .copied()
+                                .filter(|rid| !reset_fenced.contains(rid))
+                                .collect();
+                            if let Err(err) = store_inner.mark_rooms_dirty(&changed_for_reconcile) {
                                 warn!(error = %err, "failed to mark changed rooms dirty");
                             }
                             if let Err(err) = store_inner.mark_dirty_targets(&batch.dirty_targets) {
@@ -3875,9 +3899,16 @@ impl MessengerEngine {
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
         rt.graphql.reset_conversation(room_id).await?;
-        rt.matrix.clear_room_in_memory_cache(room_id).await;
-        if self.ensure_same_runtime(&rt).await.is_ok() {
-            let staged_paths = rt.store.reset_room_conversation_cache(room_id)?;
+        let staged_paths = {
+            let _reset_guard = rt.room_reset_lock.lock().await;
+            rt.matrix.mark_room_reset(room_id).await;
+            if self.ensure_same_runtime(&rt).await.is_ok() {
+                Some(rt.store.reset_room_conversation_cache(room_id)?)
+            } else {
+                None
+            }
+        };
+        if let Some(staged_paths) = staged_paths {
             for p in staged_paths {
                 rt.store.remove_staged_outbox_media(&p);
             }
@@ -4125,7 +4156,21 @@ impl MessengerEngine {
         is_video: bool,
     ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
-        rt.matrix.send_call_notify(room_id, call_id, is_video).await
+        let member_event_id = {
+            let rt_guard = self.runtime.read().await;
+            if rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
+                self.active_calls
+                    .read()
+                    .await
+                    .get(&room_id)
+                    .and_then(|c| c.creds.member_event_id.clone())
+            } else {
+                None
+            }
+        };
+        rt.matrix
+            .send_call_notify(room_id, call_id, is_video, member_event_id.as_deref())
+            .await
     }
 
     pub async fn decline_call(
