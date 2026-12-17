@@ -1,28 +1,28 @@
 use alkemio_domain::{
-    ActorId, DomainResult, MatrixIdCodec, MediaAttachment, MessageBody, MessageId, PresenceState,
-    RoomId, TimelineItem, TimelinePage,
+    ActorId, DomainError, DomainResult, MatrixIdCodec, MediaAttachment, MessageBody,
+    MessageContent, MessageId, PresenceState, RoomId, TimelineItem, TimelinePage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::events::{
-    ChunkReplacement, FetchedEventInfo, apply_chunk_replacements, decode_fetched_event_info,
-    decode_timeline_event, extract_chunk_replacement, extract_mutated_target_event,
+    FetchedEventInfo, decode_fetched_event_info, decode_replacement_relation_event,
+    decode_timeline_event, extract_edit_target_event, extract_mutated_target_event,
     extract_relation_link, is_redacted_reaction_event,
 };
 use crate::http::MatrixHttp;
 
 /// Result of a `/messages` catch-up backfill page, carrying decoded timeline messages,
 /// mutated target IDs (edits/reactions/redactions), observed `(relation_id, target_id)` links,
-/// any redacted `m.reaction` event IDs, and unbundled `m.replace` edits included in the chunk.
+/// any redacted `m.reaction` event IDs, and targets of unbundled `m.replace` edits in the chunk.
 #[derive(Debug, Clone)]
 pub struct MessagesBackfillPage {
     pub page: TimelinePage,
     pub mutated_targets: Vec<MessageId>,
     pub relation_links: Vec<(MessageId, MessageId)>,
     pub redacted_reactions: Vec<MessageId>,
-    pub replacements: Vec<ChunkReplacement>,
+    pub edit_targets: Vec<MessageId>,
 }
 
 #[derive(Deserialize)]
@@ -196,6 +196,12 @@ impl<'a> MessagingOps<'a> {
 
     /// Fetches a single room event via `/event/{event_id}` and decodes both timeline content
     /// and relation/redaction metadata (including redacted `m.reaction` with empty `content: {}`).
+    ///
+    /// When `/event/{id}` returns a non-redacted message without a bundled
+    /// `unsigned.m.relations.m.replace` (current `alkem-io/server-go` `ReadConversationContext`
+    /// behavior), also queries `GET /relations/{event_id}/m.replace?dir=b&limit=5` so the
+    /// returned `TimelineItem` always reflects the server's latest non-redacted edit (or
+    /// unedited original when all edits were redacted).
     pub async fn fetch_event_info(
         &self,
         room_id: RoomId,
@@ -209,13 +215,54 @@ impl<'a> MessagingOps<'a> {
             encode_seg(&event)
         );
         let raw: Value = self.http.get_json(&path).await?;
-        Ok(decode_fetched_event_info(
-            self.codec,
-            room_id,
-            self.my_actor_id,
-            event_id,
-            &raw,
-        ))
+        let mut info =
+            decode_fetched_event_info(self.codec, room_id, self.my_actor_id, event_id, &raw);
+        if let Some(ref mut item) = info.item
+            && item.content != MessageContent::Redacted
+            && !item.is_edited
+            && let Some(content) = self
+                .fetch_latest_replacement(room_id, item.id, item.sender_id)
+                .await?
+        {
+            item.content = content;
+            item.is_edited = true;
+        }
+        Ok(info)
+    }
+
+    async fn fetch_latest_replacement(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+        expected_sender: ActorId,
+    ) -> DomainResult<Option<MessageContent>> {
+        let room = self.codec.format_room(room_id);
+        let target = self.codec.format_event(target_id);
+        let path = format!(
+            "/_matrix/client/v1/rooms/{}/relations/{}/m.replace?dir=b&limit=5",
+            encode_seg(&room),
+            encode_seg(&target)
+        );
+        let resp: ThreadsResp = match self.http.get_json(&path).await {
+            Ok(r) => r,
+            Err(DomainError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut best: Option<(i64, MessageId, MessageContent)> = None;
+        for ev in &resp.chunk {
+            if let Some((ts_ms, edit_id, content)) =
+                decode_replacement_relation_event(self.codec, ev, target_id, expected_sender)
+            {
+                let replace = match best {
+                    Some((cur_ts, cur_id, _)) => (ts_ms, edit_id.0) > (cur_ts, cur_id.0),
+                    None => true,
+                };
+                if replace {
+                    best = Some((ts_ms, edit_id, content));
+                }
+            }
+        }
+        Ok(best.map(|(_, _, content)| content))
     }
 
     pub async fn fetch_messages(
@@ -254,7 +301,7 @@ impl<'a> MessagingOps<'a> {
         let mut mutated_targets = Vec::new();
         let mut relation_links = Vec::new();
         let mut redacted_reactions = Vec::new();
-        let mut replacements = Vec::new();
+        let mut edit_targets = Vec::new();
         let mut items: Vec<TimelineItem> = Vec::with_capacity(resp.chunk.len());
         for ev in &resp.chunk {
             if let Some(link) = extract_relation_link(self.codec, ev) {
@@ -263,8 +310,8 @@ impl<'a> MessagingOps<'a> {
             if let Some(target_id) = extract_mutated_target_event(self.codec, ev) {
                 mutated_targets.push(target_id);
             }
-            if let Some(rep) = extract_chunk_replacement(self.codec, ev) {
-                replacements.push(rep);
+            if let Some(edit_target) = extract_edit_target_event(self.codec, ev) {
+                edit_targets.push(edit_target);
             }
             if is_redacted_reaction_event(ev)
                 && let Some(raw_id) = ev.get("event_id").and_then(Value::as_str)
@@ -277,7 +324,6 @@ impl<'a> MessagingOps<'a> {
             }
         }
         items.reverse();
-        apply_chunk_replacements(&mut items, &replacements);
 
         Ok(MessagesBackfillPage {
             page: TimelinePage {
@@ -287,7 +333,7 @@ impl<'a> MessagingOps<'a> {
             mutated_targets,
             relation_links,
             redacted_reactions,
-            replacements,
+            edit_targets,
         })
     }
 
@@ -309,17 +355,11 @@ impl<'a> MessagingOps<'a> {
         }
 
         let resp: ThreadsResp = self.http.get_json(&path).await?;
-        let replacements: Vec<_> = resp
-            .chunk
-            .iter()
-            .filter_map(|ev| extract_chunk_replacement(self.codec, ev))
-            .collect();
-        let mut items: Vec<TimelineItem> = resp
+        let items: Vec<TimelineItem> = resp
             .chunk
             .iter()
             .filter_map(|ev| decode_timeline_event(self.codec, room_id, self.my_actor_id, ev))
             .collect();
-        apply_chunk_replacements(&mut items, &replacements);
 
         Ok(TimelinePage {
             items,
@@ -348,12 +388,7 @@ impl<'a> MessagingOps<'a> {
         }
 
         let resp: ThreadsResp = self.http.get_json(&path).await?;
-        let replacements: Vec<_> = resp
-            .chunk
-            .iter()
-            .filter_map(|ev| extract_chunk_replacement(self.codec, ev))
-            .collect();
-        let mut items: Vec<TimelineItem> = resp
+        let items: Vec<TimelineItem> = resp
             .chunk
             .iter()
             .filter_map(|ev| {
@@ -366,7 +401,6 @@ impl<'a> MessagingOps<'a> {
                 Some(item)
             })
             .collect();
-        apply_chunk_replacements(&mut items, &replacements);
 
         Ok(TimelinePage {
             items,

@@ -13380,6 +13380,11 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
     let phase = Arc::new(AtomicUsize::new(0));
     let phase_srv = phase.clone();
 
+    let edit_redacted = Arc::new(AtomicBool::new(false));
+    let edit_redacted_srv = edit_redacted.clone();
+    let orig_id_enc = orig_id.0.to_string();
+    let reply_id_enc = reply_id.0.to_string();
+
     let (base, _recorded) = spawn_mock(move |req| {
         if req.path == "/_matrix/client/versions" {
             return (
@@ -13390,6 +13395,106 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
                 }))
                 .unwrap(),
             );
+        }
+        if req.path.contains("/event/") && req.path.contains(&orig_id_enc) {
+            // Match `alkem-io/server-go`'s `ReadConversationContext`, which returns `/event/{id}`
+            // WITHOUT bundled `unsigned.m.relations.m.replace`, requiring `/relations/{id}/m.replace`.
+            let ev = json!({
+                "type": "m.room.message",
+                "event_id": codec_srv.format_event(orig_id),
+                "sender": codec_srv.format_user(peer),
+                "origin_server_ts": 1000,
+                "content": { "msgtype": "m.text", "body": "original text" }
+            });
+            return (200, serde_json::to_vec(&ev).unwrap());
+        }
+        if req.path.contains("/relations/")
+            && req.path.contains(&orig_id_enc)
+            && req.path.contains("/m.replace")
+        {
+            assert!(
+                req.path.contains("dir=b"),
+                "expected descending dir=b on /relations/m.replace, got {}",
+                req.path
+            );
+            let chunk = if edit_redacted_srv.load(Ordering::SeqCst) {
+                vec![]
+            } else {
+                vec![
+                    // Spoofed edit from a different sender with newer timestamp MUST be ignored.
+                    json!({
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(MessageId(Uuid::new_v4())),
+                        "sender": codec_srv.format_user(me),
+                        "origin_server_ts": 9999,
+                        "content": {
+                            "msgtype": "m.text",
+                            "body": "* spoofed",
+                            "m.new_content": { "msgtype": "m.text", "body": "spoofed" },
+                            "m.relates_to": {
+                                "rel_type": "m.replace",
+                                "event_id": codec_srv.format_event(orig_id)
+                            }
+                        }
+                    }),
+                    json!({
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(edit2_id),
+                        "sender": codec_srv.format_user(peer),
+                        "origin_server_ts": 3000,
+                        "content": {
+                            "msgtype": "m.text",
+                            "body": "* edit 2 newest",
+                            "m.new_content": {
+                                "msgtype": "m.text",
+                                "body": "edit 2 newest",
+                                "format": "org.matrix.custom.html",
+                                "formatted_body": "<strong>edit 2 newest</strong>"
+                            },
+                            "m.relates_to": {
+                                "rel_type": "m.replace",
+                                "event_id": codec_srv.format_event(orig_id)
+                            }
+                        }
+                    }),
+                ]
+            };
+            return (200, serde_json::to_vec(&json!({ "chunk": chunk })).unwrap());
+        }
+        if req.path.contains("/event/") && req.path.contains(&reply_id_enc) {
+            let ev = json!({
+                "type": "m.room.message",
+                "event_id": codec_srv.format_event(reply_id),
+                "sender": codec_srv.format_user(peer),
+                "origin_server_ts": 3500,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "original thread reply",
+                    "m.relates_to": {
+                        "rel_type": "m.thread",
+                        "event_id": codec_srv.format_event(orig_id)
+                    }
+                },
+                "unsigned": {
+                    "m.relations": {
+                        "m.replace": {
+                            "type": "m.room.message",
+                            "event_id": codec_srv.format_event(reply_edit_id),
+                            "sender": codec_srv.format_user(peer),
+                            "origin_server_ts": 4000,
+                            "content": {
+                                "msgtype": "m.text",
+                                "body": "* edited thread reply",
+                                "m.new_content": {
+                                    "msgtype": "m.text",
+                                    "body": "edited thread reply"
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            return (200, serde_json::to_vec(&ev).unwrap());
         }
         if req.path.contains("/relations/") && req.path.contains("/m.thread") {
             return (
@@ -13555,12 +13660,15 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
         .unwrap();
 
     // 1. Newer history page contains ONLY `edit2_id` (ts=3000) and `reply_edit_id` (ts=4000)
-    //    without their original messages -> `fetch_room_history` persists them in `room_known_edits`.
+    //    without their original messages -> `fetch_room_history` refreshes both targets
+    //    authoritatively via `GET /event/{id}` and persists them without injecting out-of-page
+    //    items into `page1.items`.
     let page1 = engine.fetch_room_history(room_id, None, 20).await.unwrap();
     assert!(page1.items.is_empty());
 
     // 2. Older history page contains `orig_id` (ts=1000) + EARLIER `edit1_id` (ts=2000).
-    //    `edit2_id` (ts=3000) from page 1 MUST win over BOTH `original text` and `edit 1 older`!
+    //    Authoritative `GET /event/{orig_id}` returns `"edit 2 newest"`, beating BOTH
+    //    `"original text"` and `"edit 1 older"`.
     phase.store(1, Ordering::SeqCst);
     let page2 = engine
         .fetch_room_history(room_id, Some("tok2"), 20)
@@ -13571,7 +13679,7 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
     assert!(page2.items[0].is_edited);
     assert!(
         matches!(&page2.items[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "edit 2 newest"),
-        "newer cross-page edit must beat both original and earlier edit on older page"
+        "authoritative /event refresh must beat both original and earlier edit on older page"
     );
     let timeline_after = engine.cached_timeline(room_id, None, 20).unwrap();
     assert!(timeline_after[0].is_edited);
@@ -13581,7 +13689,8 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
 
     // 3. `fetch_thread_replies` hits `/relations/{orig_id}/m.thread`, which on `server-go`
     //    returns raw unedited `reply_id` with NO `m.replace` events. Refreshing the thread
-    //    MUST apply/preserve `reply_edit_id` ("edited thread reply") both on return and in SQLite!
+    //    authoritatively via `GET /event/{reply_id}` preserves `"edited thread reply"` both
+    //    on return and in SQLite (works identically for pre-upgrade DBs too).
     let thread_page = engine
         .fetch_thread_replies(room_id, orig_id, None, 20)
         .await
@@ -13599,7 +13708,7 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
     assert!(
         matches!(&cached_thread[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "edited thread reply")
     );
-    // Refreshing the thread a second time STILL preserves the cached edited reply!
+    // Refreshing the thread a second time STILL preserves the cached edited reply.
     let thread_page_2 = engine
         .fetch_thread_replies(room_id, orig_id, None, 20)
         .await
@@ -13607,6 +13716,26 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
     assert!(thread_page_2.items[0].is_edited);
     assert!(
         matches!(&thread_page_2.items[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "edited thread reply")
+    );
+
+    // 4. Redacting the edit on the server causes `GET /event/{orig_id}` to return the unedited
+    //    original; even when a stale `/messages` page still mentions an earlier `m.replace`,
+    //    authoritative refresh clears the edit cleanly without resurrecting edited text.
+    edit_redacted.store(true, Ordering::SeqCst);
+    let page_after_redact = engine
+        .fetch_room_history(room_id, Some("tok2"), 20)
+        .await
+        .unwrap();
+    assert_eq!(page_after_redact.items.len(), 1);
+    assert!(!page_after_redact.items[0].is_edited);
+    assert!(
+        matches!(&page_after_redact.items[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "original text"),
+        "redacted edit must clear cleanly to original text via authoritative /event refresh"
+    );
+    let timeline_final = engine.cached_timeline(room_id, None, 20).unwrap();
+    assert!(!timeline_final[0].is_edited);
+    assert!(
+        matches!(&timeline_final[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "original text")
     );
 
     engine.shutdown().await.unwrap();

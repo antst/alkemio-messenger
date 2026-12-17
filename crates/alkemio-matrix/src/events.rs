@@ -284,9 +284,6 @@ pub struct FetchedEventInfo {
     /// True when the fetched event is a redacted `m.reaction` (which `alkem-io/server-go`
     /// renders with `content: {}` so `parent_target` cannot be recovered from the event body).
     pub is_redacted_reaction: bool,
-    /// Authoritative bundled latest edit (`unsigned.m.relations.m.replace`) when present on
-    /// `/event/{id}` (`server-go`'s `render.timeline`).
-    pub bundled_edit: Option<ChunkReplacement>,
 }
 
 /// Returns true when `ev` is a redacted `m.reaction` (which `alkem-io/server-go` renders
@@ -315,68 +312,19 @@ pub fn decode_fetched_event_info(
     let origin_server_ts = raw.get("origin_server_ts").and_then(Value::as_i64);
     let parent_target = extract_relation_parent_event(codec, raw).filter(|&p| p != event_id);
     let is_redacted_reaction = is_redacted_reaction_event(raw);
-    let bundled_edit = item
-        .as_ref()
-        .and_then(|it| extract_bundled_replacement(codec, it, raw));
     FetchedEventInfo {
         item,
         origin_server_ts,
         parent_target,
         is_redacted_reaction,
-        bundled_edit,
     }
 }
 
-fn extract_bundled_replacement(
-    codec: &MatrixIdCodec,
-    item: &TimelineItem,
-    raw: &Value,
-) -> Option<ChunkReplacement> {
-    if !item.is_edited || item.content == MessageContent::Redacted {
-        return None;
-    }
-    let rep = raw.get("unsigned")?.get("m.relations")?.get("m.replace")?;
-    let sender_id = rep
-        .get("sender")
-        .and_then(Value::as_str)
-        .and_then(|s| codec.parse_user(s).ok())
-        .unwrap_or(item.sender_id);
-    if sender_id != item.sender_id {
-        return None;
-    }
-    let edit_event_id = rep
-        .get("event_id")
-        .and_then(Value::as_str)
-        .and_then(|s| codec.parse_event(s).ok())
-        .unwrap_or(item.id);
-    let edit_ts_ms = rep
-        .get("origin_server_ts")
-        .and_then(Value::as_i64)
-        .unwrap_or(item.timestamp_ms.saturating_add(1));
-    Some(ChunkReplacement {
-        target_id: item.id,
-        sender_id,
-        event_id: edit_event_id,
-        timestamp_ms: edit_ts_ms,
-        content: item.content.clone(),
-    })
-}
-
-/// Non-redacted `m.replace` edit event extracted from a raw Matrix event chunk
-/// (`/messages`, `/threads`, `/relations`) where `server-go`'s `render.record` emits
-/// replacement events as standalone timeline rows rather than bundling them into
-/// `unsigned.m.relations.m.replace`.
-#[derive(Debug, Clone)]
-pub struct ChunkReplacement {
-    pub target_id: MessageId,
-    pub sender_id: ActorId,
-    pub event_id: MessageId,
-    pub timestamp_ms: i64,
-    pub content: MessageContent,
-}
-
-/// Extracts a non-redacted `m.replace` edit payload from a raw Matrix event if present.
-pub fn extract_chunk_replacement(codec: &MatrixIdCodec, ev: &Value) -> Option<ChunkReplacement> {
+/// Extracts the target `MessageId` of a non-redacted `m.replace` edit event in a raw Matrix chunk
+/// so `alkemio-core` can fetch the server's authoritative state via `GET /event/{id}` +
+/// `GET /relations/{id}/m.replace` (`alkem-io/server-go`'s `/messages` calls `eventRender.record`
+/// without bundling `m.replace`).
+pub fn extract_edit_target_event(codec: &MatrixIdCodec, ev: &Value) -> Option<MessageId> {
     if ev.get("type")?.as_str()? != "m.room.message" {
         return None;
     }
@@ -387,53 +335,48 @@ pub fn extract_chunk_replacement(codec: &MatrixIdCodec, ev: &Value) -> Option<Ch
     {
         return None;
     }
+    let relates = ev.get("content")?.get("m.relates_to")?;
+    if relates.get("rel_type")?.as_str()? != "m.replace" {
+        return None;
+    }
+    codec.parse_event(relates.get("event_id")?.as_str()?).ok()
+}
+
+/// Decodes a non-redacted `m.replace` relation event for `(target_id, expected_sender)` returned
+/// by `GET /_matrix/client/v1/rooms/{room}/relations/{event}/m.replace`, returning
+/// `(origin_server_ts, edit_event_id, MessageContent)`.
+pub fn decode_replacement_relation_event(
+    codec: &MatrixIdCodec,
+    ev: &Value,
+    target_id: MessageId,
+    expected_sender: ActorId,
+) -> Option<(i64, MessageId, MessageContent)> {
+    if ev.get("type")?.as_str()? != "m.room.message" {
+        return None;
+    }
+    if ev
+        .get("unsigned")
+        .and_then(|u| u.get("redacted_because"))
+        .is_some()
+    {
+        return None;
+    }
+    let sender = codec.parse_user(ev.get("sender")?.as_str()?).ok()?;
+    if sender != expected_sender {
+        return None;
+    }
+    let edit_id = codec.parse_event(ev.get("event_id")?.as_str()?).ok()?;
+    let ts_ms = ev.get("origin_server_ts")?.as_i64()?;
     let content = ev.get("content")?;
     let relates = content.get("m.relates_to")?;
     if relates.get("rel_type")?.as_str()? != "m.replace" {
         return None;
     }
-    let target_id = codec.parse_event(relates.get("event_id")?.as_str()?).ok()?;
-    let event_id = codec.parse_event(ev.get("event_id")?.as_str()?).ok()?;
-    let sender_id = codec.parse_user(ev.get("sender")?.as_str()?).ok()?;
-    let timestamp_ms = ev.get("origin_server_ts")?.as_i64()?;
-    let new_content = content.get("m.new_content")?;
-    let decoded = decode_room_message(codec, new_content)?;
-    Some(ChunkReplacement {
-        target_id,
-        sender_id,
-        event_id,
-        timestamp_ms,
-        content: decoded,
-    })
-}
-
-/// Folds the latest non-redacted `m.replace` edits onto matching non-redacted `TimelineItem`s
-/// (enforcing Matrix spec sender equality `item.sender_id == edit.sender_id`).
-pub fn apply_chunk_replacements(items: &mut [TimelineItem], replacements: &[ChunkReplacement]) {
-    if items.is_empty() || replacements.is_empty() {
-        return;
+    if codec.parse_event(relates.get("event_id")?.as_str()?).ok()? != target_id {
+        return None;
     }
-    let mut latest: std::collections::HashMap<(MessageId, ActorId), &ChunkReplacement> =
-        std::collections::HashMap::new();
-    for rep in replacements {
-        let key = (rep.target_id, rep.sender_id);
-        match latest.get(&key) {
-            Some(cur)
-                if (cur.timestamp_ms, cur.event_id.0) >= (rep.timestamp_ms, rep.event_id.0) => {}
-            _ => {
-                latest.insert(key, rep);
-            }
-        }
-    }
-    for item in items.iter_mut() {
-        if item.content == MessageContent::Redacted {
-            continue;
-        }
-        if let Some(rep) = latest.get(&(item.id, item.sender_id)) {
-            item.content = rep.content.clone();
-            item.is_edited = true;
-        }
-    }
+    let decoded = decode_room_message(codec, content.get("m.new_content")?)?;
+    Some((ts_ms, edit_id, decoded))
 }
 
 /// Extracts `(relation_event_id, target_event_id)` for any relation event (`m.replace`,
@@ -536,27 +479,16 @@ mod tests {
     }
 
     #[test]
-    fn folds_unbundled_chunk_replacements_enforcing_sender_and_redaction() {
+    fn extracts_non_redacted_edit_target_event_id() {
         let codec = MatrixIdCodec::new("alkem.io").unwrap();
-        let room_id = RoomId(Uuid::new_v4());
         let alice = ActorId(Uuid::new_v4());
-        let mallory = ActorId(Uuid::new_v4());
         let msg_id = MessageId(Uuid::new_v4());
-        let edit1_id = MessageId(Uuid::new_v4());
-        let edit2_id = MessageId(Uuid::new_v4());
-        let spoof_id = MessageId(Uuid::new_v4());
+        let edit_id = MessageId(Uuid::new_v4());
         let redacted_edit_id = MessageId(Uuid::new_v4());
 
-        let orig_raw = json!({
+        let edit_raw = json!({
             "type": "m.room.message",
-            "event_id": codec.format_event(msg_id),
-            "sender": codec.format_user(alice),
-            "origin_server_ts": 1000,
-            "content": { "msgtype": "m.text", "body": "original" }
-        });
-        let edit1_raw = json!({
-            "type": "m.room.message",
-            "event_id": codec.format_event(edit1_id),
+            "event_id": codec.format_event(edit_id),
             "sender": codec.format_user(alice),
             "origin_server_ts": 2000,
             "content": {
@@ -566,46 +498,15 @@ mod tests {
                 "m.relates_to": { "rel_type": "m.replace", "event_id": codec.format_event(msg_id) }
             }
         });
-        let edit2_raw = json!({
-            "type": "m.room.message",
-            "event_id": codec.format_event(edit2_id),
-            "sender": codec.format_user(alice),
-            "origin_server_ts": 3000,
-            "content": {
-                "msgtype": "m.text",
-                "body": "* edit 2",
-                "m.new_content": { "msgtype": "m.text", "body": "edit 2" },
-                "m.relates_to": { "rel_type": "m.replace", "event_id": codec.format_event(msg_id) }
-            }
-        });
-        let spoof_raw = json!({
-            "type": "m.room.message",
-            "event_id": codec.format_event(spoof_id),
-            "sender": codec.format_user(mallory),
-            "origin_server_ts": 4000,
-            "content": {
-                "msgtype": "m.text",
-                "body": "* spoofed",
-                "m.new_content": { "msgtype": "m.text", "body": "spoofed" },
-                "m.relates_to": { "rel_type": "m.replace", "event_id": codec.format_event(msg_id) }
-            }
-        });
         let redacted_edit_raw = json!({
             "type": "m.room.message",
             "event_id": codec.format_event(redacted_edit_id),
             "sender": codec.format_user(alice),
-            "origin_server_ts": 5000,
+            "origin_server_ts": 3000,
             "content": {},
             "unsigned": { "redacted_because": { "type": "m.room.redaction" } }
         });
-
-        let mut items = vec![decode_timeline_event(&codec, room_id, alice, &orig_raw).unwrap()];
-        let replacements: Vec<_> = [&edit1_raw, &edit2_raw, &spoof_raw, &redacted_edit_raw]
-            .into_iter()
-            .filter_map(|ev| extract_chunk_replacement(&codec, ev))
-            .collect();
-        apply_chunk_replacements(&mut items, &replacements);
-        assert!(items[0].is_edited);
-        assert!(matches!(&items[0].content, MessageContent::Text(b) if b.plain == "edit 2"));
+        assert_eq!(extract_edit_target_event(&codec, &edit_raw), Some(msg_id));
+        assert_eq!(extract_edit_target_event(&codec, &redacted_edit_raw), None);
     }
 }

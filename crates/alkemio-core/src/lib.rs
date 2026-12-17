@@ -24,9 +24,7 @@ use alkemio_domain::{
 mod url_preview;
 use alkemio_graphql::AlkemioGraphqlClient;
 use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
-use alkemio_store::{
-    FullyReadRecheckCommitOutcome, LocalStore, ReconcileCommitOutcome, StoredMessageEdit,
-};
+use alkemio_store::{FullyReadRecheckCommitOutcome, LocalStore, ReconcileCommitOutcome};
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -2747,31 +2745,41 @@ impl MessengerEngine {
         limit: u32,
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
+        let (captured_gen, captured_write_seq) = rt.store.snapshot_room_read_fence(room_id)?;
         let backfill = rt
             .matrix
             .fetch_messages_with_targets(room_id, from_token, limit)
             .await?;
         let mut page = backfill.page;
-        let incoming_edits: Vec<StoredMessageEdit> = backfill
-            .replacements
-            .iter()
-            .map(stored_edit_from_chunk)
-            .collect();
-        // `server-go`'s `/messages` (`render.record`) emits `m.replace` edits as standalone rows
-        // rather than bundling `unsigned.m.relations.m.replace`. Record every observed replacement
-        // monotonically (even when its target lives on an older page!) and merge the freshest known
-        // edit onto each non-redacted item so neither cross-page edits nor earlier edits on older
-        // pages can lose or regress a newer edit.
-        rt.store
-            .merge_known_edits(room_id, &mut page.items, &incoming_edits)?;
-        // Persist fetched history pages without touching `room_sync_state` or
-        // `room_dirty_targets` so manual pagination never drops pending sync work,
-        // and return only main-timeline (non-thread-reply) tombstone-sanitized items
-        // matching `cached_timeline`.
-        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch(&page.items)?;
+        let page_ids: HashSet<MessageId> = page.items.iter().map(|m| m.id).collect();
+        // `server-go`'s `/messages` (`eventRender.record`) omits `unsigned.m.relations.m.replace`.
+        // Refresh any message targeted by an `m.replace` in this chunk OR already cached as
+        // `is_edited == true` via `GET /event/{id}` (`eventRender.timeline`) so the server stays
+        // the single source of truth for edits and edit-redactions without any client shadow cache.
+        let extra_edited = refresh_edited_items_authoritatively(
+            &rt.matrix,
+            &rt.store,
+            room_id,
+            &mut page.items,
+            &backfill.edit_targets,
+            None,
+        )
+        .await?;
+        let mut to_persist = Vec::with_capacity(page.items.len() + extra_edited.len());
+        to_persist.extend(page.items.iter().cloned());
+        to_persist.extend(extra_edited);
+        // Persist fetched history pages fenced by `(membership_gen, event_write_seq)` without
+        // touching `room_sync_state`, `room_dirty_targets`, or `room_event_write_revs`, and return
+        // only main-timeline (non-thread-reply) tombstone-sanitized items from this page.
+        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch_fenced(
+            room_id,
+            captured_gen,
+            Some(captured_write_seq),
+            &to_persist,
+        )?;
         page.items = sanitized
             .into_iter()
-            .filter(|item| item.thread_root_id.is_none())
+            .filter(|item| page_ids.contains(&item.id) && item.thread_root_id.is_none())
             .collect();
         if preview_cleared && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
         {
@@ -2789,8 +2797,15 @@ impl MessengerEngine {
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
         let mut page = rt.matrix.fetch_threads(room_id, from_token, limit).await?;
-        rt.store
-            .apply_known_edits_readonly(room_id, &mut page.items, &[])?;
+        let _ = refresh_edited_items_authoritatively(
+            &rt.matrix,
+            &rt.store,
+            room_id,
+            &mut page.items,
+            &[],
+            None,
+        )
+        .await?;
         page.items = rt.store.sanitize_timeline_items(&page.items)?;
         Ok(page)
     }
@@ -2803,15 +2818,29 @@ impl MessengerEngine {
         limit: u32,
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
+        let (captured_gen, captured_write_seq) = rt.store.snapshot_room_read_fence(room_id)?;
         let mut page = rt
             .matrix
             .fetch_thread_replies(room_id, root_id, from_token, limit)
             .await?;
-        // `server-go`'s `/relations/{root}/m.thread` filters strictly to `m.thread` records and
-        // never returns `m.replace` events; merge known/cached edits BEFORE persisting so
-        // refreshing a thread never overwrites an edited reply with its original body.
-        rt.store.merge_known_edits(room_id, &mut page.items, &[])?;
-        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch(&page.items)?;
+        // `server-go`'s `/relations/{root}/m.thread` (`eventRender.record`) omits `m.replace`.
+        // Authoritatively refresh any reply already cached as `is_edited == true` via `GET /event/{id}`
+        // BEFORE persisting so thread refreshes never regress edits or resurrect redacted edits.
+        let _ = refresh_edited_items_authoritatively(
+            &rt.matrix,
+            &rt.store,
+            room_id,
+            &mut page.items,
+            &[],
+            Some(root_id),
+        )
+        .await?;
+        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch_fenced(
+            room_id,
+            captured_gen,
+            Some(captured_write_seq),
+            &page.items,
+        )?;
         page.items = sanitized;
         if preview_cleared && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
         {
@@ -4395,7 +4424,7 @@ async fn reconcile_single_room(
     let mut backfill_targets: Vec<MessageId> = Vec::new();
     let mut backfill_links: Vec<(RoomId, MessageId, MessageId)> = Vec::new();
     let mut backfill_redacted_reactions: Vec<MessageId> = Vec::new();
-    let mut backfill_replacements: Vec<alkemio_matrix::events::ChunkReplacement> = Vec::new();
+    let mut backfill_edit_targets: Vec<MessageId> = Vec::new();
     let mut from_token: Option<String> = None;
     let mut newest_event_id: Option<MessageId> = None;
     let mut failed = false;
@@ -4421,7 +4450,7 @@ async fn reconcile_single_room(
                         .map(|(rel_id, target_id)| (room_id, rel_id, target_id)),
                 );
                 backfill_redacted_reactions.extend(backfill.redacted_reactions);
-                backfill_replacements.extend(backfill.replacements);
+                backfill_edit_targets.extend(backfill.edit_targets);
 
                 // Cold initial discovery (`stop_at == None`) fetches only the latest page so
                 // first sync never crawls multi-year histories; older pages load lazily on scroll
@@ -4458,15 +4487,6 @@ async fn reconcile_single_room(
         return RoomReconcileStatus::Failed;
     }
 
-    // Fold unbundled `m.replace` edits across all backfilled `/messages` pages AND apply any
-    // fresher edits already persisted from newer pages (read-only until the membership_gen fence).
-    alkemio_matrix::events::apply_chunk_replacements(&mut collected, &backfill_replacements);
-    let backfill_stored_edits: Vec<StoredMessageEdit> = backfill_replacements
-        .iter()
-        .map(stored_edit_from_chunk)
-        .collect();
-    let _ = store.apply_known_edits_readonly(room_id, &mut collected, &backfill_stored_edits);
-
     // Keep relation links observed during catch-up backfill in memory for target resolution
     // and persist them atomically inside `complete_room_reconcile` AFTER the membership
     // generation fence passes so a rejected stale pass leaves no stale links behind.
@@ -4486,16 +4506,37 @@ async fn reconcile_single_room(
     // Refresh every older cached message mutated by edits, reactions, or redactions
     // discovered either via Sliding Sync (`snapshot.dirty_targets`) OR during catch-up
     // `/messages` backfill (`backfill_targets` & `backfill_redacted_reactions`).
-    // For redacted reactions (where `server-go` returns `content: {}`), recover the
-    // parent message from `backfill_link_map` / `room_relation_targets`, or fall back to
-    // refreshing cached reacted messages in the room when never individually observed.
+    // Because `server-go`'s `/messages` uses `eventRender.record` (omitting `m.replace`),
+    // any target in `needs_authoritative_refresh` (an `m.replace` target, a resolved relation
+    // parent such as a redacted edit's parent, or a message already cached as `is_edited == true`)
+    // is ALWAYS refreshed via `GET /event/{id}` (`eventRender.timeline`) even when its unbundled
+    // copy already appears in `collected`.
     let mut queue: VecDeque<MessageId> = VecDeque::new();
     let mut queued_or_seen: HashSet<MessageId> = HashSet::new();
+    let mut needs_authoritative_refresh: HashSet<MessageId> =
+        backfill_edit_targets.iter().copied().collect();
+    let mut refreshed_via_event_api: HashSet<MessageId> = HashSet::new();
+    for item in &collected {
+        if item.content != MessageContent::Redacted
+            && !item.is_edited
+            && store
+                .get_message(room_id, item.id)
+                .ok()
+                .flatten()
+                .is_some_and(|cached| cached.is_edited)
+        {
+            needs_authoritative_refresh.insert(item.id);
+            if queued_or_seen.insert(item.id) {
+                queue.push_back(item.id);
+            }
+        }
+    }
     for tid in snapshot
         .dirty_targets
         .iter()
         .map(|(id, _)| *id)
         .chain(backfill_targets.into_iter())
+        .chain(backfill_edit_targets.into_iter())
     {
         if queued_or_seen.insert(tid) {
             queue.push_back(tid);
@@ -4504,12 +4545,25 @@ async fn reconcile_single_room(
     let mut discovered_redacted_reactions: Vec<MessageId> = backfill_redacted_reactions;
     let mut fetched_event_timestamps: Vec<(MessageId, i64)> = Vec::new();
     let mut missing_events: Vec<MessageId> = Vec::new();
-    let mut authoritative_edits: Vec<(MessageId, Option<StoredMessageEdit>)> = Vec::new();
+    let enqueue_authoritative = |pid: MessageId,
+                                 needs_refresh: &mut HashSet<MessageId>,
+                                 refreshed: &HashSet<MessageId>,
+                                 queued: &mut HashSet<MessageId>,
+                                 q: &mut VecDeque<MessageId>| {
+        let newly_needed = needs_refresh.insert(pid);
+        if !refreshed.contains(&pid) && (queued.insert(pid) || newly_needed) {
+            q.push_back(pid);
+        }
+    };
     for &rxn_id in &discovered_redacted_reactions {
         if let Some(parent_id) = resolve_parent(rxn_id) {
-            if queued_or_seen.insert(parent_id) {
-                queue.push_back(parent_id);
-            }
+            enqueue_authoritative(
+                parent_id,
+                &mut needs_authoritative_refresh,
+                &refreshed_via_event_api,
+                &mut queued_or_seen,
+                &mut queue,
+            );
         } else {
             for reacted_id in store.list_reacted_message_ids(room_id).unwrap_or_default() {
                 if queued_or_seen.insert(reacted_id) {
@@ -4521,30 +4575,44 @@ async fn reconcile_single_room(
 
     while let Some(target_id) = queue.pop_front() {
         let known_parent = resolve_parent(target_id);
-        if let Some(parent_id) = known_parent
-            && queued_or_seen.insert(parent_id)
-        {
-            queue.push_back(parent_id);
+        if let Some(parent_id) = known_parent {
+            enqueue_authoritative(
+                parent_id,
+                &mut needs_authoritative_refresh,
+                &refreshed_via_event_api,
+                &mut queued_or_seen,
+                &mut queue,
+            );
         }
-        if collected.iter().any(|m| m.id == target_id) {
+        if refreshed_via_event_api.contains(&target_id) {
+            continue;
+        }
+        if collected.iter().any(|m| m.id == target_id)
+            && !needs_authoritative_refresh.contains(&target_id)
+        {
             continue;
         }
         match matrix.fetch_event_info(room_id, target_id).await {
             Ok(info) => {
+                refreshed_via_event_api.insert(target_id);
                 if let Some(ts_ms) = info.origin_server_ts {
                     fetched_event_timestamps.push((target_id, ts_ms));
                 }
                 if let Some(item) = info.item {
-                    authoritative_edits.push((
-                        item.id,
-                        info.bundled_edit.as_ref().map(stored_edit_from_chunk),
-                    ));
-                    collected.push(item);
+                    if let Some(existing) = collected.iter_mut().find(|m| m.id == item.id) {
+                        *existing = item;
+                    } else {
+                        collected.push(item);
+                    }
                 }
-                if let Some(parent_id) = info.parent_target
-                    && queued_or_seen.insert(parent_id)
-                {
-                    queue.push_back(parent_id);
+                if let Some(parent_id) = info.parent_target {
+                    enqueue_authoritative(
+                        parent_id,
+                        &mut needs_authoritative_refresh,
+                        &refreshed_via_event_api,
+                        &mut queued_or_seen,
+                        &mut queue,
+                    );
                 }
                 if info.is_redacted_reaction {
                     discovered_redacted_reactions.push(target_id);
@@ -4586,23 +4654,19 @@ async fn reconcile_single_room(
         alkemio_store::FullyReadRecheckOutcome::NotRequested
     };
 
-    let summary_updated = match store.complete_room_reconcile_with_edits(
-        alkemio_store::RoomReconcileCommit {
-            room_id,
-            items: &collected,
-            event_timestamps: &fetched_event_timestamps,
-            missing_events: &missing_events,
-            rechecked_fully_read: initial_recheck_outcome,
-            relation_links: &backfill_links,
-            redacted_reactions: &discovered_redacted_reactions,
-            newest_event_id,
-            expected_fence: Some((snapshot.membership_gen, snapshot.dirty_rev)),
-            max_event_write_seq: Some(snapshot.event_write_seq),
-            cleared_targets: &snapshot.dirty_targets,
-        },
-        &backfill_stored_edits,
-        &authoritative_edits,
-    ) {
+    let summary_updated = match store.complete_room_reconcile(alkemio_store::RoomReconcileCommit {
+        room_id,
+        items: &collected,
+        event_timestamps: &fetched_event_timestamps,
+        missing_events: &missing_events,
+        rechecked_fully_read: initial_recheck_outcome,
+        relation_links: &backfill_links,
+        redacted_reactions: &discovered_redacted_reactions,
+        newest_event_id,
+        expected_fence: Some((snapshot.membership_gen, snapshot.dirty_rev)),
+        max_event_write_seq: Some(snapshot.event_write_seq),
+        cleared_targets: &snapshot.dirty_targets,
+    }) {
         Ok(ReconcileCommitOutcome::Committed { summary_updated }) => summary_updated,
         Ok(ReconcileCommitOutcome::RejectedStaleGeneration) => {
             debug!(
@@ -4626,14 +4690,60 @@ async fn reconcile_single_room(
     }
 }
 
-fn stored_edit_from_chunk(rep: &alkemio_matrix::events::ChunkReplacement) -> StoredMessageEdit {
-    StoredMessageEdit {
-        target_id: rep.target_id,
-        sender_id: rep.sender_id,
-        edit_event_id: rep.event_id,
-        edit_ts_ms: rep.timestamp_ms,
-        content: rep.content.clone(),
+/// Refreshes edited messages authoritatively via `GET /event/{id}` (`server-go`'s
+/// `eventRender.timeline`, which bundles `unsigned.m.relations.m.replace`), replacing matching
+/// items in `items` and returning any cross-page `extra_edit_targets` not present in `items`.
+async fn refresh_edited_items_authoritatively(
+    matrix: &MatrixAdapter,
+    store: &LocalStore,
+    room_id: RoomId,
+    items: &mut [TimelineItem],
+    extra_edit_targets: &[MessageId],
+    default_thread_root: Option<MessageId>,
+) -> DomainResult<Vec<TimelineItem>> {
+    let mut targets: Vec<MessageId> = Vec::new();
+    let mut seen: HashSet<MessageId> = HashSet::new();
+    for &tid in extra_edit_targets {
+        if seen.insert(tid) {
+            targets.push(tid);
+        }
     }
+    for item in items.iter() {
+        if item.content == MessageContent::Redacted || item.is_edited {
+            continue;
+        }
+        if store
+            .get_message(room_id, item.id)?
+            .is_some_and(|cached| cached.is_edited)
+            && seen.insert(item.id)
+        {
+            targets.push(item.id);
+        }
+    }
+    let mut extra_items: Vec<TimelineItem> = Vec::new();
+    for target_id in targets {
+        match matrix.fetch_event_info(room_id, target_id).await {
+            Ok(info) => {
+                let Some(mut authoritative) = info.item else {
+                    continue;
+                };
+                if let Some(root_id) = default_thread_root
+                    && authoritative.id != root_id
+                    && authoritative.thread_root_id.is_none()
+                {
+                    authoritative.thread_root_id = Some(root_id);
+                }
+                if let Some(slot) = items.iter_mut().find(|it| it.id == authoritative.id) {
+                    *slot = authoritative;
+                } else {
+                    extra_items.push(authoritative);
+                }
+            }
+            Err(DomainError::NotFound(_)) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(extra_items)
 }
 
 /// Runs causally fresh `GET .../account_data/m.fully_read` probes for every room with

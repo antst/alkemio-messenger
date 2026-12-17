@@ -738,50 +738,69 @@ pub async fn run_live_two_party_e2e(cfg: LiveTwoPartyE2eConfig) -> DomainResult<
     alice.engine.stop_sync().await;
     bob.engine.stop_sync().await;
 
-    let mut leave_errors: Vec<String> = Vec::new();
-    if let Some(room_id) = temp_room_id {
-        let (bob_leave, alice_leave) = tokio::join!(
-            bob.engine.leave_room(room_id),
-            alice.engine.leave_room(room_id)
-        );
-        if let Err(err) = bob_leave {
-            leave_errors.push(format!("bob leave_room({}): {err}", room_id.0));
-        }
-        if let Err(err) = alice_leave {
-            leave_errors.push(format!("alice leave_room({}): {err}", room_id.0));
-        }
-    }
-
+    let leave_timeout = cfg.timeout;
     if let Err(primary_err) = body_res {
-        let (alice_logout, bob_logout) = tokio::join!(
-            logout_with_retry(&alice.engine),
-            logout_with_retry(&bob.engine)
+        let (alice_td, bob_td) = tokio::join!(
+            run_party_teardown(
+                "alice",
+                temp_room_id,
+                leave_timeout,
+                |rid| alice.engine.leave_room(rid),
+                || logout_with_retry(&alice.engine),
+            ),
+            run_party_teardown(
+                "bob",
+                temp_room_id,
+                leave_timeout,
+                |rid| bob.engine.leave_room(rid),
+                || logout_with_retry(&bob.engine),
+            ),
         );
+        let leave_errors: Vec<String> = [bob_td.leave_error, alice_td.leave_error]
+            .into_iter()
+            .flatten()
+            .collect();
         return Err(combine_failure_with_two_party_cleanup(
             primary_err,
             &leave_errors,
-            (&alice.device_id, alice_logout),
-            (&bob.device_id, bob_logout),
+            (&alice.device_id, alice_td.logout_result),
+            (&bob.device_id, bob_td.logout_result),
         ));
     }
 
-    let (alice_logout_res, bob_logout_res) = tokio::join!(
-        verify_party_logout_revoked(
+    let (alice_td, bob_td) = tokio::join!(
+        run_party_teardown(
             "alice",
-            &alice,
-            &cfg.homeserver_url,
-            &cfg.client_id,
-            cfg.timeout,
+            temp_room_id,
+            leave_timeout,
+            |rid| alice.engine.leave_room(rid),
+            || verify_party_logout_revoked(
+                "alice",
+                &alice,
+                &cfg.homeserver_url,
+                &cfg.client_id,
+                cfg.timeout,
+            ),
         ),
-        verify_party_logout_revoked(
+        run_party_teardown(
             "bob",
-            &bob,
-            &cfg.homeserver_url,
-            &cfg.client_id,
-            cfg.timeout,
+            temp_room_id,
+            leave_timeout,
+            |rid| bob.engine.leave_room(rid),
+            || verify_party_logout_revoked(
+                "bob",
+                &bob,
+                &cfg.homeserver_url,
+                &cfg.client_id,
+                cfg.timeout,
+            ),
         ),
     );
-    finalize_two_party_cleanup(&leave_errors, alice_logout_res, bob_logout_res)?;
+    let leave_errors: Vec<String> = [bob_td.leave_error, alice_td.leave_error]
+        .into_iter()
+        .flatten()
+        .collect();
+    finalize_two_party_cleanup(&leave_errors, alice_td.logout_result, bob_td.logout_result)?;
 
     steps.push(StepReport {
         name: "cleanup_leave_and_logout".into(),
@@ -797,6 +816,44 @@ pub async fn run_live_two_party_e2e(cfg: LiveTwoPartyE2eConfig) -> DomainResult<
         client_id: cfg.client_id,
         steps,
     })
+}
+
+struct PartyTeardownOutcome {
+    leave_error: Option<String>,
+    logout_result: DomainResult<()>,
+}
+
+/// Runs a single party's `leave_room` (bounded by `leave_timeout`) followed immediately by its
+/// `logout` so two parties' teardown pipelines never block each other and a stalled `leave_room`
+/// still proceeds to logout once its timeout expires.
+async fn run_party_teardown<LeaveFut, LogoutFut>(
+    label: &str,
+    room_id: Option<RoomId>,
+    leave_timeout: Duration,
+    leave_fn: impl FnOnce(RoomId) -> LeaveFut,
+    logout_fn: impl FnOnce() -> LogoutFut,
+) -> PartyTeardownOutcome
+where
+    LeaveFut: std::future::Future<Output = DomainResult<()>>,
+    LogoutFut: std::future::Future<Output = DomainResult<()>>,
+{
+    let leave_error = match room_id {
+        Some(rid) => match tokio::time::timeout(leave_timeout, leave_fn(rid)).await {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(format!("{label} leave_room({}): {err}", rid.0)),
+            Err(_) => Some(format!(
+                "{label} leave_room({}) timed out after {}ms",
+                rid.0,
+                leave_timeout.as_millis()
+            )),
+        },
+        None => None,
+    };
+    let logout_result = logout_fn().await;
+    PartyTeardownOutcome {
+        leave_error,
+        logout_result,
+    }
 }
 
 fn combine_failure_with_two_party_cleanup(
@@ -1538,5 +1595,72 @@ mod tests {
             "post-logout check must respect timeout instead of hanging: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_leave_room_does_not_block_either_partys_logout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let room_id = RoomId(Uuid::new_v4());
+        let alice_logged_out = Arc::new(AtomicBool::new(false));
+        let bob_logged_out = Arc::new(AtomicBool::new(false));
+        let bob_finished_before_alice_timeout = Arc::new(AtomicBool::new(false));
+        let alice_timed_out_flag = Arc::new(AtomicBool::new(false));
+
+        let a_out = alice_logged_out.clone();
+        let a_flag = alice_timed_out_flag.clone();
+        let b_out = bob_logged_out.clone();
+        let b_early = bob_finished_before_alice_timeout.clone();
+        let a_flag_for_bob = alice_timed_out_flag.clone();
+
+        let started = Instant::now();
+        let (alice_td, bob_td) = tokio::join!(
+            run_party_teardown(
+                "alice",
+                Some(room_id),
+                Duration::from_millis(80),
+                |_rid| std::future::pending::<DomainResult<()>>(),
+                move || async move {
+                    a_flag.store(true, Ordering::SeqCst);
+                    a_out.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            ),
+            run_party_teardown(
+                "bob",
+                Some(room_id),
+                Duration::from_millis(80),
+                |_rid| async { Ok(()) },
+                move || async move {
+                    if !a_flag_for_bob.load(Ordering::SeqCst) {
+                        b_early.store(true, Ordering::SeqCst);
+                    }
+                    b_out.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            ),
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "teardown must complete promptly after leave timeout"
+        );
+        assert!(
+            bob_finished_before_alice_timeout.load(Ordering::SeqCst),
+            "bob logout must proceed immediately without waiting on alice's stalled leave_room"
+        );
+        assert!(alice_logged_out.load(Ordering::SeqCst));
+        assert!(bob_logged_out.load(Ordering::SeqCst));
+        assert!(alice_td.logout_result.is_ok());
+        assert!(bob_td.logout_result.is_ok());
+        assert!(bob_td.leave_error.is_none());
+        assert!(
+            alice_td
+                .leave_error
+                .as_deref()
+                .is_some_and(|m| m.contains("timed out")),
+            "expected alice leave timeout error, got {:?}",
+            alice_td.leave_error
+        );
     }
 }
