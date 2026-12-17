@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS room_relation_targets (
 CREATE TABLE IF NOT EXISTS room_redacted_events (
     room_id TEXT NOT NULL,
     event_id TEXT NOT NULL,
+    is_reaction INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (room_id, event_id)
 );
 
@@ -379,6 +380,12 @@ impl LocalStore {
         ensure_column(
             &conn,
             "room_relation_targets",
+            "is_reaction",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "room_redacted_events",
             "is_reaction",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
@@ -719,6 +726,74 @@ impl LocalStore {
 
         tx.commit().map_err(sql_err)?;
         Ok(removed)
+    }
+
+    /// Persists known redacted `m.reaction` event IDs (even when their parent relation link
+    /// was already stripped by the server) with `is_reaction = 1` in `room_redacted_events`
+    /// so subsequent explicit redaction handling never treats them as unknown room-wide edits.
+    pub fn record_redacted_reactions(&self, reactions: &[(RoomId, MessageId)]) -> DomainResult<()> {
+        if reactions.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        for &(room_id, rxn_id) in reactions {
+            mark_redacted_reactions_on(&tx, &room_id.0.to_string(), &[rxn_id])?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Immediately applies relation links, known redacted reactions, wire-redacted items, and
+    /// explicit `m.room.redaction` targets already received from `/messages` under the room's
+    /// `expected_membership_gen` fence BEFORE reconciliation issues follow-up `/event/{id}`
+    /// lookups (which may stall or fail with 503).
+    /// Returns `Ok(Some((mutated_timeline, preview_cleared)))` if the generation matched, or
+    /// `Ok(None)` if the room departed/rejoined under a newer generation.
+    pub fn record_backfill_redactions_fenced(
+        &self,
+        room_id: RoomId,
+        expected_membership_gen: i64,
+        relation_links: &[(RoomId, MessageId, MessageId, bool)],
+        redacted_reactions: &[MessageId],
+        wire_redacted_items: &[TimelineItem],
+        explicit_redactions: &[MessageId],
+    ) -> DomainResult<Option<(bool, bool)>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        if !room_membership_gen_matches_on(&tx, &room_key, expected_membership_gen)? {
+            return Ok(None);
+        }
+        for &(link_room_id, rel_id, target_id, is_reaction) in relation_links {
+            tx.execute(
+                r#"
+                INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id, is_reaction)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
+                    target_event_id = excluded.target_event_id,
+                    is_reaction = MAX(room_relation_targets.is_reaction, excluded.is_reaction)
+                "#,
+                params![
+                    link_room_id.0.to_string(),
+                    rel_id.0.to_string(),
+                    target_id.0.to_string(),
+                    i64::from(is_reaction),
+                ],
+            )
+            .map_err(sql_err)?;
+        }
+        mark_redacted_reactions_on(&tx, &room_key, redacted_reactions)?;
+        let now = now_ms();
+        let (mutated_timeline, preview_cleared) = preapply_wire_redactions_with_mutation_on(
+            &tx,
+            &room_key,
+            wire_redacted_items,
+            explicit_redactions,
+            now,
+        )?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some((mutated_timeline, preview_cleared)))
     }
 
     /// Persists durable event-level redaction tombstones from Sliding Sync, coerces any
@@ -1143,7 +1218,9 @@ impl LocalStore {
         let room_key = room_id.0.to_string();
         let rxn_key = reaction_event_id.0.to_string();
         tx.execute(
-            "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
+            "INSERT INTO room_redacted_events (room_id, event_id, is_reaction)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT(room_id, event_id) DO UPDATE SET is_reaction = 1",
             params![room_key, rxn_key],
         )
         .map_err(sql_err)?;
@@ -1594,25 +1671,9 @@ impl LocalStore {
         }
         // Apply discovered redacted reactions BEFORE upserting refreshed parent aggregates
         // in the same transaction so removed ownership rows never mis-hydrate another user's
-        // remaining reaction with the same emoji key as ours.
-        for rxn_id in redacted_reactions {
-            let rxn_key = rxn_id.0.to_string();
-            tx.execute(
-                "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
-                params![room_key, rxn_key],
-            )
-            .map_err(sql_err)?;
-            tx.execute(
-                "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
-                params![room_key, rxn_key],
-            )
-            .map_err(sql_err)?;
-            tx.execute(
-                "UPDATE room_relation_targets SET is_reaction = 1 WHERE room_id = ?1 AND relation_event_id = ?2",
-                params![room_key, rxn_key],
-            )
-            .map_err(sql_err)?;
-        }
+        // remaining reaction with the same emoji key as ours AND unknown-parent redacted
+        // reactions carry `is_reaction = 1` before explicit redaction pre-application runs.
+        mark_redacted_reactions_on(&tx, &room_key, redacted_reactions)?;
         let mut preview_cleared =
             preapply_wire_redactions_on(&tx, &room_key, items, explicit_redactions, now_ms())?;
         for item in items {
@@ -2597,6 +2658,7 @@ impl LocalStore {
             &[],
             &[],
             &[],
+            &[],
         )
     }
 
@@ -2638,11 +2700,13 @@ impl LocalStore {
             failed_edit_targets,
             &[],
             &[],
+            &[],
         )
     }
 
     /// Extended fenced upsert used by `fetch_room_history` to also persist observed
-    /// `(relation_id, target_id, is_reaction)` links and pre-apply explicit `m.room.redaction`
+    /// `(relation_id, target_id, is_reaction)` links, mark known redacted `m.reaction` IDs
+    /// (even when their parent link was stripped), and pre-apply explicit `m.room.redaction`
     /// targets from the `/messages` chunk atomically before cached fallbacks are evaluated.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_messages_batch_fenced_with_page_events(
@@ -2655,6 +2719,7 @@ impl LocalStore {
         edit_checked_ids: &HashSet<MessageId>,
         failed_edit_targets: &[MessageId],
         page_relation_links: &[(MessageId, MessageId, bool)],
+        redacted_reactions: &[MessageId],
         explicit_redactions: &[MessageId],
     ) -> DomainResult<(Vec<TimelineItem>, bool)> {
         self.upsert_messages_batch_fenced_inner(
@@ -2666,6 +2731,7 @@ impl LocalStore {
             edit_checked_ids,
             failed_edit_targets,
             page_relation_links,
+            redacted_reactions,
             explicit_redactions,
         )
     }
@@ -2681,11 +2747,13 @@ impl LocalStore {
         edit_checked_ids: &HashSet<MessageId>,
         failed_edit_targets: &[MessageId],
         page_relation_links: &[(MessageId, MessageId, bool)],
+        redacted_reactions: &[MessageId],
         explicit_redactions: &[MessageId],
     ) -> DomainResult<(Vec<TimelineItem>, bool)> {
         if items.is_empty()
             && failed_edit_targets.is_empty()
             && page_relation_links.is_empty()
+            && redacted_reactions.is_empty()
             && explicit_redactions.is_empty()
         {
             return Ok((Vec::new(), false));
@@ -2736,6 +2804,7 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         }
+        mark_redacted_reactions_on(&tx, &room_key, redacted_reactions)?;
         let failed_set: HashSet<MessageId> = failed_edit_targets.iter().copied().collect();
         let mut sanitized = Vec::with_capacity(items.len());
         let mut preview_cleared =
@@ -4462,6 +4531,60 @@ fn apply_single_redaction_on(
     Ok((mutated, preview_cleared))
 }
 
+fn mark_redacted_reactions_on(
+    conn: &Connection,
+    room_key: &str,
+    redacted_reactions: &[MessageId],
+) -> DomainResult<()> {
+    for rxn_id in redacted_reactions {
+        let rxn_key = rxn_id.0.to_string();
+        conn.execute(
+            "INSERT INTO room_redacted_events (room_id, event_id, is_reaction)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT(room_id, event_id) DO UPDATE SET is_reaction = 1",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "UPDATE room_relation_targets SET is_reaction = 1 WHERE room_id = ?1 AND relation_event_id = ?2",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn preapply_wire_redactions_with_mutation_on(
+    conn: &Connection,
+    room_key: &str,
+    items: &[TimelineItem],
+    explicit_redactions: &[MessageId],
+    now: i64,
+) -> DomainResult<(bool, bool)> {
+    let mut mutated_timeline = false;
+    let mut preview_cleared = false;
+    for item in items {
+        if item.content != MessageContent::Redacted {
+            continue;
+        }
+        let item_room_key = item.room_id.0.to_string();
+        let (mutated, cleared) = apply_single_redaction_on(conn, &item_room_key, item.id, now)?;
+        mutated_timeline |= mutated;
+        preview_cleared |= cleared;
+    }
+    for &redacted_id in explicit_redactions {
+        let (mutated, cleared) = apply_single_redaction_on(conn, room_key, redacted_id, now)?;
+        mutated_timeline |= mutated;
+        preview_cleared |= cleared;
+    }
+    Ok((mutated_timeline, preview_cleared))
+}
+
 /// Pre-applies both wire-redacted events AND explicit `m.room.redaction` targets present in a
 /// fetched `/messages` page BEFORE the main loop selects cached fallbacks or checks
 /// `applied_edit_ids`, guaranteeing order-independence even when a page carries an
@@ -4473,20 +4596,10 @@ fn preapply_wire_redactions_on(
     explicit_redactions: &[MessageId],
     now: i64,
 ) -> DomainResult<bool> {
-    let mut preview_cleared = false;
-    for item in items {
-        if item.content != MessageContent::Redacted {
-            continue;
-        }
-        let item_room_key = item.room_id.0.to_string();
-        let (_, cleared) = apply_single_redaction_on(conn, &item_room_key, item.id, now)?;
-        preview_cleared |= cleared;
-    }
-    for &redacted_id in explicit_redactions {
-        let (_, cleared) = apply_single_redaction_on(conn, room_key, redacted_id, now)?;
-        preview_cleared |= cleared;
-    }
-    Ok(preview_cleared)
+    Ok(
+        preapply_wire_redactions_with_mutation_on(conn, room_key, items, explicit_redactions, now)?
+            .1,
+    )
 }
 
 /// Suppresses unverified edit bodies on any cached parent message affected by a redacted event
@@ -4508,8 +4621,18 @@ fn scrub_parents_for_redacted_edit_on(
         )
         .optional()
         .map_err(sql_err)?;
-    let effective_is_reaction =
-        is_known_reaction || rel_info.as_ref().is_some_and(|(_, is_rxn)| *is_rxn != 0);
+    let tomb_is_reaction: i64 = conn
+        .query_row(
+            "SELECT is_reaction FROM room_redacted_events WHERE room_id = ?1 AND event_id = ?2",
+            params![room_key, redacted_event_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .unwrap_or(0);
+    let effective_is_reaction = is_known_reaction
+        || tomb_is_reaction != 0
+        || rel_info.as_ref().is_some_and(|(_, is_rxn)| *is_rxn != 0);
     let known_target = rel_info.map(|(target, _)| target);
 
     let affected_parents: Vec<(String, String)> = if effective_is_reaction {
@@ -7105,6 +7228,7 @@ mod tests {
                 &empty_checked,
                 &[],
                 &[],
+                &[],
                 &[exp_edit_id],
             )
             .unwrap();
@@ -7128,6 +7252,69 @@ mod tests {
         let _ = store
             .complete_pending_edit_refresh(exp_pending, None, None)
             .unwrap();
+
+        // 1c5d. Peer reaction FIRST seen after redaction (NO row in `room_my_reactions` AND NO
+        //       row in `room_relation_targets`, server preserved `type: m.reaction` while stripping
+        //       parent link) MUST NOT blank unrelated legacy edited messages via foreground history,
+        //       background backfill pre-commit, OR Sliding Sync!
+        let legacy_peer_rxn_target = MessageId(Uuid::new_v4());
+        let mut legacy_edited_2 =
+            sample_echo(room_id, legacy_peer_rxn_target, "LEGACY EDIT SURVIVES");
+        legacy_edited_2.is_edited = true;
+        let _ = store
+            .upsert_messages_batch(std::slice::from_ref(&legacy_edited_2))
+            .unwrap();
+        let unseen_peer_rxn_fg = MessageId(Uuid::new_v4());
+        let fg_rxn_fence = store.snapshot_room_read_fence(room_id).unwrap();
+        let _ = store
+            .upsert_messages_batch_fenced_with_page_events(
+                room_id,
+                fg_rxn_fence,
+                &[],
+                &empty_edits,
+                &empty_origs,
+                &empty_checked,
+                &[],
+                &[],
+                &[unseen_peer_rxn_fg],
+                &[unseen_peer_rxn_fg],
+            )
+            .unwrap();
+        let unseen_peer_rxn_bg = MessageId(Uuid::new_v4());
+        let bg_gen = store
+            .snapshot_room_read_fence(room_id)
+            .unwrap()
+            .membership_gen
+            .unwrap();
+        let _ = store
+            .record_backfill_redactions_fenced(
+                room_id,
+                bg_gen,
+                &[],
+                &[unseen_peer_rxn_bg],
+                &[],
+                &[unseen_peer_rxn_bg],
+            )
+            .unwrap();
+        let unseen_peer_rxn_sync = MessageId(Uuid::new_v4());
+        store
+            .record_redacted_reactions(&[(room_id, unseen_peer_rxn_sync)])
+            .unwrap();
+        let sync_mut = store
+            .record_redactions(&[(room_id, unseen_peer_rxn_sync)])
+            .unwrap();
+        assert!(sync_mut.is_empty());
+        let legacy_after_unseen_rxns = store
+            .get_message(room_id, legacy_peer_rxn_target)
+            .unwrap()
+            .unwrap();
+        assert!(
+            legacy_after_unseen_rxns.is_edited
+                && matches!(&legacy_after_unseen_rxns.content, MessageContent::Text(b) if b.plain == "LEGACY EDIT SURVIVES"),
+            "unknown-parent redacted peer reaction must never blank unrelated legacy edited messages"
+        );
+        // Clean up the legacy row so later room-wide assertions stay isolated.
+        store.delete_message(legacy_peer_rxn_target).unwrap();
 
         // 1c6. Overlapping history reads vs redacted parent (Finding #1):
         //      Read A starts BEFORE redaction, Read B commits a redacted placeholder (including

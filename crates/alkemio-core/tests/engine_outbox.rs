@@ -14010,3 +14010,184 @@ async fn failing_replace_lookup_does_not_block_timeline_commit_and_retries_out_o
 
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup_returns_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let parent_id = MessageId(Uuid::new_v4());
+    let edit_id = MessageId(Uuid::new_v4());
+    let redaction_ev_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+    let codec_srv = codec.clone();
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/messages") {
+            // `/messages` returns ONLY the explicit `m.room.redaction` targeting `edit_id`
+            // (its target replacement sits on an older page).
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [{
+                        "type": "m.room.redaction",
+                        "event_id": codec_srv.format_event(redaction_ev_id),
+                        "sender": codec_srv.format_user(peer),
+                        "origin_server_ts": 5000,
+                        "redacts": codec_srv.format_event(edit_id),
+                        "content": {}
+                    }]
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/event/") || req.path.contains("/relations/") {
+            // Follow-up `/event/{id}` and `/relations/.../m.replace` fail with HTTP 503!
+            return (
+                503,
+                serde_json::to_vec(&json!({
+                    "errcode": "M_UNKNOWN",
+                    "error": "upstream unavailable"
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-redaction-503".into()),
+            access_token: "tok-redaction-503".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .sync_rooms(&[alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Redaction 503 Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: Some(parent_id),
+            last_message_preview: Some("SECRET EDITED BODY".into()),
+            last_message_ts_ms: Some(2000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        }])
+        .unwrap();
+    let seed_fence = acct_store.snapshot_room_read_fence(room_id).unwrap();
+    let cached_parent = alkemio_domain::TimelineItem {
+        id: parent_id,
+        matrix_event_id: codec.format_event(parent_id),
+        room_id,
+        sender_id: peer,
+        sender_name: None,
+        sender_avatar_mxc: None,
+        timestamp_ms: 2000,
+        content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
+            plain: "SECRET EDITED BODY".into(),
+            html: None,
+            mentions: Default::default(),
+        }),
+        is_edited: true,
+        reply_to: None,
+        thread_root_id: None,
+        thread_summary: None,
+        reactions: Vec::new(),
+        send_state: alkemio_domain::SendState::Sent,
+    };
+    let _ = acct_store
+        .upsert_messages_batch_fenced(
+            room_id,
+            seed_fence,
+            std::slice::from_ref(&cached_parent),
+            &std::collections::HashMap::from([(parent_id, edit_id)]),
+            &std::collections::HashMap::new(),
+            &std::collections::HashSet::from([parent_id]),
+            &[],
+        )
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    // Run reconciliation: `/messages` delivers the explicit `m.room.redaction`, then `/event/`
+    // returns 503 so full reconciliation fails. The known-deleted edit MUST ALREADY be suppressed
+    // in SQLite, its room preview cleared, and a background edit refresh queued!
+    engine.reconcile_pending_rooms().await.unwrap();
+
+    let tl = engine.cached_timeline(room_id, None, 20).unwrap();
+    assert_eq!(tl.len(), 1);
+    assert!(
+        !tl[0].is_edited
+            && matches!(&tl[0].content, alkemio_domain::MessageContent::Text(b) if b.plain.is_empty()),
+        "deleted edit body must be suppressed immediately even when /event returns 503"
+    );
+    let rooms = engine
+        .cached_conversations(&alkemio_domain::ChatFilter::All, false)
+        .unwrap();
+    assert_eq!(
+        rooms[0].last_message_preview, None,
+        "room preview matching deleted edit must be cleared immediately even when /event returns 503"
+    );
+    assert!(
+        acct_store.has_pending_edit_refreshes().unwrap(),
+        "background edit refresh must be queued immediately even when /event returns 503"
+    );
+
+    engine.shutdown().await.unwrap();
+}

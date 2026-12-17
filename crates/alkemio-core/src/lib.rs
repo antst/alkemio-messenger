@@ -1819,7 +1819,13 @@ impl MessengerEngine {
                     let outcome = tokio::select! {
                         outcome = async {
                             let _guard = reconcile_lock_rec.lock().await;
-                            reconcile_dirty_rooms(&matrix_rec, &store_rec, &events_rec).await
+                            reconcile_dirty_rooms(
+                                &matrix_rec,
+                                &store_rec,
+                                &events_rec,
+                                &edit_notify_from_rec,
+                            )
+                            .await
                         } => outcome,
                         _ = wait_for_shutdown(&mut stop_rx_rec) => {
                             debug!("aborting in-flight room reconciliation on sync shutdown; dirty markers preserved");
@@ -2014,6 +2020,11 @@ impl MessengerEngine {
                                 store_inner.record_relation_targets(&batch.relation_links)
                             {
                                 warn!(error = %err, "failed to record relation target links");
+                            }
+                            if let Err(err) =
+                                store_inner.record_redacted_reactions(&batch.redacted_reactions)
+                            {
+                                warn!(error = %err, "failed to record redacted reactions");
                             }
                             match store_inner.record_redactions(&batch.redacted_events) {
                                 Ok(mutated_rooms) => {
@@ -2364,7 +2375,13 @@ impl MessengerEngine {
                 {
                     let _guard = self.reconcile_lock.lock().await;
                     if !*rt.cancel_tx.borrow() {
-                        reconcile_dirty_rooms(&rt.matrix, &rt.store, &self.events).await;
+                        reconcile_dirty_rooms(
+                            &rt.matrix,
+                            &rt.store,
+                            &self.events,
+                            &self.edit_refresh_notify,
+                        )
+                        .await;
                     }
                 }
                 // Run authoritative `m.fully_read` probes strictly OUTSIDE `reconcile_lock` so
@@ -2383,7 +2400,13 @@ impl MessengerEngine {
                 if queued_timeline_work && !*rt.cancel_tx.borrow() {
                     let _guard = self.reconcile_lock.lock().await;
                     if !*rt.cancel_tx.borrow() {
-                        reconcile_dirty_rooms(&rt.matrix, &rt.store, &self.events).await;
+                        reconcile_dirty_rooms(
+                            &rt.matrix,
+                            &rt.store,
+                            &self.events,
+                            &self.edit_refresh_notify,
+                        )
+                        .await;
                     }
                 }
                 // Run authoritative out-of-lock `/m.replace` edit refreshes strictly OUTSIDE
@@ -2881,6 +2904,7 @@ impl MessengerEngine {
             &edit_resolution.edit_checked_ids,
             &edit_resolution.failed_edit_targets,
             &backfill.relation_links,
+            &backfill.redacted_reactions,
             &backfill.redacted_targets,
         )?;
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
@@ -4482,6 +4506,7 @@ async fn reconcile_dirty_rooms(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
     events: &broadcast::Sender<CoreEvent>,
+    edit_refresh_notify: &Notify,
 ) -> ReconcileOutcome {
     let Ok(dirty_rooms) = store.list_dirty_rooms() else {
         return ReconcileOutcome {
@@ -4505,7 +4530,7 @@ async fn reconcile_dirty_rooms(
     let mut queued_cross_worker = false;
     let mut queued_edit_refresh = false;
     let mut stream = stream::iter(dirty_rooms)
-        .map(|room_id| reconcile_single_room(matrix, store, events, room_id))
+        .map(|room_id| reconcile_single_room(matrix, store, events, edit_refresh_notify, room_id))
         .buffer_unordered(CONCURRENT_RECONCILE_ROOMS);
     while let Some(status) = stream.next().await {
         match status {
@@ -4542,6 +4567,7 @@ async fn reconcile_single_room(
     matrix: &MatrixAdapter,
     store: &LocalStore,
     events: &broadcast::Sender<CoreEvent>,
+    edit_refresh_notify: &Notify,
     room_id: RoomId,
 ) -> RoomReconcileStatus {
     // Capture the room's `membership_gen`, `dirty_rev`, `last_synced_event_id`, and pending
@@ -4623,6 +4649,49 @@ async fn reconcile_single_room(
         );
         return RoomReconcileStatus::Skipped;
     }
+
+    // Persist any redactions (explicit `m.room.redaction` targets, wire-redacted events, and
+    // known redacted `m.reaction` IDs + relation links) already received from `/messages` under
+    // the room's membership generation fence IMMEDIATELY — BEFORE a failed later page or any
+    // stalled/503 `/event/{id}` lookup can delay or abort redaction enforcement!
+    let has_backfill_redactions = !backfill_redacted_targets.is_empty()
+        || !backfill_redacted_reactions.is_empty()
+        || collected
+            .iter()
+            .any(|it| it.content == MessageContent::Redacted);
+    if has_backfill_redactions {
+        match store.record_backfill_redactions_fenced(
+            room_id,
+            snapshot.membership_gen,
+            &backfill_links,
+            &backfill_redacted_reactions,
+            &collected,
+            &backfill_redacted_targets,
+        ) {
+            Ok(Some((mutated_timeline, preview_cleared))) => {
+                if preview_cleared
+                    && let Ok(cached) = store.list_conversations(&ChatFilter::All, false)
+                {
+                    let _ = events.send(CoreEvent::RoomsUpdated(cached));
+                }
+                if mutated_timeline {
+                    let _ = events.send(CoreEvent::TimelineUpdated { room_id });
+                }
+                if store.has_pending_edit_refreshes().unwrap_or(false) {
+                    edit_refresh_notify.notify_one();
+                }
+            }
+            Ok(None) => return RoomReconcileStatus::Skipped,
+            Err(err) => {
+                warn!(
+                    room = %room_id.0,
+                    error = %err,
+                    "failed to pre-commit backfill redactions before /event lookups"
+                );
+            }
+        }
+    }
+
     if failed {
         return RoomReconcileStatus::Failed;
     }

@@ -49,6 +49,7 @@ pub struct SyncUpdateBatch {
     pub dirty_targets: Vec<(RoomId, MessageId)>,
     pub relation_links: Vec<RoomRelationLink>,
     pub redacted_events: Vec<(RoomId, MessageId)>,
+    pub redacted_reactions: Vec<(RoomId, MessageId)>,
     /// Main-timeline `m.read` receipt event IDs from other room members (`user != self`)
     /// observed via Sliding Sync `extensions.receipts`, keyed by `RoomId`.
     pub peer_read_events_by_room: HashMap<RoomId, Vec<MessageId>>,
@@ -102,6 +103,9 @@ pub struct MatrixAdapter {
     /// previews referencing a redacted message are cleared immediately even if reconciliation
     /// is stalled or failing.
     pending_redactions: Arc<AsyncMutex<Vec<(RoomId, MessageId)>>>,
+    /// Collects `(RoomId, redacted_reaction_event_id)` for redacted `m.reaction` events
+    /// observed in Sliding Sync whose parent link was already stripped by the server.
+    pending_redacted_reactions: Arc<AsyncMutex<Vec<(RoomId, MessageId)>>>,
 }
 
 impl MatrixAdapter {
@@ -177,6 +181,7 @@ impl MatrixAdapter {
             pending_target_refreshes: Arc::new(AsyncMutex::new(HashSet::new())),
             pending_relation_links: Arc::new(AsyncMutex::new(Vec::new())),
             pending_redactions: Arc::new(AsyncMutex::new(Vec::new())),
+            pending_redacted_reactions: Arc::new(AsyncMutex::new(Vec::new())),
         }
     }
 
@@ -308,12 +313,14 @@ impl MatrixAdapter {
         let target_refreshes = self.pending_target_refreshes.clone();
         let relation_links = self.pending_relation_links.clone();
         let pending_redactions = self.pending_redactions.clone();
+        let pending_redacted_reactions = self.pending_redacted_reactions.clone();
         let latest_previews = self.latest_preview_by_room.clone();
         let codec_targets = self.codec.clone();
         client.add_event_handler(move |raw: Raw<AnySyncTimelineEvent>, room: Room| {
             let target_refreshes = target_refreshes.clone();
             let relation_links = relation_links.clone();
             let pending_redactions = pending_redactions.clone();
+            let pending_redacted_reactions = pending_redacted_reactions.clone();
             let latest_previews = latest_previews.clone();
             let codec = codec_targets.clone();
             async move {
@@ -332,6 +339,17 @@ impl MatrixAdapter {
                         .push((room_id, rel_id, target_id, is_reaction));
                 }
                 let event_type = val.get("type").and_then(Value::as_str);
+                if events::is_redacted_reaction_event(&val)
+                    && let Some(ev_id) = val
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| codec.parse_event(s).ok())
+                {
+                    pending_redacted_reactions
+                        .lock()
+                        .await
+                        .push((room_id, ev_id));
+                }
                 if event_type == Some("m.room.message")
                     && (val
                         .get("unsigned")
@@ -733,6 +751,14 @@ impl MatrixAdapter {
                                             .filter(|(rid, _)| joined_set.contains(rid))
                                             .collect()
                                     };
+                                    let redacted_reactions: Vec<(RoomId, MessageId)> = {
+                                        let mut guard =
+                                            self.pending_redacted_reactions.lock().await;
+                                        guard
+                                            .drain(..)
+                                            .filter(|(rid, _)| joined_set.contains(rid))
+                                            .collect()
+                                    };
                                     info!(
                                         tick = tick_index,
                                         sync_wait_ms,
@@ -749,6 +775,7 @@ impl MatrixAdapter {
                                         dirty_targets,
                                         relation_links,
                                         redacted_events,
+                                        redacted_reactions,
                                         peer_read_events_by_room,
                                     })
                                     .await;
