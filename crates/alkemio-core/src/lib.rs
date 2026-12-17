@@ -611,7 +611,7 @@ type PushEndpointKey = (ActorId, String);
 type PushLocks = StdRwLock<HashMap<PushEndpointKey, Arc<Mutex<()>>>>;
 type PushEndpointLocks = StdRwLock<HashMap<String, Arc<Mutex<()>>>>;
 type ActivePushSubscriptions = HashMap<PushSubKey, String>;
-type ActivePushRegistrations = StdMutex<Vec<(ActorId, Uuid, watch::Receiver<bool>)>>;
+type ActivePushRegistrations = StdMutex<Vec<(ActorId, Uuid, String, watch::Receiver<bool>)>>;
 type InFlightResultRx = watch::Receiver<Option<DomainResult<()>>>;
 
 fn push_lock_for(locks: &PushLocks, actor_id: ActorId, endpoint: &str) -> Arc<Mutex<()>> {
@@ -650,7 +650,7 @@ impl Drop for RegDoneGuard {
     fn drop(&mut self) {
         let _ = self.tx.send(true);
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        reg.retain(|(_, _, rx)| !*rx.borrow());
+        reg.retain(|(_, _, _, rx)| !*rx.borrow());
     }
 }
 
@@ -2216,7 +2216,7 @@ impl MessengerEngine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .iter()
-                    .any(|(_, _, rx)| !*rx.borrow());
+                    .any(|(_, _, _, rx)| !*rx.borrow());
                 let has_new_cleanups = has_active_push_regs
                     || !self.pending_matrix_logouts.lock().await.is_empty()
                     || !self.pending_push_unsubscribes.lock().await.is_empty()
@@ -3772,8 +3772,13 @@ impl MessengerEngine {
             if self.is_closing_or_shut_down() {
                 return Err(DomainError::Unavailable("engine is shutting down".into()));
             }
-            reg.retain(|(_, _, rx)| !*rx.borrow());
-            reg.push((rt.actor_id, rt.session_id, done_rx));
+            reg.retain(|(_, _, _, rx)| !*rx.borrow());
+            reg.push((
+                rt.actor_id,
+                rt.session_id,
+                device_token.to_string(),
+                done_rx,
+            ));
         }
         let done_guard = RegDoneGuard {
             tx: done_tx,
@@ -3893,17 +3898,23 @@ impl MessengerEngine {
                             }
                             Err(err) => {
                                 let seq = push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                                pending_push_unsubscribes
-                                    .lock()
-                                    .await
-                                    .entry(sub_key)
-                                    .or_insert_with(|| PendingPushUnsubscribe {
+                                // Overwrite any older session's superseded pending cleanup for
+                                // `sub_key` (`server-go` reuses `sub_key` for the same endpoint)
+                                // so cleanup ownership transfers to this session and its bearer,
+                                // and clear any stale `completed_orphan_unsubscribes` marker.
+                                let mut pending = pending_push_unsubscribes.lock().await;
+                                let mut completed = completed_orphan_unsubscribes.lock().await;
+                                pending.insert(
+                                    sub_key,
+                                    PendingPushUnsubscribe {
                                         seq,
                                         session_id: rt.session_id,
                                         endpoint: device_token.clone(),
                                         tokens: PushCleanupTokens::Static(used_bearer),
                                         in_flight: InFlightSlot::new(),
-                                    });
+                                    },
+                                );
+                                completed.remove(&sub_key);
                                 return Err(err);
                             }
                         }
@@ -4270,11 +4281,11 @@ impl MessengerEngine {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     reg.iter()
-                        .filter(|(reg_actor, reg_session, _)| match target_session_id {
+                        .filter(|(reg_actor, reg_session, _, _)| match target_session_id {
                             Some(sid) => *reg_session == sid,
                             None => current_actor.is_none() || current_actor == Some(*reg_actor),
                         })
-                        .map(|(_, _, rx)| rx.clone())
+                        .map(|(_, _, _, rx)| rx.clone())
                         .collect()
                 };
                 for mut rx in active_regs {
@@ -4285,6 +4296,22 @@ impl MessengerEngine {
                     }
                 }
             }
+            // Snapshot endpoints currently being registered by OTHER sessions so a targeted
+            // logout retry never stalls on a newer session's `(actor, endpoint)` lock while still
+            // delegating cleanup to a background task that preserves the lock guard against
+            // deleting the newer session's subscription.
+            let other_session_active_endpoints: HashSet<(ActorId, String)> =
+                if let Some(sid) = target_session_id {
+                    self.active_push_registrations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .filter(|(_, reg_session, _, rx)| *reg_session != sid && !*rx.borrow())
+                        .map(|(reg_actor, _, ep, _)| (*reg_actor, ep.clone()))
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
             let (sync_push, bg_push, sync_unconf, bg_unconf) = {
                 let active_subs = self.active_push_subscriptions.read().await;
                 let mut pending = self.pending_push_unsubscribes.lock().await;
@@ -4296,7 +4323,11 @@ impl MessengerEngine {
                         false
                     } else {
                         let is_target = match target_session_id {
-                            Some(sid) => entry.session_id == sid,
+                            Some(sid) => {
+                                entry.session_id == sid
+                                    && !other_session_active_endpoints
+                                        .contains(&(sub_key.0, entry.endpoint.clone()))
+                            }
                             None => current_actor.is_none() || current_actor == Some(sub_key.0),
                         };
                         if is_target {
@@ -4327,7 +4358,11 @@ impl MessengerEngine {
                 let mut bg_unconf_items = Vec::new();
                 for (unconf_key, entry) in pending_unconf.iter() {
                     let is_target = match target_session_id {
-                        Some(sid) => entry.session_id == sid,
+                        Some(sid) => {
+                            entry.session_id == sid
+                                && !other_session_active_endpoints
+                                    .contains(&(unconf_key.0, entry.spec.endpoint.clone()))
+                        }
                         None => current_actor.is_none() || current_actor == Some(unconf_key.0),
                     };
                     if is_target {

@@ -15201,3 +15201,436 @@ async fn logout_handle_rejects_cross_engine_finish_without_draining_target_engin
     engine_a.shutdown().await.unwrap();
     engine_b.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn logout_handle_transfers_reused_push_subscription_cleanup_to_superseding_session_b() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    // `server-go` reuses the same subscription UUID when the same endpoint registers again.
+    let reused_sub_id = Uuid::new_v4();
+    let b_sub_started = Arc::new(tokio::sync::Notify::new());
+    let b_sub_release = Arc::new(tokio::sync::Notify::new());
+    let fail_unsub = Arc::new(AtomicBool::new(true));
+    let unsub_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let b_started_srv = b_sub_started.clone();
+    let b_release_srv = b_sub_release.clone();
+    let fail_unsub_srv = fail_unsub.clone();
+    let unsub_auths_srv = unsub_auths.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let b_started = b_started_srv.clone();
+            let b_release = b_release_srv.clone();
+            let fail_unsub = fail_unsub_srv.clone();
+            let unsub_auths = unsub_auths_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp_buf = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = socket.read(&mut tmp_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp_buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if path == "/_matrix/client/v3/logout" {
+                    (200, "{}".to_string())
+                } else if path == "/graphql" && req.contains("unsubscribePush") {
+                    unsub_auths.lock().unwrap().push(auth);
+                    if fail_unsub.load(Ordering::SeqCst) {
+                        (500, r#"{"error":"transient push glitch"}"#.to_string())
+                    } else {
+                        (200, r#"{"data":{"unsubscribePush":true}}"#.to_string())
+                    }
+                } else if path == "/graphql" && req.contains("subscribePush") {
+                    if auth == "Bearer at-b" {
+                        b_started.notify_one();
+                        b_release.notified().await;
+                    }
+                    (
+                        200,
+                        format!(
+                            r#"{{"data":{{"subscribePush":{{"id":"{reused_sub_id}","transport":"apns","status":"ACTIVE","userAgent":null}}}}}}"#
+                        ),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                format!("127.0.0.1:{port}"),
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+
+    let same_actor = ActorId(Uuid::new_v4());
+    // 1. Session A registers `ep-reuse` (getting `reused_sub_id`), then logs out with failing
+    //    `unsubscribePush` so A's pending unsubscribe stays queued for `(same_actor, reused_sub_id)`.
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-reuse-a".into()),
+            access_token: "at-a".into(),
+            refresh_token: Some("rt-a".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(alkemio_domain::PushTransport::Apns, "ep-reuse", Some("a"))
+        .await
+        .unwrap();
+    let handle_a = engine.begin_logout().await.unwrap();
+    assert!(engine.finish_logout(&handle_a).await.is_err());
+
+    // 2. Session B signs in under the same account, starts registering `ep-reuse`, and then
+    //    begins logout while B's `subscribePush` is still in flight -> B's registration becomes
+    //    orphaned and its inline `unsubscribePush` fails with 500, transferring cleanup ownership
+    //    of `reused_sub_id` to Session B!
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-reuse-b".into()),
+            access_token: "at-b".into(),
+            refresh_token: Some("rt-b".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    let engine_reg = engine.clone();
+    let reg_b_task = tokio::spawn(async move {
+        engine_reg
+            .register_push_token(alkemio_domain::PushTransport::Apns, "ep-reuse", Some("b"))
+            .await
+    });
+    b_sub_started.notified().await;
+
+    let handle_b = engine.begin_logout().await.unwrap();
+    let engine_b = engine.clone();
+    let handle_b_1 = handle_b.clone();
+    let b_attempt1 = tokio::spawn(async move { engine_b.finish_logout(&handle_b_1).await });
+    b_sub_release.notify_one();
+    assert!(reg_b_task.await.unwrap().is_err());
+
+    // B's first `finish_logout` MUST FAIL (not treat the reused subscription as A's background work!).
+    assert!(
+        b_attempt1.await.unwrap().is_err(),
+        "Session B logout must not report success while its orphaned reused subscription is still active"
+    );
+
+    // 3. Once `unsubscribePush` recovers, B's retry drains `reused_sub_id` with B's bearer and
+    //    returns B's confirmed revoked session.
+    unsub_auths.lock().unwrap().clear();
+    fail_unsub.store(false, Ordering::SeqCst);
+    let revoked_b = engine
+        .finish_logout(&handle_b)
+        .await
+        .expect("Session B retry should succeed once unsubscribePush recovers")
+        .expect("Session B retry should return B's confirmed session");
+    assert_eq!(revoked_b.access_token, "at-b");
+    assert!(
+        unsub_auths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a == "Bearer at-b"),
+        "reused subscription cleanup must run under Session B's credentials, saw {:?}",
+        *unsub_auths.lock().unwrap()
+    );
+
+    srv.abort();
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn logout_handle_retry_with_queued_push_not_blocked_by_stalled_same_endpoint_reg_and_preserves_b_sub()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let sub_id = Uuid::new_v4();
+    let a_logout_500 = Arc::new(AtomicBool::new(true));
+    let a_unsub_500 = Arc::new(AtomicBool::new(true));
+    let b_sub_started = Arc::new(tokio::sync::Notify::new());
+    let b_sub_release = Arc::new(tokio::sync::Notify::new());
+    let unsub_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let a_logout_srv = a_logout_500.clone();
+    let a_unsub_srv = a_unsub_500.clone();
+    let b_started_srv = b_sub_started.clone();
+    let b_release_srv = b_sub_release.clone();
+    let unsub_auths_srv = unsub_auths.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let a_logout = a_logout_srv.clone();
+            let a_unsub = a_unsub_srv.clone();
+            let b_started = b_started_srv.clone();
+            let b_release = b_release_srv.clone();
+            let unsub_auths = unsub_auths_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp_buf = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = socket.read(&mut tmp_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp_buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if path == "/_matrix/client/v3/logout" && auth == "Bearer at-a"
+                {
+                    if a_logout.swap(false, Ordering::SeqCst) {
+                        (500, r#"{"error":"transient"}"#.to_string())
+                    } else {
+                        (200, "{}".to_string())
+                    }
+                } else if path == "/_matrix/client/v3/logout" {
+                    (200, "{}".to_string())
+                } else if path == "/graphql" && req.contains("unsubscribePush") {
+                    unsub_auths.lock().unwrap().push(auth.clone());
+                    if auth == "Bearer at-a" && a_unsub.swap(false, Ordering::SeqCst) {
+                        (500, r#"{"error":"transient push"}"#.to_string())
+                    } else {
+                        (200, r#"{"data":{"unsubscribePush":true}}"#.to_string())
+                    }
+                } else if path == "/graphql" && req.contains("subscribePush") {
+                    if auth == "Bearer at-b" {
+                        b_started.notify_one();
+                        b_release.notified().await;
+                    }
+                    (
+                        200,
+                        format!(
+                            r#"{{"data":{{"subscribePush":{{"id":"{sub_id}","transport":"apns","status":"ACTIVE","userAgent":null}}}}}}"#
+                        ),
+                    )
+                } else {
+                    (404, "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                format!("127.0.0.1:{port}"),
+                tmp.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap(),
+    );
+
+    let same_actor = ActorId(Uuid::new_v4());
+    // 1. Session A registers `ep-same`, begins logout, and fails attempt 1 (leaving BOTH Matrix
+    //    logout and A's `PendingPushUnsubscribe` for `ep-same` queued!).
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-ep-a".into()),
+            access_token: "at-a".into(),
+            refresh_token: Some("rt-a".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    engine
+        .register_push_token(alkemio_domain::PushTransport::Apns, "ep-same", Some("a"))
+        .await
+        .unwrap();
+    let handle_a = engine.begin_logout().await.unwrap();
+    assert!(engine.finish_logout(&handle_a).await.is_err());
+
+    // 2. Same account signs back in as Session B and stalls inside `register_push_token("ep-same")`,
+    //    holding the `(same_actor, "ep-same")` lock.
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: format!("127.0.0.1:{port}"),
+            actor_id: same_actor,
+            matrix_user_id: format!("@{}:127.0.0.1:{port}", same_actor.0),
+            device_id: DeviceId("dev-ep-b".into()),
+            access_token: "at-b".into(),
+            refresh_token: Some("rt-b".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+    let engine_reg = engine.clone();
+    let reg_b_task = tokio::spawn(async move {
+        engine_reg
+            .register_push_token(alkemio_domain::PushTransport::Apns, "ep-same", Some("b"))
+            .await
+    });
+    b_sub_started.notified().await;
+    unsub_auths.lock().unwrap().clear();
+
+    // 3. Retry A's `finish_logout(&handle_a)` while A has queued push cleanup on `ep-same` AND B
+    //    holds `(same_actor, "ep-same")` lock: A MUST finish promptly without blocking on B!
+    let revoked_a = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        engine.finish_logout(&handle_a),
+    )
+    .await
+    .expect("A's retry must not block on B's stalled registration on the same endpoint")
+    .expect("A's retry should succeed")
+    .expect("A's retry should return A's confirmed session");
+    assert_eq!(revoked_a.access_token, "at-a");
+    assert!(
+        !reg_b_task.is_finished(),
+        "B's registration must still be stalled"
+    );
+
+    // 4. Release B's registration (reusing `sub_id`) and yield so A's deferred background task
+    //    acquires `actor_push_lock` and observes `active_subs.contains_key(&sub_key)`: A MUST NOT
+    //    delete B's active subscription!
+    b_sub_release.notify_one();
+    let _ = reg_b_task.await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        unsub_auths.lock().unwrap().is_empty(),
+        "A's deferred push cleanup must NEVER delete B's newly registered subscription, saw {:?}",
+        *unsub_auths.lock().unwrap()
+    );
+
+    // 5. Logging out B now cleanly unsubscribes `sub_id` under B's bearer.
+    engine.logout().await.unwrap();
+    assert_eq!(
+        *unsub_auths.lock().unwrap(),
+        vec!["Bearer at-b".to_string()]
+    );
+
+    srv.abort();
+    engine.shutdown().await.unwrap();
+}
