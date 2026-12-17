@@ -5,9 +5,10 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
-    BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode,
-    HierarchyScope, MediaVariant, MessageContent, MessageId, OutboxItem, OutboxPayload,
-    OutboxState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, TimelineItem, UrlPreview,
+    ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
+    HierarchyNode, HierarchyScope, MediaVariant, MessageContent, MessageId, OutboxItem,
+    OutboxPayload, OutboxState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState,
+    TimelineItem, UrlPreview,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -174,6 +175,16 @@ CREATE TABLE IF NOT EXISTS room_missing_events (
     PRIMARY KEY (room_id, event_id)
 );
 
+CREATE TABLE IF NOT EXISTS room_known_edits (
+    room_id TEXT NOT NULL,
+    target_event_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    edit_event_id TEXT NOT NULL,
+    edit_ts_ms INTEGER NOT NULL,
+    content_json TEXT NOT NULL,
+    PRIMARY KEY (room_id, target_event_id)
+);
+
 CREATE TABLE IF NOT EXISTS room_rechecked_markers (
     room_id TEXT NOT NULL,
     missing_event_id TEXT NOT NULL,
@@ -220,6 +231,15 @@ pub enum FullyReadRecheckCommitOutcome {
 pub struct EventMutationReservation {
     pub write_rev: i64,
     pub target_dirty_rev: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredMessageEdit {
+    pub target_id: MessageId,
+    pub sender_id: ActorId,
+    pub edit_event_id: MessageId,
+    pub edit_ts_ms: i64,
+    pub content: MessageContent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -707,6 +727,11 @@ impl LocalStore {
             .map_err(sql_err)?;
             tx.execute(
                 "DELETE FROM room_my_reactions WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
+                params![room_key, event_key],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM room_known_edits WHERE room_id = ?1 AND (target_event_id = ?2 OR edit_event_id = ?2)",
                 params![room_key, event_key],
             )
             .map_err(sql_err)?;
@@ -2224,6 +2249,190 @@ impl LocalStore {
     /// so callers (e.g. `fetch_room_history`, `fetch_thread_replies`) never return
     /// pre-redaction bodies and immediately emit `RoomsUpdated` when a history-first
     /// redaction cleared a room's cached preview.
+    /// Persists observed `m.replace` edits monotonically (keeping only the newest
+    /// `(edit_ts_ms, edit_event_id)` per `(room_id, target_event_id)` and ignoring redacted
+    /// targets/edits) so cross-page history pagination and `/relations/{root}/m.thread` refreshes
+    /// never lose an edit or regress a newer edit to an earlier one.
+    /// When `expected_membership_gen` is `Some(gen)`, skips writes if the room departed or rejoined.
+    pub fn record_known_edits(
+        &self,
+        room_id: RoomId,
+        expected_membership_gen: Option<i64>,
+        edits: &[StoredMessageEdit],
+    ) -> DomainResult<()> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        if let Some(expected_gen) = expected_membership_gen
+            && !room_membership_gen_matches_on(&tx, &room_key, expected_gen)?
+        {
+            return Ok(());
+        }
+        for edit in edits {
+            record_known_edit_on(&tx, &room_key, edit)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Authoritatively sets or clears `room_known_edits` entries for messages refreshed directly
+    /// via `GET /event/{id}` (`server-go`'s bundled `render.timeline`), ensuring a redacted edit
+    /// is cleared rather than resurrected from an earlier unbundled chunk.
+    pub fn reconcile_authoritative_edits(
+        &self,
+        room_id: RoomId,
+        expected_membership_gen: Option<i64>,
+        authoritative: &[(MessageId, Option<StoredMessageEdit>)],
+    ) -> DomainResult<()> {
+        if authoritative.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        if let Some(expected_gen) = expected_membership_gen
+            && !room_membership_gen_matches_on(&tx, &room_key, expected_gen)?
+        {
+            return Ok(());
+        }
+        for (target_id, edit_opt) in authoritative {
+            let target_key = target_id.0.to_string();
+            match edit_opt {
+                Some(edit) => {
+                    let edit_key = edit.edit_event_id.0.to_string();
+                    if is_event_redacted_on(&tx, &room_key, &target_key)?
+                        || is_event_redacted_on(&tx, &room_key, &edit_key)?
+                    {
+                        tx.execute(
+                            "DELETE FROM room_known_edits WHERE room_id = ?1 AND target_event_id = ?2",
+                            params![room_key, target_key],
+                        )
+                        .map_err(sql_err)?;
+                        continue;
+                    }
+                    let content_json = serde_json::to_string(&edit.content).map_err(ser_err)?;
+                    tx.execute(
+                        r#"
+                        INSERT INTO room_known_edits (room_id, target_event_id, sender_id, edit_event_id, edit_ts_ms, content_json)
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                        ON CONFLICT(room_id, target_event_id) DO UPDATE SET
+                            sender_id = excluded.sender_id,
+                            edit_event_id = excluded.edit_event_id,
+                            edit_ts_ms = excluded.edit_ts_ms,
+                            content_json = excluded.content_json
+                        "#,
+                        params![
+                            room_key,
+                            target_key,
+                            edit.sender_id.0.to_string(),
+                            edit_key,
+                            edit.edit_ts_ms,
+                            content_json,
+                        ],
+                    )
+                    .map_err(sql_err)?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM room_known_edits WHERE room_id = ?1 AND target_event_id = ?2",
+                        params![room_key, target_key],
+                    )
+                    .map_err(sql_err)?;
+                }
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Applies the freshest persisted edit from `room_known_edits` (falling back to cached
+    /// `messages` for pre-upgrade edited rows) onto non-redacted items in `items` WITHOUT
+    /// mutating the database.
+    pub fn apply_known_edits_readonly(
+        &self,
+        room_id: RoomId,
+        items: &mut [TimelineItem],
+        incoming_edits: &[StoredMessageEdit],
+    ) -> DomainResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        let room_key = room_id.0.to_string();
+        let mut incoming_latest: HashMap<MessageId, &StoredMessageEdit> = HashMap::new();
+        for edit in incoming_edits {
+            match incoming_latest.get(&edit.target_id) {
+                Some(cur)
+                    if (cur.edit_ts_ms, cur.edit_event_id.0)
+                        >= (edit.edit_ts_ms, edit.edit_event_id.0) => {}
+                _ => {
+                    incoming_latest.insert(edit.target_id, edit);
+                }
+            }
+        }
+        for item in items.iter_mut() {
+            if item.content == MessageContent::Redacted {
+                continue;
+            }
+            let event_key = item.id.0.to_string();
+            let stored: Option<(String, String, i64, String)> = conn
+                .query_row(
+                    "SELECT sender_id, edit_event_id, edit_ts_ms, content_json FROM room_known_edits WHERE room_id = ?1 AND target_event_id = ?2",
+                    params![room_key, event_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let incoming = incoming_latest.get(&item.id).copied();
+            if let Some((stored_sender, stored_edit_id_str, stored_ts, content_json)) = stored
+                && stored_sender == item.sender_id.0.to_string()
+                && let Ok(stored_edit_uuid) = Uuid::parse_str(&stored_edit_id_str)
+                && let Ok(content) = serde_json::from_str::<MessageContent>(&content_json)
+            {
+                let stored_is_newer_or_equal = incoming.is_none_or(|inc| {
+                    (stored_ts, stored_edit_uuid) >= (inc.edit_ts_ms, inc.edit_event_id.0)
+                });
+                if stored_is_newer_or_equal {
+                    item.content = content;
+                    item.is_edited = true;
+                    continue;
+                }
+            }
+            if !item.is_edited
+                && let Some(raw_existing) = conn
+                    .query_row(
+                        "SELECT item_json FROM messages WHERE id = ?1 AND room_id = ?2",
+                        params![event_key, room_key],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+                && let Ok(existing) = serde_json::from_str::<TimelineItem>(&raw_existing)
+                && existing.is_edited
+                && existing.content != MessageContent::Redacted
+            {
+                item.content = existing.content;
+                item.is_edited = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records `incoming_edits` monotonically and merges the freshest known edit onto every
+    /// non-redacted item in `items` in one atomic pass.
+    pub fn merge_known_edits(
+        &self,
+        room_id: RoomId,
+        items: &mut [TimelineItem],
+        incoming_edits: &[StoredMessageEdit],
+    ) -> DomainResult<()> {
+        self.record_known_edits(room_id, None, incoming_edits)?;
+        self.apply_known_edits_readonly(room_id, items, incoming_edits)
+    }
+
     pub fn upsert_messages_batch(
         &self,
         items: &[TimelineItem],
@@ -3737,6 +3946,76 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
     tx.execute(
         "DELETE FROM room_event_write_revs WHERE room_id = ?1",
         params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_known_edits WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn room_membership_gen_matches_on(
+    tx: &rusqlite::Transaction<'_>,
+    room_key: &str,
+    expected_gen: i64,
+) -> DomainResult<bool> {
+    let current_gen: Option<i64> = tx
+        .query_row(
+            "SELECT membership_gen FROM rooms WHERE id = ?1",
+            params![room_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(current_gen == Some(expected_gen))
+}
+
+fn record_known_edit_on(
+    tx: &rusqlite::Transaction<'_>,
+    room_key: &str,
+    edit: &StoredMessageEdit,
+) -> DomainResult<()> {
+    let target_key = edit.target_id.0.to_string();
+    let edit_key = edit.edit_event_id.0.to_string();
+    if is_event_redacted_on(tx, room_key, &target_key)?
+        || is_event_redacted_on(tx, room_key, &edit_key)?
+    {
+        return Ok(());
+    }
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT edit_ts_ms, edit_event_id FROM room_known_edits WHERE room_id = ?1 AND target_event_id = ?2",
+            params![room_key, target_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if let Some((cur_ts, cur_id)) = existing
+        && (cur_ts, cur_id.as_str()) >= (edit.edit_ts_ms, edit_key.as_str())
+    {
+        return Ok(());
+    }
+    let content_json = serde_json::to_string(&edit.content).map_err(ser_err)?;
+    tx.execute(
+        r#"
+        INSERT INTO room_known_edits (room_id, target_event_id, sender_id, edit_event_id, edit_ts_ms, content_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(room_id, target_event_id) DO UPDATE SET
+            sender_id = excluded.sender_id,
+            edit_event_id = excluded.edit_event_id,
+            edit_ts_ms = excluded.edit_ts_ms,
+            content_json = excluded.content_json
+        "#,
+        params![
+            room_key,
+            target_key,
+            edit.sender_id.0.to_string(),
+            edit_key,
+            edit.edit_ts_ms,
+            content_json,
+        ],
     )
     .map_err(sql_err)?;
     Ok(())

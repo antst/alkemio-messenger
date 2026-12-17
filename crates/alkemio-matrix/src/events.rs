@@ -284,6 +284,9 @@ pub struct FetchedEventInfo {
     /// True when the fetched event is a redacted `m.reaction` (which `alkem-io/server-go`
     /// renders with `content: {}` so `parent_target` cannot be recovered from the event body).
     pub is_redacted_reaction: bool,
+    /// Authoritative bundled latest edit (`unsigned.m.relations.m.replace`) when present on
+    /// `/event/{id}` (`server-go`'s `render.timeline`).
+    pub bundled_edit: Option<ChunkReplacement>,
 }
 
 /// Returns true when `ev` is a redacted `m.reaction` (which `alkem-io/server-go` renders
@@ -312,12 +315,51 @@ pub fn decode_fetched_event_info(
     let origin_server_ts = raw.get("origin_server_ts").and_then(Value::as_i64);
     let parent_target = extract_relation_parent_event(codec, raw).filter(|&p| p != event_id);
     let is_redacted_reaction = is_redacted_reaction_event(raw);
+    let bundled_edit = item
+        .as_ref()
+        .and_then(|it| extract_bundled_replacement(codec, it, raw));
     FetchedEventInfo {
         item,
         origin_server_ts,
         parent_target,
         is_redacted_reaction,
+        bundled_edit,
     }
+}
+
+fn extract_bundled_replacement(
+    codec: &MatrixIdCodec,
+    item: &TimelineItem,
+    raw: &Value,
+) -> Option<ChunkReplacement> {
+    if !item.is_edited || item.content == MessageContent::Redacted {
+        return None;
+    }
+    let rep = raw.get("unsigned")?.get("m.relations")?.get("m.replace")?;
+    let sender_id = rep
+        .get("sender")
+        .and_then(Value::as_str)
+        .and_then(|s| codec.parse_user(s).ok())
+        .unwrap_or(item.sender_id);
+    if sender_id != item.sender_id {
+        return None;
+    }
+    let edit_event_id = rep
+        .get("event_id")
+        .and_then(Value::as_str)
+        .and_then(|s| codec.parse_event(s).ok())
+        .unwrap_or(item.id);
+    let edit_ts_ms = rep
+        .get("origin_server_ts")
+        .and_then(Value::as_i64)
+        .unwrap_or(item.timestamp_ms.saturating_add(1));
+    Some(ChunkReplacement {
+        target_id: item.id,
+        sender_id,
+        event_id: edit_event_id,
+        timestamp_ms: edit_ts_ms,
+        content: item.content.clone(),
+    })
 }
 
 /// Non-redacted `m.replace` edit event extracted from a raw Matrix event chunk

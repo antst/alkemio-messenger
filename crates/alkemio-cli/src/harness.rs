@@ -733,18 +733,34 @@ pub async fn run_live_two_party_e2e(cfg: LiveTwoPartyE2eConfig) -> DomainResult<
 
     alice.engine.stop_sync().await;
     bob.engine.stop_sync().await;
+
+    let mut leave_errors: Vec<String> = Vec::new();
     if let Some(room_id) = temp_room_id {
-        let _ = bob.engine.leave_room(room_id).await;
-        let _ = alice.engine.leave_room(room_id).await;
+        if let Err(err) = bob.engine.leave_room(room_id).await {
+            leave_errors.push(format!("bob leave_room({}): {err}", room_id.0));
+        }
+        if let Err(err) = alice.engine.leave_room(room_id).await {
+            leave_errors.push(format!("alice leave_room({}): {err}", room_id.0));
+        }
     }
 
     if let Err(primary_err) = body_res {
-        let err = fail_with_cleanup(&bob.engine, &bob.device_id, primary_err).await;
-        return Err(fail_with_cleanup(&alice.engine, &alice.device_id, err).await);
+        let bob_logout = logout_with_retry(&bob.engine).await;
+        let alice_logout = logout_with_retry(&alice.engine).await;
+        return Err(combine_failure_with_two_party_cleanup(
+            primary_err,
+            &leave_errors,
+            (&alice.device_id, alice_logout),
+            (&bob.device_id, bob_logout),
+        ));
     }
 
-    verify_party_logout_revoked("alice", &alice, &cfg.homeserver_url, &cfg.client_id).await?;
-    verify_party_logout_revoked("bob", &bob, &cfg.homeserver_url, &cfg.client_id).await?;
+    let alice_logout_res =
+        verify_party_logout_revoked("alice", &alice, &cfg.homeserver_url, &cfg.client_id).await;
+    let bob_logout_res =
+        verify_party_logout_revoked("bob", &bob, &cfg.homeserver_url, &cfg.client_id).await;
+    finalize_two_party_cleanup(&leave_errors, alice_logout_res, bob_logout_res)?;
+
     steps.push(StepReport {
         name: "cleanup_leave_and_logout".into(),
         status: "PASS".into(),
@@ -759,6 +775,73 @@ pub async fn run_live_two_party_e2e(cfg: LiveTwoPartyE2eConfig) -> DomainResult<
         client_id: cfg.client_id,
         steps,
     })
+}
+
+fn combine_failure_with_two_party_cleanup(
+    primary_err: DomainError,
+    leave_errors: &[String],
+    alice_logout: (&str, DomainResult<()>),
+    bob_logout: (&str, DomainResult<()>),
+) -> DomainError {
+    let mut warnings: Vec<String> = leave_errors.to_vec();
+    let mut logout_failed = false;
+    if let Err(err) = alice_logout.1 {
+        logout_failed = true;
+        warnings.push(format!(
+            "alice remote logout cleanup failed for device_id={}: {err}",
+            alice_logout.0
+        ));
+    }
+    if let Err(err) = bob_logout.1 {
+        logout_failed = true;
+        warnings.push(format!(
+            "bob remote logout cleanup failed for device_id={}: {err}",
+            bob_logout.0
+        ));
+    }
+    if warnings.is_empty() {
+        primary_err
+    } else if logout_failed {
+        DomainError::Unavailable(format!(
+            "{primary_err}; WARNING: remote logout cleanup incomplete ({})",
+            warnings.join("; ")
+        ))
+    } else {
+        DomainError::Unavailable(format!(
+            "{primary_err}; WARNING: room teardown failed ({})",
+            warnings.join("; ")
+        ))
+    }
+}
+
+fn finalize_two_party_cleanup(
+    leave_errors: &[String],
+    alice_logout_res: DomainResult<()>,
+    bob_logout_res: DomainResult<()>,
+) -> DomainResult<()> {
+    let mut errors: Vec<String> = leave_errors.to_vec();
+    let mut logout_failed = false;
+    if let Err(err) = alice_logout_res {
+        logout_failed = true;
+        errors.push(format!("alice logout/revocation: {err}"));
+    }
+    if let Err(err) = bob_logout_res {
+        logout_failed = true;
+        errors.push(format!("bob logout/revocation: {err}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else if logout_failed {
+        Err(DomainError::Unavailable(format!(
+            "remote logout cleanup failed: {}",
+            errors.join("; ")
+        )))
+    } else {
+        Err(DomainError::Unavailable(format!(
+            "temp room leave cleanup failed: {}",
+            errors.join("; ")
+        )))
+    }
 }
 
 async fn run_two_party_steps(
@@ -1321,5 +1404,41 @@ mod tests {
                 .to_string();
         assert!(!err.contains("TOPSECRET_AT"));
         assert!(!err.contains("TOPSECRET_RT"));
+    }
+
+    #[test]
+    fn two_party_cleanup_reports_leave_and_both_logout_failures() {
+        // Leave failure alone must NOT report PASS.
+        let leave_err =
+            finalize_two_party_cleanup(&["bob leave_room(r1): 500".into()], Ok(()), Ok(()))
+                .unwrap_err()
+                .to_string();
+        assert!(leave_err.contains("bob leave_room(r1)"));
+
+        // Alice logout failure must still combine Bob's logout failure rather than short-circuiting.
+        let both_err = finalize_two_party_cleanup(
+            &["alice leave_room(r1): 503".into()],
+            Err(DomainError::Network("alice logout timeout".into())),
+            Err(DomainError::Protocol("bob whoami returned 200".into())),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(both_err.contains("remote logout cleanup"));
+        assert!(both_err.contains("alice leave_room(r1)"));
+        assert!(both_err.contains("alice logout timeout"));
+        assert!(both_err.contains("bob whoami returned 200"));
+
+        // Primary failure combined with both cleanups reports all failures.
+        let primary_combo = combine_failure_with_two_party_cleanup(
+            DomainError::Protocol("step failed".into()),
+            &["bob leave_room(r1): 500".into()],
+            ("dev-a", Err(DomainError::Network("a500".into()))),
+            ("dev-b", Err(DomainError::Network("b500".into()))),
+        )
+        .to_string();
+        assert!(primary_combo.contains("step failed"));
+        assert!(primary_combo.contains("remote logout cleanup"));
+        assert!(primary_combo.contains("dev-a"));
+        assert!(primary_combo.contains("dev-b"));
     }
 }
