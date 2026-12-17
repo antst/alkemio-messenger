@@ -342,7 +342,7 @@ public struct ComposerTextInput: View {
     let onUpArrowInEmptyComposer: (() -> Bool)?
     let onEscape: (() -> Bool)?
     let onSend: () -> Void
-    #if os(macOS)
+    #if os(macOS) || canImport(UIKit)
     @State private var measuredHeight: CGFloat
     #endif
 
@@ -374,7 +374,7 @@ public struct ComposerTextInput: View {
         self.onUpArrowInEmptyComposer = onUpArrowInEmptyComposer
         self.onEscape = onEscape
         self.onSend = onSend
-        #if os(macOS)
+        #if os(macOS) || canImport(UIKit)
         self._measuredHeight = State(initialValue: ceil(fontSize * 1.3 + 4))
         #endif
     }
@@ -408,14 +408,40 @@ public struct ComposerTextInput: View {
             .clipped()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        #elseif canImport(UIKit)
+        ZStack(alignment: .topLeading) {
+            if text.isEmpty {
+                Text(placeholder)
+                    .font(.system(size: fontSize))
+                    .foregroundStyle(.secondary.opacity(0.75))
+                    .padding(.top, 4)
+                    .allowsHitTesting(false)
+            }
+            IOSComposerTextView(
+                text: $text,
+                measuredHeight: $measuredHeight,
+                contextID: contextID,
+                maxLines: maxLines,
+                fontSize: fontSize,
+                insertionRequest: insertionRequest,
+                onTextChanged: onTextChanged,
+                onTextEdited: onTextEdited
+            )
+            .frame(maxWidth: .infinity, minHeight: measuredHeight, maxHeight: measuredHeight, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         #else
         TextField(
             placeholder,
             text: Binding(
                 get: { text },
                 set: { newValue in
-                    text = newValue
-                    onTextChanged?(newValue)
+                    if let onTextEdited {
+                        onTextEdited(newValue, nil)
+                    } else {
+                        text = newValue
+                        onTextChanged?(newValue)
+                    }
                 }
             ),
             axis: .vertical
@@ -1004,6 +1030,126 @@ private struct MacComposerTextView: NSViewRepresentable {
                 parent.onTextChanged?(newValue)
             }
             (textView.enclosingScrollView as? AlkemioComposerScrollView)?.syncDocumentWidthAndHeight()
+        }
+    }
+}
+#elseif canImport(UIKit)
+private struct IOSComposerTextView: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var measuredHeight: CGFloat
+    let contextID: String
+    let maxLines: Int
+    let fontSize: CGFloat
+    let insertionRequest: ComposerInsertionRequest?
+    let onTextChanged: ((String) -> Void)?
+    let onTextEdited: ((String, TextEditRange?) -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let textView = UITextView()
+        textView.delegate = context.coordinator
+        textView.backgroundColor = .clear
+        textView.font = UIFont.systemFont(ofSize: fontSize)
+        textView.textColor = .label
+        textView.isScrollEnabled = false
+        textView.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
+        textView.textContainer.lineFragmentPadding = 0
+        textView.text = text
+        return textView
+    }
+
+    func updateUIView(_ textView: UITextView, context: Context) {
+        context.coordinator.parent = self
+        let desiredFont = UIFont.systemFont(ofSize: fontSize)
+        if textView.font != desiredFont {
+            textView.font = desiredFont
+        }
+        let contextChanged = contextID != context.coordinator.lastContextID
+        if contextChanged || text != context.coordinator.lastSyncedText {
+            if textView.text != text {
+                textView.text = text
+            }
+            context.coordinator.lastSyncedText = text
+            context.coordinator.lastContextID = contextID
+        }
+        if let req = insertionRequest, req.id != context.coordinator.lastInsertionID {
+            context.coordinator.lastInsertionID = req.id
+            let current = textView.text ?? ""
+            let selected = textView.selectedRange
+            if let range = Range(selected, in: current) {
+                let start = current.distance(from: current.startIndex, to: range.lowerBound)
+                let end = current.distance(from: current.startIndex, to: range.upperBound)
+                context.coordinator.pendingEditRange = TextEditRange(
+                    replacedRange: start..<end,
+                    replacementLength: req.text.count
+                )
+            }
+            textView.replace(textView.selectedTextRange ?? UITextRange(), withText: req.text)
+        }
+        context.coordinator.recalculateHeight(for: textView)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: IOSComposerTextView
+        var lastSyncedText: String
+        var lastContextID: String
+        var lastInsertionID: UUID?
+        var pendingEditRange: TextEditRange?
+
+        init(parent: IOSComposerTextView) {
+            self.parent = parent
+            self.lastSyncedText = parent.text
+            self.lastContextID = parent.contextID
+        }
+
+        func textView(
+            _ textView: UITextView,
+            shouldChangeTextIn range: NSRange,
+            replacementText text: String
+        ) -> Bool {
+            let current = textView.text ?? ""
+            if let swiftRange = Range(range, in: current) {
+                let start = current.distance(from: current.startIndex, to: swiftRange.lowerBound)
+                let end = current.distance(from: current.startIndex, to: swiftRange.upperBound)
+                pendingEditRange = TextEditRange(
+                    replacedRange: start..<end,
+                    replacementLength: text.count
+                )
+            } else {
+                pendingEditRange = nil
+            }
+            return true
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            let newValue = textView.text ?? ""
+            let edit = pendingEditRange
+            pendingEditRange = nil
+            lastSyncedText = newValue
+            if let onTextEdited = parent.onTextEdited {
+                onTextEdited(newValue, edit)
+            } else {
+                parent.text = newValue
+                parent.onTextChanged?(newValue)
+            }
+            recalculateHeight(for: textView)
+        }
+
+        func recalculateHeight(for textView: UITextView) {
+            let width = max(120, textView.bounds.width)
+            let lineHeight = ceil(parent.fontSize * 1.3)
+            let minH = lineHeight + 8
+            let maxH = lineHeight * CGFloat(parent.maxLines) + 8
+            let fitting = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            let target = min(maxH, max(minH, ceil(fitting)))
+            textView.isScrollEnabled = fitting > maxH
+            if abs(parent.measuredHeight - target) > 0.5 {
+                parent.measuredHeight = target
+            }
         }
     }
 }

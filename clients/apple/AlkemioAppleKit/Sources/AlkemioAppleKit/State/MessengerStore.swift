@@ -161,6 +161,7 @@ public final class MessengerStore {
     public var threadItems: [FfiTimelineItem] = []
     public var threadComposerText: String = ""
     public var roomMembers: [FfiRoomMember] = []
+    private var roomMembersByActorId: [String: FfiRoomMember] = [:]
     private var cachedMembersByRoom: [String: [FfiRoomMember]] = [:]
     private var pendingMentionsByScope: [String: [SelectedMention]] = [:]
 
@@ -916,6 +917,7 @@ public final class MessengerStore {
         threadDraftRevisions.removeAll()
         roomDraftRevisions.removeAll()
         roomMembers = []
+        roomMembersByActorId = [:]
         cachedMembersByRoom.removeAll()
         pendingMentionsByScope.removeAll()
         inspectorMode = .none
@@ -1153,7 +1155,12 @@ public final class MessengerStore {
         scrollToMessageId = nil
         pinnedSearchMessage = nil
         isLoadingHistory = false
-        roomMembers = cachedMembersByRoom[roomId] ?? []
+        let cachedMembers = cachedMembersByRoom[roomId] ?? []
+        roomMembers = cachedMembers
+        roomMembersByActorId = Dictionary(
+            cachedMembers.map { ($0.actorId, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         if case .thread = inspectorMode {
             inspectorMode = .none
             threadItems = []
@@ -2493,7 +2500,7 @@ public final class MessengerStore {
             let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        if let memberName = roomMembers.first(where: { $0.actorId == actorId })?.displayName {
+        if let memberName = roomMembersByActorId[actorId]?.displayName {
             let trimmed = memberName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
@@ -2510,7 +2517,7 @@ public final class MessengerStore {
 
     /// Resolves an actor's `mxc://` avatar URI from `roomMembers`, `myProfile`, or DM room summary.
     public func avatarMxc(for actorId: String) -> String? {
-        if let memberAvatar = roomMembers.first(where: { $0.actorId == actorId })?.avatarMxc,
+        if let memberAvatar = roomMembersByActorId[actorId]?.avatarMxc,
            !memberAvatar.isEmpty
         {
             return memberAvatar
@@ -2564,6 +2571,10 @@ public final class MessengerStore {
                   self.selectedRoomId == roomId
             else { return }
             roomMembers = members
+            roomMembersByActorId = Dictionary(
+                members.map { ($0.actorId, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            )
         } catch {
             if !silent && self.sessionEpoch == capturedEpoch {
                 errorBanner = describeError(error)

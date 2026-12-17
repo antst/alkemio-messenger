@@ -24,6 +24,7 @@ public struct TimelineView: View {
     @State private var visibleTailMessageId: String?
     @State private var hasCompletedInitialPositioningForRoomId: String?
     @State private var snappedUnreadDividerForRoomId: String?
+    @State private var pendingDeleteItem: FfiTimelineItem?
 
     private static let unreadDividerAnchorId = "__alkemio_unread_divider__"
     private static let bottomAnchorId = "__alkemio_timeline_bottom__"
@@ -258,7 +259,8 @@ public struct TimelineView: View {
                             isHighlighted: store.scrollToMessageId == row.item.id,
                             replyTarget: row.replyTarget,
                             replyTargetSenderName: row.replyTargetSenderName,
-                            store: store
+                            store: store,
+                            onRequestDelete: { pendingDeleteItem = row.item }
                         )
                         .id(row.id)
                         .onAppear {
@@ -298,6 +300,26 @@ public struct TimelineView: View {
             }
             .defaultScrollAnchor(.bottom)
             .id(room.id)
+            .confirmationDialog(
+                "Delete this message?",
+                isPresented: Binding(
+                    get: { pendingDeleteItem != nil },
+                    set: { if !$0 { pendingDeleteItem = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let target = pendingDeleteItem {
+                        pendingDeleteItem = nil
+                        Task { await store.redact(item: target) }
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingDeleteItem = nil
+                }
+            } message: {
+                Text("This message will be removed for everyone in the conversation.")
+            }
             .overlay(alignment: .bottomTrailing) {
                 let isAtBottom = isViewportAtBottom(roomId: room.id, lastRowId: rows.last?.id)
                 if !isAtBottom && hasCompletedInitialPositioningForRoomId == room.id {
@@ -811,13 +833,13 @@ struct MessageRowView: View {
     let replyTarget: FfiTimelineItem?
     let replyTargetSenderName: String?
     let store: MessengerStore
+    let onRequestDelete: () -> Void
 
     @State private var isHovered: Bool = false
     @State private var showReactionPicker: Bool = false
     @State private var showReactionSenders: Bool = false
     @State private var reactionSenders: [FfiReactionSender] = []
     @State private var isLoadingReactionSenders: Bool = false
-    @State private var showDeleteConfirmation: Bool = false
 
     private let quickEmojis = EmojiCatalog.defaultQuickEmojis
 
@@ -1040,25 +1062,28 @@ struct MessageRowView: View {
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .background(alignment: .topTrailing) {
-            // Permanently mounted popover anchors so AppKit never detaches child NSPopover
-            // windows when `hoverActionBar` unmounts on hover exit or scroll recycling.
-            HStack(spacing: 4) {
-                Color.clear
-                    .frame(width: 24, height: 22)
-                    .popover(isPresented: $showReactionPicker, arrowEdge: .bottom) {
-                        EmojiPickerView { emoji in
-                            showReactionPicker = false
-                            Task { await store.toggleReaction(on: item, emoji: emoji) }
+            // Mount popover anchors lazily on hover (and keep mounted while either popover is
+            // open) so room switches never instantiate 100+ hidden popover hosts up front while
+            // still preventing AppKit NSPopover detachment on hover exit.
+            if isHovered || showReactionPicker || showReactionSenders {
+                HStack(spacing: 4) {
+                    Color.clear
+                        .frame(width: 24, height: 22)
+                        .popover(isPresented: $showReactionPicker, arrowEdge: .bottom) {
+                            EmojiPickerView { emoji in
+                                showReactionPicker = false
+                                Task { await store.toggleReaction(on: item, emoji: emoji) }
+                            }
                         }
-                    }
-                Color.clear
-                    .frame(width: 24, height: 22)
-                    .popover(isPresented: $showReactionSenders, arrowEdge: .bottom) {
-                        reactionSendersPopover
-                    }
+                    Color.clear
+                        .frame(width: 24, height: 22)
+                        .popover(isPresented: $showReactionSenders, arrowEdge: .bottom) {
+                            reactionSendersPopover
+                        }
+                }
+                .offset(x: -56, y: -12)
+                .allowsHitTesting(false)
             }
-            .offset(x: -56, y: -12)
-            .allowsHitTesting(false)
         }
         .overlay(alignment: .topTrailing) {
             if !item.isRedacted && (isHovered || showReactionPicker) {
@@ -1069,33 +1094,18 @@ struct MessageRowView: View {
         .onDisappear {
             showReactionPicker = false
             showReactionSenders = false
-            showDeleteConfirmation = false
             isHovered = false
         }
         .onChange(of: store.selectedRoomId) { _, _ in
             showReactionPicker = false
             showReactionSenders = false
-            showDeleteConfirmation = false
             isHovered = false
         }
         .onChange(of: item.isRedacted) { _, redacted in
             if redacted {
                 showReactionPicker = false
                 showReactionSenders = false
-                showDeleteConfirmation = false
             }
-        }
-        .confirmationDialog(
-            "Delete this message?",
-            isPresented: $showDeleteConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Delete", role: .destructive) {
-                Task { await store.redact(item: item) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This message will be removed for everyone in the conversation.")
         }
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -1108,7 +1118,7 @@ struct MessageRowView: View {
         }
         #if os(macOS)
         .overlay {
-            if !item.isRedacted {
+            if !item.isRedacted && isHovered {
                 MacMessageContextMenuOverlay(
                     quickEmojis: quickEmojis,
                     canEdit: isOutgoing,
@@ -1124,7 +1134,7 @@ struct MessageRowView: View {
                     onQuoteReply: { snippet in store.beginQuotedReply(to: item, quote: snippet) },
                     onOpenThread: { store.openThread(rootMessageId: item.id) },
                     onEdit: { store.beginEdit(item: item) },
-                    onDelete: { showDeleteConfirmation = true }
+                    onDelete: onRequestDelete
                 )
             }
         }
@@ -1156,7 +1166,7 @@ struct MessageRowView: View {
                 }
                 Divider()
                 Button("Delete Message", role: .destructive) {
-                    showDeleteConfirmation = true
+                    onRequestDelete()
                 }
             }
         }

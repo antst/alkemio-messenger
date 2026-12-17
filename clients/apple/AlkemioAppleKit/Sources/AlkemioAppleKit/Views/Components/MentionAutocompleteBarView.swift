@@ -161,43 +161,21 @@ public enum MentionParser {
         let oldChars = Array(oldText)
         let newChars = Array(newText)
 
-        let oldEditStart: Int
-        let oldEditEnd: Int
-        let delta: Int
-
-        if let edit,
-           edit.replacedRange.lowerBound >= 0,
-           edit.replacedRange.upperBound <= oldChars.count,
-           edit.replacementLength >= 0,
-           oldChars.count - (edit.replacedRange.upperBound - edit.replacedRange.lowerBound) + edit.replacementLength == newChars.count
-        {
-            oldEditStart = edit.replacedRange.lowerBound
-            oldEditEnd = edit.replacedRange.upperBound
-            delta = edit.replacementLength - (oldEditEnd - oldEditStart)
-        } else {
-            let minLen = min(oldChars.count, newChars.count)
-            var maxPrefixLen = 0
-            while maxPrefixLen < minLen && oldChars[maxPrefixLen] == newChars[maxPrefixLen] {
-                maxPrefixLen += 1
-            }
-
-            var maxSuffixLen = 0
-            while maxSuffixLen < minLen
-                && oldChars[oldChars.count - 1 - maxSuffixLen] == newChars[newChars.count - 1 - maxSuffixLen]
-            {
-                maxSuffixLen += 1
-            }
-
-            // Use the conservative intersection of the leftmost and rightmost minimal edit
-            // interpretations: selections are only preserved when strictly outside the ambiguous
-            // overlap zone (so deleting `@room ` in `@room @room` on iOS without an explicit
-            // `TextEditRange` conservatively invalidates the selection instead of transferring it).
-            let safePrefixLen = min(maxPrefixLen, minLen - maxSuffixLen)
-            let safeSuffixLen = min(maxSuffixLen, minLen - maxPrefixLen)
-            oldEditStart = safePrefixLen
-            oldEditEnd = oldChars.count - safeSuffixLen
-            delta = newChars.count - oldChars.count
+        guard let edit,
+              edit.replacedRange.lowerBound >= 0,
+              edit.replacedRange.upperBound <= oldChars.count,
+              edit.replacementLength >= 0,
+              oldChars.count - (edit.replacedRange.upperBound - edit.replacedRange.lowerBound) + edit.replacementLength == newChars.count
+        else {
+            // Without an exact editor replacement range, we cannot prove which occurrence was
+            // edited (e.g., Select All -> Paste of `@room replacement` over `@room original`),
+            // so conservatively invalidate all selections rather than risking a false mention.
+            return []
         }
+
+        let oldEditStart = edit.replacedRange.lowerBound
+        let oldEditEnd = edit.replacedRange.upperBound
+        let delta = edit.replacementLength - (oldEditEnd - oldEditStart)
 
         var reconciled: [SelectedMention] = []
         reconciled.reserveCapacity(selections.count)

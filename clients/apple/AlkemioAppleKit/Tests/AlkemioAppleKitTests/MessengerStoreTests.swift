@@ -4126,10 +4126,18 @@ final class MessengerStoreTests: XCTestCase {
         store.onComposerTextChanged("  Hey @Pol")
         let polinaQuery = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
         store.applyMention(.member(polina), query: polinaQuery)
-        store.onComposerTextChanged(store.composerText + "and @ro")
+        let polinaEnd = store.composerText.count
+        store.onComposerTextChanged(
+            store.composerText + "and @ro",
+            edit: TextEditRange(replacedRange: polinaEnd..<polinaEnd, replacementLength: 7)
+        )
         let roomQuery = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
         store.applyMention(.room, query: roomQuery)
-        store.onComposerTextChanged(store.composerText + "please check!")
+        let roomEnd = store.composerText.count
+        store.onComposerTextChanged(
+            store.composerText + "please check!",
+            edit: TextEditRange(replacedRange: roomEnd..<roomEnd, replacementLength: 13)
+        )
         await store.submitComposerMessage()
 
         XCTAssertEqual(mockClient.sentMentions.count, 1)
@@ -4280,7 +4288,11 @@ final class MessengerStoreTests: XCTestCase {
         store.onComposerTextChanged("Second @ro")
         let q2 = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
         store.applyMention(.room, query: q2)
-        store.onComposerTextChanged(store.composerText + "heads up")
+        let q2End = store.composerText.count
+        store.onComposerTextChanged(
+            store.composerText + "heads up",
+            edit: TextEditRange(replacedRange: q2End..<q2End, replacementLength: 8)
+        )
 
         // Release first send: its acknowledgment MUST NOT wipe the newer draft's `@room` mention!
         mockClient.sendGate = nil
@@ -4352,7 +4364,11 @@ final class MessengerStoreTests: XCTestCase {
         store.onComposerTextChanged("@ro")
         let attRoomQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
         store.applyMention(.room, query: attRoomQ)
-        store.onComposerTextChanged(store.composerText + "see attached")
+        let attEnd = store.composerText.count
+        store.onComposerTextChanged(
+            store.composerText + "see attached",
+            edit: TextEditRange(replacedRange: attEnd..<attEnd, replacementLength: 12)
+        )
 
         mockClient.sendMediaError = FfiError.Network(message: "503 transient")
         await store.submitComposerMessage()
@@ -4419,6 +4435,35 @@ final class MessengerStoreTests: XCTestCase {
         await store.submitComposerMessage()
         XCTAssertEqual(mockClient.sentMentions.count, 7)
         XCTAssertFalse(mockClient.sentMentions[6].mentionRoom)
+
+        // Round 6 Finding #1: Select All -> Paste `@room replacement` over `@room original`
+        // (both with exact full-range edit from UITextView/NSTextView and with `edit: nil`)
+        // MUST invalidate the original `@room` selection so it never broadcasts.
+        store.onComposerTextChanged("@ro")
+        let pasteQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: pasteQ)
+        let pasteEnd = store.composerText.count
+        store.onComposerTextChanged(
+            store.composerText + "original",
+            edit: TextEditRange(replacedRange: pasteEnd..<pasteEnd, replacementLength: 8)
+        )
+        XCTAssertEqual(store.composerText, "@room original")
+        store.onComposerTextChanged(
+            "@room replacement",
+            edit: TextEditRange(replacedRange: 0..<14, replacementLength: 17)
+        )
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 8)
+        XCTAssertFalse(mockClient.sentMentions[7].mentionRoom)
+
+        // Also verify `edit == nil` conservatively invalidates selections on any text mutation.
+        store.onComposerTextChanged("@ro")
+        let nilEditQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: nilEditQ)
+        store.onComposerTextChanged("@room replacement", edit: nil)
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 9)
+        XCTAssertFalse(mockClient.sentMentions[8].mentionRoom)
 
         await store.signOut()
     }
