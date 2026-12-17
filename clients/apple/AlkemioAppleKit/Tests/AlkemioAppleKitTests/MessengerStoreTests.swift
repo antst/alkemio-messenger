@@ -4010,6 +4010,16 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testDynamicGroupAvatarInitialsUseParticipantFirstLetters() {
+        XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov"), "ED")
+        XCTAssertEqual(AvatarView.initials(from: "Dev Chat"), "DC")
+        XCTAssertEqual(AvatarView.initials(from: "Phoenix"), "P")
+        XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov, Polina Boneva"), "EP")
+        XCTAssertEqual(AvatarView.initials(from: "Anton Starikov, Svetoslav Petkov, Borislav Kolev"), "ASB")
+        XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov, Polina Boneva, and 2 others"), "EP")
+        XCTAssertEqual(AvatarView.initials(from: "Evgeni Dimitrov, Polina Boneva and Carlos Cano"), "EPC")
+    }
 }
 
 private extension FfiRoomSummary {

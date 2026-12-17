@@ -51,8 +51,15 @@ public struct AvatarView: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                Text(initials(from: title))
-                    .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
+                let text = Self.initials(from: title)
+                Text(text)
+                    .font(
+                        .system(
+                            size: size * (text.count >= 3 ? 0.34 : 0.4),
+                            weight: .semibold,
+                            design: .rounded
+                        )
+                    )
                     .foregroundStyle(.white)
             }
         }
@@ -79,7 +86,42 @@ public struct AvatarView: View {
         }
     }
 
-    private func initials(from title: String) -> String {
+    /// Computes avatar monogram initials.
+    /// For comma-separated dynamic Matrix group names (e.g. `"Evgeni Dimitrov, Polina Boneva"`),
+    /// takes the first letter of each participant's first name (up to 3 letters, e.g. `"EP"` or
+    /// `"ASB"`) instead of duplicating the first person's `"First Last"` initials.
+    public static func initials(from title: String) -> String {
+        if title.contains(",") {
+            let rawSegments = title
+                .split(separator: ",")
+                .flatMap { segment -> [String] in
+                    let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let range = trimmed.range(of: " and ", options: .caseInsensitive) {
+                        let left = String(trimmed[..<range.lowerBound])
+                        let right = String(trimmed[range.upperBound...])
+                        return [left, right]
+                    }
+                    return [trimmed]
+                }
+            var letters: [Character] = []
+            for segment in rawSegments {
+                var cleaned = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.lowercased().hasPrefix("and ") {
+                    cleaned = String(cleaned.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                // Skip Matrix summary tails like "2 others" / "3 other"
+                if let firstChar = cleaned.first, firstChar.isNumber {
+                    continue
+                }
+                if let firstLetter = cleaned.first(where: { $0.isLetter || $0.isNumber }) {
+                    letters.append(firstLetter)
+                    if letters.count == 3 { break }
+                }
+            }
+            if !letters.isEmpty {
+                return String(letters).uppercased()
+            }
+        }
         let words = title.split(whereSeparator: { $0.isWhitespace })
         if words.count >= 2, let first = words[0].first, let second = words[1].first {
             return String([first, second]).uppercased()
