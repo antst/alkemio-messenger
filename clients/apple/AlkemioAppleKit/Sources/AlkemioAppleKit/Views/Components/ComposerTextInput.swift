@@ -2,6 +2,8 @@ import Foundation
 import SwiftUI
 #if os(macOS)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
 #endif
 
 /// Semantic keyboard modifiers relevant to composer Return/Enter and formatting shortcuts.
@@ -342,7 +344,7 @@ public struct ComposerTextInput: View {
     let onUpArrowInEmptyComposer: (() -> Bool)?
     let onEscape: (() -> Bool)?
     let onSend: () -> Void
-    #if os(macOS) || canImport(UIKit)
+    #if os(macOS)
     @State private var measuredHeight: CGFloat
     #endif
 
@@ -374,7 +376,7 @@ public struct ComposerTextInput: View {
         self.onUpArrowInEmptyComposer = onUpArrowInEmptyComposer
         self.onEscape = onEscape
         self.onSend = onSend
-        #if os(macOS) || canImport(UIKit)
+        #if os(macOS)
         self._measuredHeight = State(initialValue: ceil(fontSize * 1.3 + 4))
         #endif
     }
@@ -419,7 +421,6 @@ public struct ComposerTextInput: View {
             }
             IOSComposerTextView(
                 text: $text,
-                measuredHeight: $measuredHeight,
                 contextID: contextID,
                 maxLines: maxLines,
                 fontSize: fontSize,
@@ -427,7 +428,7 @@ public struct ComposerTextInput: View {
                 onTextChanged: onTextChanged,
                 onTextEdited: onTextEdited
             )
-            .frame(maxWidth: .infinity, minHeight: measuredHeight, maxHeight: measuredHeight, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         #else
@@ -1036,7 +1037,6 @@ private struct MacComposerTextView: NSViewRepresentable {
 #elseif canImport(UIKit)
 private struct IOSComposerTextView: UIViewRepresentable {
     @Binding var text: String
-    @Binding var measuredHeight: CGFloat
     let contextID: String
     let maxLines: Int
     let fontSize: CGFloat
@@ -1070,7 +1070,9 @@ private struct IOSComposerTextView: UIViewRepresentable {
         let contextChanged = contextID != context.coordinator.lastContextID
         if contextChanged || text != context.coordinator.lastSyncedText {
             if textView.text != text {
+                context.coordinator.isProgrammaticChange = true
                 textView.text = text
+                context.coordinator.isProgrammaticChange = false
             }
             context.coordinator.lastSyncedText = text
             context.coordinator.lastContextID = contextID
@@ -1078,18 +1080,50 @@ private struct IOSComposerTextView: UIViewRepresentable {
         if let req = insertionRequest, req.id != context.coordinator.lastInsertionID {
             context.coordinator.lastInsertionID = req.id
             let current = textView.text ?? ""
-            let selected = textView.selectedRange
-            if let range = Range(selected, in: current) {
-                let start = current.distance(from: current.startIndex, to: range.lowerBound)
-                let end = current.distance(from: current.startIndex, to: range.upperBound)
-                context.coordinator.pendingEditRange = TextEditRange(
-                    replacedRange: start..<end,
-                    replacementLength: req.text.count
-                )
+            let targetRange = textView.selectedTextRange
+                ?? textView.textRange(from: textView.endOfDocument, to: textView.endOfDocument)
+            let editRange: TextEditRange
+            if let targetRange {
+                let startUtf16 = textView.offset(from: textView.beginningOfDocument, to: targetRange.start)
+                let endUtf16 = textView.offset(from: textView.beginningOfDocument, to: targetRange.end)
+                let nsRange = NSRange(location: startUtf16, length: max(0, endUtf16 - startUtf16))
+                if let swiftRange = Range(nsRange, in: current) {
+                    let start = current.distance(from: current.startIndex, to: swiftRange.lowerBound)
+                    let end = current.distance(from: current.startIndex, to: swiftRange.upperBound)
+                    editRange = TextEditRange(replacedRange: start..<end, replacementLength: req.text.count)
+                } else {
+                    let end = current.count
+                    editRange = TextEditRange(replacedRange: end..<end, replacementLength: req.text.count)
+                }
+                context.coordinator.isProgrammaticChange = true
+                textView.replace(targetRange, withText: req.text)
+                context.coordinator.isProgrammaticChange = false
+            } else {
+                let end = current.count
+                editRange = TextEditRange(replacedRange: end..<end, replacementLength: req.text.count)
+                context.coordinator.isProgrammaticChange = true
+                textView.text = current + req.text
+                context.coordinator.isProgrammaticChange = false
             }
-            textView.replace(textView.selectedTextRange ?? UITextRange(), withText: req.text)
+            let updated = textView.text ?? ""
+            context.coordinator.commitChange(newValue: updated, edit: editRange)
         }
-        context.coordinator.recalculateHeight(for: textView)
+        textView.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView textView: UITextView,
+        context: Context
+    ) -> CGSize? {
+        let width = proposal.width ?? max(120, textView.bounds.width)
+        let lineHeight = ceil(fontSize * 1.3)
+        let minH = lineHeight + 8
+        let maxH = lineHeight * CGFloat(maxLines) + 8
+        let fitting = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let target = min(maxH, max(minH, ceil(fitting)))
+        textView.isScrollEnabled = fitting > maxH
+        return CGSize(width: width, height: target)
     }
 
     @MainActor
@@ -1099,6 +1133,7 @@ private struct IOSComposerTextView: UIViewRepresentable {
         var lastContextID: String
         var lastInsertionID: UUID?
         var pendingEditRange: TextEditRange?
+        var isProgrammaticChange: Bool = false
 
         init(parent: IOSComposerTextView) {
             self.parent = parent
@@ -1106,11 +1141,22 @@ private struct IOSComposerTextView: UIViewRepresentable {
             self.lastContextID = parent.contextID
         }
 
+        func commitChange(newValue: String, edit: TextEditRange?) {
+            lastSyncedText = newValue
+            if let onTextEdited = parent.onTextEdited {
+                onTextEdited(newValue, edit)
+            } else {
+                parent.text = newValue
+                parent.onTextChanged?(newValue)
+            }
+        }
+
         func textView(
             _ textView: UITextView,
             shouldChangeTextIn range: NSRange,
             replacementText text: String
         ) -> Bool {
+            guard !isProgrammaticChange else { return true }
             let current = textView.text ?? ""
             if let swiftRange = Range(range, in: current) {
                 let start = current.distance(from: current.startIndex, to: swiftRange.lowerBound)
@@ -1126,30 +1172,12 @@ private struct IOSComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
+            guard !isProgrammaticChange else { return }
             let newValue = textView.text ?? ""
             let edit = pendingEditRange
             pendingEditRange = nil
-            lastSyncedText = newValue
-            if let onTextEdited = parent.onTextEdited {
-                onTextEdited(newValue, edit)
-            } else {
-                parent.text = newValue
-                parent.onTextChanged?(newValue)
-            }
-            recalculateHeight(for: textView)
-        }
-
-        func recalculateHeight(for textView: UITextView) {
-            let width = max(120, textView.bounds.width)
-            let lineHeight = ceil(parent.fontSize * 1.3)
-            let minH = lineHeight + 8
-            let maxH = lineHeight * CGFloat(parent.maxLines) + 8
-            let fitting = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-            let target = min(maxH, max(minH, ceil(fitting)))
-            textView.isScrollEnabled = fitting > maxH
-            if abs(parent.measuredHeight - target) > 0.5 {
-                parent.measuredHeight = target
-            }
+            commitChange(newValue: newValue, edit: edit)
+            textView.invalidateIntrinsicContentSize()
         }
     }
 }

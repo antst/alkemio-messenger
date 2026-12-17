@@ -24,7 +24,7 @@ public struct TimelineView: View {
     @State private var visibleTailMessageId: String?
     @State private var hasCompletedInitialPositioningForRoomId: String?
     @State private var snappedUnreadDividerForRoomId: String?
-    @State private var pendingDeleteItem: FfiTimelineItem?
+    @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
 
     private static let unreadDividerAnchorId = "__alkemio_unread_divider__"
     private static let bottomAnchorId = "__alkemio_timeline_bottom__"
@@ -260,7 +260,9 @@ public struct TimelineView: View {
                             replyTarget: row.replyTarget,
                             replyTargetSenderName: row.replyTargetSenderName,
                             store: store,
-                            onRequestDelete: { pendingDeleteItem = row.item }
+                            onRequestDelete: {
+                                pendingDeleteTarget = (item: row.item, sessionEpoch: store.sessionEpoch)
+                            }
                         )
                         .id(row.id)
                         .onAppear {
@@ -300,22 +302,33 @@ public struct TimelineView: View {
             }
             .defaultScrollAnchor(.bottom)
             .id(room.id)
+            .onChange(of: store.selectedRoomId) { _, _ in
+                pendingDeleteTarget = nil
+            }
+            .onChange(of: store.sessionEpoch) { _, _ in
+                pendingDeleteTarget = nil
+            }
+            .onDisappear {
+                pendingDeleteTarget = nil
+            }
             .confirmationDialog(
                 "Delete this message?",
                 isPresented: Binding(
-                    get: { pendingDeleteItem != nil },
-                    set: { if !$0 { pendingDeleteItem = nil } }
+                    get: { pendingDeleteTarget != nil },
+                    set: { if !$0 { pendingDeleteTarget = nil } }
                 ),
                 titleVisibility: .visible
             ) {
                 Button("Delete", role: .destructive) {
-                    if let target = pendingDeleteItem {
-                        pendingDeleteItem = nil
-                        Task { await store.redact(item: target) }
+                    if let target = pendingDeleteTarget {
+                        pendingDeleteTarget = nil
+                        if target.item.roomId == room.id && target.sessionEpoch == store.sessionEpoch {
+                            Task { await store.redact(item: target.item) }
+                        }
                     }
                 }
                 Button("Cancel", role: .cancel) {
-                    pendingDeleteItem = nil
+                    pendingDeleteTarget = nil
                 }
             } message: {
                 Text("This message will be removed for everyone in the conversation.")
