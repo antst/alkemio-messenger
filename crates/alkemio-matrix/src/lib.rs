@@ -42,6 +42,7 @@ pub use http::{WhoAmI, fetch_whoami};
 pub use messaging::{MessagesBackfillPage, RawReactionEvent, SendMediaRequest};
 
 pub type RoomRelationLink = (RoomId, MessageId, MessageId, bool);
+pub type CallDeclineSignal = (RoomId, ActorId, Option<MessageId>, String);
 
 /// Snapshot delivered by each Simplified Sliding Sync tick to `alkemio-core`.
 #[derive(Debug, Clone)]
@@ -61,13 +62,15 @@ pub struct SyncUpdateBatch {
     /// Fresh incoming call ring notifications (`org.matrix.msc4075.rtc.notification` /
     /// `m.call.notify`) from other users observed during this sync tick.
     pub incoming_calls: Vec<IncomingCall>,
-    /// Call decline signals (`org.matrix.msc4310.rtc.decline`) from other users.
-    pub call_declines: Vec<(RoomId, ActorId, String)>,
+    /// Call decline signals (`org.matrix.msc4310.rtc.decline`) from other users:
+    /// `(room_id, decliner_id, referenced_notification_event_id, call_id)`.
+    pub call_declines: Vec<CallDeclineSignal>,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
 const SLIDING_SYNC_BATCH_SIZE: u32 = 50;
-const INCOMING_CALL_MAX_AGE_MS: i64 = 90_000;
+const INCOMING_CALL_DEFAULT_LIFETIME_MS: i64 = 60_000;
+const INCOMING_CALL_MAX_LIFETIME_MS: i64 = 300_000;
 const INCOMING_CALL_MAX_FUTURE_MS: i64 = 60_000;
 
 #[derive(Debug, Clone)]
@@ -123,7 +126,7 @@ pub struct MatrixAdapter {
     /// Collects fresh incoming call notifications from peers.
     pending_incoming_calls: Arc<AsyncMutex<Vec<IncomingCall>>>,
     /// Collects incoming call declines from peers.
-    pending_call_declines: Arc<AsyncMutex<Vec<(RoomId, ActorId, String)>>>,
+    pending_call_declines: Arc<AsyncMutex<Vec<CallDeclineSignal>>>,
     /// Deduplicates incoming call notification event IDs across sync reconnects.
     seen_call_notify_events: Arc<AsyncMutex<HashSet<MessageId>>>,
 }
@@ -405,54 +408,41 @@ impl MatrixAdapter {
                         .push((room_id, rel_id, target_id, is_reaction));
                 }
                 let event_type = val.get("type").and_then(Value::as_str);
-                if matches!(
-                    event_type,
-                    Some(calls::RTC_NOTIFICATION_EVENT)
-                        | Some("org.matrix.msc4075.call.notify")
-                        | Some("m.call.notify")
-                ) && val
-                    .get("unsigned")
-                    .and_then(|u| u.get("redacted_because"))
-                    .is_none()
+                if let Some(ev_type) = event_type
+                    && matches!(
+                        ev_type,
+                        calls::RTC_NOTIFICATION_EVENT
+                            | "org.matrix.msc4075.call.notify"
+                            | "m.call.notify"
+                    )
+                    && val
+                        .get("unsigned")
+                        .and_then(|u| u.get("redacted_because"))
+                        .is_none()
                     && let Some(ev_id_str) = val.get("event_id").and_then(Value::as_str)
                     && let Ok(event_id) = codec.parse_event(ev_id_str)
                     && let Some(sender_str) = val.get("sender").and_then(Value::as_str)
                     && let Ok(caller_id) = codec.parse_user(sender_str)
                     && caller_id != my_actor_id
-                    && let Some(ts_ms) = val.get("origin_server_ts").and_then(Value::as_i64)
+                    && let Some(origin_ts_ms) = val.get("origin_server_ts").and_then(Value::as_i64)
+                    && let Some(content) = val.get("content")
+                    && let Some(incoming) = parse_incoming_call_ring(
+                        room_id,
+                        caller_id,
+                        event_id,
+                        ev_type,
+                        origin_ts_ms,
+                        content,
+                        unix_now_ms(),
+                    )
                 {
-                    let now_ms = unix_now_ms();
-                    let age_ms = now_ms.saturating_sub(ts_ms);
-                    let is_fresh =
-                        (-INCOMING_CALL_MAX_FUTURE_MS..=INCOMING_CALL_MAX_AGE_MS).contains(&age_ms);
-                    if is_fresh {
-                        let mut seen = seen_call_notify_events.lock().await;
-                        if seen.len() > 512 {
-                            seen.clear();
-                        }
-                        if seen.insert(event_id) {
-                            drop(seen);
-                            let content = val.get("content");
-                            let call_id = content
-                                .and_then(|c| c.get("call_id"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let intent = content
-                                .and_then(|c| c.get("m.call.intent"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("audio");
-                            let is_video = intent.eq_ignore_ascii_case("video");
-                            pending_incoming_calls.lock().await.push(IncomingCall {
-                                room_id,
-                                caller_id,
-                                caller_name: None,
-                                call_id,
-                                is_video,
-                                event_id,
-                                timestamp_ms: ts_ms,
-                            });
-                        }
+                    let mut seen = seen_call_notify_events.lock().await;
+                    if seen.len() > 512 {
+                        seen.clear();
+                    }
+                    if seen.insert(event_id) {
+                        drop(seen);
+                        pending_incoming_calls.lock().await.push(incoming);
                     }
                 }
                 if event_type == Some(calls::RTC_DECLINE_EVENT)
@@ -464,16 +454,26 @@ impl MatrixAdapter {
                     && let Ok(decliner_id) = codec.parse_user(sender_str)
                     && decliner_id != my_actor_id
                 {
-                    let call_id = val
-                        .get("content")
+                    let content = val.get("content");
+                    let notification_event_id = content
+                        .and_then(|c| c.get("m.relates_to"))
+                        .filter(|r| {
+                            r.get("rel_type").and_then(Value::as_str) == Some("m.reference")
+                        })
+                        .and_then(|r| r.get("event_id"))
+                        .and_then(Value::as_str)
+                        .and_then(|raw| codec.parse_event(raw).ok());
+                    let call_id = content
                         .and_then(|c| c.get("call_id"))
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    pending_call_declines
-                        .lock()
-                        .await
-                        .push((room_id, decliner_id, call_id));
+                    pending_call_declines.lock().await.push((
+                        room_id,
+                        decliner_id,
+                        notification_event_id,
+                        call_id,
+                    ));
                 }
                 if events::is_redacted_reaction_event(&val)
                     && let Some(ev_id) = val
@@ -907,11 +907,11 @@ impl MatrixAdapter {
                                             .filter(|c| joined_set.contains(&c.room_id))
                                             .collect()
                                     };
-                                    let call_declines: Vec<(RoomId, ActorId, String)> = {
+                                    let call_declines: Vec<CallDeclineSignal> = {
                                         let mut guard = self.pending_call_declines.lock().await;
                                         guard
                                             .drain(..)
-                                            .filter(|(rid, _, _)| joined_set.contains(rid))
+                                            .filter(|(rid, _, _, _)| joined_set.contains(rid))
                                             .collect()
                                     };
                                     info!(
@@ -1676,8 +1676,15 @@ impl MatrixAdapter {
             .await
     }
 
-    pub async fn decline_call(&self, room_id: RoomId, call_id: &str) -> DomainResult<MessageId> {
-        self.calls().decline_call(room_id, call_id).await
+    pub async fn decline_call(
+        &self,
+        room_id: RoomId,
+        notification_event_id: MessageId,
+        call_id: Option<&str>,
+    ) -> DomainResult<MessageId> {
+        self.calls()
+            .decline_call(room_id, notification_event_id, call_id)
+            .await
     }
 
     pub async fn clear_room_in_memory_cache(&self, room_id: RoomId) {
@@ -1763,6 +1770,73 @@ fn raw_state_value(
         }
     };
     serde_json::from_str(json_str).ok()
+}
+
+/// Parses and validates an incoming MSC4075 / legacy call notification against ring type
+/// and advertised `lifetime` expiry. Returns `None` for non-ring notifications (such as
+/// `"notification"`), non-positive lifetimes, future-skewed timestamps, or expired rings.
+pub fn parse_incoming_call_ring(
+    room_id: RoomId,
+    caller_id: ActorId,
+    event_id: MessageId,
+    event_type: &str,
+    origin_server_ts: i64,
+    content: &Value,
+    now_ms: i64,
+) -> Option<IncomingCall> {
+    let is_ring = match event_type {
+        calls::RTC_NOTIFICATION_EVENT => {
+            content.get("notification_type").and_then(Value::as_str) == Some("ring")
+        }
+        _ => {
+            content.get("notify_type").and_then(Value::as_str) == Some("ring")
+                || content.get("notification_type").and_then(Value::as_str) == Some("ring")
+        }
+    };
+    if !is_ring {
+        return None;
+    }
+    let lifetime_ms = match content.get("lifetime") {
+        Some(v) => {
+            let ms = v.as_i64()?;
+            if ms <= 0 {
+                return None;
+            }
+            ms.min(INCOMING_CALL_MAX_LIFETIME_MS)
+        }
+        None => INCOMING_CALL_DEFAULT_LIFETIME_MS,
+    };
+    let base_ts = content
+        .get("sender_ts")
+        .and_then(Value::as_i64)
+        .unwrap_or(origin_server_ts);
+    if base_ts > now_ms.saturating_add(INCOMING_CALL_MAX_FUTURE_MS) {
+        return None;
+    }
+    let expires_at_ms = base_ts.saturating_add(lifetime_ms);
+    if now_ms >= expires_at_ms {
+        return None;
+    }
+    let call_id = content
+        .get("call_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let intent = content
+        .get("m.call.intent")
+        .and_then(Value::as_str)
+        .unwrap_or("audio");
+    let is_video = intent.eq_ignore_ascii_case("video");
+    Some(IncomingCall {
+        room_id,
+        caller_id,
+        caller_name: None,
+        call_id,
+        is_video,
+        event_id,
+        timestamp_ms: base_ts,
+        expires_at_ms,
+    })
 }
 
 fn unix_now_ms() -> i64 {

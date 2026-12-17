@@ -72,6 +72,7 @@ pub enum CoreEvent {
     CallDeclined {
         room_id: RoomId,
         decliner_id: ActorId,
+        notification_event_id: Option<MessageId>,
         call_id: String,
     },
     Error {
@@ -2238,10 +2239,13 @@ impl MessengerEngine {
                                 }
                                 let _ = events_inner.send(CoreEvent::IncomingCall(call));
                             }
-                            for (room_id, decliner_id, call_id) in batch.call_declines {
+                            for (room_id, decliner_id, notification_event_id, call_id) in
+                                batch.call_declines
+                            {
                                 let _ = events_inner.send(CoreEvent::CallDeclined {
                                     room_id,
                                     decliner_id,
+                                    notification_event_id,
                                     call_id,
                                 });
                             }
@@ -3219,7 +3223,7 @@ impl MessengerEngine {
         // Persist fetched history pages fenced by `(membership_gen, write_seq, read_ticket)`
         // without touching `room_sync_state`, `room_dirty_targets`, or `write_rev`, and return
         // only main-timeline (non-thread-reply) tombstone-sanitized items from this page.
-        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch_fenced_with_page_events(
+        let outcome = rt.store.upsert_messages_batch_fenced_with_page_events(
             room_id,
             read_fence,
             &to_persist,
@@ -3231,17 +3235,25 @@ impl MessengerEngine {
             &backfill.redacted_reactions,
             &backfill.redacted_targets,
         )?;
+        if outcome.generation_stale {
+            return Ok(TimelinePage {
+                items: Vec::new(),
+                next_batch: None,
+            });
+        }
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
             self.edit_refresh_notify.notify_one();
         }
         if rt.store.has_dirty_rooms().unwrap_or(false) {
             self.reconcile_notify.notify_one();
         }
-        page.items = sanitized
+        page.items = outcome
+            .items
             .into_iter()
             .filter(|item| page_ids.contains(&item.id) && item.thread_root_id.is_none())
             .collect();
-        if preview_cleared && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+        if outcome.preview_cleared
+            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
         {
             let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
         }
@@ -3311,7 +3323,7 @@ impl MessengerEngine {
             Some(root_id),
         )
         .await?;
-        let (sanitized, preview_cleared) = rt.store.upsert_messages_batch_fenced(
+        let outcome = rt.store.upsert_messages_batch_fenced(
             room_id,
             read_fence,
             &page.items,
@@ -3320,14 +3332,21 @@ impl MessengerEngine {
             &edit_resolution.edit_checked_ids,
             &edit_resolution.failed_edit_targets,
         )?;
+        if outcome.generation_stale {
+            return Ok(TimelinePage {
+                items: Vec::new(),
+                next_batch: None,
+            });
+        }
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
             self.edit_refresh_notify.notify_one();
         }
         if rt.store.has_dirty_rooms().unwrap_or(false) {
             self.reconcile_notify.notify_one();
         }
-        page.items = sanitized;
-        if preview_cleared && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+        page.items = outcome.items;
+        if outcome.preview_cleared
+            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
         {
             let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
         }
@@ -3702,14 +3721,16 @@ impl MessengerEngine {
     }
 
     pub async fn leave_room(&self, room_id: RoomId) -> DomainResult<()> {
+        // Hold `call_lock` across call leave + remote room leave + local cleanup so a
+        // concurrent `join_call` cannot publish call membership in the gap between
+        // leaving the call and departing the room.
+        let _call_guard = self.call_lock.lock().await;
         let rt = self.require_runtime().await?;
-        // Best-effort leave any active call in this room before departing so our device's
-        // `org.matrix.msc3401.call.member` state is cleared while we still hold membership.
-        let _ = self.leave_call(room_id).await;
+        let _ = self.leave_call_locked(room_id, None).await;
         rt.matrix.leave_room(room_id).await?;
         rt.matrix.clear_room_in_memory_cache(room_id).await;
-        // If `leave_call` failed transiently before `leave_room` succeeded, drop the stale
-        // `active_calls` handle now under strict `runtime -> active_calls` lock ordering.
+        // If `leave_call_locked` failed transiently before `leave_room` succeeded, drop the
+        // stale `active_calls` handle now under strict `runtime -> active_calls` lock ordering.
         let stale_call = {
             let rt_guard = self.runtime.read().await;
             if rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
@@ -4034,10 +4055,22 @@ impl MessengerEngine {
 
     pub async fn leave_call(&self, room_id: RoomId) -> DomainResult<()> {
         let _call_guard = self.call_lock.lock().await;
-        self.leave_call_locked(room_id).await
+        self.leave_call_locked(room_id, None).await
     }
 
-    async fn leave_call_locked(&self, room_id: RoomId) -> DomainResult<()> {
+    /// Leaves the active call in `room_id` ONLY if the currently installed call matches
+    /// `join_token` (so a stale/cancelled join rollback can never tear down a newer
+    /// replacement join's membership or heartbeat).
+    pub async fn leave_call_attempt(&self, room_id: RoomId, join_token: &str) -> DomainResult<()> {
+        let _call_guard = self.call_lock.lock().await;
+        self.leave_call_locked(room_id, Some(join_token)).await
+    }
+
+    async fn leave_call_locked(
+        &self,
+        room_id: RoomId,
+        expected_join_token: Option<&str>,
+    ) -> DomainResult<()> {
         // Atomically snapshot `rt` AND remove `call` under strict `runtime -> active_calls`
         // lock ordering so `leave_call` can never pair an ended session's call handle with
         // a newly signed-in account's runtime or bearer.
@@ -4046,7 +4079,16 @@ impl MessengerEngine {
             let Some(rt) = rt_guard.clone() else {
                 return Ok(());
             };
-            let Some(call) = self.active_calls.write().await.remove(&room_id) else {
+            let mut calls = self.active_calls.write().await;
+            if let Some(expected) = expected_join_token {
+                let matches = calls
+                    .get(&room_id)
+                    .is_some_and(|entry| entry.creds.join_token == expected);
+                if !matches {
+                    return Ok(());
+                }
+            }
+            let Some(call) = calls.remove(&room_id) else {
                 return Ok(());
             };
             (rt, call)
@@ -4061,7 +4103,11 @@ impl MessengerEngine {
             // can never inherit a previous session's failed call handle).
             let rt_guard = self.runtime.read().await;
             if rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
-                self.active_calls.write().await.insert(room_id, call);
+                self.active_calls
+                    .write()
+                    .await
+                    .entry(room_id)
+                    .or_insert(call);
             }
             return Err(err);
         }
@@ -4082,9 +4128,16 @@ impl MessengerEngine {
         rt.matrix.send_call_notify(room_id, call_id, is_video).await
     }
 
-    pub async fn decline_call(&self, room_id: RoomId, call_id: &str) -> DomainResult<MessageId> {
+    pub async fn decline_call(
+        &self,
+        room_id: RoomId,
+        notification_event_id: MessageId,
+        call_id: Option<&str>,
+    ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
-        rt.matrix.decline_call(room_id, call_id).await
+        rt.matrix
+            .decline_call(room_id, notification_event_id, call_id)
+            .await
     }
 
     // ---- Viewer & Native Push ----

@@ -1562,7 +1562,10 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
 
     let sent_notify = ops.send_call_notify(room, "call-42", true).await.unwrap();
     assert_eq!(sent_notify, notify_ev);
-    let sent_decline = ops.decline_call(room, "call-42").await.unwrap();
+    let sent_decline = ops
+        .decline_call(room, notify_ev, Some("call-42"))
+        .await
+        .unwrap();
     assert_eq!(sent_decline, decline_ev);
 
     let reqs = recorded.lock().unwrap();
@@ -1575,6 +1578,8 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
     );
     let notify_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
     assert_eq!(notify_body["notification_type"], "ring");
+    assert!(notify_body["sender_ts"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(notify_body["lifetime"], 60_000);
     assert_eq!(notify_body["m.call.intent"], "video");
     assert_eq!(notify_body["m.mentions"]["room"], true);
     assert_eq!(notify_body["call_id"], "call-42");
@@ -1586,7 +1591,72 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
             .contains("/send/org.matrix.msc4310.rtc.decline/")
     );
     let decline_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(decline_body["m.relates_to"]["rel_type"], "m.reference");
+    assert_eq!(
+        decline_body["m.relates_to"]["event_id"],
+        codec.format_event(notify_ev)
+    );
     assert_eq!(decline_body["call_id"], "call-42");
+
+    // Verify `parse_incoming_call_ring` enforces notification_type == "ring" and lifetime expiry.
+    assert!(
+        alkemio_matrix::parse_incoming_call_ring(
+            room,
+            peer,
+            notify_ev,
+            alkemio_matrix::calls::RTC_NOTIFICATION_EVENT,
+            10_000,
+            &json!({ "notification_type": "notification", "sender_ts": 10_000, "lifetime": 60_000 }),
+            15_000,
+        )
+        .is_none(),
+        "non-ring notification_type must not trigger ringing call"
+    );
+    assert!(
+        alkemio_matrix::parse_incoming_call_ring(
+            room,
+            peer,
+            notify_ev,
+            alkemio_matrix::calls::RTC_NOTIFICATION_EVENT,
+            10_000,
+            &json!({ "notification_type": "ring", "sender_ts": 10_000, "lifetime": 5_000 }),
+            15_000,
+        )
+        .is_none(),
+        "expired ring (now >= sender_ts + lifetime) must be dropped"
+    );
+    assert!(
+        alkemio_matrix::parse_incoming_call_ring(
+            room,
+            peer,
+            notify_ev,
+            alkemio_matrix::calls::RTC_NOTIFICATION_EVENT,
+            10_000,
+            &json!({ "notification_type": "ring", "sender_ts": 10_000, "lifetime": 0 }),
+            10_000,
+        )
+        .is_none(),
+        "non-positive lifetime must be rejected"
+    );
+    let valid_ring = alkemio_matrix::parse_incoming_call_ring(
+        room,
+        peer,
+        notify_ev,
+        alkemio_matrix::calls::RTC_NOTIFICATION_EVENT,
+        10_000,
+        &json!({
+            "notification_type": "ring",
+            "sender_ts": 10_000,
+            "lifetime": 30_000,
+            "m.call.intent": "video",
+            "call_id": "call-42"
+        }),
+        20_000,
+    )
+    .expect("fresh valid ring should parse");
+    assert!(valid_ring.is_video);
+    assert_eq!(valid_ring.expires_at_ms, 40_000);
+    assert_eq!(valid_ring.call_id, "call-42");
 
     // Verify `parse_call_member_state` across flat MSC4143, legacy memberships, empty leave, and expiry.
     let flat = json!({

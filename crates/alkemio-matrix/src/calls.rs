@@ -192,6 +192,7 @@ impl<'a> CallOps<'a> {
             jwt: prepared.jwt,
             delayed_leave_id: Some(delay_resp.delay_id),
             member_state_key: state_key,
+            join_token: Uuid::new_v4().to_string(),
         })
     }
 
@@ -249,8 +250,9 @@ impl<'a> CallOps<'a> {
         Ok(())
     }
 
-    /// Sends an `org.matrix.msc4075.rtc.notification` ring event so peers in the room receive
-    /// a live incoming-call prompt (and VoIP push once `alkem-io/server-go#265` lands).
+    /// Sends an MSC4075-compliant `org.matrix.msc4075.rtc.notification` ring event (including
+    /// `sender_ts`, `notification_type`, `lifetime`, `m.call.intent`, and `m.mentions`) so peers
+    /// using Matrix JS SDK / Element X / Alkemio Messenger receive a valid incoming-call ring.
     pub async fn send_call_notify(
         &self,
         room_id: RoomId,
@@ -266,8 +268,13 @@ impl<'a> CallOps<'a> {
             txn_id
         );
         let intent = if is_video { "video" } else { "audio" };
+        let sender_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let body = json!({
             "notification_type": "ring",
+            "sender_ts": sender_ts,
             "m.mentions": { "room": true },
             "m.call.intent": intent,
             "call_id": call_id,
@@ -277,8 +284,14 @@ impl<'a> CallOps<'a> {
         self.codec.parse_event(&resp.event_id)
     }
 
-    /// Sends an `org.matrix.msc4310.rtc.decline` event to decline an incoming call.
-    pub async fn decline_call(&self, room_id: RoomId, call_id: &str) -> DomainResult<MessageId> {
+    /// Sends an MSC4310-compliant `org.matrix.msc4310.rtc.decline` event referencing the
+    /// incoming ring notification event ID via `m.relates_to` (`m.reference`).
+    pub async fn decline_call(
+        &self,
+        room_id: RoomId,
+        notification_event_id: MessageId,
+        call_id: Option<&str>,
+    ) -> DomainResult<MessageId> {
         let matrix_room_id = self.codec.format_room(room_id);
         let txn_id = Uuid::new_v4();
         let path = format!(
@@ -287,7 +300,15 @@ impl<'a> CallOps<'a> {
             encode_seg(RTC_DECLINE_EVENT),
             txn_id
         );
-        let body = json!({ "call_id": call_id });
+        let mut body = json!({
+            "m.relates_to": {
+                "rel_type": "m.reference",
+                "event_id": self.codec.format_event(notification_event_id),
+            }
+        });
+        if let Some(cid) = call_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["call_id"] = json!(cid);
+        }
         let resp: SendEventResp = self.http.put_json(&path, &body).await?;
         self.codec.parse_event(&resp.event_id)
     }

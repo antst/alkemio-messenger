@@ -258,6 +258,16 @@ pub struct RoomReadFence {
     pub read_ticket: i64,
 }
 
+/// Result of a generation/read-fenced batch message upsert.
+#[derive(Debug, Clone)]
+pub struct FencedBatchOutcome {
+    pub items: Vec<TimelineItem>,
+    pub preview_cleared: bool,
+    /// True when the caller captured `Some(expected_gen)` before a leave/rejoin or
+    /// Virtual Contributor conversation reset bumped `rooms.membership_gen`.
+    pub generation_stale: bool,
+}
+
 /// Snapshot of a pending background `/m.replace` edit refresh executed outside `reconcile_lock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingEditRefresh {
@@ -3001,7 +3011,7 @@ impl LocalStore {
         let empty_edits = HashMap::new();
         let empty_originals = HashMap::new();
         let empty_checked = HashSet::new();
-        self.upsert_messages_batch_fenced_inner(
+        let outcome = self.upsert_messages_batch_fenced_inner(
             first.room_id,
             None,
             items,
@@ -3012,7 +3022,8 @@ impl LocalStore {
             &[],
             &[],
             &[],
-        )
+        )?;
+        Ok((outcome.items, outcome.preview_cleared))
     }
 
     /// Fenced variant of [`LocalStore::upsert_messages_batch`] used by `fetch_room_history` and
@@ -3042,7 +3053,7 @@ impl LocalStore {
         unedited_originals: &HashMap<MessageId, TimelineItem>,
         edit_checked_ids: &HashSet<MessageId>,
         failed_edit_targets: &[MessageId],
-    ) -> DomainResult<(Vec<TimelineItem>, bool)> {
+    ) -> DomainResult<FencedBatchOutcome> {
         self.upsert_messages_batch_fenced_inner(
             room_id,
             Some(fence),
@@ -3074,7 +3085,7 @@ impl LocalStore {
         page_relation_links: &[(MessageId, MessageId, bool)],
         redacted_reactions: &[MessageId],
         explicit_redactions: &[MessageId],
-    ) -> DomainResult<(Vec<TimelineItem>, bool)> {
+    ) -> DomainResult<FencedBatchOutcome> {
         self.upsert_messages_batch_fenced_inner(
             room_id,
             Some(fence),
@@ -3102,43 +3113,66 @@ impl LocalStore {
         page_relation_links: &[(MessageId, MessageId, bool)],
         redacted_reactions: &[MessageId],
         explicit_redactions: &[MessageId],
-    ) -> DomainResult<(Vec<TimelineItem>, bool)> {
+    ) -> DomainResult<FencedBatchOutcome> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        if let Some(f) = fence {
+            match f.membership_gen {
+                Some(expected_gen) => {
+                    if !room_membership_gen_matches_on(&tx, &room_key, expected_gen)? {
+                        return Ok(FencedBatchOutcome {
+                            items: Vec::new(),
+                            preview_cleared: false,
+                            generation_stale: true,
+                        });
+                    }
+                }
+                None => {
+                    if items.is_empty() {
+                        return Ok(FencedBatchOutcome {
+                            items: Vec::new(),
+                            preview_cleared: false,
+                            generation_stale: false,
+                        });
+                    }
+                    let mut sanitized =
+                        sanitize_slice_on(&tx, items, applied_edit_ids, unedited_originals, &[])?;
+                    if !explicit_redactions.is_empty() {
+                        let red_set: HashSet<MessageId> =
+                            explicit_redactions.iter().copied().collect();
+                        for it in &mut sanitized {
+                            if red_set.contains(&it.id) {
+                                it.content = MessageContent::Redacted;
+                                it.is_edited = false;
+                            } else if let Some(&edit_id) = applied_edit_ids.get(&it.id)
+                                && red_set.contains(&edit_id)
+                                && let Some(orig) = unedited_originals.get(&it.id)
+                            {
+                                *it = orig.clone();
+                            }
+                        }
+                    }
+                    hydrate_timeline_items_on(&tx, &mut sanitized)?;
+                    return Ok(FencedBatchOutcome {
+                        items: sanitized,
+                        preview_cleared: false,
+                        generation_stale: false,
+                    });
+                }
+            }
+        }
         if items.is_empty()
             && failed_edit_targets.is_empty()
             && page_relation_links.is_empty()
             && redacted_reactions.is_empty()
             && explicit_redactions.is_empty()
         {
-            return Ok((Vec::new(), false));
-        }
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(sql_err)?;
-        let room_key = room_id.0.to_string();
-        if let Some(f) = fence {
-            let gen_valid = match f.membership_gen {
-                Some(expected_gen) => room_membership_gen_matches_on(&tx, &room_key, expected_gen)?,
-                None => false,
-            };
-            if !gen_valid {
-                let mut sanitized =
-                    sanitize_slice_on(&tx, items, applied_edit_ids, unedited_originals, &[])?;
-                if !explicit_redactions.is_empty() {
-                    let red_set: HashSet<MessageId> = explicit_redactions.iter().copied().collect();
-                    for it in &mut sanitized {
-                        if red_set.contains(&it.id) {
-                            it.content = MessageContent::Redacted;
-                            it.is_edited = false;
-                        } else if let Some(&edit_id) = applied_edit_ids.get(&it.id)
-                            && red_set.contains(&edit_id)
-                            && let Some(orig) = unedited_originals.get(&it.id)
-                        {
-                            *it = orig.clone();
-                        }
-                    }
-                }
-                hydrate_timeline_items_on(&tx, &mut sanitized)?;
-                return Ok((sanitized, false));
-            }
+            return Ok(FencedBatchOutcome {
+                items: Vec::new(),
+                preview_cleared: false,
+                generation_stale: false,
+            });
         }
         for &(rel_id, target_id, is_reaction) in page_relation_links {
             tx.execute(
@@ -3306,7 +3340,11 @@ impl LocalStore {
         }
         hydrate_timeline_items_on(&tx, &mut sanitized)?;
         tx.commit().map_err(sql_err)?;
-        Ok((sanitized, preview_cleared))
+        Ok(FencedBatchOutcome {
+            items: sanitized,
+            preview_cleared,
+            generation_stale: false,
+        })
     }
 
     /// Captures `(membership_gen, write_seq, fg_edit_commit_seq)` atomically BEFORE issuing a
@@ -8082,7 +8120,9 @@ mod tests {
         let empty_origs = HashMap::new();
         let empty_checked = HashSet::new();
         let cold_item = sample_echo(room_id, MessageId(Uuid::new_v4()), "cold absent read");
-        let (cold_out, _) = store
+        let FencedBatchOutcome {
+            items: cold_out, ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 cold_absent_fence,
@@ -8112,7 +8152,7 @@ mod tests {
         let edit2_id = MessageId(Uuid::new_v4());
         let read2_edits = HashMap::from([(msg_id, edit2_id)]);
         let checked_msg = HashSet::from([msg_id]);
-        let (r2_out, _) = store
+        let FencedBatchOutcome { items: r2_out, .. } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 fence2,
@@ -8129,7 +8169,7 @@ mod tests {
             Some(msg_id),
             "cold thread/history write with edit_id must persist E -> M relation link"
         );
-        let (r1_out, _) = store
+        let FencedBatchOutcome { items: r1_out, .. } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 fence1,
@@ -8150,7 +8190,9 @@ mod tests {
         //     MUST preserve SQLite's existing `applied_edit_id = edit2_id` untouched so redacting
         //     `edit2_id` afterwards STILL scrubs the parent row cleanly!
         let fence_failed = store.snapshot_room_read_fence(room_id).unwrap();
-        let (failed_out, _) = store
+        let FencedBatchOutcome {
+            items: failed_out, ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 fence_failed,
@@ -8182,7 +8224,10 @@ mod tests {
             "redacting applied edit must suppress deleted edit body in place"
         );
         assert!(store.has_pending_edit_refreshes().unwrap());
-        let (fallback_after_redact, _) = store
+        let FencedBatchOutcome {
+            items: fallback_after_redact,
+            ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 fence1,
@@ -8461,7 +8506,11 @@ mod tests {
         let mut wire_redacted_edit = sample_echo(room_id, hist_edit_id, "");
         wire_redacted_edit.content = MessageContent::Redacted;
         let hist_redact_fence = store.snapshot_room_read_fence(room_id).unwrap();
-        let (_, hist_preview_cleared) = store
+        let FencedBatchOutcome {
+            items: _,
+            preview_cleared: hist_preview_cleared,
+            ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 hist_redact_fence,
@@ -8523,7 +8572,7 @@ mod tests {
         let mut wire_same_page_redacted_edit = sample_echo(room_id, same_page_edit_id, "");
         wire_same_page_redacted_edit.content = MessageContent::Redacted;
         let sp_503_fence = store.snapshot_room_read_fence(room_id).unwrap();
-        let (sp_out, _) = store
+        let FencedBatchOutcome { items: sp_out, .. } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 sp_503_fence,
@@ -8590,7 +8639,11 @@ mod tests {
             .unwrap();
         // Page contains ZERO TimelineItems — ONLY the explicit `m.room.redaction` targeting `exp_edit_id`!
         let exp_page_fence = store.snapshot_room_read_fence(room_id).unwrap();
-        let (exp_out, exp_preview_cleared) = store
+        let FencedBatchOutcome {
+            items: exp_out,
+            preview_cleared: exp_preview_cleared,
+            ..
+        } = store
             .upsert_messages_batch_fenced_with_page_events(
                 room_id,
                 exp_page_fence,
@@ -8760,7 +8813,9 @@ mod tests {
             reacted_by_me: true,
             my_reaction_event_id: Some(rxn_keep_peer),
         }];
-        let (delayed_out, _) = store
+        let FencedBatchOutcome {
+            items: delayed_out, ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 delayed_rxn_fence,
@@ -8906,7 +8961,9 @@ mod tests {
             reacted_by_me: false,
             my_reaction_event_id: None,
         }];
-        let (cur_sp_out, _) = store
+        let FencedBatchOutcome {
+            items: cur_sp_out, ..
+        } = store
             .upsert_messages_batch_fenced_with_page_events(
                 room_id,
                 cur_sp_fence,
@@ -8937,7 +8994,10 @@ mod tests {
             reacted_by_me: true,
             my_reaction_event_id: Some(sp_rxn_event_id),
         }];
-        let (older_sp_out, _) = store
+        let FencedBatchOutcome {
+            items: older_sp_out,
+            ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 older_sp_fence,
@@ -9241,7 +9301,9 @@ mod tests {
         // Also simulate a legacy pre-existing row in SQLite that had `is_edited: true` inside
         // a redacted placeholder (`applied_edit_id = NULL`), plus parent tombstone in place.
         let stale_pre_redact = sample_echo(room_id, overlap_id, "SECRET PRE-REDACTION BODY");
-        let (early_out, _) = store
+        let FencedBatchOutcome {
+            items: early_out, ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 overlap_fence_early,
@@ -9259,7 +9321,10 @@ mod tests {
         );
         // Also verify tombstone fallback even when the cached row was deleted/missing:
         store.delete_message(overlap_id).unwrap();
-        let (early_out_deleted_row, _) = store
+        let FencedBatchOutcome {
+            items: early_out_deleted_row,
+            ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 overlap_fence_early,
@@ -9362,7 +9427,7 @@ mod tests {
         let orig_fallback = sample_echo(room_id, msg_id, "safe original");
         let applied_edits = HashMap::from([(msg_id, edit_id)]);
         let originals = HashMap::from([(msg_id, orig_fallback)]);
-        let (r3_out, _) = store
+        let FencedBatchOutcome { items: r3_out, .. } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 fence3,
@@ -9921,8 +9986,9 @@ mod tests {
         assert_eq!(reset_room.last_message_preview, None);
         assert_eq!(reset_room.last_message_ts_ms, None);
 
-        // Pre-reset history read MUST be fenced out by bumped `membership_gen`.
-        let (_, committed) = store
+        // Pre-reset history read MUST be fenced out by bumped `membership_gen`, returning
+        // `generation_stale = true` and zero stale items.
+        let outcome = store
             .upsert_messages_batch_fenced(
                 dm_id,
                 pre_reset_fence,
@@ -9933,7 +9999,8 @@ mod tests {
                 &[],
             )
             .unwrap();
-        assert!(!committed);
+        assert!(outcome.generation_stale);
+        assert!(outcome.items.is_empty());
         assert!(store.list_timeline(dm_id, None, 20).unwrap().is_empty());
     }
 

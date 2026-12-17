@@ -192,10 +192,12 @@ pub enum FfiCoreEvent {
         is_video: bool,
         event_id: String,
         timestamp_ms: i64,
+        expires_at_ms: i64,
     },
     CallDeclined {
         room_id: String,
         decliner_id: String,
+        notification_event_id: Option<String>,
         call_id: String,
     },
     Error {
@@ -1146,6 +1148,7 @@ pub struct FfiLiveKitJoin {
     pub call_id: String,
     pub livekit_url: String,
     pub jwt: String,
+    pub join_token: String,
 }
 
 impl From<LiveKitJoinCredentials> for FfiLiveKitJoin {
@@ -1155,6 +1158,7 @@ impl From<LiveKitJoinCredentials> for FfiLiveKitJoin {
             call_id: c.call_id,
             livekit_url: c.livekit_url,
             jwt: c.jwt,
+            join_token: c.join_token,
         }
     }
 }
@@ -1939,6 +1943,16 @@ impl AlkemioClient {
         Ok(())
     }
 
+    pub async fn leave_call_attempt(
+        &self,
+        room_uuid: String,
+        join_token: String,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine.leave_call_attempt(room_id, &join_token).await?;
+        Ok(())
+    }
+
     pub async fn send_call_notify(
         &self,
         room_uuid: String,
@@ -1956,10 +1970,18 @@ impl AlkemioClient {
     pub async fn decline_call(
         &self,
         room_uuid: String,
-        call_id: String,
+        notification_event_uuid: String,
+        call_id: Option<String>,
     ) -> Result<String, FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
-        let id = self.engine.decline_call(room_id, &call_id).await?;
+        let notification_event_id = MessageId(parse_uuid(
+            &notification_event_uuid,
+            "notification_event_uuid",
+        )?);
+        let id = self
+            .engine
+            .decline_call(room_id, notification_event_id, call_id.as_deref())
+            .await?;
         Ok(id.0.to_string())
     }
 
@@ -2016,14 +2038,17 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             is_video: c.is_video,
             event_id: c.event_id.0.to_string(),
             timestamp_ms: c.timestamp_ms,
+            expires_at_ms: c.expires_at_ms,
         }),
         CoreEvent::CallDeclined {
             room_id,
             decliner_id,
+            notification_event_id,
             call_id,
         } => Some(FfiCoreEvent::CallDeclined {
             room_id: room_id.0.to_string(),
             decliner_id: decliner_id.0.to_string(),
+            notification_event_id: notification_event_id.map(|id| id.0.to_string()),
             call_id,
         }),
         CoreEvent::Error { message } => Some(FfiCoreEvent::Error { message }),

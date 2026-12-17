@@ -155,6 +155,10 @@ pub struct LiveKitJoinCredentials {
     pub jwt: String,
     pub delayed_leave_id: Option<String>,
     pub member_state_key: String,
+    /// Unique token identifying this specific `join_call` attempt so stale join rollbacks
+    /// can leave ONLY their own attempt without tearing down a newer replacement join.
+    #[serde(default)]
+    pub join_token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +180,8 @@ pub struct IncomingCall {
     pub is_video: bool,
     pub event_id: MessageId,
     pub timestamp_ms: i64,
+    /// Absolute Unix epoch timestamp (ms) at which this ring expires (`base_ts + lifetime`).
+    pub expires_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

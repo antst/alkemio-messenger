@@ -17842,3 +17842,268 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
     engine.shutdown().await.unwrap();
     srv.abort();
 }
+
+#[tokio::test]
+async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_reset_history() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let msg_id = MessageId(Uuid::new_v4());
+    let server_name = format!("127.0.0.1:{port}");
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+
+    let delay_counter = Arc::new(AtomicUsize::new(0));
+    let send_delay_hits = Arc::new(AtomicUsize::new(0));
+    let left_room = Arc::new(AtomicBool::new(false));
+    let leave_entered = Arc::new(tokio::sync::Notify::new());
+    let release_leave = Arc::new(tokio::sync::Notify::new());
+    let history_entered = Arc::new(tokio::sync::Notify::new());
+    let release_history = Arc::new(tokio::sync::Notify::new());
+
+    let delay_counter_s = delay_counter.clone();
+    let send_delay_s = send_delay_hits.clone();
+    let left_room_s = left_room.clone();
+    let leave_entered_s = leave_entered.clone();
+    let release_leave_s = release_leave.clone();
+    let history_entered_s = history_entered.clone();
+    let release_history_s = release_history.clone();
+    let base_str = base.to_string();
+    let room_id_str = room_id.0.to_string();
+    let ev_str = codec.format_event(msg_id);
+    let peer_str = codec.format_user(peer);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let delay_counter = delay_counter_s.clone();
+            let send_delay = send_delay_s.clone();
+            let left_room = left_room_s.clone();
+            let leave_entered = leave_entered_s.clone();
+            let release_leave = release_leave_s.clone();
+            let history_entered = history_entered_s.clone();
+            let release_history = release_history_s.clone();
+            let base_str = base_str.clone();
+            let room_id_str = room_id_str.clone();
+            let ev_str = ev_str.clone();
+            let peer_str = peer_str.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, resp_body) = if path.contains("/rtc/transports") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"rtc_transports":[{{"type":"livekit","livekit_service_url":"{base_str}lk/"}}]}}"#
+                        ),
+                    )
+                } else if path.contains("/openid/request_token") {
+                    (
+                        "200 OK",
+                        r#"{"access_token":"oid","token_type":"Bearer","matrix_server_name":"test","expires_in":3600}"#
+                            .to_string(),
+                    )
+                } else if path.contains("/lk/sfu/get") {
+                    if left_room.load(Ordering::SeqCst) {
+                        (
+                            "403 Forbidden",
+                            r#"{"errcode":"M_FORBIDDEN","error":"not in room"}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"url":"wss://lk.test","jwt":"jwt-token"}"#.to_string(),
+                        )
+                    }
+                } else if path.contains("/state/org.matrix.msc3401.call.member/") {
+                    if left_room.load(Ordering::SeqCst) {
+                        (
+                            "403 Forbidden",
+                            r#"{"errcode":"M_FORBIDDEN","error":"left room"}"#.to_string(),
+                        )
+                    } else {
+                        ("200 OK", r#"{"event_id":"$cm"}"#.to_string())
+                    }
+                } else if path.contains("/delayed_event/org.matrix.msc3401.call.member/") {
+                    let id = delay_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    ("200 OK", format!(r#"{{"delay_id":"delay-{id}"}}"#))
+                } else if path.contains("/delayed_events/") && path.ends_with("/send") {
+                    send_delay.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", "{}".to_string())
+                } else if path.contains("/delayed_events/") {
+                    ("200 OK", "{}".to_string())
+                } else if path.ends_with("/leave") {
+                    leave_entered.notify_one();
+                    release_leave.notified().await;
+                    left_room.store(true, Ordering::SeqCst);
+                    ("200 OK", "{}".to_string())
+                } else if path.contains("/messages") {
+                    history_entered.notify_one();
+                    release_history.notified().await;
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"chunk":[{{"type":"m.room.message","event_id":"{ev_str}","sender":"{peer_str}","origin_server_ts":1000,"content":{{"msgtype":"m.text","body":"deleted pre-reset message"}}}}],"end":"prev-tok"}}"#
+                        ),
+                    )
+                } else if path == "/graphql" {
+                    (
+                        "200 OK",
+                        format!(r#"{{"data":{{"resetConversation":{{"id":"{room_id_str}"}}}}}}"#),
+                    )
+                } else {
+                    ("200 OK", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-m3-r2".into()),
+            access_token: "at-m3-r2".into(),
+            refresh_token: Some("rt-m3-r2".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        me,
+    );
+    let acct_store = alkemio_store::LocalStore::open(&acct_dir, 1024 * 1024).unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Guide".into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "G".into(),
+            avatar_color_index: 1,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: Some(1000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: Some(peer),
+            is_virtual_contributor: true,
+            active_call_id: None,
+            active_call_participants: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+
+    // Finding #7: in-flight `fetch_room_history` started BEFORE VC reset MUST return an empty
+    // page (never the pre-reset messages) once `reset_virtual_contributor_conversation` completes.
+    let eng_hist = engine.clone();
+    let hist_task =
+        tokio::spawn(async move { eng_hist.fetch_room_history(room_id, None, 20).await });
+    history_entered.notified().await;
+    engine
+        .reset_virtual_contributor_conversation(room_id)
+        .await
+        .unwrap();
+    release_history.notify_one();
+    let stale_page = hist_task.await.unwrap().unwrap();
+    assert!(
+        stale_page.items.is_empty(),
+        "pre-reset history response must not return deleted messages"
+    );
+    assert_eq!(stale_page.next_batch, None);
+    assert!(
+        engine
+            .cached_timeline(room_id, None, 20)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Finding #1: stale `leave_call_attempt` using old `join_token` MUST NOT tear down replacement join.
+    let creds1 = engine.join_call(room_id, "call-1").await.unwrap();
+    let creds2 = engine.join_call(room_id, "call-2").await.unwrap();
+    assert_ne!(creds1.join_token, creds2.join_token);
+    let sends_before = send_delay_hits.load(Ordering::SeqCst);
+    engine
+        .leave_call_attempt(room_id, &creds1.join_token)
+        .await
+        .unwrap();
+    assert_eq!(
+        send_delay_hits.load(Ordering::SeqCst),
+        sends_before,
+        "stale join_token leave must be a no-op and keep replacement call active"
+    );
+    // Matching `creds2.join_token` DOES leave the active call.
+    engine
+        .leave_call_attempt(room_id, &creds2.join_token)
+        .await
+        .unwrap();
+    assert_eq!(send_delay_hits.load(Ordering::SeqCst), sends_before + 1);
+
+    // Finding #2: `leave_room` holds `call_lock` across `/leave`, fencing out a concurrent `join_call`.
+    let eng_leave = engine.clone();
+    let leave_task = tokio::spawn(async move { eng_leave.leave_room(room_id).await });
+    leave_entered.notified().await;
+    let eng_join = engine.clone();
+    let join_task = tokio::spawn(async move { eng_join.join_call(room_id, "race-call").await });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(
+        !join_task.is_finished(),
+        "join_call must block behind leave_room's call_lock until room departure finishes"
+    );
+    release_leave.notify_one();
+    leave_task.await.unwrap().unwrap();
+    let join_res = join_task.await.unwrap();
+    assert!(
+        join_res.is_err(),
+        "join_call serialized after leave_room must fail cleanly, got {join_res:?}"
+    );
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}
