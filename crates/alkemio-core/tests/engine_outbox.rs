@@ -13461,6 +13461,35 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
             };
             return (200, serde_json::to_vec(&json!({ "chunk": chunk })).unwrap());
         }
+        if req.path.contains("/relations/")
+            && req.path.contains(&reply_id_enc)
+            && req.path.contains("/m.replace")
+        {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [{
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(reply_edit_id),
+                        "sender": codec_srv.format_user(peer),
+                        "origin_server_ts": 4000,
+                        "content": {
+                            "msgtype": "m.text",
+                            "body": "* edited thread reply",
+                            "m.new_content": {
+                                "msgtype": "m.text",
+                                "body": "edited thread reply"
+                            },
+                            "m.relates_to": {
+                                "rel_type": "m.replace",
+                                "event_id": codec_srv.format_event(reply_id)
+                            }
+                        }
+                    }]
+                }))
+                .unwrap(),
+            );
+        }
         if req.path.contains("/event/") && req.path.contains(&reply_id_enc) {
             let ev = json!({
                 "type": "m.room.message",
@@ -13659,6 +13688,20 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
         }])
         .unwrap();
 
+    // 0. Cold thread load (empty SQLite `messages` cache, BEFORE any `fetch_room_history` call!)
+    //    MUST still resolve the edited thread reply via `/relations/{reply_id}/m.replace`!
+    let cold_thread_page = engine
+        .fetch_thread_replies(room_id, orig_id, None, 20)
+        .await
+        .unwrap();
+    assert_eq!(cold_thread_page.items.len(), 1);
+    assert_eq!(cold_thread_page.items[0].id, reply_id);
+    assert!(cold_thread_page.items[0].is_edited);
+    assert!(
+        matches!(&cold_thread_page.items[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "edited thread reply"),
+        "cold thread load with empty cache must still resolve edited thread replies"
+    );
+
     // 1. Newer history page contains ONLY `edit2_id` (ts=3000) and `reply_edit_id` (ts=4000)
     //    without their original messages -> `fetch_room_history` refreshes both targets
     //    authoritatively via `GET /event/{id}` and persists them without injecting out-of-page
@@ -13737,6 +13780,215 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
     assert!(
         matches!(&timeline_final[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "original text")
     );
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failing_replace_lookup_does_not_block_timeline_commit_and_retries_out_of_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let msg1_id = MessageId(Uuid::new_v4());
+    let msg2_id = MessageId(Uuid::new_v4());
+    let edit1_id = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+    let codec_srv = codec.clone();
+    let msg1_enc = msg1_id.0.to_string();
+    let fail_replace = Arc::new(AtomicBool::new(true));
+    let fail_replace_srv = fail_replace.clone();
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/messages") {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [
+                        {
+                            "type": "m.room.message",
+                            "event_id": codec_srv.format_event(msg2_id),
+                            "sender": codec_srv.format_user(peer),
+                            "origin_server_ts": 3000,
+                            "content": { "msgtype": "m.text", "body": "unrelated fresh message" }
+                        },
+                        {
+                            "type": "m.room.message",
+                            "event_id": codec_srv.format_event(edit1_id),
+                            "sender": codec_srv.format_user(peer),
+                            "origin_server_ts": 2000,
+                            "content": {
+                                "msgtype": "m.text",
+                                "body": "* msg1 edited",
+                                "m.new_content": { "msgtype": "m.text", "body": "msg1 edited" },
+                                "m.relates_to": {
+                                    "rel_type": "m.replace",
+                                    "event_id": codec_srv.format_event(msg1_id)
+                                }
+                            }
+                        },
+                        {
+                            "type": "m.room.message",
+                            "event_id": codec_srv.format_event(msg1_id),
+                            "sender": codec_srv.format_user(peer),
+                            "origin_server_ts": 1000,
+                            "content": { "msgtype": "m.text", "body": "msg1 original" }
+                        }
+                    ]
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/event/") && req.path.contains(&msg1_enc) {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "type": "m.room.message",
+                    "event_id": codec_srv.format_event(msg1_id),
+                    "sender": codec_srv.format_user(peer),
+                    "origin_server_ts": 1000,
+                    "content": { "msgtype": "m.text", "body": "msg1 original" }
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/relations/")
+            && req.path.contains(&msg1_enc)
+            && req.path.contains("/m.replace")
+        {
+            if fail_replace_srv.load(Ordering::SeqCst) {
+                return (
+                    503,
+                    b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"replace unavailable\"}".to_vec(),
+                );
+            }
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "chunk": [{
+                        "type": "m.room.message",
+                        "event_id": codec_srv.format_event(edit1_id),
+                        "sender": codec_srv.format_user(peer),
+                        "origin_server_ts": 2000,
+                        "content": {
+                            "msgtype": "m.text",
+                            "body": "* msg1 edited",
+                            "m.new_content": { "msgtype": "m.text", "body": "msg1 edited" },
+                            "m.relates_to": {
+                                "rel_type": "m.replace",
+                                "event_id": codec_srv.format_event(msg1_id)
+                            }
+                        }
+                    }]
+                }))
+                .unwrap(),
+            );
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-503-replace".into()),
+            access_token: "tok-503-replace".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    acct_store
+        .sync_rooms(&[alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Peer".into(),
+            topic: None,
+            avatar_mxc: None,
+            unread_count: 1,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        }])
+        .unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+
+    // 1. `/relations/{msg1}/m.replace` returns 503, yet BOTH already-fetched timeline messages
+    //    MUST commit immediately and `msg1` stays queued in `room_pending_edit_refreshes`!
+    engine.reconcile_pending_rooms().await.unwrap();
+    let tl_during_503 = engine.cached_timeline(room_id, None, 20).unwrap();
+    assert_eq!(
+        tl_during_503.len(),
+        2,
+        "503 on /m.replace must NOT abort already-fetched timeline commits"
+    );
+    assert!(tl_during_503.iter().any(|m| m.id == msg2_id));
+    assert!(!acct_store.has_dirty_rooms().unwrap());
+    assert!(acct_store.has_pending_edit_refreshes().unwrap());
+
+    // 2. Once `/relations/{msg1}/m.replace` recovers, the out-of-lock edit pass converges `msg1`
+    //    to `"msg1 edited"` cleanly!
+    fail_replace.store(false, Ordering::SeqCst);
+    engine.reconcile_pending_rooms().await.unwrap();
+    let tl_after = engine.cached_timeline(room_id, None, 20).unwrap();
+    let msg1 = tl_after.iter().find(|m| m.id == msg1_id).unwrap();
+    assert!(msg1.is_edited);
+    assert!(matches!(
+        &msg1.content,
+        alkemio_domain::MessageContent::Text(b) if b.plain == "msg1 edited"
+    ));
+    assert!(!acct_store.has_pending_edit_refreshes().unwrap());
 
     engine.shutdown().await.unwrap();
 }

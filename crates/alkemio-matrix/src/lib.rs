@@ -1006,6 +1006,27 @@ impl MatrixAdapter {
         self.messaging().fetch_event_info(room_id, event_id).await
     }
 
+    pub async fn fetch_event_authoritative(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+    ) -> DomainResult<FetchedEventInfo> {
+        self.messaging()
+            .fetch_event_authoritative(room_id, event_id)
+            .await
+    }
+
+    pub async fn fetch_latest_replacement(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+        expected_sender: ActorId,
+    ) -> DomainResult<Option<(MessageId, alkemio_domain::MessageContent)>> {
+        self.messaging()
+            .fetch_latest_replacement(room_id, target_id, expected_sender)
+            .await
+    }
+
     pub async fn fetch_messages(
         &self,
         room_id: RoomId,

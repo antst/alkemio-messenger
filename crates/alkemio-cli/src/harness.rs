@@ -638,11 +638,21 @@ async fn verify_party_logout_revoked(
     client_id: &str,
     timeout: Duration,
 ) -> DomainResult<()> {
-    if let Err(err) = logout_with_retry(&party.engine).await {
-        return Err(DomainError::Unavailable(format!(
-            "remote logout cleanup incomplete for {label} device_id={}: {err}",
-            party.device_id
-        )));
+    match tokio::time::timeout(timeout, logout_with_retry(&party.engine)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return Err(DomainError::Unavailable(format!(
+                "remote logout cleanup incomplete for {label} device_id={}: {err}",
+                party.device_id
+            )));
+        }
+        Err(_) => {
+            return Err(DomainError::Unavailable(format!(
+                "remote logout cleanup timed out after {}ms for {label} device_id={}",
+                timeout.as_millis(),
+                party.device_id
+            )));
+        }
     }
     if party.engine.restore_session().await?.is_some() {
         return Err(DomainError::Storage(format!(
@@ -823,13 +833,13 @@ struct PartyTeardownOutcome {
     logout_result: DomainResult<()>,
 }
 
-/// Runs a single party's `leave_room` (bounded by `leave_timeout`) followed immediately by its
-/// `logout` so two parties' teardown pipelines never block each other and a stalled `leave_room`
-/// still proceeds to logout once its timeout expires.
+/// Runs a single party's `leave_room` and `logout` phases, bounding EACH phase by `phase_timeout`
+/// so two parties' teardown pipelines never block each other and neither a stalled `leave_room`
+/// nor a stalled `/logout` can hang the harness indefinitely.
 async fn run_party_teardown<LeaveFut, LogoutFut>(
     label: &str,
     room_id: Option<RoomId>,
-    leave_timeout: Duration,
+    phase_timeout: Duration,
     leave_fn: impl FnOnce(RoomId) -> LeaveFut,
     logout_fn: impl FnOnce() -> LogoutFut,
 ) -> PartyTeardownOutcome
@@ -838,18 +848,24 @@ where
     LogoutFut: std::future::Future<Output = DomainResult<()>>,
 {
     let leave_error = match room_id {
-        Some(rid) => match tokio::time::timeout(leave_timeout, leave_fn(rid)).await {
+        Some(rid) => match tokio::time::timeout(phase_timeout, leave_fn(rid)).await {
             Ok(Ok(())) => None,
             Ok(Err(err)) => Some(format!("{label} leave_room({}): {err}", rid.0)),
             Err(_) => Some(format!(
                 "{label} leave_room({}) timed out after {}ms",
                 rid.0,
-                leave_timeout.as_millis()
+                phase_timeout.as_millis()
             )),
         },
         None => None,
     };
-    let logout_result = logout_fn().await;
+    let logout_result = match tokio::time::timeout(phase_timeout, logout_fn()).await {
+        Ok(res) => res,
+        Err(_) => Err(DomainError::Unavailable(format!(
+            "{label} logout timed out after {}ms",
+            phase_timeout.as_millis()
+        ))),
+    };
     PartyTeardownOutcome {
         leave_error,
         logout_result,
@@ -1661,6 +1677,52 @@ mod tests {
                 .is_some_and(|m| m.contains("timed out")),
             "expected alice leave timeout error, got {:?}",
             alice_td.leave_error
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_logout_is_bounded_and_does_not_block_other_party() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let room_id = RoomId(Uuid::new_v4());
+        let bob_done = Arc::new(AtomicBool::new(false));
+        let b_done = bob_done.clone();
+
+        let started = Instant::now();
+        let (alice_td, bob_td) = tokio::join!(
+            run_party_teardown(
+                "alice",
+                Some(room_id),
+                Duration::from_millis(80),
+                |_rid| async { Ok(()) },
+                std::future::pending::<DomainResult<()>>,
+            ),
+            run_party_teardown(
+                "bob",
+                Some(room_id),
+                Duration::from_millis(80),
+                |_rid| async { Ok(()) },
+                move || async move {
+                    b_done.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            ),
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled logout must time out promptly"
+        );
+        assert!(bob_done.load(Ordering::SeqCst));
+        assert!(bob_td.logout_result.is_ok());
+        assert!(
+            alice_td
+                .logout_result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("timed out")),
+            "expected alice logout timeout error, got {:?}",
+            alice_td.logout_result
         );
     }
 }

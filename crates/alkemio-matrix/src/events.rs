@@ -284,6 +284,10 @@ pub struct FetchedEventInfo {
     /// True when the fetched event is a redacted `m.reaction` (which `alkem-io/server-go`
     /// renders with `content: {}` so `parent_target` cannot be recovered from the event body).
     pub is_redacted_reaction: bool,
+    /// Event ID of the `m.replace` edit event whose content was applied to `item`, when known
+    /// (from `unsigned.m.relations.m.replace.event_id` or `/relations/{id}/m.replace`).
+    /// Used by `alkemio-store` to reject stale in-flight edit bodies if the edit was tombstoned.
+    pub applied_edit_event_id: Option<MessageId>,
 }
 
 /// Returns true when `ev` is a redacted `m.reaction` (which `alkem-io/server-go` renders
@@ -312,11 +316,23 @@ pub fn decode_fetched_event_info(
     let origin_server_ts = raw.get("origin_server_ts").and_then(Value::as_i64);
     let parent_target = extract_relation_parent_event(codec, raw).filter(|&p| p != event_id);
     let is_redacted_reaction = is_redacted_reaction_event(raw);
+    let applied_edit_event_id = item
+        .as_ref()
+        .filter(|it| it.is_edited && it.content != MessageContent::Redacted)
+        .and_then(|_| {
+            raw.get("unsigned")?
+                .get("m.relations")?
+                .get("m.replace")?
+                .get("event_id")?
+                .as_str()
+                .and_then(|s| codec.parse_event(s).ok())
+        });
     FetchedEventInfo {
         item,
         origin_server_ts,
         parent_target,
         is_redacted_reaction,
+        applied_edit_event_id,
     }
 }
 

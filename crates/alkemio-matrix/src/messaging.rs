@@ -194,14 +194,9 @@ impl<'a> MessagingOps<'a> {
         Ok(self.fetch_event_info(room_id, event_id).await?.item)
     }
 
-    /// Fetches a single room event via `/event/{event_id}` and decodes both timeline content
-    /// and relation/redaction metadata (including redacted `m.reaction` with empty `content: {}`).
-    ///
-    /// When `/event/{id}` returns a non-redacted message without a bundled
-    /// `unsigned.m.relations.m.replace` (current `alkem-io/server-go` `ReadConversationContext`
-    /// behavior), also queries `GET /relations/{event_id}/m.replace?dir=b&limit=5` so the
-    /// returned `TimelineItem` always reflects the server's latest non-redacted edit (or
-    /// unedited original when all edits were redacted).
+    /// Fetches a single room event via `/event/{event_id}` WITHOUT issuing any secondary
+    /// `/relations/.../m.replace` call (used inside the timeline reconciliation pass so slow
+    /// or failing edit lookups never block message delivery or hold `reconcile_lock`).
     pub async fn fetch_event_info(
         &self,
         room_id: RoomId,
@@ -215,27 +210,49 @@ impl<'a> MessagingOps<'a> {
             encode_seg(&event)
         );
         let raw: Value = self.http.get_json(&path).await?;
-        let mut info =
-            decode_fetched_event_info(self.codec, room_id, self.my_actor_id, event_id, &raw);
+        Ok(decode_fetched_event_info(
+            self.codec,
+            room_id,
+            self.my_actor_id,
+            event_id,
+            &raw,
+        ))
+    }
+
+    /// Fetches a single room event via `/event/{event_id}` and, when it returns a non-redacted
+    /// message without a bundled `unsigned.m.relations.m.replace` (current `alkem-io/server-go`
+    /// `ReadConversationContext` behavior), queries `GET /relations/{event_id}/m.replace?dir=b&limit=5`
+    /// so the returned `FetchedEventInfo` carries the server's latest non-redacted edit AND its
+    /// `applied_edit_event_id` for atomic tombstone checking.
+    pub async fn fetch_event_authoritative(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+    ) -> DomainResult<FetchedEventInfo> {
+        let mut info = self.fetch_event_info(room_id, event_id).await?;
         if let Some(ref mut item) = info.item
             && item.content != MessageContent::Redacted
             && !item.is_edited
-            && let Some(content) = self
+            && let Some((edit_id, content)) = self
                 .fetch_latest_replacement(room_id, item.id, item.sender_id)
                 .await?
         {
             item.content = content;
             item.is_edited = true;
+            info.applied_edit_event_id = Some(edit_id);
         }
         Ok(info)
     }
 
-    async fn fetch_latest_replacement(
+    /// Queries `GET /_matrix/client/v1/rooms/{room}/relations/{event}/m.replace?dir=b&limit=5`
+    /// and returns `Some((edit_event_id, MessageContent))` for the latest non-redacted edit
+    /// authored by `expected_sender`, or `None` if no active edit exists.
+    pub async fn fetch_latest_replacement(
         &self,
         room_id: RoomId,
         target_id: MessageId,
         expected_sender: ActorId,
-    ) -> DomainResult<Option<MessageContent>> {
+    ) -> DomainResult<Option<(MessageId, MessageContent)>> {
         let room = self.codec.format_room(room_id);
         let target = self.codec.format_event(target_id);
         let path = format!(
@@ -262,7 +279,7 @@ impl<'a> MessagingOps<'a> {
                 }
             }
         }
-        Ok(best.map(|(_, _, content)| content))
+        Ok(best.map(|(_, edit_id, content)| (edit_id, content)))
     }
 
     pub async fn fetch_messages(
