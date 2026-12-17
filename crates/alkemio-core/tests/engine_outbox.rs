@@ -619,6 +619,10 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -1242,6 +1246,10 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -8835,6 +8843,10 @@ async fn reconcile_preserves_concurrent_dirty_room_and_target_revisions() {
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -9459,6 +9471,10 @@ async fn stale_reconcile_cannot_clear_or_overwrite_rejoined_room_membership_gene
         fully_read_up_to_ts_ms: None,
         peer_read_event_id: None,
         peer_read_up_to_ts_ms: None,
+        direct_peer_id: None,
+        is_virtual_contributor: false,
+        active_call_id: None,
+        active_call_participants: vec![],
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -9675,6 +9691,10 @@ async fn overlapping_reconcile_pending_rooms_passes_are_serialized() {
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -9988,6 +10008,10 @@ async fn pre_redaction_messages_response_cannot_restore_redacted_preview_or_body
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10126,6 +10150,10 @@ async fn late_forbidden_cannot_erase_newer_dirty_target_in_same_membership_gener
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10294,6 +10322,10 @@ async fn manual_reconcile_cancels_on_same_actor_relogin_and_cannot_commit_stale_
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10744,6 +10776,10 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -11429,6 +11465,10 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -11908,6 +11948,10 @@ async fn stale_background_reconcile_does_not_overwrite_newer_reaction_toggle_agg
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12142,6 +12186,10 @@ async fn stalled_reaction_toggle_refresh_does_not_overwrite_newer_reconciliation
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12378,6 +12426,10 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12538,6 +12590,10 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12793,6 +12849,10 @@ async fn reconcile_resolves_non_message_reaction_fully_read_marker_timestamp_via
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -13039,6 +13099,10 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         fully_read_up_to_ts_ms: None,
         peer_read_event_id: None,
         peer_read_up_to_ts_ms: None,
+        direct_peer_id: None,
+        is_virtual_contributor: false,
+        active_call_id: None,
+        active_call_participants: vec![],
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -13169,6 +13233,10 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         fully_read_up_to_ts_ms: None,
         peer_read_event_id: None,
         peer_read_up_to_ts_ms: None,
+        direct_peer_id: None,
+        is_virtual_contributor: false,
+        active_call_id: None,
+        active_call_participants: vec![],
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -13368,6 +13436,10 @@ async fn dual_503_reconciler_and_recheck_workers_respect_backoff() {
         fully_read_up_to_ts_ms: None,
         peer_read_event_id: None,
         peer_read_up_to_ts_ms: None,
+        direct_peer_id: None,
+        is_virtual_contributor: false,
+        active_call_id: None,
+        active_call_participants: vec![],
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -13749,6 +13821,10 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -14026,6 +14102,10 @@ async fn failing_replace_lookup_does_not_block_timeline_commit_and_retries_out_o
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -14210,6 +14290,10 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -14447,6 +14531,10 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -16835,6 +16923,10 @@ async fn edit_message_updates_cache_and_list_message_reactions_hydrates_profiles
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -17436,5 +17528,317 @@ async fn stalled_list_message_reactions_is_cancelled_immediately_by_shutdown() {
         matches!(res, Err(alkemio_domain::DomainError::Unavailable(_))),
         "expected Unavailable cancellation error, got {res:?}"
     );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let me = ActorId(Uuid::new_v4());
+    let vc_peer = ActorId(Uuid::new_v4());
+    let banned_peer = ActorId(Uuid::new_v4());
+    let dm_room = RoomId(Uuid::new_v4());
+    let group_room = RoomId(Uuid::new_v4());
+    let msg_id = MessageId(Uuid::new_v4());
+    let server_name = format!("127.0.0.1:{port}");
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+
+    let gql_profile_hits = Arc::new(AtomicUsize::new(0));
+    let gql_reset_hits = Arc::new(AtomicUsize::new(0));
+    let leave_hits = Arc::new(AtomicUsize::new(0));
+    let unban_hits = Arc::new(AtomicUsize::new(0));
+
+    let gql_profile_srv = gql_profile_hits.clone();
+    let gql_reset_srv = gql_reset_hits.clone();
+    let leave_srv = leave_hits.clone();
+    let unban_srv = unban_hits.clone();
+    let banned_mxid = codec.format_user(banned_peer);
+    let vc_id_str = vc_peer.0.to_string();
+    let dm_id_str = dm_room.0.to_string();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let gql_profile = gql_profile_srv.clone();
+            let gql_reset = gql_reset_srv.clone();
+            let leave = leave_srv.clone();
+            let unban = unban_srv.clone();
+            let banned_mxid = banned_mxid.clone();
+            let vc_id_str = vc_id_str.clone();
+            let dm_id_str = dm_id_str.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                let resp_body = if path == "/graphql" {
+                    if body_str.contains("AlkemioActorProfile") {
+                        gql_profile.fetch_add(1, Ordering::SeqCst);
+                        format!(
+                            r#"{{"data":{{"node":{{"__typename":"Agent","id":"{vc_id_str}","actorType":"virtual_contributor","kind":"VC","handle":"guide","about":{{"displayName":"Alkemio Guide","tagline":null,"description":null,"location":null,"facets":[]}},"can":{{"read":true,"update":false,"delete":false,"message":true,"invite":false}},"knowledgeDescription":"Help","keywords":[],"links":[]}}}}}}"#
+                        )
+                    } else if body_str.contains("AlkemioResetConversation") {
+                        gql_reset.fetch_add(1, Ordering::SeqCst);
+                        format!(r#"{{"data":{{"resetConversation":{{"id":"{dm_id_str}"}}}}}}"#)
+                    } else {
+                        r#"{"data":{}}"#.to_string()
+                    }
+                } else if path.contains("/_matrix/media/v3/upload") {
+                    r#"{"content_uri":"mxc://127.0.0.1/new-group-avatar"}"#.to_string()
+                } else if path.ends_with("/state/m.room.name")
+                    || path.ends_with("/state/m.room.avatar")
+                {
+                    r#"{"event_id":"$state-updated"}"#.to_string()
+                } else if path.contains("/members?membership=ban") {
+                    format!(
+                        r#"{{"chunk":[{{"type":"m.room.member","state_key":"{banned_mxid}","content":{{"membership":"ban","displayname":"Blocked Bob"}}}}]}}"#
+                    )
+                } else if path.ends_with("/unban") {
+                    unban.fetch_add(1, Ordering::SeqCst);
+                    "{}".to_string()
+                } else if path.ends_with("/leave") {
+                    leave.fetch_add(1, Ordering::SeqCst);
+                    "{}".to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine = MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-m3".into()),
+            access_token: "at-m3".into(),
+            refresh_token: Some("rt-m3".into()),
+            expires_at_unix_secs: Some(i64::MAX / 2),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        me,
+    );
+    let acct_store = alkemio_store::LocalStore::open(&acct_dir, 1024 * 1024).unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: dm_room,
+            matrix_room_id: codec.format_room(dm_room),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Alkemio Guide".into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "AG".into(),
+            avatar_color_index: 2,
+            unread_count: 1,
+            highlight_count: 0,
+            last_message_id: Some(msg_id),
+            last_message_preview: Some("Ask me anything".into()),
+            last_message_ts_ms: Some(2000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: Some(vc_peer),
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+    acct_store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: group_room,
+            matrix_room_id: codec.format_room(group_room),
+            kind: alkemio_domain::RoomKind::Group,
+            title: "Old Group".into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "OG".into(),
+            avatar_color_index: 3,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: Some(1500),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities {
+                can_send_message: true,
+                can_react: true,
+                can_edit_info: true,
+                can_invite: true,
+                can_kick_ban: true,
+                can_manage_roles: true,
+                ..alkemio_domain::RoomCapabilities::default()
+            },
+        })
+        .unwrap();
+    acct_store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: msg_id,
+            matrix_event_id: codec.format_event(msg_id),
+            room_id: dm_room,
+            sender_id: vc_peer,
+            sender_name: Some("Alkemio Guide".into()),
+            sender_avatar_mxc: None,
+            sender_avatar_monogram: "AG".into(),
+            sender_avatar_color_index: 2,
+            timestamp_ms: 2000,
+            content: MessageContent::Text(MessageBody {
+                plain: "Ask me anything".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: SendState::Sent,
+        })
+        .unwrap();
+
+    let mut rx = engine.subscribe();
+
+    // 1. `refresh_direct_peer_kind` identifies Virtual Contributor once and caches it in SQLite.
+    assert!(engine.refresh_direct_peer_kind(dm_room).await.unwrap());
+    assert_eq!(gql_profile_hits.load(Ordering::SeqCst), 1);
+    assert!(engine.refresh_direct_peer_kind(dm_room).await.unwrap());
+    assert_eq!(
+        gql_profile_hits.load(Ordering::SeqCst),
+        1,
+        "second refresh_direct_peer_kind must hit SQLite cache"
+    );
+    let rooms = engine
+        .cached_conversations(&alkemio_domain::ChatFilter::All, false)
+        .unwrap();
+    let dm_summary = rooms.iter().find(|r| r.id == dm_room).unwrap();
+    assert!(dm_summary.is_virtual_contributor);
+    assert!(dm_summary.capabilities.can_reset_conversation);
+
+    // 2. `reset_virtual_contributor_conversation` clears local timeline + summary & emits events.
+    while rx.try_recv().is_ok() {}
+    engine
+        .reset_virtual_contributor_conversation(dm_room)
+        .await
+        .unwrap();
+    assert_eq!(gql_reset_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        engine
+            .cached_timeline(dm_room, None, 20)
+            .unwrap()
+            .is_empty()
+    );
+    let mut saw_tl = false;
+    let mut saw_rooms = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            CoreEvent::TimelineUpdated { room_id } if room_id == dm_room => saw_tl = true,
+            CoreEvent::RoomsUpdated(list) => {
+                if let Some(dm_r) = list.iter().find(|r| r.id == dm_room) {
+                    assert_eq!(dm_r.last_message_preview, None);
+                    assert_eq!(dm_r.unread_count, 0);
+                    saw_rooms = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_tl && saw_rooms);
+
+    // 3. `set_room_name` + `set_room_avatar_from_file` + `list_banned_members` + `unban_member`.
+    engine.set_room_name(group_room, "Core Team").await.unwrap();
+    let avatar_path = dir.path().join("group.png");
+    std::fs::write(&avatar_path, [0x89, b'P', b'N', b'G']).unwrap();
+    let mxc = engine
+        .set_room_avatar_from_file(
+            group_room,
+            avatar_path.to_str().unwrap(),
+            "group.png",
+            "image/png",
+        )
+        .await
+        .unwrap();
+    assert_eq!(mxc, "mxc://127.0.0.1/new-group-avatar");
+    let rooms_after_mod = engine
+        .cached_conversations(&alkemio_domain::ChatFilter::All, false)
+        .unwrap();
+    let grp = rooms_after_mod.iter().find(|r| r.id == group_room).unwrap();
+    assert_eq!(grp.title, "Core Team");
+    assert_eq!(grp.avatar_monogram, "CT");
+    assert_eq!(
+        grp.avatar_mxc.as_deref(),
+        Some("mxc://127.0.0.1/new-group-avatar")
+    );
+
+    let banned = engine.list_banned_members(group_room).await.unwrap();
+    assert_eq!(banned.len(), 1);
+    assert_eq!(banned[0].actor_id, banned_peer);
+    engine.unban_member(group_room, banned_peer).await.unwrap();
+    assert_eq!(unban_hits.load(Ordering::SeqCst), 1);
+
+    // 4. `leave_room` removes room locally and broadcasts `RoomsUpdated`.
+    engine.leave_room(group_room).await.unwrap();
+    assert_eq!(leave_hits.load(Ordering::SeqCst), 1);
+    let remaining = engine
+        .cached_conversations(&alkemio_domain::ChatFilter::All, false)
+        .unwrap();
+    assert!(remaining.iter().all(|r| r.id != group_room));
+
+    engine.shutdown().await.unwrap();
     srv.abort();
 }

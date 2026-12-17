@@ -28,8 +28,8 @@ pub use message::{
     TimelinePage,
 };
 pub use ops::{
-    CallParticipant, Draft, HierarchyScope, LiveKitJoinCredentials, MediaVariant, OutboxItem,
-    OutboxPayload, OutboxState, RoomMember, RoomMemberRole, SyncStatus, UrlPreview,
+    CallParticipant, Draft, HierarchyScope, IncomingCall, LiveKitJoinCredentials, MediaVariant,
+    OutboxItem, OutboxPayload, OutboxState, RoomMember, RoomMemberRole, SyncStatus, UrlPreview,
     UserDirectoryEntry,
 };
 pub use profile::{

@@ -1,5 +1,6 @@
 use alkemio_domain::{
-    ActorId, DeviceId, DomainError, DomainResult, LiveKitJoinCredentials, MatrixIdCodec, RoomId,
+    ActorId, DeviceId, DomainError, DomainResult, LiveKitJoinCredentials, MatrixIdCodec, MessageId,
+    RoomId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -9,8 +10,16 @@ use uuid::Uuid;
 use crate::http::MatrixHttp;
 use crate::messaging::encode_seg;
 
-const CALL_MEMBER_EVENT: &str = "org.matrix.msc3401.call.member";
+pub const CALL_MEMBER_EVENT: &str = "org.matrix.msc3401.call.member";
+pub const RTC_NOTIFICATION_EVENT: &str = "org.matrix.msc4075.rtc.notification";
+pub const RTC_DECLINE_EVENT: &str = "org.matrix.msc4310.rtc.decline";
 const DEFAULT_DELAYED_LEAVE_MS: i64 = 15_000;
+const DEFAULT_RING_LIFETIME_MS: i64 = 60_000;
+
+#[derive(Deserialize)]
+struct SendEventResp {
+    event_id: String,
+}
 
 /// Non-mutating LiveKit transport + SFU JWT obtained before touching room call state.
 /// Splitting preparation from state publication guarantees that a failed rejoin discovery
@@ -240,6 +249,49 @@ impl<'a> CallOps<'a> {
         Ok(())
     }
 
+    /// Sends an `org.matrix.msc4075.rtc.notification` ring event so peers in the room receive
+    /// a live incoming-call prompt (and VoIP push once `alkem-io/server-go#265` lands).
+    pub async fn send_call_notify(
+        &self,
+        room_id: RoomId,
+        call_id: &str,
+        is_video: bool,
+    ) -> DomainResult<MessageId> {
+        let matrix_room_id = self.codec.format_room(room_id);
+        let txn_id = Uuid::new_v4();
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/send/{}/{}",
+            encode_seg(&matrix_room_id),
+            encode_seg(RTC_NOTIFICATION_EVENT),
+            txn_id
+        );
+        let intent = if is_video { "video" } else { "audio" };
+        let body = json!({
+            "notification_type": "ring",
+            "m.mentions": { "room": true },
+            "m.call.intent": intent,
+            "call_id": call_id,
+            "lifetime": DEFAULT_RING_LIFETIME_MS,
+        });
+        let resp: SendEventResp = self.http.put_json(&path, &body).await?;
+        self.codec.parse_event(&resp.event_id)
+    }
+
+    /// Sends an `org.matrix.msc4310.rtc.decline` event to decline an incoming call.
+    pub async fn decline_call(&self, room_id: RoomId, call_id: &str) -> DomainResult<MessageId> {
+        let matrix_room_id = self.codec.format_room(room_id);
+        let txn_id = Uuid::new_v4();
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/send/{}/{}",
+            encode_seg(&matrix_room_id),
+            encode_seg(RTC_DECLINE_EVENT),
+            txn_id
+        );
+        let body = json!({ "call_id": call_id });
+        let resp: SendEventResp = self.http.put_json(&path, &body).await?;
+        self.codec.parse_event(&resp.event_id)
+    }
+
     async fn request_openid_token(&self) -> DomainResult<OpenIdToken> {
         let user = self.codec.format_user(self.my_actor_id);
         let path = format!(
@@ -248,4 +300,69 @@ impl<'a> CallOps<'a> {
         );
         self.http.post_json(&path, &json!({})).await
     }
+}
+
+/// Parses an `org.matrix.msc3401.call.member` state event JSON object (supporting both flat
+/// MSC4143 per-device content and legacy `memberships: [...]` array content).
+/// Returns `Some((actor_id, call_id))` when the membership is active and non-expired, or
+/// `None` when empty (left call) or expired.
+pub fn parse_call_member_state(
+    codec: &MatrixIdCodec,
+    raw_event: &Value,
+    now_ms: i64,
+) -> Option<(ActorId, String)> {
+    let content = raw_event.get("content")?;
+    let obj = content.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+
+    let actor_id = raw_event
+        .get("sender")
+        .and_then(Value::as_str)
+        .and_then(|s| codec.parse_user(s).ok())
+        .or_else(|| {
+            let state_key = raw_event.get("state_key").and_then(Value::as_str)?;
+            let trimmed = state_key.strip_prefix('_').unwrap_or(state_key);
+            // State key is `@<uuid>:<server>` or `@<uuid>:<server>_<device>_m.call`.
+            let user_part = trimmed.split('_').next()?;
+            codec.parse_user(user_part).ok()
+        })?;
+
+    // Flat MSC4143 format: `{ "application": "m.call", "call_id": "...", ... }`
+    if obj.get("application").and_then(Value::as_str) == Some("m.call") {
+        if let Some(exp) = obj.get("expires_ts").and_then(Value::as_i64)
+            && exp <= now_ms
+        {
+            return None;
+        }
+        let call_id = obj
+            .get("call_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        return Some((actor_id, call_id));
+    }
+
+    // Legacy MSC3401 format: `{ "memberships": [ { "application": "m.call", ... } ] }`
+    if let Some(memberships) = obj.get("memberships").and_then(Value::as_array) {
+        for entry in memberships {
+            if entry.get("application").and_then(Value::as_str) != Some("m.call") {
+                continue;
+            }
+            if let Some(exp) = entry.get("expires_ts").and_then(Value::as_i64)
+                && exp <= now_ms
+            {
+                continue;
+            }
+            let call_id = entry
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            return Some((actor_id, call_id));
+        }
+    }
+
+    None
 }

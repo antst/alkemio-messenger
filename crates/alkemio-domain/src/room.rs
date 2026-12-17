@@ -34,6 +34,8 @@ pub struct RoomCapabilities {
     pub can_invite: bool,
     pub can_kick_ban: bool,
     pub can_edit_info: bool,
+    #[serde(default)]
+    pub can_manage_roles: bool,
     pub can_reset_conversation: bool,
 }
 
@@ -80,6 +82,20 @@ pub struct RoomSummary {
     /// (`<= peer_read_up_to_ts_ms` on sent outgoing messages -> `✓✓` Read).
     #[serde(default)]
     pub peer_read_up_to_ts_ms: Option<i64>,
+    /// For `RoomKind::Direct`, the counterpart participant's `ActorId` (populated from
+    /// Sliding Sync `heroes` so clients can open profiles and identify Virtual Contributors
+    /// without waiting for a separate `/joined_members` round trip).
+    #[serde(default)]
+    pub direct_peer_id: Option<ActorId>,
+    /// True when this is a direct conversation with a Virtual Contributor AI agent.
+    #[serde(default)]
+    pub is_virtual_contributor: bool,
+    /// Active MatrixRTC (`org.matrix.msc3401.call.member`) call identifier in this room, if any.
+    #[serde(default)]
+    pub active_call_id: Option<String>,
+    /// Deduplicated actor IDs currently joined to an active call in this room.
+    #[serde(default)]
+    pub active_call_participants: Vec<ActorId>,
     pub context: Option<RoomContext>,
     pub capabilities: RoomCapabilities,
 }

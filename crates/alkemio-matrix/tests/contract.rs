@@ -1513,3 +1513,217 @@ async fn http_503_maintenance_html_is_summarized_and_retry_after_header_is_parse
         "expected RateLimited 3000ms from Retry-After header, got {err_429:?}"
     );
 }
+
+#[tokio::test]
+async fn call_notify_decline_and_member_state_parsing_match_server_go() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room = RoomId(Uuid::new_v4());
+    let notify_ev = MessageId(Uuid::new_v4());
+    let decline_ev = MessageId(Uuid::new_v4());
+    let notify_ev_str = codec.format_event(notify_ev);
+    let decline_ev_str = codec.format_event(decline_ev);
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req
+            .path
+            .contains("/send/org.matrix.msc4075.rtc.notification/")
+        {
+            (
+                200,
+                "application/json",
+                format!("{{\"event_id\":\"{notify_ev_str}\"}}").into_bytes(),
+            )
+        } else if req.path.contains("/send/org.matrix.msc4310.rtc.decline/") {
+            (
+                200,
+                "application/json",
+                format!("{{\"event_id\":\"{decline_ev_str}\"}}").into_bytes(),
+            )
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-call-sig".into())),
+    );
+    let device = alkemio_domain::DeviceId("dev-call-1".into());
+    let ops = alkemio_matrix::calls::CallOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: actor,
+        device_id: &device,
+    };
+
+    let sent_notify = ops.send_call_notify(room, "call-42", true).await.unwrap();
+    assert_eq!(sent_notify, notify_ev);
+    let sent_decline = ops.decline_call(room, "call-42").await.unwrap();
+    assert_eq!(sent_decline, decline_ev);
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "PUT");
+    assert!(
+        reqs[0]
+            .path
+            .contains("/send/org.matrix.msc4075.rtc.notification/")
+    );
+    let notify_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(notify_body["notification_type"], "ring");
+    assert_eq!(notify_body["m.call.intent"], "video");
+    assert_eq!(notify_body["m.mentions"]["room"], true);
+    assert_eq!(notify_body["call_id"], "call-42");
+
+    assert_eq!(reqs[1].method, "PUT");
+    assert!(
+        reqs[1]
+            .path
+            .contains("/send/org.matrix.msc4310.rtc.decline/")
+    );
+    let decline_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(decline_body["call_id"], "call-42");
+
+    // Verify `parse_call_member_state` across flat MSC4143, legacy memberships, empty leave, and expiry.
+    let flat = json!({
+        "type": "org.matrix.msc3401.call.member",
+        "sender": codec.format_user(peer),
+        "state_key": format!("_{}_dev2_m.call", codec.format_user(peer)),
+        "content": { "application": "m.call", "call_id": "call-42", "expires_ts": 20_000 }
+    });
+    assert_eq!(
+        alkemio_matrix::calls::parse_call_member_state(&codec, &flat, 10_000),
+        Some((peer, "call-42".into()))
+    );
+    assert_eq!(
+        alkemio_matrix::calls::parse_call_member_state(&codec, &flat, 25_000),
+        None
+    );
+
+    let legacy = json!({
+        "type": "org.matrix.msc3401.call.member",
+        "state_key": format!("_{}_dev2_m.call", codec.format_user(peer)),
+        "content": { "memberships": [{ "application": "m.call", "call_id": "legacy-1" }] }
+    });
+    assert_eq!(
+        alkemio_matrix::calls::parse_call_member_state(&codec, &legacy, 10_000),
+        Some((peer, "legacy-1".into()))
+    );
+
+    let empty_leave = json!({
+        "type": "org.matrix.msc3401.call.member",
+        "sender": codec.format_user(peer),
+        "content": {}
+    });
+    assert_eq!(
+        alkemio_matrix::calls::parse_call_member_state(&codec, &empty_leave, 10_000),
+        None
+    );
+
+    // Verify `decode_timeline_event` recognizes `org.matrix.msc4075.rtc.notification`.
+    let decoded = alkemio_matrix::events::decode_timeline_event(
+        &codec,
+        room,
+        actor,
+        &json!({
+            "type": "org.matrix.msc4075.rtc.notification",
+            "event_id": codec.format_event(notify_ev),
+            "sender": codec.format_user(peer),
+            "origin_server_ts": 5000,
+            "content": { "notification_type": "ring", "call_id": "call-42", "m.call.intent": "video" }
+        }),
+    )
+    .expect("rtc notification should decode into Call timeline item");
+    assert!(matches!(
+        decoded.content,
+        alkemio_domain::MessageContent::Call(ref c) if c.call_id == "call-42"
+    ));
+}
+
+#[tokio::test]
+async fn room_moderation_name_avatar_and_banned_members_contracts() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let banned = ActorId(Uuid::new_v4());
+    let room = RoomId(Uuid::new_v4());
+    let banned_user = codec.format_user(banned);
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.method == "PUT" && req.path.ends_with("/state/m.room.name") {
+            (200, "application/json", b"{\"event_id\":\"$n\"}".to_vec())
+        } else if req.method == "PUT" && req.path.ends_with("/state/m.room.avatar") {
+            (200, "application/json", b"{\"event_id\":\"$a\"}".to_vec())
+        } else if req.method == "GET" && req.path.contains("/members?membership=ban") {
+            let body = serde_json::to_vec(&json!({
+                "chunk": [{
+                    "type": "m.room.member",
+                    "state_key": banned_user,
+                    "content": {
+                        "membership": "ban",
+                        "displayname": "Banned User",
+                        "avatar_url": "mxc://alkem.io/ban-av"
+                    }
+                }]
+            }))
+            .unwrap();
+            (200, "application/json", body)
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-mod".into())),
+    );
+    let ops = alkemio_matrix::rooms::RoomOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: actor,
+    };
+
+    // Too-short name rejected locally before hitting server.
+    assert!(matches!(
+        ops.set_room_name(room, "ab").await,
+        Err(DomainError::InvalidConfig(_))
+    ));
+    ops.set_room_name(room, "  Engineering Core  ")
+        .await
+        .unwrap();
+
+    // Non-mxc avatar rejected locally.
+    assert!(matches!(
+        ops.set_room_avatar(room, Some("https://evil.example/a.png"))
+            .await,
+        Err(DomainError::InvalidConfig(_))
+    ));
+    ops.set_room_avatar(room, Some("mxc://alkem.io/room-av"))
+        .await
+        .unwrap();
+    ops.set_room_avatar(room, None).await.unwrap();
+
+    let banned_list = ops.list_banned_members(room).await.unwrap();
+    assert_eq!(banned_list.len(), 1);
+    assert_eq!(banned_list[0].actor_id, banned);
+    assert_eq!(banned_list[0].display_name.as_deref(), Some("Banned User"));
+    assert_eq!(
+        banned_list[0].avatar_mxc.as_deref(),
+        Some("mxc://alkem.io/ban-av")
+    );
+    assert_eq!(banned_list[0].avatar_monogram, "BU");
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    let name_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(name_body, json!({ "name": "Engineering Core" }));
+    let av_set_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(av_set_body, json!({ "url": "mxc://alkem.io/room-av" }));
+    let av_clear_body: Value = serde_json::from_str(&reqs[2].body).unwrap();
+    assert_eq!(av_clear_body, json!({ "url": "" }));
+}

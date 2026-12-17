@@ -20,7 +20,10 @@ pub fn decode_timeline_event(
     // redacted-reaction fallback reconciliation.
     if !matches!(
         event_type,
-        "m.room.message" | "m.call.notify" | "org.matrix.msc4075.call.notify"
+        "m.room.message"
+            | "m.call.notify"
+            | "org.matrix.msc4075.call.notify"
+            | "org.matrix.msc4075.rtc.notification"
     ) {
         return None;
     }
@@ -64,16 +67,16 @@ pub fn decode_timeline_event(
     } else {
         match event_type {
             "m.room.message" => decode_room_message(codec, effective_content)?,
-            "m.call.notify" | "org.matrix.msc4075.call.notify" => {
-                MessageContent::Call(CallSummary {
-                    call_id: raw_content
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    active_participants: vec![sender_id],
-                })
-            }
+            "m.call.notify"
+            | "org.matrix.msc4075.call.notify"
+            | "org.matrix.msc4075.rtc.notification" => MessageContent::Call(CallSummary {
+                call_id: raw_content
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                active_participants: vec![sender_id],
+            }),
             _ => return None,
         }
     };

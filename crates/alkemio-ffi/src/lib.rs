@@ -165,13 +165,42 @@ impl From<SyncStatus> for FfiSyncStatus {
 
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiCoreEvent {
-    SessionChanged { authenticated: bool },
-    SyncStatusChanged { status: FfiSyncStatus },
-    RoomsUpdated { rooms: Vec<FfiRoomSummary> },
-    TimelineUpdated { room_id: String },
-    OutboxUpdated { room_id: String },
-    CallStateChanged { room_id: String, active: bool },
-    Error { message: String },
+    SessionChanged {
+        authenticated: bool,
+    },
+    SyncStatusChanged {
+        status: FfiSyncStatus,
+    },
+    RoomsUpdated {
+        rooms: Vec<FfiRoomSummary>,
+    },
+    TimelineUpdated {
+        room_id: String,
+    },
+    OutboxUpdated {
+        room_id: String,
+    },
+    CallStateChanged {
+        room_id: String,
+        active: bool,
+    },
+    IncomingCall {
+        room_id: String,
+        caller_id: String,
+        caller_name: Option<String>,
+        call_id: String,
+        is_video: bool,
+        event_id: String,
+        timestamp_ms: i64,
+    },
+    CallDeclined {
+        room_id: String,
+        decliner_id: String,
+        call_id: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -888,6 +917,15 @@ pub struct FfiRoomSummary {
     pub fully_read_up_to_ts_ms: Option<i64>,
     pub peer_read_event_id: Option<String>,
     pub peer_read_up_to_ts_ms: Option<i64>,
+    pub direct_peer_id: Option<String>,
+    pub is_virtual_contributor: bool,
+    pub can_edit_info: bool,
+    pub can_invite: bool,
+    pub can_kick_ban: bool,
+    pub can_manage_roles: bool,
+    pub can_reset_conversation: bool,
+    pub active_call_id: Option<String>,
+    pub active_call_participants: Vec<String>,
 }
 
 impl From<RoomSummary> for FfiRoomSummary {
@@ -918,6 +956,19 @@ impl From<RoomSummary> for FfiRoomSummary {
             fully_read_up_to_ts_ms: r.fully_read_up_to_ts_ms,
             peer_read_event_id: r.peer_read_event_id.map(|id| id.0.to_string()),
             peer_read_up_to_ts_ms: r.peer_read_up_to_ts_ms,
+            direct_peer_id: r.direct_peer_id.map(|id| id.0.to_string()),
+            is_virtual_contributor: r.is_virtual_contributor,
+            can_edit_info: r.capabilities.can_edit_info,
+            can_invite: r.capabilities.can_invite,
+            can_kick_ban: r.capabilities.can_kick_ban,
+            can_manage_roles: r.capabilities.can_manage_roles,
+            can_reset_conversation: r.capabilities.can_reset_conversation,
+            active_call_id: r.active_call_id,
+            active_call_participants: r
+                .active_call_participants
+                .into_iter()
+                .map(|a| a.0.to_string())
+                .collect(),
         }
     }
 }
@@ -1734,6 +1785,26 @@ impl AlkemioClient {
         Ok(())
     }
 
+    pub async fn unban_member(
+        &self,
+        room_uuid: String,
+        actor_uuid: String,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
+        self.engine.unban_member(room_id, actor_id).await?;
+        Ok(())
+    }
+
+    pub async fn list_banned_members(
+        &self,
+        room_uuid: String,
+    ) -> Result<Vec<FfiUserDirectoryEntry>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let rows = self.engine.list_banned_members(room_id).await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
     pub async fn leave_room(&self, room_uuid: String) -> Result<(), FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         self.engine.leave_room(room_id).await?;
@@ -1744,6 +1815,33 @@ impl AlkemioClient {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         self.engine.set_room_name(room_id, &name).await?;
         Ok(())
+    }
+
+    pub async fn set_room_avatar(
+        &self,
+        room_uuid: String,
+        mxc_uri: Option<String>,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine
+            .set_room_avatar(room_id, mxc_uri.as_deref())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_room_avatar_from_file(
+        &self,
+        room_uuid: String,
+        local_path: String,
+        filename: String,
+        mime_type: String,
+    ) -> Result<String, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let mxc = self
+            .engine
+            .set_room_avatar_from_file(room_id, &local_path, &filename, &mime_type)
+            .await?;
+        Ok(mxc)
     }
 
     pub async fn set_member_role(
@@ -1785,6 +1883,12 @@ impl AlkemioClient {
             .reset_virtual_contributor_conversation(room_id)
             .await?;
         Ok(())
+    }
+
+    pub async fn refresh_direct_peer_kind(&self, room_uuid: String) -> Result<bool, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let is_vc = self.engine.refresh_direct_peer_kind(room_id).await?;
+        Ok(is_vc)
     }
 
     // ---- Rich Actor Profiles (ADR-0007) ----
@@ -1835,6 +1939,30 @@ impl AlkemioClient {
         Ok(())
     }
 
+    pub async fn send_call_notify(
+        &self,
+        room_uuid: String,
+        call_id: String,
+        is_video: bool,
+    ) -> Result<String, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let id = self
+            .engine
+            .send_call_notify(room_id, &call_id, is_video)
+            .await?;
+        Ok(id.0.to_string())
+    }
+
+    pub async fn decline_call(
+        &self,
+        room_uuid: String,
+        call_id: String,
+    ) -> Result<String, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let id = self.engine.decline_call(room_id, &call_id).await?;
+        Ok(id.0.to_string())
+    }
+
     pub async fn register_push_token(
         &self,
         transport: FfiPushTransport,
@@ -1879,6 +2007,24 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
         CoreEvent::CallStateChanged { room_id, active } => Some(FfiCoreEvent::CallStateChanged {
             room_id: room_id.0.to_string(),
             active,
+        }),
+        CoreEvent::IncomingCall(c) => Some(FfiCoreEvent::IncomingCall {
+            room_id: c.room_id.0.to_string(),
+            caller_id: c.caller_id.0.to_string(),
+            caller_name: c.caller_name,
+            call_id: c.call_id,
+            is_video: c.is_video,
+            event_id: c.event_id.0.to_string(),
+            timestamp_ms: c.timestamp_ms,
+        }),
+        CoreEvent::CallDeclined {
+            room_id,
+            decliner_id,
+            call_id,
+        } => Some(FfiCoreEvent::CallDeclined {
+            room_id: room_id.0.to_string(),
+            decliner_id: decliner_id.0.to_string(),
+            call_id,
         }),
         CoreEvent::Error { message } => Some(FfiCoreEvent::Error { message }),
         CoreEvent::HierarchyUpdated(_) => None,

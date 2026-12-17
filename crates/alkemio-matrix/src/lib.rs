@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{
-    ActorId, AuthSession, DeviceId, DomainError, DomainResult, LiveKitJoinCredentials,
-    MatrixIdCodec, MediaVariant, MessageBody, MessageId, ObservedActorProfile, PresenceState,
-    RoomCapabilities, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults,
-    SyncStatus, TimelineItem, TimelinePage, UserDirectoryEntry, compute_avatar_color_index,
-    compute_avatar_monogram, compute_group_avatar_monogram,
+    ActorId, AuthSession, DeviceId, DomainError, DomainResult, IncomingCall,
+    LiveKitJoinCredentials, MatrixIdCodec, MediaVariant, MessageBody, MessageId,
+    ObservedActorProfile, PresenceState, RoomCapabilities, RoomId, RoomKind, RoomMember,
+    RoomMemberRole, RoomSummary, SearchResults, SyncStatus, TimelineItem, TimelinePage,
+    UserDirectoryEntry, compute_avatar_color_index, compute_avatar_monogram,
+    compute_group_avatar_monogram,
 };
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::authentication::matrix::MatrixSession;
@@ -57,10 +58,17 @@ pub struct SyncUpdateBatch {
     /// Actor display names and Matrix `mxc://` avatars observed from Sliding Sync `heroes`
     /// and `m.room.member` events so `alkemio-store` hydrates timeline senders immediately.
     pub observed_profiles: Vec<ObservedActorProfile>,
+    /// Fresh incoming call ring notifications (`org.matrix.msc4075.rtc.notification` /
+    /// `m.call.notify`) from other users observed during this sync tick.
+    pub incoming_calls: Vec<IncomingCall>,
+    /// Call decline signals (`org.matrix.msc4310.rtc.decline`) from other users.
+    pub call_declines: Vec<(RoomId, ActorId, String)>,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
 const SLIDING_SYNC_BATCH_SIZE: u32 = 50;
+const INCOMING_CALL_MAX_AGE_MS: i64 = 90_000;
+const INCOMING_CALL_MAX_FUTURE_MS: i64 = 60_000;
 
 #[derive(Debug, Clone)]
 struct LatestPreview {
@@ -112,6 +120,12 @@ pub struct MatrixAdapter {
     pending_redacted_reactions: Arc<AsyncMutex<Vec<(RoomId, MessageId)>>>,
     /// Collects actor profile observations from live `m.room.member` events.
     pending_observed_profiles: Arc<AsyncMutex<Vec<ObservedActorProfile>>>,
+    /// Collects fresh incoming call notifications from peers.
+    pending_incoming_calls: Arc<AsyncMutex<Vec<IncomingCall>>>,
+    /// Collects incoming call declines from peers.
+    pending_call_declines: Arc<AsyncMutex<Vec<(RoomId, ActorId, String)>>>,
+    /// Deduplicates incoming call notification event IDs across sync reconnects.
+    seen_call_notify_events: Arc<AsyncMutex<HashSet<MessageId>>>,
 }
 
 impl MatrixAdapter {
@@ -189,6 +203,9 @@ impl MatrixAdapter {
             pending_redactions: Arc::new(AsyncMutex::new(Vec::new())),
             pending_redacted_reactions: Arc::new(AsyncMutex::new(Vec::new())),
             pending_observed_profiles: Arc::new(AsyncMutex::new(Vec::new())),
+            pending_incoming_calls: Arc::new(AsyncMutex::new(Vec::new())),
+            pending_call_declines: Arc::new(AsyncMutex::new(Vec::new())),
+            seen_call_notify_events: Arc::new(AsyncMutex::new(HashSet::new())),
         }
     }
 
@@ -322,14 +339,21 @@ impl MatrixAdapter {
         let pending_redactions = self.pending_redactions.clone();
         let pending_redacted_reactions = self.pending_redacted_reactions.clone();
         let pending_observed_profiles = self.pending_observed_profiles.clone();
+        let pending_incoming_calls = self.pending_incoming_calls.clone();
+        let pending_call_declines = self.pending_call_declines.clone();
+        let seen_call_notify_events = self.seen_call_notify_events.clone();
         let latest_previews = self.latest_preview_by_room.clone();
         let codec_targets = self.codec.clone();
+        let my_actor_id = self.my_actor_id;
         client.add_event_handler(move |raw: Raw<AnySyncTimelineEvent>, room: Room| {
             let target_refreshes = target_refreshes.clone();
             let relation_links = relation_links.clone();
             let pending_redactions = pending_redactions.clone();
             let pending_redacted_reactions = pending_redacted_reactions.clone();
             let pending_observed_profiles = pending_observed_profiles.clone();
+            let pending_incoming_calls = pending_incoming_calls.clone();
+            let pending_call_declines = pending_call_declines.clone();
+            let seen_call_notify_events = seen_call_notify_events.clone();
             let latest_previews = latest_previews.clone();
             let codec = codec_targets.clone();
             async move {
@@ -381,6 +405,76 @@ impl MatrixAdapter {
                         .push((room_id, rel_id, target_id, is_reaction));
                 }
                 let event_type = val.get("type").and_then(Value::as_str);
+                if matches!(
+                    event_type,
+                    Some(calls::RTC_NOTIFICATION_EVENT)
+                        | Some("org.matrix.msc4075.call.notify")
+                        | Some("m.call.notify")
+                ) && val
+                    .get("unsigned")
+                    .and_then(|u| u.get("redacted_because"))
+                    .is_none()
+                    && let Some(ev_id_str) = val.get("event_id").and_then(Value::as_str)
+                    && let Ok(event_id) = codec.parse_event(ev_id_str)
+                    && let Some(sender_str) = val.get("sender").and_then(Value::as_str)
+                    && let Ok(caller_id) = codec.parse_user(sender_str)
+                    && caller_id != my_actor_id
+                    && let Some(ts_ms) = val.get("origin_server_ts").and_then(Value::as_i64)
+                {
+                    let now_ms = unix_now_ms();
+                    let age_ms = now_ms.saturating_sub(ts_ms);
+                    let is_fresh =
+                        (-INCOMING_CALL_MAX_FUTURE_MS..=INCOMING_CALL_MAX_AGE_MS).contains(&age_ms);
+                    if is_fresh {
+                        let mut seen = seen_call_notify_events.lock().await;
+                        if seen.len() > 512 {
+                            seen.clear();
+                        }
+                        if seen.insert(event_id) {
+                            drop(seen);
+                            let content = val.get("content");
+                            let call_id = content
+                                .and_then(|c| c.get("call_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let intent = content
+                                .and_then(|c| c.get("m.call.intent"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("audio");
+                            let is_video = intent.eq_ignore_ascii_case("video");
+                            pending_incoming_calls.lock().await.push(IncomingCall {
+                                room_id,
+                                caller_id,
+                                caller_name: None,
+                                call_id,
+                                is_video,
+                                event_id,
+                                timestamp_ms: ts_ms,
+                            });
+                        }
+                    }
+                }
+                if event_type == Some(calls::RTC_DECLINE_EVENT)
+                    && val
+                        .get("unsigned")
+                        .and_then(|u| u.get("redacted_because"))
+                        .is_none()
+                    && let Some(sender_str) = val.get("sender").and_then(Value::as_str)
+                    && let Ok(decliner_id) = codec.parse_user(sender_str)
+                    && decliner_id != my_actor_id
+                {
+                    let call_id = val
+                        .get("content")
+                        .and_then(|c| c.get("call_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    pending_call_declines
+                        .lock()
+                        .await
+                        .push((room_id, decliner_id, call_id));
+                }
                 if events::is_redacted_reaction_event(&val)
                     && let Some(ev_id) = val
                         .get("event_id")
@@ -535,6 +629,7 @@ impl MatrixAdapter {
             (StateEventType::RoomPowerLevels, "".into()),
             (StateEventType::RoomEncryption, "".into()),
             (StateEventType::from(ROOM_CONTEXT_STATE_TYPE), "".into()),
+            (StateEventType::from(calls::CALL_MEMBER_EVENT), "*".into()),
         ];
 
         let mut dm_filters = ListFilters::default();
@@ -805,6 +900,20 @@ impl MatrixAdapter {
                                             .filter(|(rid, _)| joined_set.contains(rid))
                                             .collect()
                                     };
+                                    let incoming_calls: Vec<IncomingCall> = {
+                                        let mut guard = self.pending_incoming_calls.lock().await;
+                                        guard
+                                            .drain(..)
+                                            .filter(|c| joined_set.contains(&c.room_id))
+                                            .collect()
+                                    };
+                                    let call_declines: Vec<(RoomId, ActorId, String)> = {
+                                        let mut guard = self.pending_call_declines.lock().await;
+                                        guard
+                                            .drain(..)
+                                            .filter(|(rid, _, _)| joined_set.contains(rid))
+                                            .collect()
+                                    };
                                     info!(
                                         tick = tick_index,
                                         sync_wait_ms,
@@ -824,6 +933,8 @@ impl MatrixAdapter {
                                         redacted_reactions,
                                         peer_read_events_by_room,
                                         observed_profiles,
+                                        incoming_calls,
+                                        call_declines,
                                     })
                                     .await;
                                     if *shutdown.borrow() {
@@ -1047,6 +1158,18 @@ impl MatrixAdapter {
             .and_then(|raw| raw.deserialize().ok())
             .and_then(|ev| self.codec.parse_event(ev.content.event_id.as_str()).ok());
 
+        let direct_peer_id = if kind == RoomKind::Direct {
+            heroes
+                .iter()
+                .find(|h| h.user_id.as_str() != self.matrix_user_id)
+                .and_then(|h| self.codec.parse_user(h.user_id.as_str()).ok())
+        } else {
+            None
+        };
+
+        let capabilities = self.compute_room_capabilities(room, kind).await;
+        let (active_call_id, active_call_participants) = self.extract_active_call_state(room).await;
+
         Some((
             RoomSummary {
                 id,
@@ -1072,15 +1195,110 @@ impl MatrixAdapter {
                 fully_read_up_to_ts_ms: None,
                 peer_read_event_id: None,
                 peer_read_up_to_ts_ms: None,
+                direct_peer_id,
+                is_virtual_contributor: false,
+                active_call_id,
+                active_call_participants,
                 context: None,
-                capabilities: RoomCapabilities {
-                    can_send_message: true,
-                    can_react: true,
-                    ..RoomCapabilities::default()
-                },
+                capabilities,
             },
             observed_profiles,
         ))
+    }
+
+    async fn compute_room_capabilities(&self, room: &Room, kind: RoomKind) -> RoomCapabilities {
+        let raw_pl = room
+            .get_state_event(StateEventType::RoomPowerLevels, "")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| raw_state_value(&raw));
+        let Some(content) = raw_pl.as_ref().and_then(|v| v.get("content")) else {
+            return RoomCapabilities {
+                can_send_message: true,
+                can_react: true,
+                ..RoomCapabilities::default()
+            };
+        };
+        let users_default = content
+            .get("users_default")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let my_pl = content
+            .get("users")
+            .and_then(Value::as_object)
+            .and_then(|u| u.get(&self.matrix_user_id))
+            .and_then(Value::as_i64)
+            .unwrap_or(users_default);
+        let events_default = content
+            .get("events_default")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let state_default = content
+            .get("state_default")
+            .and_then(Value::as_i64)
+            .unwrap_or(50);
+        let invite_pl = content.get("invite").and_then(Value::as_i64).unwrap_or(50);
+        let kick_pl = content.get("kick").and_then(Value::as_i64).unwrap_or(50);
+        let ban_pl = content.get("ban").and_then(Value::as_i64).unwrap_or(50);
+        let redact_pl = content.get("redact").and_then(Value::as_i64).unwrap_or(50);
+        let events_map = content.get("events").and_then(Value::as_object);
+        let name_pl = events_map
+            .and_then(|e| e.get("m.room.name"))
+            .and_then(Value::as_i64)
+            .unwrap_or(state_default);
+        let power_levels_pl = events_map
+            .and_then(|e| e.get("m.room.power_levels"))
+            .and_then(Value::as_i64)
+            .unwrap_or(state_default);
+
+        // Per `alkem-io/server-go/internal/adapter/postgres/conversation_moderation.go`:
+        // Direct conversations have fixed equal peers and forbid rename/avatar/kick/ban/roles.
+        let is_group = kind == RoomKind::Group;
+        RoomCapabilities {
+            can_send_message: my_pl >= events_default,
+            can_react: my_pl >= events_default,
+            can_delete_any: my_pl >= redact_pl,
+            can_invite: is_group && my_pl >= invite_pl,
+            can_kick_ban: is_group && my_pl >= kick_pl && my_pl >= ban_pl,
+            can_edit_info: is_group && my_pl >= name_pl,
+            can_manage_roles: is_group && my_pl >= power_levels_pl,
+            can_reset_conversation: false,
+        }
+    }
+
+    async fn extract_active_call_state(&self, room: &Room) -> (Option<String>, Vec<ActorId>) {
+        let Ok(raw_events) = room
+            .get_state_events(StateEventType::from(calls::CALL_MEMBER_EVENT))
+            .await
+        else {
+            return (None, Vec::new());
+        };
+        let now_ms = unix_now_ms();
+        let mut participants: Vec<ActorId> = Vec::new();
+        let mut seen: HashSet<ActorId> = HashSet::new();
+        let mut active_call_id: Option<String> = None;
+        for raw in raw_events {
+            let Some(val) = raw_state_value(&raw) else {
+                continue;
+            };
+            if let Some((actor_id, call_id)) =
+                calls::parse_call_member_state(&self.codec, &val, now_ms)
+            {
+                if active_call_id.as_deref().is_none_or(str::is_empty) {
+                    active_call_id = Some(call_id);
+                }
+                if seen.insert(actor_id) {
+                    participants.push(actor_id);
+                }
+            }
+        }
+        participants.sort_by_key(|a| a.0);
+        if participants.is_empty() {
+            (None, Vec::new())
+        } else {
+            (active_call_id, participants)
+        }
     }
 
     // Convenience forwarding helpers used by `alkemio-core`
@@ -1342,8 +1560,19 @@ impl MatrixAdapter {
         self.rooms().set_room_name(room_id, name).await
     }
 
-    pub async fn set_room_avatar(&self, room_id: RoomId, mxc: &str) -> DomainResult<()> {
-        self.rooms().set_room_avatar(room_id, mxc).await
+    pub async fn set_room_avatar(
+        &self,
+        room_id: RoomId,
+        mxc_uri: Option<&str>,
+    ) -> DomainResult<()> {
+        self.rooms().set_room_avatar(room_id, mxc_uri).await
+    }
+
+    pub async fn list_banned_members(
+        &self,
+        room_id: RoomId,
+    ) -> DomainResult<Vec<UserDirectoryEntry>> {
+        self.rooms().list_banned_members(room_id).await
     }
 
     pub async fn set_member_role(
@@ -1436,6 +1665,27 @@ impl MatrixAdapter {
         self.calls().leave_call(creds).await
     }
 
+    pub async fn send_call_notify(
+        &self,
+        room_id: RoomId,
+        call_id: &str,
+        is_video: bool,
+    ) -> DomainResult<MessageId> {
+        self.calls()
+            .send_call_notify(room_id, call_id, is_video)
+            .await
+    }
+
+    pub async fn decline_call(&self, room_id: RoomId, call_id: &str) -> DomainResult<MessageId> {
+        self.calls().decline_call(room_id, call_id).await
+    }
+
+    pub async fn clear_room_in_memory_cache(&self, room_id: RoomId) {
+        self.latest_preview_by_room.write().await.remove(&room_id);
+        self.typing_by_room.write().await.remove(&room_id);
+        self.peer_read_by_room.write().await.remove(&room_id);
+    }
+
     pub async fn logout(&self) -> DomainResult<()> {
         let _: serde_json::Value = self
             .http
@@ -1501,6 +1751,25 @@ fn extract_latest_preview(codec: &MatrixIdCodec, raw: &Value) -> Option<LatestPr
     let ts_ms = raw.get("origin_server_ts").and_then(Value::as_i64)?;
     let preview = extract_preview_from_content(effective_content)?;
     Some(LatestPreview { id, preview, ts_ms })
+}
+
+fn raw_state_value(
+    raw: &matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState,
+) -> Option<Value> {
+    let json_str = match raw {
+        matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Sync(ev) => ev.json().get(),
+        matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Stripped(ev) => {
+            ev.json().get()
+        }
+    };
+    serde_json::from_str(json_str).ok()
+}
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 async fn wait_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay_ms: u64) -> bool {

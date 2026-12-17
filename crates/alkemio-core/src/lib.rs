@@ -12,13 +12,14 @@ use alkemio_auth::{
     TokenProvider,
 };
 use alkemio_domain::{
-    ActorId, ActorProfile, AuthSession, ChatFilter, DeviceId, DomainError, DomainResult, Draft,
-    HierarchyNode, HierarchyScope, LiveKitJoinCredentials, MatrixIdCodec, MediaAttachment,
-    MediaVariant, MessageBody, MessageContent, MessageId, ObservedActorProfile, OutboxItem,
-    OutboxPayload, OutboxState, PresenceState, PushSubscriptionInfo, PushTransport, ReactionSender,
-    RoomId, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SendState, SyncStatus,
-    TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry,
-    ViewerProfile, compute_avatar_color_index, compute_avatar_monogram, format_message_markdown,
+    ActorId, ActorKind, ActorProfile, AgentKind, AuthSession, ChatFilter, DeviceId, DomainError,
+    DomainResult, Draft, HierarchyNode, HierarchyScope, IncomingCall, LiveKitJoinCredentials,
+    MatrixIdCodec, MediaAttachment, MediaVariant, MessageBody, MessageContent, MessageId,
+    ObservedActorProfile, OutboxItem, OutboxPayload, OutboxState, PresenceState,
+    PushSubscriptionInfo, PushTransport, ReactionSender, RoomId, RoomKind, RoomMember,
+    RoomMemberRole, RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
+    UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
+    compute_avatar_color_index, compute_avatar_monogram, format_message_markdown,
 };
 
 mod url_preview;
@@ -51,14 +52,31 @@ const ALKEMIO_USER_AGENT: &str = concat!(
 /// Granular reactive events pushed from `MessengerEngine` to native UI shells.
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
-    SessionChanged { authenticated: bool },
+    SessionChanged {
+        authenticated: bool,
+    },
     SyncStatusChanged(SyncStatus),
     RoomsUpdated(Vec<RoomSummary>),
-    TimelineUpdated { room_id: RoomId },
-    OutboxUpdated { room_id: RoomId },
+    TimelineUpdated {
+        room_id: RoomId,
+    },
+    OutboxUpdated {
+        room_id: RoomId,
+    },
     HierarchyUpdated(Vec<HierarchyNode>),
-    CallStateChanged { room_id: RoomId, active: bool },
-    Error { message: String },
+    CallStateChanged {
+        room_id: RoomId,
+        active: bool,
+    },
+    IncomingCall(IncomingCall),
+    CallDeclined {
+        room_id: RoomId,
+        decliner_id: ActorId,
+        call_id: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +132,19 @@ fn build_core_http_client() -> DomainResult<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| DomainError::InvalidConfig(format!("build http client: {e}")))
+}
+
+fn canonical_actor_kind(profile: &ActorProfile) -> &str {
+    match (&profile.kind, profile.agent_kind) {
+        (ActorKind::Agent, Some(AgentKind::Vc)) => "virtual_contributor",
+        (ActorKind::Agent, _) => "agent",
+        (ActorKind::User, _) => "user",
+        (ActorKind::Organization, _) => "organization",
+        (ActorKind::Generic(raw), _) if raw.eq_ignore_ascii_case("virtual_contributor") => {
+            "virtual_contributor"
+        }
+        (ActorKind::Generic(raw), _) => raw.as_str(),
+    }
 }
 
 /// Canonical deployment identity key (`homeserver_url\0graphql_url\0server_name`)
@@ -2197,6 +2228,23 @@ impl MessengerEngine {
                             {
                                 let _ = events_inner.send(CoreEvent::RoomsUpdated(cached));
                             }
+                            for mut call in batch.incoming_calls {
+                                if call.caller_name.is_none()
+                                    && let Ok(profiles) =
+                                        store_inner.get_actor_profiles(&[call.caller_id])
+                                    && let Some(profile) = profiles.get(&call.caller_id)
+                                {
+                                    call.caller_name = profile.display_name.clone();
+                                }
+                                let _ = events_inner.send(CoreEvent::IncomingCall(call));
+                            }
+                            for (room_id, decliner_id, call_id) in batch.call_declines {
+                                let _ = events_inner.send(CoreEvent::CallDeclined {
+                                    room_id,
+                                    decliner_id,
+                                    call_id,
+                                });
+                            }
                             if let Err(err) = store_inner.mark_rooms_dirty(&batch.changed_rooms) {
                                 warn!(error = %err, "failed to mark changed rooms dirty");
                             }
@@ -3645,19 +3693,123 @@ impl MessengerEngine {
         rt.matrix.unban_member(room_id, actor_id).await
     }
 
+    pub async fn list_banned_members(
+        &self,
+        room_id: RoomId,
+    ) -> DomainResult<Vec<UserDirectoryEntry>> {
+        let rt = self.require_runtime().await?;
+        rt.matrix.list_banned_members(room_id).await
+    }
+
     pub async fn leave_room(&self, room_id: RoomId) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        rt.matrix.leave_room(room_id).await
+        // Best-effort leave any active call in this room before departing so our device's
+        // `org.matrix.msc3401.call.member` state is cleared while we still hold membership.
+        let _ = self.leave_call(room_id).await;
+        rt.matrix.leave_room(room_id).await?;
+        rt.matrix.clear_room_in_memory_cache(room_id).await;
+        // If `leave_call` failed transiently before `leave_room` succeeded, drop the stale
+        // `active_calls` handle now under strict `runtime -> active_calls` lock ordering.
+        let stale_call = {
+            let rt_guard = self.runtime.read().await;
+            if rt_guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rt)) {
+                self.active_calls.write().await.remove(&room_id)
+            } else {
+                None
+            }
+        };
+        if let Some(mut call) = stale_call {
+            if let Some(hb) = call.heartbeat.take() {
+                let _ = hb.stop_tx.send(true);
+                let _ = hb.join.await;
+            }
+            let _ = self.events.send(CoreEvent::CallStateChanged {
+                room_id,
+                active: false,
+            });
+        }
+        if self.ensure_same_runtime(&rt).await.is_ok() {
+            if let Ok(staged_paths) = rt.store.remove_room_locally(room_id) {
+                for p in staged_paths {
+                    rt.store.remove_staged_outbox_media(&p);
+                }
+            }
+            if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
+                let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+            }
+        }
+        Ok(())
     }
 
     pub async fn set_room_name(&self, room_id: RoomId, name: &str) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        rt.matrix.set_room_name(room_id, name).await
+        rt.matrix.set_room_name(room_id, name).await?;
+        if self.ensure_same_runtime(&rt).await.is_ok()
+            && rt
+                .store
+                .update_room_metadata_locally(room_id, Some(name), None)
+                .unwrap_or(false)
+            && let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+        }
+        Ok(())
     }
 
-    pub async fn set_room_avatar(&self, room_id: RoomId, mxc_uri: &str) -> DomainResult<()> {
+    pub async fn set_room_avatar(
+        &self,
+        room_id: RoomId,
+        mxc_uri: Option<&str>,
+    ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        rt.matrix.set_room_avatar(room_id, mxc_uri).await
+        rt.matrix.set_room_avatar(room_id, mxc_uri).await?;
+        if self.ensure_same_runtime(&rt).await.is_ok()
+            && rt
+                .store
+                .update_room_metadata_locally(room_id, None, Some(mxc_uri))
+                .unwrap_or(false)
+            && let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+        }
+        Ok(())
+    }
+
+    /// Uploads a local image file to Matrix media storage and sets it as the room's avatar
+    /// (`m.room.avatar`), returning the server-issued `mxc://` URI.
+    pub async fn set_room_avatar_from_file(
+        &self,
+        room_id: RoomId,
+        local_path: &str,
+        filename: &str,
+        mime_type: &str,
+    ) -> DomainResult<String> {
+        let rt = self.require_runtime().await?;
+        if !mime_type.trim().to_ascii_lowercase().starts_with("image/") {
+            return Err(DomainError::InvalidConfig(
+                "room avatar must be an image MIME type".into(),
+            ));
+        }
+        let bytes = tokio::fs::read(local_path)
+            .await
+            .map_err(|e| DomainError::Storage(format!("read avatar file {local_path}: {e}")))?;
+        if bytes.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "room avatar file cannot be empty".into(),
+            ));
+        }
+        let mxc = rt.matrix.upload_media(filename, mime_type, bytes).await?;
+        rt.matrix.set_room_avatar(room_id, Some(&mxc)).await?;
+        if self.ensure_same_runtime(&rt).await.is_ok()
+            && rt
+                .store
+                .update_room_metadata_locally(room_id, None, Some(Some(mxc.as_str())))
+                .unwrap_or(false)
+            && let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+        }
+        Ok(mxc)
     }
 
     pub async fn set_member_role(
@@ -3701,7 +3853,41 @@ impl MessengerEngine {
         room_id: RoomId,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        rt.graphql.reset_conversation(room_id).await
+        rt.graphql.reset_conversation(room_id).await?;
+        rt.matrix.clear_room_in_memory_cache(room_id).await;
+        if self.ensure_same_runtime(&rt).await.is_ok() {
+            let staged_paths = rt.store.reset_room_conversation_cache(room_id)?;
+            for p in staged_paths {
+                rt.store.remove_staged_outbox_media(&p);
+            }
+            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+            let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
+            if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
+                let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves and persists the GraphQL `actor_kind` of a direct conversation's peer if not
+    /// already cached in SQLite `actor_profiles`, returning `true` when the peer is a Virtual
+    /// Contributor AI agent. Interruptible by session change / shutdown.
+    pub async fn refresh_direct_peer_kind(&self, room_id: RoomId) -> DomainResult<bool> {
+        let rt = self.require_runtime().await?;
+        let Some(room) = rt.store.get_room(room_id)? else {
+            return Ok(false);
+        };
+        if room.kind != RoomKind::Direct {
+            return Ok(false);
+        }
+        let Some(peer_id) = room.direct_peer_id else {
+            return Ok(false);
+        };
+        if let Some(cached_kind) = rt.store.actor_kind(peer_id)? {
+            return Ok(cached_kind == "virtual_contributor");
+        }
+        let profile = self.actor_profile(peer_id).await?;
+        Ok(canonical_actor_kind(&profile) == "virtual_contributor")
     }
 
     // ---- Calls (MatrixRTC + LiveKit Heartbeat) ----
@@ -3886,6 +4072,21 @@ impl MessengerEngine {
         Ok(())
     }
 
+    pub async fn send_call_notify(
+        &self,
+        room_id: RoomId,
+        call_id: &str,
+        is_video: bool,
+    ) -> DomainResult<MessageId> {
+        let rt = self.require_runtime().await?;
+        rt.matrix.send_call_notify(room_id, call_id, is_video).await
+    }
+
+    pub async fn decline_call(&self, room_id: RoomId, call_id: &str) -> DomainResult<MessageId> {
+        let rt = self.require_runtime().await?;
+        rt.matrix.decline_call(room_id, call_id).await
+    }
+
     // ---- Viewer & Native Push ----
 
     pub async fn viewer(&self) -> DomainResult<ViewerProfile> {
@@ -3904,22 +4105,34 @@ impl MessengerEngine {
         let rt = self.require_runtime().await?;
         let mut rt_cancel = rt.cancel_tx.subscribe();
         let mut engine_cancel = self.shutdown_tx.subscribe();
-        tokio::select! {
-            res = rt.graphql.actor_profile(actor_id) => {
-                let mut profile = res?;
-                profile.is_self = profile.id == rt.actor_id;
-                let _ = rt
-                    .store
-                    .upsert_actor_display_name(profile.id, profile.display_name.as_deref());
-                Ok(profile)
-            }
+        let mut profile = tokio::select! {
+            res = rt.graphql.actor_profile(actor_id) => res?,
             _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
-                Err(DomainError::Unavailable("profile lookup cancelled by session change".into()))
+                return Err(DomainError::Unavailable(
+                    "profile lookup cancelled by session change".into(),
+                ));
             }
             _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
-                Err(DomainError::Unavailable("profile lookup cancelled by shutdown".into()))
+                return Err(DomainError::Unavailable(
+                    "profile lookup cancelled by shutdown".into(),
+                ));
             }
+        };
+        profile.is_self = profile.id == rt.actor_id;
+        let _ = rt
+            .store
+            .upsert_actor_display_name(profile.id, profile.display_name.as_deref());
+        let kind_str = canonical_actor_kind(&profile);
+        if rt
+            .store
+            .upsert_actor_kind(profile.id, kind_str)
+            .unwrap_or(false)
+            && self.ensure_same_runtime(&rt).await.is_ok()
+            && let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self.events.send(CoreEvent::RoomsUpdated(all));
         }
+        Ok(profile)
     }
 
     pub async fn my_profile(&self) -> DomainResult<ActorProfile> {
@@ -7415,6 +7628,10 @@ mod tests {
                 fully_read_up_to_ts_ms: None,
                 peer_read_event_id: None,
                 peer_read_up_to_ts_ms: None,
+                direct_peer_id: None,
+                is_virtual_contributor: false,
+                active_call_id: None,
+                active_call_participants: vec![],
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -7635,6 +7852,10 @@ mod tests {
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };

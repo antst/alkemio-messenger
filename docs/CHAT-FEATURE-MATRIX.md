@@ -25,7 +25,7 @@ Legend:
 | 1.8 | **Emoji picker in composer** (insert emojis into messages, full Unicode set matching `client-web` `emoji-picker-react`, search, categories, recently used, plus `:shortcode:` autocomplete) | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): searchable full Unicode emoji popover + `:shortcode:` popup + recent emojis |
 | 1.9 | **Undo/Redo per conversation & thread** | P1 | N/A | **Done** | Per-composer `UndoManager` isolated across switches |
 | 1.10 | **Edit last sent message with `↑` arrow** in empty composer + `Esc` to cancel edit/reply | P1 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`) |
-| 1.11 | **`@mentions` autocomplete & pills** | P1 | **Blocked** | **Blocked** | Waiting on `alkem-io/server-go#232` (`m.mentions.user_ids` + `matrix.to`) |
+| 1.11 | **`@mentions` autocomplete & pills** | P1 | **Done** | **Done** | Shipped in WP-M2f (`ea0a85e`) against `alkem-io/server-go#232` (`m.mentions.user_ids` + `room`, occurrence-bound autocomplete on macOS & iOS, incoming mention highlight) |
 | 1.12 | **Draft preservation on failed send / offline queue** | P0 | **Done** | **Done** | Optimistic local echo + persistent outbox retry/cancel |
 
 ---
@@ -62,7 +62,7 @@ Legend:
 | 4.1 | Quick reaction bar on message hover/context menu | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`) with quick bar + `+` full picker |
 | 4.2 | **Full Unicode emoji picker for reactions** (matching `client-web`'s `emoji-picker-react` full set: Smileys, People, Nature, Food, Travel, Activities, Objects, Symbols, Flags + search + skin tones + recently used) | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`), shared with composer emoji picker |
 | 4.3 | **Toggle own reaction on click (add / un-react via redaction)** | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): authoritative `toggle_reaction` with server `/relations` pagination + fenced SQLite reconciliation |
-| 4.4 | **Reaction hover tooltip ("Who reacted")** | P1 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`) |
+| 4.4 | **Reaction hover tooltip & "Who reacted" popover** | P1 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`) + on-demand `list_message_reactions` reactor popover in WP-M2f (`ea0a85e`) |
 | 4.5 | **Jumbo emojis** (1–3 emoji-only messages rendered larger like Telegram) | P2 | N/A | **Missing** | Pure presentation polish in `RichMessageView` |
 
 ---
@@ -83,7 +83,7 @@ Legend:
 | 5.10 | **Scroll-to-bottom floating pill (`↓ N new`) + unread divider ("New Messages")** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): Telegram-exact upper-third (`y: 0.25`) `"Unread Messages"` divider, instant snap (zero scroll-through), non-eager `markRead`, floating `↓ N` button, causally sound `m.fully_read` / `m.read` tracking |
 | 5.11 | **Infinite scroll-up pagination with scroll-position preservation** | P0 | **Done** | **Partial** | Manual "Load older" button exists; upgrade to seamless automatic pagination without jump |
 | 5.12 | **Sender avatar & name click -> rich GraphQL Actor Profile sheet** | P0 | **Done** | **Done** | ADR-0007 User / Organization / VC Agent profiles + own-profile editing |
-| 5.13 | **Virtual Contributor (AI Agent) badge & reset conversation** | P1 | **Done** | **Missing** | Core `reset_virtual_contributor_conversation` exists; wire VC badge + reset UI |
+| 5.13 | **Virtual Contributor (AI Agent) badge & reset conversation** | P1 | **Done** | **In Progress** | WP-M3: `actor_profiles.actor_kind` VC detection (`is_virtual_contributor`, `can_reset_conversation`) + generation-fenced local cache clear on `reset_virtual_contributor_conversation`; wiring Apple UI |
 
 ---
 
@@ -99,7 +99,7 @@ Legend:
 | 6.6 | **Live typing indicator in chat list row & timeline header** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): live `"typing…"` indicator in chat row & timeline header |
 | 6.7 | **Read receipts (`✓` sent / `✓✓` read) & presence dots** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): outgoing `✓` / `✓✓` peer read checkmarks over `m.read` receipts + presence indicators |
 | 6.8 | In-room search + global Quick Switcher (`⌘K`) | P0 | **Done** | **Done** | Jump-to-message with highlight |
-| 6.9 | **Create DM / Group chat + Room moderation (rename, invite, kick, ban, roles)** | P1 | **Core Only** | **Partial** | Create DM/Group exists; rename/invite/kick/ban/roles need UI in Room Info inspector |
+| 6.9 | **Create DM / Group chat + Room moderation (rename, avatar, invite, kick, ban/unban, Admin/Member roles)** | P1 | **Done** | **In Progress** | WP-M3: real `RoomCapabilities` from `m.room.power_levels`, `set_room_avatar`/`set_room_avatar_from_file`, `list_banned_members`, `unban_member`, local cache sync on rename/avatar/leave; wiring Apple Room Info UI |
 | 6.10 | **Desktop notifications (macOS `UNUserNotificationCenter`) + Dock unread badge** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): `MacNotificationCoordinator` with per-account isolation, click-to-room routing, and unmuted Dock badge sync |
 | 6.11 | **Standard macOS app/window lifecycle** (close window keeps app alive, Dock reopen & deminiaturize) | P0 | N/A | **Done** | Shipped in `53f63a2` |
 | 6.12 | **2-Messenger Live E2E Verification Suite** | P0 | **Done** | N/A | `alkemio e2e-two-party` + `live_two_party_messenger_e2e` verified 13/13 steps PASS (1.84s, 77ms first sync) against live `alkem-io/server-go` `develop` (`1b8768b`), catching & fixing unbundled `/messages` `m.replace` edits |
@@ -110,7 +110,7 @@ Legend:
 
 | # | Capability | Priority | Rust Core | macOS UI | Notes / Target Behavior |
 |---|---|---|---|---|---|
-| 7.1 | LiveKit audio/video calls (`prepare_call_join`, heartbeat, hangup) | P1 | **Core Only** | **Missing** | WP-M3: Native LiveKit Swift SDK + active call bar + PiP |
+| 7.1 | LiveKit audio/video calls (`prepare_call_join`, heartbeat, hangup, active-call sync, ring/decline) | P1 | **Done** | **In Progress** | WP-M3: Sliding Sync `org.matrix.msc3401.call.member` participant tracking + `MSC4075`/`MSC4310` ring/decline signaling wired in Rust; integrating native LiveKit Swift SDK + active call UI |
 | 7.2 | Native APNs / FCM push registration & deep links | P1 | **Core Only** | **Missing** | Release gated on `server-go#264`, `#265`, `#270` |
 
 ---
@@ -128,4 +128,5 @@ Legend:
    - macOS native `UNUserNotificationCenter` notifications + unmuted Dock unread badge count (pairs with background window-closed mode!).
    - Telegram-exact upper-third (`y: 0.25`) `"Unread Messages"` divider + instant open positioning + floating `↓ N` button, causally sound `m.fully_read` / `m.read` separation, quote-click jump, `↑` edit-last-message, `Esc` cancel, message delete confirmation, live typing indicator in chat row/header, `✓✓` read checkmarks, local per-room mute toggle.
 4. **2-Messenger Live E2E Verification** — **DONE**: verified 13/13 two-party steps (1.84s, 77ms first sync) + 8/8 single-party OIDC/refresh steps against live `alkem-io/server-go` `develop` (`1b8768b`), catching & fixing unbundled `/messages` `m.replace` edit folding.
-5. **Next — WP-M3 (LiveKit Calls, Moderation UI, VC Badge/Reset & APNs Push) or P1 In-Chat Polish Pack**.
+5. **WP-M2f — Prod Polish, Avatars, Mentions & Reliability** — **DONE (`ea0a85e`)**: Rust-owned DM avatars & monograms, `actor_profiles` sender/reply hydration, ADR-0011 cancellable non-blocking outbox retries + HTML error summarization, `list_message_reactions` reactor popover, `@` mentions (`server-go#232`), unnamed dynamic groups.
+6. **Now — WP-M3 (LiveKit Calls, Room Moderation UI & Virtual Contributor Badge/Reset)**, followed immediately by the **In-Chat P0/P1 Polish Pack** (`1.4`, `2.5`, `2.6`, `3.3`, `5.3`, `5.6`, `5.7`, `5.11`, `6.5`).

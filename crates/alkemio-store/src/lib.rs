@@ -202,6 +202,7 @@ CREATE TABLE IF NOT EXISTS actor_profiles (
     actor_id TEXT PRIMARY KEY,
     display_name TEXT,
     avatar_mxc TEXT,
+    actor_kind TEXT,
     updated_at_ms INTEGER NOT NULL
 );
 "#;
@@ -430,6 +431,7 @@ impl LocalStore {
         )?;
         ensure_column(&conn, "outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "outbox", "next_retry_at_ms", "INTEGER")?;
+        ensure_column(&conn, "actor_profiles", "actor_kind", "TEXT")?;
         // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
         // holding a pending probe (e.g. `recheck_rev = 1`, no `kv_meta` row yet) can never
         // reuse revision 1 if 403/404 cleanup deletes `room_sync_state` before the first allocation.
@@ -626,6 +628,9 @@ impl LocalStore {
                 // Local per-room mute is owned by `alkemio-store` until `server-go` supports
                 // per-room push rules; preserve it across Sliding Sync ticks.
                 merged.is_muted = prev.is_muted;
+                if merged.direct_peer_id.is_none() && merged.kind == RoomKind::Direct {
+                    merged.direct_peer_id = prev.direct_peer_id;
+                }
                 // Preserve `m.fully_read` across sync ticks without regressing or guessing order
                 // when either anchor's timestamp is uncached:
                 // - `(Some(it), Some(pt))`: adopt `inc_id` iff `it >= pt`.
@@ -729,6 +734,7 @@ impl LocalStore {
             {
                 merged.last_message_preview = None;
             }
+            apply_direct_peer_kind_on(&tx, &mut merged)?;
             let new_membership_gen = if existing.is_some() {
                 0
             } else {
@@ -2218,8 +2224,175 @@ impl LocalStore {
             )
             .optional()
             .map_err(sql_err)?;
-        row.map(|s| serde_json::from_str(&s).map_err(ser_err))
-            .transpose()
+        let Some(s) = row else {
+            return Ok(None);
+        };
+        let mut room: RoomSummary = serde_json::from_str(&s).map_err(ser_err)?;
+        apply_direct_peer_kind_on(&conn, &mut room)?;
+        Ok(Some(room))
+    }
+
+    /// Updates cached room title and/or avatar immediately after a successful moderation mutation
+    /// (`set_room_name` / `set_room_avatar`) so UI shells reflect changes before the next sync tick.
+    pub fn update_room_metadata_locally(
+        &self,
+        room_id: RoomId,
+        new_name: Option<&str>,
+        new_avatar: Option<Option<&str>>,
+    ) -> DomainResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some(raw) = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(false);
+        };
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        let mut changed = false;
+        if let Some(name) = new_name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && room.title != trimmed {
+                room.title = trimmed.to_string();
+                room.avatar_monogram = compute_avatar_monogram(trimmed);
+                changed = true;
+            }
+        }
+        if let Some(avatar_opt) = new_avatar {
+            let normalized = avatar_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if room.avatar_mxc != normalized {
+                room.avatar_mxc = normalized;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![updated_json, now_ms(), room_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(true)
+    }
+
+    /// Removes a room and all of its local cached state (messages, drafts, outbox, sync markers)
+    /// immediately after `leave_room` succeeds. Returns any staged outbox media file paths that
+    /// the caller should remove on disk after releasing the DB lock.
+    pub fn remove_room_locally(&self, room_id: RoomId) -> DomainResult<Vec<String>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let staged_paths = collect_room_outbox_media_paths_on(&tx, &room_key)?;
+        tx.execute("DELETE FROM rooms WHERE id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        tx.execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        delete_room_sync_state_on(&tx, &room_key)?;
+        tx.execute(
+            "DELETE FROM room_pending_receipts WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_event_timestamps WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_missing_events WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(staged_paths)
+    }
+
+    /// Atomically clears cached messages, outbox items, sync markers, and summary preview/unread
+    /// state after `resetConversation` succeeds on `server-go`, bumping `membership_gen` so any
+    /// concurrent pre-reset history/reconcile response cannot write deleted messages back.
+    /// Returns staged outbox media paths to clean up on disk.
+    pub fn reset_room_conversation_cache(&self, room_id: RoomId) -> DomainResult<Vec<String>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let staged_paths = collect_room_outbox_media_paths_on(&tx, &room_key)?;
+        tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        delete_room_sync_state_on(&tx, &room_key)?;
+        tx.execute(
+            "DELETE FROM room_pending_receipts WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_event_timestamps WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_missing_events WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+
+        if let Some(raw) = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        {
+            let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+            room.unread_count = 0;
+            room.highlight_count = 0;
+            room.last_message_id = None;
+            room.last_message_preview = None;
+            room.last_message_ts_ms = None;
+            room.fully_read_event_id = None;
+            room.fully_read_up_to_ts_ms = None;
+            room.peer_read_event_id = None;
+            room.peer_read_up_to_ts_ms = None;
+            let new_gen = allocate_membership_gen(&tx)?;
+            let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+            tx.execute(
+                "UPDATE rooms SET unread_count = 0, last_message_ts_ms = NULL, local_read_receipt_ts_ms = NULL, summary_json = ?1, updated_at_ms = ?2, membership_gen = ?3 WHERE id = ?4",
+                params![updated_json, now_ms(), new_gen, room_key],
+            )
+            .map_err(sql_err)?;
+        }
+
+        tx.commit().map_err(sql_err)?;
+        Ok(staged_paths)
     }
 
     /// Updates local per-room mute state atomically across both the `is_muted` column and
@@ -2571,6 +2744,7 @@ impl LocalStore {
                 let draft: Draft = serde_json::from_str(&dj).map_err(ser_err)?;
                 room.draft_text = Some(draft.text);
             }
+            apply_direct_peer_kind_on(&conn, &mut room)?;
             let keep = match filter {
                 ChatFilter::All => true,
                 ChatFilter::Unread => room.unread_count > 0 || room.highlight_count > 0,
@@ -3376,6 +3550,55 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
         Ok(true)
+    }
+
+    /// Persists an actor's GraphQL `actor_kind` (e.g. `"virtual_contributor"`, `"user"`,
+    /// `"organization"`, `"generic"`) while preserving cached `display_name` and `avatar_mxc`.
+    /// Returns `Ok(true)` if the stored `actor_kind` changed.
+    pub fn upsert_actor_kind(&self, actor_id: ActorId, actor_kind: &str) -> DomainResult<bool> {
+        let norm = actor_kind.trim();
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock()?;
+        let key = actor_id.0.to_string();
+        let existing: Option<Option<String>> = conn
+            .query_row(
+                "SELECT actor_kind FROM actor_profiles WHERE actor_id = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if matches!(existing.as_ref().and_then(|o| o.as_deref()), Some(prev) if prev == norm) {
+            return Ok(false);
+        }
+        conn.execute(
+            r#"
+            INSERT INTO actor_profiles (actor_id, display_name, avatar_mxc, actor_kind, updated_at_ms)
+            VALUES (?1, NULL, NULL, ?2, ?3)
+            ON CONFLICT(actor_id) DO UPDATE SET
+                actor_kind = excluded.actor_kind,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![key, norm, now_ms()],
+        )
+        .map_err(sql_err)?;
+        Ok(true)
+    }
+
+    /// Returns the cached GraphQL `actor_kind` for `actor_id`, if already resolved.
+    pub fn actor_kind(&self, actor_id: ActorId) -> DomainResult<Option<String>> {
+        let conn = self.lock()?;
+        let row: Option<Option<String>> = conn
+            .query_row(
+                "SELECT actor_kind FROM actor_profiles WHERE actor_id = ?1",
+                params![actor_id.0.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(row.flatten())
     }
 
     pub fn get_actor_profiles(
@@ -6065,6 +6288,49 @@ fn preview_for_timeline_item(item: &TimelineItem) -> Option<String> {
     }
 }
 
+fn apply_direct_peer_kind_on(conn: &Connection, room: &mut RoomSummary) -> DomainResult<()> {
+    if room.kind != RoomKind::Direct {
+        room.is_virtual_contributor = false;
+        room.capabilities.can_reset_conversation = false;
+        return Ok(());
+    }
+    let Some(peer_id) = room.direct_peer_id else {
+        return Ok(());
+    };
+    let kind: Option<Option<String>> = conn
+        .query_row(
+            "SELECT actor_kind FROM actor_profiles WHERE actor_id = ?1",
+            params![peer_id.0.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let is_vc = matches!(kind.flatten().as_deref(), Some("virtual_contributor"));
+    room.is_virtual_contributor = is_vc;
+    room.capabilities.can_reset_conversation = is_vc;
+    Ok(())
+}
+
+fn collect_room_outbox_media_paths_on(
+    conn: &Connection,
+    room_key: &str,
+) -> DomainResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT payload_json FROM outbox WHERE room_id = ?1")
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![room_key], |r| r.get::<_, String>(0))
+        .map_err(sql_err)?;
+    let mut paths = Vec::new();
+    for row in rows {
+        let raw = row.map_err(sql_err)?;
+        if let Ok(OutboxPayload::Media { local_path, .. }) = serde_json::from_str(&raw) {
+            paths.push(local_path);
+        }
+    }
+    Ok(paths)
+}
+
 fn load_actor_profiles_on(
     conn: &Connection,
     actor_ids: &[ActorId],
@@ -6231,6 +6497,10 @@ mod tests {
             fully_read_up_to_ts_ms: None,
             peer_read_event_id: None,
             peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
             context: None,
             capabilities: RoomCapabilities::default(),
         }
@@ -6616,6 +6886,10 @@ mod tests {
                 fully_read_up_to_ts_ms: None,
                 peer_read_event_id: None,
                 peer_read_up_to_ts_ms: None,
+                direct_peer_id: None,
+                is_virtual_contributor: false,
+                active_call_id: None,
+                active_call_participants: vec![],
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -9596,5 +9870,113 @@ mod tests {
         assert_eq!(due_after.due_items.len(), 2);
         assert_eq!(due_after.due_items[0].0.txn_id, txn1);
         assert_eq!(due_after.due_items[1].0.txn_id, txn2);
+    }
+
+    #[test]
+    fn actor_kind_hydrates_virtual_contributor_dm_and_reset_clears_cache_with_gen_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let vc_peer = ActorId(Uuid::new_v4());
+        let dm_id = RoomId(Uuid::new_v4());
+        let msg_id = MessageId(Uuid::new_v4());
+
+        let mut dm = sample_room(dm_id.0, RoomKind::Direct, false, 5000, 2);
+        dm.direct_peer_id = Some(vc_peer);
+        dm.last_message_id = Some(msg_id);
+        dm.last_message_preview = Some("Hello AI".into());
+        store.upsert_room(&dm).unwrap();
+        store
+            .upsert_message(&sample_echo(dm_id, msg_id, "Hello AI"))
+            .unwrap();
+
+        // Initially actor_kind is unknown -> not VC yet.
+        let before = store.get_room(dm_id).unwrap().unwrap();
+        assert!(!before.is_virtual_contributor);
+        assert!(!before.capabilities.can_reset_conversation);
+
+        // Caching `virtual_contributor` kind automatically marks the Direct room as VC!
+        assert!(
+            store
+                .upsert_actor_kind(vc_peer, "virtual_contributor")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .upsert_actor_kind(vc_peer, "virtual_contributor")
+                .unwrap()
+        );
+        let after = store.get_room(dm_id).unwrap().unwrap();
+        assert!(after.is_virtual_contributor);
+        assert!(after.capabilities.can_reset_conversation);
+
+        // Capture a read fence BEFORE resetting the conversation.
+        let pre_reset_fence = store.snapshot_room_read_fence(dm_id).unwrap();
+        store.reset_room_conversation_cache(dm_id).unwrap();
+
+        // Cached timeline and summary preview/unread must be wiped.
+        assert!(store.list_timeline(dm_id, None, 20).unwrap().is_empty());
+        let reset_room = store.get_room(dm_id).unwrap().unwrap();
+        assert_eq!(reset_room.unread_count, 0);
+        assert_eq!(reset_room.last_message_id, None);
+        assert_eq!(reset_room.last_message_preview, None);
+        assert_eq!(reset_room.last_message_ts_ms, None);
+
+        // Pre-reset history read MUST be fenced out by bumped `membership_gen`.
+        let (_, committed) = store
+            .upsert_messages_batch_fenced(
+                dm_id,
+                pre_reset_fence,
+                &[sample_echo(dm_id, msg_id, "stale pre-reset")],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+                &[],
+            )
+            .unwrap();
+        assert!(!committed);
+        assert!(store.list_timeline(dm_id, None, 20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_room_metadata_and_remove_room_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let msg_id = MessageId(Uuid::new_v4());
+
+        store
+            .upsert_room(&sample_room(room_id.0, RoomKind::Group, false, 1000, 0))
+            .unwrap();
+        store
+            .upsert_message(&sample_echo(room_id, msg_id, "hello"))
+            .unwrap();
+
+        assert!(
+            store
+                .update_room_metadata_locally(
+                    room_id,
+                    Some("Design Squad"),
+                    Some(Some("mxc://alkem.io/ds")),
+                )
+                .unwrap()
+        );
+        let updated = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(updated.title, "Design Squad");
+        assert_eq!(updated.avatar_monogram, "DS");
+        assert_eq!(updated.avatar_mxc.as_deref(), Some("mxc://alkem.io/ds"));
+
+        // Clear avatar locally.
+        assert!(
+            store
+                .update_room_metadata_locally(room_id, None, Some(None))
+                .unwrap()
+        );
+        assert_eq!(store.get_room(room_id).unwrap().unwrap().avatar_mxc, None);
+
+        // Remove room locally clears room + messages.
+        let staged = store.remove_room_locally(room_id).unwrap();
+        assert!(staged.is_empty());
+        assert!(store.get_room(room_id).unwrap().is_none());
+        assert!(store.list_timeline(room_id, None, 20).unwrap().is_empty());
     }
 }

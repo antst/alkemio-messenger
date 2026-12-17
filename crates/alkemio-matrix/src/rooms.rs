@@ -253,16 +253,41 @@ impl<'a> RoomOps<'a> {
     }
 
     pub async fn set_room_name(&self, room_id: RoomId, name: &str) -> DomainResult<()> {
+        let trimmed = name.trim();
+        let len = trimmed.chars().count();
+        if !(3..=128).contains(&len) {
+            return Err(DomainError::InvalidConfig(
+                "room name must be 3 to 128 characters".into(),
+            ));
+        }
         let room = self.codec.format_room(room_id);
         let path = format!(
             "/_matrix/client/v3/rooms/{}/state/m.room.name",
             encode_seg(&room)
         );
-        let _: Value = self.http.put_json(&path, &json!({ "name": name })).await?;
+        let _: Value = self
+            .http
+            .put_json(&path, &json!({ "name": trimmed }))
+            .await?;
         Ok(())
     }
 
-    pub async fn set_room_avatar(&self, room_id: RoomId, mxc_uri: &str) -> DomainResult<()> {
+    pub async fn set_room_avatar(
+        &self,
+        room_id: RoomId,
+        mxc_uri: Option<&str>,
+    ) -> DomainResult<()> {
+        let url_value = match mxc_uri.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(mxc) => {
+                if !mxc.starts_with("mxc://") {
+                    return Err(DomainError::InvalidConfig(
+                        "room avatar URL must be an mxc:// URI".into(),
+                    ));
+                }
+                mxc
+            }
+            None => "",
+        };
         let room = self.codec.format_room(room_id);
         let path = format!(
             "/_matrix/client/v3/rooms/{}/state/m.room.avatar",
@@ -270,9 +295,65 @@ impl<'a> RoomOps<'a> {
         );
         let _: Value = self
             .http
-            .put_json(&path, &json!({ "url": mxc_uri }))
+            .put_json(&path, &json!({ "url": url_value }))
             .await?;
         Ok(())
+    }
+
+    /// Lists banned members of a room (`GET /_matrix/client/v3/rooms/{roomId}/members?membership=ban`).
+    pub async fn list_banned_members(
+        &self,
+        room_id: RoomId,
+    ) -> DomainResult<Vec<UserDirectoryEntry>> {
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/members?membership=ban",
+            encode_seg(&room)
+        );
+        #[derive(Deserialize)]
+        struct Resp {
+            #[serde(default)]
+            chunk: Vec<Value>,
+        }
+        let resp: Resp = self.http.get_json(&path).await?;
+        let mut out: Vec<UserDirectoryEntry> = resp
+            .chunk
+            .into_iter()
+            .filter_map(|ev| {
+                let state_key = ev.get("state_key").and_then(Value::as_str)?;
+                let actor_id = self.codec.parse_user(state_key).ok()?;
+                let content = ev.get("content");
+                let display_name = content
+                    .and_then(|c| c.get("displayname"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let avatar_mxc = content
+                    .and_then(|c| c.get("avatar_url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let label = display_name.as_deref().unwrap_or(state_key);
+                let avatar_monogram = compute_avatar_monogram(label);
+                let avatar_color_index = compute_avatar_color_index(&actor_id.0.to_string());
+                Some(UserDirectoryEntry {
+                    actor_id,
+                    matrix_user_id: state_key.to_string(),
+                    display_name,
+                    avatar_mxc,
+                    avatar_monogram,
+                    avatar_color_index,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.display_name
+                .cmp(&b.display_name)
+                .then_with(|| a.actor_id.0.cmp(&b.actor_id.0))
+        });
+        Ok(out)
     }
 
     pub async fn set_member_role(

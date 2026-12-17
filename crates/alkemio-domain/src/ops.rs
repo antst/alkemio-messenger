@@ -165,6 +165,19 @@ pub struct CallParticipant {
     pub joined_at_ms: i64,
 }
 
+/// Live incoming call ring received via `org.matrix.msc4075.rtc.notification` /
+/// `org.matrix.msc4075.call.notify` / `m.call.notify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomingCall {
+    pub room_id: RoomId,
+    pub caller_id: ActorId,
+    pub caller_name: Option<String>,
+    pub call_id: String,
+    pub is_video: bool,
+    pub event_id: MessageId,
+    pub timestamp_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncStatus {
     Idle,
