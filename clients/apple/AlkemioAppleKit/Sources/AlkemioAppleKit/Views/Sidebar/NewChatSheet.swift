@@ -40,11 +40,16 @@ public struct NewChatSheet: View {
             .pickerStyle(.segmented)
 
             if mode == .group {
-                VStack(spacing: 8) {
-                    TextField("Group name", text: $groupName)
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("Group name (optional)", text: $groupName)
                         .textFieldStyle(.roundedBorder)
                     TextField("Topic (optional)", text: $groupTopic)
                         .textFieldStyle(.roundedBorder)
+                    if let hint = groupValidationHint {
+                        Text(hint)
+                            .font(.caption)
+                            .foregroundStyle(isGroupMetadataInvalid ? .orange : .secondary)
+                    }
                 }
 
                 if !selectedMembers.isEmpty {
@@ -122,24 +127,53 @@ public struct NewChatSheet: View {
 
             if mode == .group {
                 HStack {
+                    if !selectedMembers.isEmpty {
+                        Text("\(selectedMembers.count) selected")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Button("Create Group") {
                         let ids = selectedMembers.map(\.actorId)
                         Task {
-                            await store.createGroup(
+                            let created = await store.createGroup(
                                 name: groupName,
                                 topic: groupTopic,
                                 memberActorIds: ids
                             )
-                            dismiss()
+                            if created {
+                                dismiss()
+                            }
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canCreateGroup)
                 }
             }
         }
         .padding(20)
         .frame(minWidth: 420, minHeight: 420)
+    }
+
+    private var trimmedGroupName: String {
+        groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isGroupMetadataInvalid: Bool {
+        !trimmedGroupName.isEmpty && !(3...128).contains(trimmedGroupName.count)
+    }
+
+    private var canCreateGroup: Bool {
+        !selectedMembers.isEmpty && selectedMembers.count <= 99 && !isGroupMetadataInvalid
+    }
+
+    private var groupValidationHint: String? {
+        if isGroupMetadataInvalid {
+            return "Group name must be 3–128 characters, or leave blank for a dynamic name."
+        }
+        if trimmedGroupName.isEmpty {
+            return "Leave name blank for an automatic dynamic name based on members."
+        }
+        return nil
     }
 }

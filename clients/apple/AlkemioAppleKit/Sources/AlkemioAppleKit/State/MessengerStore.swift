@@ -2368,20 +2368,25 @@ public final class MessengerStore {
         }
     }
 
-    public func createGroup(name: String, topic: String?, memberActorIds: [String]) async {
-        guard let client else { return }
+    @discardableResult
+    public func createGroup(name: String, topic: String?, memberActorIds: [String]) async -> Bool {
+        guard let client else { return false }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let trimmedTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         do {
             let roomId = try await client.createGroup(
-                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                topic: topic?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                name: trimmedName,
+                topic: trimmedTopic,
                 inviteeUuids: memberActorIds,
                 avatarMxc: nil
             )
             showNewChatSheet = false
             refreshCachedRooms()
             selectRoom(roomId)
+            return true
         } catch {
             errorBanner = describeError(error)
+            return false
         }
     }
 

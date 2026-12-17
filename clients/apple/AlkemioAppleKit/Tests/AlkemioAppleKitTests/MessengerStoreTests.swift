@@ -192,9 +192,11 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
             throw completeLoginError
         }
     }
+    var createdGroups: [(name: String?, topic: String?, inviteeUuids: [String])] = []
     func createDirect(peerActorUuid: String) async throws -> String { "dm-\(peerActorUuid)" }
     func createGroup(name: String?, topic: String?, inviteeUuids: [String], avatarMxc: String?) async throws -> String {
-        "group-\(name ?? "unnamed")"
+        createdGroups.append((name: name, topic: topic, inviteeUuids: inviteeUuids))
+        return "group-\(name ?? "unnamed")"
     }
     func editMessage(roomUuid: String, targetUuid: String, plain: String, html: String?) async throws -> String {
         editedMessages.append((roomUuid, targetUuid, plain))
@@ -3861,6 +3863,42 @@ final class MessengerStoreTests: XCTestCase {
             store.avatarMxc(for: "512a4d1b-0000-0000-0000-000000000001"),
             "mxc://alkem.io/polina-member-avatar"
         )
+
+        await store.signOut()
+    }
+
+    func testCreateGroupAllowsUnnamedDynamicGroupAndTrimsMetadata() async {
+        let mockClient = MockAlkemioClient()
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-group-unnamed-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+
+        let unnamedOk = await store.createGroup(
+            name: "   ",
+            topic: "  ",
+            memberActorIds: ["actor-1", "actor-2"]
+        )
+        XCTAssertTrue(unnamedOk)
+        XCTAssertEqual(mockClient.createdGroups.count, 1)
+        XCTAssertNil(mockClient.createdGroups[0].name)
+        XCTAssertNil(mockClient.createdGroups[0].topic)
+        XCTAssertEqual(mockClient.createdGroups[0].inviteeUuids, ["actor-1", "actor-2"])
+        XCTAssertEqual(store.selectedRoomId, "group-unnamed")
+
+        let namedOk = await store.createGroup(
+            name: "  Design Sync  ",
+            topic: "  Weekly  ",
+            memberActorIds: ["actor-1"]
+        )
+        XCTAssertTrue(namedOk)
+        XCTAssertEqual(mockClient.createdGroups.count, 2)
+        XCTAssertEqual(mockClient.createdGroups[1].name, "Design Sync")
+        XCTAssertEqual(mockClient.createdGroups[1].topic, "Weekly")
+        XCTAssertEqual(store.selectedRoomId, "group-Design Sync")
 
         await store.signOut()
     }
