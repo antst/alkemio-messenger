@@ -511,21 +511,7 @@ public struct TimelineView: View {
                     allowRoomMention: store.selectedRoom?.kind != .direct
                 )
                 MentionAutocompleteBarView(suggestions: suggestions, store: store) { candidate in
-                    switch candidate {
-                    case .room:
-                        store.recordPendingRoomMention()
-                    case .member(let member):
-                        store.recordPendingMention(
-                            label: candidate.insertLabel,
-                            actorId: member.actorId
-                        )
-                    }
-                    let updated = MentionParser.applyingMention(
-                        candidate,
-                        to: store.composerText,
-                        query: mentionQuery
-                    )
-                    store.onComposerTextChanged(updated)
+                    store.applyMention(candidate, query: mentionQuery)
                 }
             }
 

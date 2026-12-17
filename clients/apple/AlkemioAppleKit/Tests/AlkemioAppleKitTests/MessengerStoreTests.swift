@@ -4040,7 +4040,7 @@ final class MessengerStoreTests: XCTestCase {
         await store.signOut()
     }
 
-    func testMentionAutocompleteExtractionAndReactionSendersAttribution() async {
+    func testMentionAutocompleteExtractionAndReactionSendersAttribution() async throws {
         // Pure MentionParser checks
         XCTAssertNil(MentionParser.trailingMentionQuery(in: "email me at test@alkem.io"))
         let q = MentionParser.trailingMentionQuery(in: "Hey @pol")
@@ -4122,19 +4122,21 @@ final class MessengerStoreTests: XCTestCase {
         store.selectRoom("room-group-1")
         try? await Task.sleep(for: .milliseconds(50))
 
-        store.recordPendingMention(label: "Polina Boneva", actorId: polina.actorId)
-        store.recordPendingRoomMention()
-        store.onComposerTextChanged("Hey @Polina Boneva and @room please check!")
+        // Interactive autocomplete selection for `@Polina Boneva` + `@room` (including leading whitespace).
+        store.onComposerTextChanged("  Hey @Pol")
+        let polinaQuery = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.member(polina), query: polinaQuery)
+        store.onComposerTextChanged(store.composerText + "and @ro")
+        let roomQuery = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: roomQuery)
+        store.onComposerTextChanged(store.composerText + "please check!")
         await store.submitComposerMessage()
 
         XCTAssertEqual(mockClient.sentMentions.count, 1)
         XCTAssertEqual(mockClient.sentMentions[0].userIds, [polina.actorId])
         XCTAssertTrue(mockClient.sentMentions[0].mentionRoom)
 
-        // Finding #1 regressions:
-        // 1) Selecting `@Anna Smith` must NOT also match `@Anna` from another room member.
-        // 2) Selecting `@Room Service` must NOT trigger `mentionRoom = true`.
-        // 3) `@room` requires an explicit room mention selection (and unclaimed `@room` token).
+        // Finding #1 regressions (Round 2 & Round 3):
         let anna = FfiRoomMember(
             actorId: "actor-anna",
             matrixUserId: "@actor-anna:alkem.io",
@@ -4160,46 +4162,57 @@ final class MessengerStoreTests: XCTestCase {
             presence: .offline
         )
         let overlappingMembers = [anna, annaSmith, roomService]
+        mockClient.members = overlappingMembers
 
+        // 1) Selecting `@Anna Smith` must NOT also match `@Anna`.
         let annaSmithOnly = MentionParser.extractMentions(
             in: "Hi @Anna Smith, please review",
             members: overlappingMembers,
-            recorded: ["Anna Smith": annaSmith.actorId],
-            allowRoomMention: true,
-            recordedRoomMention: false
+            selections: [SelectedMention(target: .actor(annaSmith.actorId), token: "@Anna Smith", location: 3)],
+            allowRoomMention: true
         )
         XCTAssertEqual(annaSmithOnly.userIds, [annaSmith.actorId])
         XCTAssertFalse(annaSmithOnly.mentionRoom)
 
+        // 2) Picking `@Anna` once must ONLY claim that occurrence and NOT suppress a separate
+        //    hand-typed `@Anna Smith` later in the same message!
+        let annaThenAnnaSmith = MentionParser.extractMentions(
+            in: "Hi @Anna and @Anna Smith",
+            members: overlappingMembers,
+            selections: [SelectedMention(target: .actor(anna.actorId), token: "@Anna", location: 3)],
+            allowRoomMention: true
+        )
+        XCTAssertEqual(annaThenAnnaSmith.userIds, [anna.actorId, annaSmith.actorId])
+        XCTAssertFalse(annaThenAnnaSmith.mentionRoom)
+
+        // 3) Selecting `@Room Service` must NOT trigger `mentionRoom = true`.
         let roomServiceOnly = MentionParser.extractMentions(
             in: "Paging @Room Service right now",
             members: overlappingMembers,
-            recorded: ["Room Service": roomService.actorId],
-            allowRoomMention: true,
-            recordedRoomMention: false
+            selections: [SelectedMention(target: .actor(roomService.actorId), token: "@Room Service", location: 7)],
+            allowRoomMention: true
         )
         XCTAssertEqual(roomServiceOnly.userIds, [roomService.actorId])
         XCTAssertFalse(roomServiceOnly.mentionRoom)
 
-        // Even if `@room` was picked earlier and then deleted leaving `@Room Service`,
-        // `@Room` inside `@Room Service` is claimed and must NOT trigger `mentionRoom`.
-        let deletedRoomLeavingRoomService = MentionParser.extractMentions(
-            in: "Paging @Room Service right now",
-            members: overlappingMembers,
-            recorded: ["Room Service": roomService.actorId],
-            allowRoomMention: true,
-            recordedRoomMention: true
-        )
-        XCTAssertEqual(deletedRoomLeavingRoomService.userIds, [roomService.actorId])
-        XCTAssertFalse(deletedRoomLeavingRoomService.mentionRoom)
+        // 4) Picking `@room`, deleting it, and later typing literal `@room` MUST NOT broadcast.
+        store.onComposerTextChanged("Ping @ro")
+        let pickedRoomQuery = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: pickedRoomQuery)
+        XCTAssertEqual(store.composerText, "Ping @room ")
+        // Delete `@room` and type a new literal `@room`
+        store.onComposerTextChanged("Ping ")
+        store.onComposerTextChanged("Ping @room 42")
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 2)
+        XCTAssertFalse(mockClient.sentMentions[1].mentionRoom)
 
-        // Unpicked literal `@room` must NOT trigger `mentionRoom`.
+        // 5) Unpicked literal `@room` must NOT trigger `mentionRoom`.
         let implicitRoomText = MentionParser.extractMentions(
             in: "Meet in @room 42",
             members: overlappingMembers,
-            recorded: [:],
-            allowRoomMention: true,
-            recordedRoomMention: false
+            selections: [],
+            allowRoomMention: true
         )
         XCTAssertTrue(implicitRoomText.userIds.isEmpty)
         XCTAssertFalse(implicitRoomText.mentionRoom)
@@ -4208,6 +4221,94 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(senders.count, 1)
         XCTAssertEqual(senders[0].emojiKey, "👍")
         XCTAssertEqual(senders[0].avatarMonogram, "PB")
+
+        await store.signOut()
+    }
+
+    func testInFlightSendAckDoesNotEraseNewerDraftMentionsAndFailureRestoresOnlyMatchingDraft() async throws {
+        let mockClient = MockAlkemioClient()
+        let polina = FfiRoomMember(
+            actorId: "actor-polina",
+            matrixUserId: "@actor-polina:alkem.io",
+            displayName: "Polina Boneva",
+            avatarMxc: nil,
+            role: .member,
+            presence: .online
+        )
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-group-1",
+                matrixRoomId: "!room-group-1:alkem.io",
+                kind: .group,
+                title: "Dev Chat",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+        mockClient.members = [polina]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-mention-inflight-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-group-1")
+        try? await Task.sleep(for: .milliseconds(30))
+
+        // Gate first send so it stays in flight while user drafts a second message with `@room`.
+        let gate = AsyncGate()
+        mockClient.sendGate = gate
+        store.onComposerTextChanged("First @Pol")
+        let q1 = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.member(polina), query: q1)
+        let firstSendTask = Task { @MainActor in
+            await store.submitComposerMessage()
+        }
+        await gate.waitUntilEntered()
+
+        // While first send is in flight, start a new draft and pick `@room`.
+        store.onComposerTextChanged("Second @ro")
+        let q2 = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: q2)
+        store.onComposerTextChanged(store.composerText + "heads up")
+
+        // Release first send: its acknowledgment MUST NOT wipe the newer draft's `@room` mention!
+        mockClient.sendGate = nil
+        await gate.release()
+        await firstSendTask.value
+
+        XCTAssertEqual(mockClient.sentMentions.count, 1)
+        XCTAssertEqual(mockClient.sentMentions[0].userIds, [polina.actorId])
+        XCTAssertFalse(mockClient.sentMentions[0].mentionRoom)
+
+        // Now submit the second draft — `@room` must still be intact!
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 2)
+        XCTAssertTrue(mockClient.sentMentions[1].mentionRoom)
+
+        // Failure case: when a send fails and the matching draft is restored, its `@room`
+        // selection is restored too so retrying still broadcasts `@room`.
+        store.onComposerTextChanged("Third @ro")
+        let q3 = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: q3)
+        mockClient.sendError = FfiError.Network(message: "temporary 503")
+        await store.submitComposerMessage()
+        XCTAssertEqual(store.composerText, "Third @room")
+
+        mockClient.sendError = nil
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 3)
+        XCTAssertTrue(mockClient.sentMentions[2].mentionRoom)
 
         await store.signOut()
     }

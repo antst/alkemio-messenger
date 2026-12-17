@@ -150,8 +150,7 @@ public final class MessengerStore {
     public var threadComposerText: String = ""
     public var roomMembers: [FfiRoomMember] = []
     private var cachedMembersByRoom: [String: [FfiRoomMember]] = [:]
-    private var pendingMentionsByScope: [String: [String: String]] = [:]
-    private var pendingRoomMentionScopes: Set<String> = []
+    private var pendingMentionsByScope: [String: [SelectedMention]] = [:]
 
     public var hierarchyScope: FfiHierarchyScope?
     public var activeCallRoomIds: Set<String> = []
@@ -907,7 +906,6 @@ public final class MessengerStore {
         roomMembers = []
         cachedMembersByRoom.removeAll()
         pendingMentionsByScope.removeAll()
-        pendingRoomMentionScopes.removeAll()
         inspectorMode = .none
         composerText = ""
         composerMode = .normal
@@ -1394,8 +1392,18 @@ public final class MessengerStore {
     // MARK: - Composer, Drafts & Messaging
 
     public func onComposerTextChanged(_ newText: String) {
+        let oldText = composerText
         composerText = newText
         guard let roomId = selectedRoomId else { return }
+        let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
+        if let existing = pendingMentionsByScope[scopeKey], !existing.isEmpty {
+            let reconciled = MentionParser.reconcileSelections(existing, from: oldText, to: newText)
+            if reconciled.isEmpty {
+                pendingMentionsByScope.removeValue(forKey: scopeKey)
+            } else {
+                pendingMentionsByScope[scopeKey] = reconciled
+            }
+        }
         roomDraftRevisions[roomId, default: 0] &+= 1
         let capturedMode = composerMode
 
@@ -1440,23 +1448,29 @@ public final class MessengerStore {
         composerMode = .edit(target: item)
         composerText = item.bodyPlain
         if let roomId = selectedRoomId {
+            let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
+            pendingMentionsByScope.removeValue(forKey: scopeKey)
             roomDraftRevisions[roomId, default: 0] &+= 1
-            restoredFailedDraftRevisionByScope.removeValue(
-                forKey: stagingScopeKey(roomId: roomId, threadRootId: nil)
-            )
+            restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
         }
     }
 
     public func cancelComposerMode() {
-        if case .edit = composerMode {
+        let clearedEdit = {
+            if case .edit = composerMode { return true }
+            return false
+        }()
+        if clearedEdit {
             composerText = ""
         }
         composerMode = .normal
         if let roomId = selectedRoomId {
+            let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
+            if clearedEdit {
+                pendingMentionsByScope.removeValue(forKey: scopeKey)
+            }
             roomDraftRevisions[roomId, default: 0] &+= 1
-            restoredFailedDraftRevisionByScope.removeValue(
-                forKey: stagingScopeKey(roomId: roomId, threadRootId: nil)
-            )
+            restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
         }
     }
 
@@ -1658,7 +1672,8 @@ public final class MessengerStore {
     public func submitComposerMessage() async {
         guard let client, let roomId = selectedRoomId else { return }
         let capturedEpoch = sessionEpoch
-        let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawComposerText = composerText
+        let text = rawComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
         let staged = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
         guard !text.isEmpty || !staged.isEmpty else { return }
@@ -1731,6 +1746,16 @@ public final class MessengerStore {
             return
         }
 
+        // Consume occurrence-bound mention selections atomically with the submitted draft so a
+        // later send acknowledgment can never erase mentions selected for a newer draft.
+        let rawSubmittedSelections = pendingMentionsByScope.removeValue(forKey: scopeKey) ?? []
+        let submittedSelections = MentionParser.reconcileSelections(
+            rawSubmittedSelections,
+            from: rawComposerText,
+            to: text
+        )
+        let mentions = resolveMentions(in: text, roomId: roomId, selections: submittedSelections)
+
         draftSaveTask?.cancel()
         draftSaveTask = nil
         composerText = ""
@@ -1759,7 +1784,8 @@ public final class MessengerStore {
                     threadRootId: threadRoot,
                     replyToOverride: index == 0 ? replyTo : nil,
                     captionPlain: caption,
-                    filenameOverride: att.filename
+                    filenameOverride: att.filename,
+                    mentionOverrides: (index == 0 && !text.isEmpty) ? mentions : (userIds: [], mentionRoom: false)
                 )
                 if ok {
                     remaining.removeFirst()
@@ -1804,6 +1830,9 @@ public final class MessengerStore {
                                 composerText = text
                                 composerMode = currentMode
                             }
+                            if !submittedSelections.isEmpty {
+                                pendingMentionsByScope[scopeKey] = submittedSelections
+                            }
                             restoredFailedDraftRevisionByScope[scopeKey] = roomDraftRevisions[roomId] ?? 0
                         }
                     }
@@ -1813,7 +1842,6 @@ public final class MessengerStore {
             return
         }
 
-        let mentions = resolveMentions(in: text, roomId: roomId, threadRootId: nil)
         do {
             switch currentMode {
             case .normal:
@@ -1846,9 +1874,6 @@ public final class MessengerStore {
                     mentionRoom: mentions.mentionRoom
                 )
             }
-            let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
-            pendingMentionsByScope.removeValue(forKey: scopeKey)
-            pendingRoomMentionScopes.remove(scopeKey)
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else { return }
             refreshCachedTimeline(for: roomId)
         } catch {
@@ -1859,6 +1884,9 @@ public final class MessengerStore {
                 if self.selectedRoomId == roomId {
                     composerText = text
                     composerMode = currentMode
+                }
+                if !submittedSelections.isEmpty {
+                    pendingMentionsByScope[scopeKey] = submittedSelections
                 }
             }
             errorBanner = describeError(error)
@@ -1881,7 +1909,8 @@ public final class MessengerStore {
         replyToOverride: String? = nil,
         captionPlain: String? = nil,
         filenameOverride: String? = nil,
-        inheritMainComposerMode: Bool = true
+        inheritMainComposerMode: Bool = true,
+        mentionOverrides: (userIds: [String], mentionRoom: Bool)? = nil
     ) async -> Bool {
         if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
             return false
@@ -1902,8 +1931,8 @@ public final class MessengerStore {
         let filename = filenameOverride ?? fileURL.lastPathComponent
         let mimeType = guessMimeType(for: fileURL)
 
-        let captionMentions = captionPlain.map {
-            resolveMentions(in: $0, roomId: roomId, threadRootId: threadRootId)
+        let captionMentions = mentionOverrides ?? captionPlain.map {
+            resolveMentions(in: $0, roomId: roomId, selections: [])
         } ?? (userIds: [], mentionRoom: false)
 
         do {
@@ -1921,9 +1950,6 @@ public final class MessengerStore {
                     mentionRoom: captionMentions.mentionRoom
                 )
             )
-            let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: threadRootId)
-            pendingMentionsByScope.removeValue(forKey: scopeKey)
-            pendingRoomMentionScopes.remove(scopeKey)
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else {
                 return true
             }
@@ -2019,8 +2045,18 @@ public final class MessengerStore {
     }
 
     public func onThreadComposerTextChanged(_ text: String) {
+        let oldText = threadComposerText
         threadComposerText = text
         if let roomId = selectedRoomId, case .thread(let rootId) = inspectorMode {
+            let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: rootId)
+            if let existing = pendingMentionsByScope[scopeKey], !existing.isEmpty {
+                let reconciled = MentionParser.reconcileSelections(existing, from: oldText, to: text)
+                if reconciled.isEmpty {
+                    pendingMentionsByScope.removeValue(forKey: scopeKey)
+                } else {
+                    pendingMentionsByScope[scopeKey] = reconciled
+                }
+            }
             saveThreadDraft(roomId: roomId, rootId: rootId, text: text)
         }
     }
@@ -2167,6 +2203,14 @@ public final class MessengerStore {
             return
         }
 
+        let rawSubmittedSelections = pendingMentionsByScope.removeValue(forKey: scopeKey) ?? []
+        let submittedSelections = MentionParser.reconcileSelections(
+            rawSubmittedSelections,
+            from: threadComposerText,
+            to: text
+        )
+        let threadMentions = resolveMentions(in: text, roomId: roomId, selections: submittedSelections)
+
         threadComposerText = ""
         saveThreadDraft(roomId: roomId, rootId: rootId, text: "")
         let postClearRevision = threadDraftRevisions[draftKey] ?? 0
@@ -2182,7 +2226,8 @@ public final class MessengerStore {
                     threadRootId: rootId,
                     replyToOverride: nil,
                     captionPlain: caption,
-                    filenameOverride: att.filename
+                    filenameOverride: att.filename,
+                    mentionOverrides: (index == 0 && !text.isEmpty) ? threadMentions : (userIds: [], mentionRoom: false)
                 )
                 if ok {
                     remaining.removeFirst()
@@ -2221,6 +2266,9 @@ public final class MessengerStore {
                             {
                                 threadComposerText = text
                             }
+                            if !submittedSelections.isEmpty {
+                                pendingMentionsByScope[scopeKey] = submittedSelections
+                            }
                             restoredFailedDraftRevisionByScope[scopeKey] = threadDraftRevisions[draftKey] ?? 0
                         }
                     }
@@ -2230,7 +2278,6 @@ public final class MessengerStore {
             return
         }
 
-        let threadMentions = resolveMentions(in: text, roomId: roomId, threadRootId: rootId)
         do {
             _ = try await client.sendTextMessage(
                 roomUuid: roomId,
@@ -2241,9 +2288,6 @@ public final class MessengerStore {
                 mentionUserIds: threadMentions.userIds,
                 mentionRoom: threadMentions.mentionRoom
             )
-            let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: rootId)
-            pendingMentionsByScope.removeValue(forKey: scopeKey)
-            pendingRoomMentionScopes.remove(scopeKey)
             guard self.sessionEpoch == capturedEpoch,
                   self.selectedRoomId == roomId,
                   case .thread(let activeRoot) = inspectorMode,
@@ -2261,39 +2305,43 @@ public final class MessengerStore {
                 {
                     threadComposerText = text
                 }
+                if !submittedSelections.isEmpty {
+                    pendingMentionsByScope[scopeKey] = submittedSelections
+                }
             }
             errorBanner = describeError(error)
         }
     }
 
-    /// Records an `@` mention picked from the autocomplete bar for the active composer scope.
-    public func recordPendingMention(
-        label: String,
-        actorId: String,
-        roomId: String? = nil,
-        threadRootId: String? = nil
-    ) {
-        guard let targetRoomId = roomId ?? selectedRoomId else { return }
-        let scope = stagingScopeKey(roomId: targetRoomId, threadRootId: threadRootId)
-        pendingMentionsByScope[scope, default: [:]][label] = actorId
-    }
-
-    /// Records an explicit `@room` mention selection from autocomplete for the active composer scope.
-    public func recordPendingRoomMention(roomId: String? = nil, threadRootId: String? = nil) {
-        guard let targetRoomId = roomId ?? selectedRoomId else { return }
-        let scope = stagingScopeKey(roomId: targetRoomId, threadRootId: threadRootId)
-        pendingRoomMentionScopes.insert(scope)
+    /// Applies an autocomplete mention selection into the main composer, binding the selection
+    /// to its exact character occurrence in `composerText`.
+    public func applyMention(_ candidate: MentionCandidate, query: MentionQuery) {
+        guard let roomId = selectedRoomId else { return }
+        let tokenOffset = composerText.distance(from: composerText.startIndex, to: query.range.lowerBound)
+        let updated = MentionParser.applyingMention(candidate, to: composerText, query: query)
+        onComposerTextChanged(updated)
+        let target: SelectedMention.Target
+        switch candidate {
+        case .room:
+            target = .room
+        case .member(let member):
+            target = .actor(member.actorId)
+        }
+        let selection = SelectedMention(
+            target: target,
+            token: "@\(candidate.insertLabel)",
+            location: tokenOffset
+        )
+        let scope = stagingScopeKey(roomId: roomId, threadRootId: nil)
+        pendingMentionsByScope[scope, default: []].append(selection)
     }
 
     /// Extracts canonical `m.mentions` (`user_ids` + `room`) for an outgoing message or edit.
     public func resolveMentions(
         in text: String,
         roomId: String,
-        threadRootId: String?
+        selections: [SelectedMention]
     ) -> (userIds: [String], mentionRoom: Bool) {
-        let scope = stagingScopeKey(roomId: roomId, threadRootId: threadRootId)
-        let recorded = pendingMentionsByScope[scope] ?? [:]
-        let recordedRoomMention = pendingRoomMentionScopes.contains(scope)
         let members = cachedMembersByRoom[roomId] ?? (selectedRoomId == roomId ? roomMembers : [])
         let room = rooms.first(where: { $0.id == roomId })
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
@@ -2301,9 +2349,8 @@ public final class MessengerStore {
         return MentionParser.extractMentions(
             in: text,
             members: members,
-            recorded: recorded,
-            allowRoomMention: allowRoomMention,
-            recordedRoomMention: recordedRoomMention
+            selections: selections,
+            allowRoomMention: allowRoomMention
         )
     }
 

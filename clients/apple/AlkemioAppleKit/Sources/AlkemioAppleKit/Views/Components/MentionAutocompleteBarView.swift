@@ -7,6 +7,31 @@ public struct MentionQuery: Equatable, Sendable {
     public let range: Range<String.Index>
 }
 
+/// A single mention explicitly picked from autocomplete, bound to its exact character offset
+/// in the composer text so unrelated edits shift its span while edits overlapping or removing
+/// that occurrence invalidate it.
+public struct SelectedMention: Equatable, Sendable {
+    public enum Target: Equatable, Sendable {
+        case actor(String)
+        case room
+    }
+
+    public let target: Target
+    /// Exact inserted mention token including leading `@` (e.g. `@Anna Smith` or `@room`).
+    public let token: String
+    /// Character offset (`0...text.count`) of `@` in the composer string.
+    public let location: Int
+
+    public init(target: Target, token: String, location: Int) {
+        self.target = target
+        self.token = token
+        self.location = location
+    }
+
+    public var length: Int { token.count }
+    public var endLocation: Int { location + length }
+}
+
 /// Candidate shown in the `@` mention autocomplete bar.
 public enum MentionCandidate: Identifiable, Equatable, Sendable {
     case room
@@ -105,66 +130,163 @@ public enum MentionParser {
         return updated
     }
 
+    /// Reconciles occurrence-bound mention selections across a composer text edit (`oldText` -> `newText`).
+    ///
+    /// Selections strictly before the edited span keep their offset; selections strictly after shift
+    /// by the net length delta; any selection overlapped by the edit (or whose token/boundaries no
+    /// longer match at its reconciled offset) is invalidated and removed.
+    public static func reconcileSelections(
+        _ selections: [SelectedMention],
+        from oldText: String,
+        to newText: String
+    ) -> [SelectedMention] {
+        guard !selections.isEmpty else { return [] }
+        if oldText == newText { return selections }
+        guard !newText.isEmpty else { return [] }
+
+        let oldChars = Array(oldText)
+        let newChars = Array(newText)
+
+        var prefixLen = 0
+        let minLen = min(oldChars.count, newChars.count)
+        while prefixLen < minLen && oldChars[prefixLen] == newChars[prefixLen] {
+            prefixLen += 1
+        }
+
+        var suffixLen = 0
+        let maxSuffix = min(oldChars.count - prefixLen, newChars.count - prefixLen)
+        while suffixLen < maxSuffix
+            && oldChars[oldChars.count - 1 - suffixLen] == newChars[newChars.count - 1 - suffixLen]
+        {
+            suffixLen += 1
+        }
+
+        let oldEditStart = prefixLen
+        let oldEditEnd = oldChars.count - suffixLen
+        let newEditEnd = newChars.count - suffixLen
+        let delta = newEditEnd - oldEditEnd
+
+        var reconciled: [SelectedMention] = []
+        reconciled.reserveCapacity(selections.count)
+        for sel in selections {
+            let newLocation: Int
+            if sel.endLocation <= oldEditStart {
+                newLocation = sel.location
+            } else if sel.location >= oldEditEnd {
+                newLocation = sel.location + delta
+            } else {
+                // Edit touched or deleted this mention occurrence -> invalidate.
+                continue
+            }
+            if isValidOccurrence(token: sel.token, at: newLocation, in: newChars) {
+                reconciled.append(
+                    SelectedMention(target: sel.target, token: sel.token, location: newLocation)
+                )
+            }
+        }
+        return reconciled
+    }
+
+    private static func isValidOccurrence(
+        token: String,
+        at location: Int,
+        in chars: [Character]
+    ) -> Bool {
+        let tokenChars = Array(token)
+        guard location >= 0, !tokenChars.isEmpty, location + tokenChars.count <= chars.count else {
+            return false
+        }
+        if location > 0 {
+            let prev = chars[location - 1]
+            guard prev.isWhitespace || prev == "(" || prev == "[" else { return false }
+        }
+        let end = location + tokenChars.count
+        if end < chars.count {
+            let next = chars[end]
+            guard !next.isLetter && !next.isNumber else { return false }
+        }
+        for i in 0..<tokenChars.count {
+            if String(chars[location + i]).lowercased() != String(tokenChars[i]).lowercased() {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Extracts deduplicated mentioned actor UUIDs and `mentionRoom` flag from the final message
-    /// text by claiming matched spans longest-first (`recorded` picks first, then known room
-    /// members) so `@Anna Smith` never double-matches `@Anna` and `@Room Service` never triggers
-    /// `@room`. Room-wide mentions require an explicit `@room` selection (`recordedRoomMention`).
+    /// text.
+    ///
+    /// 1. Explicitly picked `selections` claim ONLY their own bound character occurrence (never
+    ///    other occurrences in the string), preserving the selected actor's identity for that span
+    ///    and requiring an active, unedited `.room` selection for `mentionRoom`.
+    /// 2. Known room `members` then match unclaimed spans longest-first for hand-typed `@Name`
+    ///    mentions, so `@Anna Smith` never double-matches `@Anna` and picking `@Anna` once never
+    ///    suppresses a separate hand-typed `@Anna Smith`.
     public static func extractMentions(
         in text: String,
         members: [FfiRoomMember],
-        recorded: [String: String],
-        allowRoomMention: Bool,
-        recordedRoomMention: Bool = false
+        selections: [SelectedMention],
+        allowRoomMention: Bool
     ) -> (userIds: [String], mentionRoom: Bool) {
+        let chars = Array(text)
         var seen = Set<String>()
         var userIds: [String] = []
-        var claimedRanges: [Range<String.Index>] = []
+        var mentionRoom = false
+        var claimedRanges: [Range<Int>] = []
 
-        func isClaimed(_ range: Range<String.Index>) -> Bool {
+        func isClaimed(_ range: Range<Int>) -> Bool {
             claimedRanges.contains { $0.overlaps(range) }
         }
 
-        func claimMentionTokens(_ label: String) -> Bool {
+        // 1. Apply occurrence-bound autocomplete selections (longest first in case of ties).
+        let sortedSelections = selections.sorted {
+            if $0.length != $1.length { return $0.length > $1.length }
+            return $0.location < $1.location
+        }
+        for sel in sortedSelections {
+            guard isValidOccurrence(token: sel.token, at: sel.location, in: chars) else {
+                continue
+            }
+            let span = sel.location..<sel.endLocation
+            guard !isClaimed(span) else { continue }
+            switch sel.target {
+            case .actor(let actorId):
+                claimedRanges.append(span)
+                if seen.insert(actorId).inserted {
+                    userIds.append(actorId)
+                }
+            case .room:
+                if allowRoomMention {
+                    claimedRanges.append(span)
+                    mentionRoom = true
+                }
+            }
+        }
+
+        // 2. Fallback for hand-typed `@DisplayName` tokens on unclaimed spans, longest-first.
+        func claimMemberTokens(_ label: String) -> Bool {
             guard !label.isEmpty else { return false }
             let token = "@\(label)"
-            var searchRange = text.startIndex..<text.endIndex
+            let tokenChars = Array(token)
+            let tokenLen = tokenChars.count
+            guard tokenLen <= chars.count else { return false }
             var matched = false
-            while let found = text.range(of: token, options: .caseInsensitive, range: searchRange) {
-                let validLeading: Bool
-                if found.lowerBound == text.startIndex {
-                    validLeading = true
-                } else {
-                    let prev = text[text.index(before: found.lowerBound)]
-                    validLeading = prev.isWhitespace || prev == "(" || prev == "["
+            var idx = 0
+            while idx + tokenLen <= chars.count {
+                if isValidOccurrence(token: token, at: idx, in: chars) {
+                    let span = idx..<(idx + tokenLen)
+                    if !isClaimed(span) {
+                        claimedRanges.append(span)
+                        matched = true
+                        idx += tokenLen
+                        continue
+                    }
                 }
-                let validTrailing: Bool
-                if found.upperBound == text.endIndex {
-                    validTrailing = true
-                } else {
-                    let next = text[found.upperBound]
-                    validTrailing = !next.isLetter && !next.isNumber
-                }
-                if validLeading && validTrailing && !isClaimed(found) {
-                    claimedRanges.append(found)
-                    matched = true
-                }
-                searchRange = found.upperBound..<text.endIndex
+                idx += 1
             }
             return matched
         }
 
-        // 1. Explicitly picked autocomplete mentions take precedence and claim their exact text
-        // spans longest-first, preserving the selected actor's identity for that span.
-        for (label, actorId) in recorded.sorted(by: {
-            if $0.key.count != $1.key.count { return $0.key.count > $1.key.count }
-            return $0.key < $1.key
-        }) {
-            if claimMentionTokens(label), seen.insert(actorId).inserted {
-                userIds.append(actorId)
-            }
-        }
-
-        // 2. Fallback for hand-typed `@DisplayName` tokens, also longest-first on unclaimed spans.
         let sortedMembers = members.compactMap { member -> (label: String, actorId: String)? in
             let label = member.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return label.isEmpty ? nil : (label, member.actorId)
@@ -174,14 +296,11 @@ public enum MentionParser {
             return $0.actorId < $1.actorId
         }
         for entry in sortedMembers {
-            if claimMentionTokens(entry.label), seen.insert(entry.actorId).inserted {
+            if claimMemberTokens(entry.label), seen.insert(entry.actorId).inserted {
                 userIds.append(entry.actorId)
             }
         }
 
-        // 3. Room-wide mentions require an explicit `@room` selection AND an unclaimed `@room`
-        // token still present in the final message body.
-        let mentionRoom = allowRoomMention && recordedRoomMention && claimMentionTokens("room")
         return (userIds, mentionRoom)
     }
 }
