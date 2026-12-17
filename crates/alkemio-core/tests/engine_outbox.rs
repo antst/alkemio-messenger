@@ -13196,3 +13196,165 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
 
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn dual_503_reconciler_and_recheck_workers_respect_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let ev_a = MessageId(Uuid::new_v4());
+    let ev_c = MessageId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+
+    let messages_hits = Arc::new(AtomicUsize::new(0));
+    let messages_hits_srv = messages_hits.clone();
+    let recheck_hits = Arc::new(AtomicUsize::new(0));
+    let recheck_hits_srv = recheck_hits.clone();
+    let stop_sync_mock = Arc::new(AtomicBool::new(false));
+    let stop_sync_mock_srv = stop_sync_mock.clone();
+
+    let (base, _recorded) = spawn_mock(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                serde_json::to_vec(&json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true }
+                }))
+                .unwrap(),
+            );
+        }
+        if req.path.contains("/sync") {
+            // Park Sliding Sync so no sync ticks arrive during the backoff measurement window.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !stop_sync_mock_srv.load(Ordering::SeqCst) && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            return (200, b"{\"pos\":\"1\",\"rooms\":{},\"lists\":{}}".to_vec());
+        }
+        if req.path.contains("/messages") {
+            messages_hits_srv.fetch_add(1, Ordering::SeqCst);
+            return (503, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec());
+        }
+        if req.path.contains("/account_data/m.fully_read") {
+            recheck_hits_srv.fetch_add(1, Ordering::SeqCst);
+            return (503, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec());
+        }
+        (200, b"{}".to_vec())
+    })
+    .await;
+
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId("dev-backoff".into()),
+            access_token: "tok-backoff".into(),
+            refresh_token: None,
+            expires_at_unix_secs: None,
+        })
+        .await
+        .unwrap();
+
+    let acct_store = alkemio_store::LocalStore::open(
+        &alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            me,
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    let mut room = alkemio_domain::RoomSummary {
+        id: room_id,
+        matrix_room_id: codec.format_room(room_id),
+        kind: alkemio_domain::RoomKind::Direct,
+        title: "Backoff Room".into(),
+        topic: None,
+        avatar_mxc: None,
+        unread_count: 1,
+        highlight_count: 0,
+        last_message_id: None,
+        last_message_preview: None,
+        last_message_ts_ms: None,
+        typing_actors: vec![],
+        is_pinned: false,
+        is_muted: false,
+        is_archived: false,
+        draft_text: None,
+        peer_presence: None,
+        fully_read_event_id: Some(ev_a),
+        fully_read_up_to_ts_ms: None,
+        peer_read_event_id: None,
+        peer_read_up_to_ts_ms: None,
+        context: None,
+        capabilities: alkemio_domain::RoomCapabilities::default(),
+    };
+    acct_store.sync_rooms(std::slice::from_ref(&room)).unwrap();
+    let snap = acct_store.snapshot_dirty_room(room_id).unwrap().unwrap();
+    let _ = acct_store
+        .complete_room_reconcile(alkemio_store::RoomReconcileCommit {
+            room_id,
+            items: &[],
+            event_timestamps: &[],
+            missing_events: &[ev_a],
+            rechecked_fully_read: alkemio_store::FullyReadRecheckOutcome::Confirmed {
+                expected_prev: Some(ev_a),
+                server_marker: Some(ev_a),
+            },
+            relation_links: &[],
+            redacted_reactions: &[],
+            newest_event_id: None,
+            expected_fence: Some((snap.membership_gen, snap.dirty_rev)),
+            max_event_write_seq: Some(snap.event_write_seq),
+            cleared_targets: &snap.dirty_targets,
+        })
+        .unwrap();
+    // Queue BOTH a pending `m.fully_read` recheck AND a dirty timeline room.
+    room.fully_read_event_id = Some(ev_c);
+    acct_store.sync_rooms(std::slice::from_ref(&room)).unwrap();
+    acct_store.mark_rooms_dirty(&[room_id]).unwrap();
+    assert!(acct_store.has_dirty_rooms().unwrap());
+    assert!(acct_store.has_fully_read_recheck_rooms().unwrap());
+
+    engine.start_sync().await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while (messages_hits.load(Ordering::SeqCst) == 0 || recheck_hits.load(Ordering::SeqCst) == 0)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let m0 = messages_hits.load(Ordering::SeqCst);
+    let r0 = recheck_hits.load(Ordering::SeqCst);
+    assert!(m0 >= 1 && r0 >= 1, "both workers must attempt initial pass");
+
+    // Sleep well inside the 250ms initial backoff window; cross-worker notifications must NOT
+    // bypass retry sleeps and spin either endpoint!
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let m1 = messages_hits.load(Ordering::SeqCst);
+    let r1 = recheck_hits.load(Ordering::SeqCst);
+    assert!(
+        m1 - m0 <= 1 && r1 - r0 <= 1,
+        "dual 503 workers must honor retry backoff instead of waking each other in a tight loop (messages {m0}->{m1}, recheck {r0}->{r1})"
+    );
+
+    stop_sync_mock.store(true, Ordering::SeqCst);
+    engine.shutdown().await.unwrap();
+}

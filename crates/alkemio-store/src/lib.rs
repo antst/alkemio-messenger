@@ -205,6 +205,15 @@ pub enum ReconcileCommitOutcome {
     Committed { summary_updated: bool },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullyReadRecheckCommitOutcome {
+    RejectedStale,
+    Committed {
+        summary_updated: bool,
+        queued_timeline_work: bool,
+    },
+}
+
 /// Atomic reservation returned by [`LocalStore::reserve_event_mutation`] right after a
 /// foreground mutation (e.g. `toggle_reaction`) succeeds on the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1517,12 +1526,17 @@ impl LocalStore {
             FullyReadRecheckOutcome::Confirmed { .. } => 2,
         };
         let initial_recheck_flag: i64 = i64::from(recheck_mode == 1);
+        let next_recheck_rev: i64 = if recheck_mode == 1 {
+            allocate_recheck_rev_on(&tx)?
+        } else {
+            0
+        };
         match expected_fence.map(|(_, rev)| rev) {
             Some(captured_room_rev) => {
                 tx.execute(
                     r#"
                     INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck, recheck_rev)
-                    VALUES (?1, 0, ?2, ?3, ?4, ?4)
+                    VALUES (?1, 0, ?2, ?3, ?4, ?6)
                     ON CONFLICT(room_id) DO UPDATE SET
                         needs_reconcile = CASE
                             WHEN room_sync_state.dirty_rev = ?3
@@ -1536,7 +1550,7 @@ impl LocalStore {
                             ELSE room_sync_state.needs_fully_read_recheck
                         END,
                         recheck_rev = CASE
-                            WHEN ?5 = 1 THEN room_sync_state.recheck_rev + 1
+                            WHEN ?5 = 1 THEN ?6
                             ELSE room_sync_state.recheck_rev
                         END,
                         last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
@@ -1547,6 +1561,7 @@ impl LocalStore {
                         captured_room_rev,
                         initial_recheck_flag,
                         recheck_mode,
+                        next_recheck_rev,
                     ],
                 )
                 .map_err(sql_err)?;
@@ -1555,7 +1570,7 @@ impl LocalStore {
                 tx.execute(
                     r#"
                     INSERT INTO room_sync_state (room_id, needs_reconcile, last_synced_event_id, dirty_rev, needs_fully_read_recheck, recheck_rev)
-                    VALUES (?1, 0, ?2, 0, ?3, ?3)
+                    VALUES (?1, 0, ?2, 0, ?3, ?5)
                     ON CONFLICT(room_id) DO UPDATE SET
                         needs_reconcile = CASE
                             WHEN NOT EXISTS (SELECT 1 FROM room_dirty_targets WHERE room_id = ?1)
@@ -1568,7 +1583,7 @@ impl LocalStore {
                             ELSE room_sync_state.needs_fully_read_recheck
                         END,
                         recheck_rev = CASE
-                            WHEN ?4 = 1 THEN room_sync_state.recheck_rev + 1
+                            WHEN ?4 = 1 THEN ?5
                             ELSE room_sync_state.recheck_rev
                         END,
                         last_synced_event_id = COALESCE(excluded.last_synced_event_id, room_sync_state.last_synced_event_id)
@@ -1578,6 +1593,7 @@ impl LocalStore {
                         newest_event_id.map(|id| id.0.to_string()),
                         initial_recheck_flag,
                         recheck_mode,
+                        next_recheck_rev,
                     ],
                 )
                 .map_err(sql_err)?;
@@ -1669,14 +1685,16 @@ impl LocalStore {
 
     /// Atomically applies the outcome of a causally fresh `GET .../account_data/m.fully_read`
     /// probe independently of timeline reconciliation, fenced by
-    /// `(expected_membership_gen, expected_recheck_rev)`.
+    /// `(expected_membership_gen, expected_recheck_rev)`. Because `recheck_rev` is allocated
+    /// monotonically from `kv_meta`, a stale probe can never clear or overwrite a replacement
+    /// probe scheduled after 403/404 `clear_room_sync_state_if_gen` cleanup.
     pub fn apply_fully_read_recheck(
         &self,
         room_id: RoomId,
         expected_membership_gen: i64,
         expected_recheck_rev: i64,
         outcome: FullyReadRecheckOutcome,
-    ) -> DomainResult<ReconcileCommitOutcome> {
+    ) -> DomainResult<FullyReadRecheckCommitOutcome> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
@@ -1689,18 +1707,26 @@ impl LocalStore {
             .optional()
             .map_err(sql_err)?;
         if current_gen != Some(expected_membership_gen) {
-            return Ok(ReconcileCommitOutcome::RejectedStaleGeneration);
+            return Ok(FullyReadRecheckCommitOutcome::RejectedStale);
+        }
+        let current_recheck_rev: Option<i64> = tx
+            .query_row(
+                "SELECT recheck_rev FROM room_sync_state WHERE room_id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if current_recheck_rev != Some(expected_recheck_rev) {
+            return Ok(FullyReadRecheckCommitOutcome::RejectedStale);
         }
 
+        let target_rev_before = current_dirty_target_rev_on(&tx)?;
         match outcome {
             FullyReadRecheckOutcome::NotRequested => {}
             FullyReadRecheckOutcome::FailedRetry => {
                 tx.execute(
-                    r#"
-                    INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev, needs_fully_read_recheck, recheck_rev)
-                    VALUES (?1, 0, 0, 1, ?2)
-                    ON CONFLICT(room_id) DO UPDATE SET needs_fully_read_recheck = 1
-                    "#,
+                    "UPDATE room_sync_state SET needs_fully_read_recheck = 1 WHERE room_id = ?1 AND recheck_rev = ?2",
                     params![room_key, expected_recheck_rev],
                 )
                 .map_err(sql_err)?;
@@ -1743,8 +1769,12 @@ impl LocalStore {
             }
         }
         summary_updated |= resolve_pending_receipts_on(&tx, room_id)?;
+        let queued_timeline_work = current_dirty_target_rev_on(&tx)? > target_rev_before;
         tx.commit().map_err(sql_err)?;
-        Ok(ReconcileCommitOutcome::Committed { summary_updated })
+        Ok(FullyReadRecheckCommitOutcome::Committed {
+            summary_updated,
+            queued_timeline_work,
+        })
     }
 
     pub fn upsert_room(&self, room: &RoomSummary) -> DomainResult<()> {
@@ -3106,13 +3136,14 @@ fn schedule_fully_read_recheck_on(
         )
         .map_err(sql_err)?;
     if inserted > 0 {
+        let rev = allocate_recheck_rev_on(tx)?;
         tx.execute(
             "INSERT INTO room_sync_state (room_id, needs_reconcile, needs_fully_read_recheck, dirty_rev, recheck_rev)
-             VALUES (?1, 0, 1, 0, 1)
+             VALUES (?1, 0, 1, 0, ?2)
              ON CONFLICT(room_id) DO UPDATE SET
                  needs_fully_read_recheck = 1,
-                 recheck_rev = room_sync_state.recheck_rev + 1",
-            params![room_key],
+                 recheck_rev = ?2",
+            params![room_key, rev],
         )
         .map_err(sql_err)?;
     }
@@ -3702,10 +3733,45 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
     Ok(())
 }
 
-fn allocate_dirty_target_rev_on(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
-    let current: i64 = match tx
+fn current_dirty_target_rev_on(conn: &Connection) -> DomainResult<i64> {
+    match conn
         .query_row(
             "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'dirty_target_rev_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+    {
+        Some(v) => Ok(v),
+        None => conn
+            .query_row(
+                "SELECT COALESCE(MAX(dirty_rev), 0) FROM room_dirty_targets",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_err),
+    }
+}
+
+fn allocate_dirty_target_rev_on(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
+    let current = current_dirty_target_rev_on(tx)?;
+    let next = current + 1;
+    tx.execute(
+        r#"
+        INSERT INTO kv_meta (key, value) VALUES ('dirty_target_rev_seq', ?1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        "#,
+        params![next.to_string()],
+    )
+    .map_err(sql_err)?;
+    Ok(next)
+}
+
+fn allocate_recheck_rev_on(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
+    let current: i64 = match tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'recheck_rev_seq'",
             [],
             |r| r.get(0),
         )
@@ -3715,7 +3781,7 @@ fn allocate_dirty_target_rev_on(tx: &rusqlite::Transaction<'_>) -> DomainResult<
         Some(v) => v,
         None => tx
             .query_row(
-                "SELECT COALESCE(MAX(dirty_rev), 0) FROM room_dirty_targets",
+                "SELECT COALESCE(MAX(recheck_rev), 0) FROM room_sync_state",
                 [],
                 |r| r.get(0),
             )
@@ -3724,7 +3790,7 @@ fn allocate_dirty_target_rev_on(tx: &rusqlite::Transaction<'_>) -> DomainResult<
     let next = current + 1;
     tx.execute(
         r#"
-        INSERT INTO kv_meta (key, value) VALUES ('dirty_target_rev_seq', ?1)
+        INSERT INTO kv_meta (key, value) VALUES ('recheck_rev_seq', ?1)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
         "#,
         params![next.to_string()],
@@ -5105,8 +5171,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             c_outcome,
-            ReconcileCommitOutcome::Committed {
-                summary_updated: true
+            FullyReadRecheckCommitOutcome::Committed {
+                summary_updated: true,
+                queued_timeline_work: false,
             }
         );
         let after_c = store.get_room(inv_id).unwrap().unwrap();
@@ -5280,18 +5347,39 @@ mod tests {
                 .unwrap()
         );
         assert!(!store.has_fully_read_recheck_rooms().unwrap());
-        // After access recovers, replaying the SAME candidate `recov_c` MUST schedule a probe!
+        // After access recovers, replaying the SAME candidate `recov_c` MUST schedule a fresh
+        // probe with a strictly larger `recheck_rev` so a stale probe from BEFORE cleanup cannot
+        // clear the replacement flag!
         store.sync_rooms(&[recov_room_c]).unwrap();
         assert!(
             store.has_fully_read_recheck_rooms().unwrap(),
             "clear_room_sync_state_if_gen must clear room_rechecked_markers so candidate retries"
         );
+        let after_403 = store.snapshot_dirty_room(recov_id).unwrap().unwrap();
+        assert!(after_403.needs_fully_read_recheck);
         assert!(
+            after_403.recheck_rev > before_403.recheck_rev,
+            "recheck_rev must stay globally monotonic across 403/404 cleanup"
+        );
+        // Stale probe response carrying `before_403.recheck_rev` MUST be rejected and MUST leave
+        // the replacement probe pending!
+        assert_eq!(
             store
-                .snapshot_dirty_room(recov_id)
-                .unwrap()
-                .unwrap()
-                .needs_fully_read_recheck
+                .apply_fully_read_recheck(
+                    recov_id,
+                    before_403.membership_gen,
+                    before_403.recheck_rev,
+                    FullyReadRecheckOutcome::Confirmed {
+                        expected_prev: Some(recov_a),
+                        server_marker: Some(recov_a),
+                    },
+                )
+                .unwrap(),
+            FullyReadRecheckCommitOutcome::RejectedStale
+        );
+        assert!(
+            store.has_fully_read_recheck_rooms().unwrap(),
+            "stale pre-cleanup probe must not clear replacement needs_fully_read_recheck"
         );
 
         // 5. URL preview cache: positive hit, negative hit, and expiration.

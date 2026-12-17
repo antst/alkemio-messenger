@@ -24,7 +24,7 @@ use alkemio_domain::{
 mod url_preview;
 use alkemio_graphql::AlkemioGraphqlClient;
 use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
-use alkemio_store::{LocalStore, ReconcileCommitOutcome};
+use alkemio_store::{FullyReadRecheckCommitOutcome, LocalStore, ReconcileCommitOutcome};
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -1811,7 +1811,7 @@ impl MessengerEngine {
                             break;
                         }
                     };
-                    if store_rec.has_fully_read_recheck_rooms().unwrap_or(false) {
+                    if outcome.queued_cross_worker {
                         recheck_notify_from_rec.notify_one();
                     }
                     if !outcome.remaining_dirty {
@@ -1876,7 +1876,7 @@ impl MessengerEngine {
                             break;
                         }
                     };
-                    if store_chk.has_dirty_rooms().unwrap_or(false) {
+                    if outcome.queued_cross_worker {
                         reconcile_notify_from_chk.notify_one();
                     }
                     if !outcome.remaining_dirty {
@@ -2284,7 +2284,7 @@ impl MessengerEngine {
                 // Run authoritative `m.fully_read` probes strictly OUTSIDE `reconcile_lock` so
                 // a stalled probe never delays subsequent timeline batches. If another recheck
                 // pass is already running, return immediately without stalling behind it.
-                let mut recheck_completed = false;
+                let mut queued_timeline_work = false;
                 if !*rt.cancel_tx.borrow()
                     && rt.store.has_fully_read_recheck_rooms().unwrap_or(false)
                     && let Ok(_recheck_guard) = self.recheck_lock.try_lock()
@@ -2292,12 +2292,9 @@ impl MessengerEngine {
                 {
                     let recheck_outcome =
                         recheck_fully_read_rooms(&rt.matrix, &rt.store, &self.events).await;
-                    recheck_completed = recheck_outcome.any_completed;
+                    queued_timeline_work = recheck_outcome.queued_cross_worker;
                 }
-                if recheck_completed
-                    && !*rt.cancel_tx.borrow()
-                    && rt.store.has_dirty_rooms().unwrap_or(false)
-                {
+                if queued_timeline_work && !*rt.cancel_tx.borrow() {
                     let _guard = self.reconcile_lock.lock().await;
                     if !*rt.cancel_tx.borrow() {
                         reconcile_dirty_rooms(&rt.matrix, &rt.store, &self.events).await;
@@ -4272,11 +4269,16 @@ struct ReconcileOutcome {
     had_failures: bool,
     any_completed: bool,
     remaining_dirty: bool,
+    /// `true` ONLY when this pass newly queued work for the peer worker (timeline reconcile
+    /// discovered a 404 `m.fully_read` marker, OR a `m.fully_read` probe enqueued a new uncached
+    /// dirty target), preventing already-failing workers from waking each other and bypassing
+    /// exponential backoff.
+    queued_cross_worker: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RoomReconcileStatus {
-    Completed,
+    Completed { queued_cross_worker: bool },
     Failed,
     Skipped,
 }
@@ -4297,6 +4299,7 @@ async fn reconcile_dirty_rooms(
             had_failures: true,
             any_completed: false,
             remaining_dirty: true,
+            queued_cross_worker: false,
         };
     };
     if dirty_rooms.is_empty() {
@@ -4309,12 +4312,18 @@ async fn reconcile_dirty_rooms(
     // caller's `reconcile_lock` while a spawned child task is still inside synchronous SQLite code.
     let mut had_failures = false;
     let mut any_completed = false;
+    let mut queued_cross_worker = false;
     let mut stream = stream::iter(dirty_rooms)
         .map(|room_id| reconcile_single_room(matrix, store, events, room_id))
         .buffer_unordered(CONCURRENT_RECONCILE_ROOMS);
     while let Some(status) = stream.next().await {
         match status {
-            RoomReconcileStatus::Completed => any_completed = true,
+            RoomReconcileStatus::Completed {
+                queued_cross_worker: queued,
+            } => {
+                any_completed = true;
+                queued_cross_worker |= queued;
+            }
             RoomReconcileStatus::Skipped => {}
             RoomReconcileStatus::Failed => had_failures = true,
         }
@@ -4331,6 +4340,7 @@ async fn reconcile_dirty_rooms(
         had_failures,
         any_completed,
         remaining_dirty,
+        queued_cross_worker,
     }
 }
 
@@ -4567,7 +4577,9 @@ async fn reconcile_single_room(
         let _ = events.send(CoreEvent::RoomsUpdated(cached));
     }
     let _ = events.send(CoreEvent::TimelineUpdated { room_id });
-    RoomReconcileStatus::Completed
+    RoomReconcileStatus::Completed {
+        queued_cross_worker: discovered_missing_fully_read,
+    }
 }
 
 /// Runs causally fresh `GET .../account_data/m.fully_read` probes for every room with
@@ -4583,6 +4595,7 @@ async fn recheck_fully_read_rooms(
             had_failures: true,
             any_completed: false,
             remaining_dirty: true,
+            queued_cross_worker: false,
         };
     };
     if rooms.is_empty() {
@@ -4590,12 +4603,18 @@ async fn recheck_fully_read_rooms(
     }
     let mut had_failures = false;
     let mut any_completed = false;
+    let mut queued_cross_worker = false;
     let mut stream = stream::iter(rooms)
         .map(|room_id| recheck_single_room_fully_read(matrix, store, events, room_id))
         .buffer_unordered(CONCURRENT_RECONCILE_ROOMS);
     while let Some(status) = stream.next().await {
         match status {
-            RoomReconcileStatus::Completed => any_completed = true,
+            RoomReconcileStatus::Completed {
+                queued_cross_worker: queued,
+            } => {
+                any_completed = true;
+                queued_cross_worker |= queued;
+            }
             RoomReconcileStatus::Skipped => {}
             RoomReconcileStatus::Failed => had_failures = true,
         }
@@ -4605,6 +4624,7 @@ async fn recheck_fully_read_rooms(
         had_failures,
         any_completed,
         remaining_dirty,
+        queued_cross_worker,
     }
 }
 
@@ -4642,15 +4662,18 @@ async fn recheck_single_room_fully_read(
         snapshot.recheck_rev,
         probe_outcome,
     ) {
-        Ok(ReconcileCommitOutcome::Committed {
+        Ok(FullyReadRecheckCommitOutcome::Committed {
             summary_updated: probe_updated,
+            queued_timeline_work,
         }) => {
             if probe_updated && let Ok(cached) = store.list_conversations(&ChatFilter::All, false) {
                 let _ = events.send(CoreEvent::RoomsUpdated(cached));
             }
-            RoomReconcileStatus::Completed
+            RoomReconcileStatus::Completed {
+                queued_cross_worker: queued_timeline_work,
+            }
         }
-        Ok(ReconcileCommitOutcome::RejectedStaleGeneration) => RoomReconcileStatus::Skipped,
+        Ok(FullyReadRecheckCommitOutcome::RejectedStale) => RoomReconcileStatus::Skipped,
         Err(err) => {
             warn!(room = %room_id.0, error = %err, "failed to persist m.fully_read recheck outcome");
             RoomReconcileStatus::Failed
