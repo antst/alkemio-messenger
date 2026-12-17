@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS room_relation_targets (
     room_id TEXT NOT NULL,
     relation_event_id TEXT NOT NULL,
     target_event_id TEXT NOT NULL,
+    is_reaction INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (room_id, relation_event_id)
 );
 
@@ -373,6 +374,12 @@ impl LocalStore {
             &conn,
             "messages",
             "edit_body_suppressed",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "room_relation_targets",
+            "is_reaction",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
@@ -743,6 +750,13 @@ impl LocalStore {
                 )
                 .map_err(sql_err)?
                 > 0;
+            if deleted_my_rxn {
+                tx.execute(
+                    "UPDATE room_relation_targets SET is_reaction = 1 WHERE room_id = ?1 AND relation_event_id = ?2",
+                    params![room_key, event_key],
+                )
+                .map_err(sql_err)?;
+            }
             tx.execute(
                 "DELETE FROM room_my_reactions WHERE room_id = ?1 AND target_event_id = ?2",
                 params![room_key, event_key],
@@ -1034,10 +1048,11 @@ impl LocalStore {
         }
         tx.execute(
             r#"
-            INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
-            VALUES (?1, ?2, ?3)
+            INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id, is_reaction)
+            VALUES (?1, ?2, ?3, 1)
             ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
-                target_event_id = excluded.target_event_id
+                target_event_id = excluded.target_event_id,
+                is_reaction = 1
             "#,
             params![room_key, rxn_key, target_key],
         )
@@ -1083,10 +1098,11 @@ impl LocalStore {
             .map_err(sql_err)?;
             tx.execute(
                 r#"
-                INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
-                VALUES (?1, ?2, ?3)
+                INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id, is_reaction)
+                VALUES (?1, ?2, ?3, 1)
                 ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
-                    target_event_id = excluded.target_event_id
+                    target_event_id = excluded.target_event_id,
+                    is_reaction = 1
                 "#,
                 params![room_key, rxn_key, target_key],
             )
@@ -1108,6 +1124,38 @@ impl LocalStore {
             params![room_id.0.to_string(), reaction_event_id.0.to_string()],
         )
         .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Atomically tombstones a known reaction redaction (`toggle_reaction`), removes its
+    /// ownership row from `room_my_reactions`, and marks any matching `room_relation_targets`
+    /// row with `is_reaction = 1` so neither this call nor a subsequent Sliding Sync delivery
+    /// of the same redaction ever suppresses legacy edited bodies on the target message.
+    pub fn record_reaction_redaction(
+        &self,
+        room_id: RoomId,
+        reaction_event_id: MessageId,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let rxn_key = reaction_event_id.0.to_string();
+        tx.execute(
+            "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "UPDATE room_relation_targets SET is_reaction = 1 WHERE room_id = ?1 AND relation_event_id = ?2",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
@@ -1554,7 +1602,7 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         }
-        let mut preview_cleared = false;
+        let mut preview_cleared = preapply_wire_redactions_on(&tx, items, now_ms())?;
         for item in items {
             let event_key = item.id.0.to_string();
             // Reject stale in-flight edit bodies whose `m.replace` edit event was already
@@ -2607,7 +2655,7 @@ impl LocalStore {
         }
         let failed_set: HashSet<MessageId> = failed_edit_targets.iter().copied().collect();
         let mut sanitized = Vec::with_capacity(items.len());
-        let mut preview_cleared = false;
+        let mut preview_cleared = preapply_wire_redactions_on(&tx, items, now_ms())?;
         let mut touched_rooms: HashSet<RoomId> = HashSet::new();
         for item in items {
             let item_room_key = item.room_id.0.to_string();
@@ -4061,10 +4109,11 @@ fn upsert_message_with_edit_on(
         if let Some(rxn_event_id) = rxn.my_reaction_event_id {
             conn.execute(
                 r#"
-                INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id)
-                VALUES (?1, ?2, ?3)
+                INSERT INTO room_relation_targets (room_id, relation_event_id, target_event_id, is_reaction)
+                VALUES (?1, ?2, ?3, 1)
                 ON CONFLICT(room_id, relation_event_id) DO UPDATE SET
-                    target_event_id = excluded.target_event_id
+                    target_event_id = excluded.target_event_id,
+                    is_reaction = 1
                 "#,
                 params![room_key, rxn_event_id.0.to_string(), event_key,],
             )
@@ -4267,6 +4316,58 @@ fn enqueue_pending_edit_refresh_on(
     Ok(())
 }
 
+/// Pre-applies wire-redacted events present in a fetched page BEFORE the main loop selects
+/// cached fallbacks or checks `applied_edit_ids`, guaranteeing order-independence when a
+/// `/messages` page contains both a parent message and its redacted `m.replace` edit.
+fn preapply_wire_redactions_on(
+    conn: &Connection,
+    items: &[TimelineItem],
+    now: i64,
+) -> DomainResult<bool> {
+    let mut preview_cleared = false;
+    for item in items {
+        if item.content != MessageContent::Redacted {
+            continue;
+        }
+        let item_room_key = item.room_id.0.to_string();
+        let event_key = item.id.0.to_string();
+        conn.execute(
+            "INSERT OR IGNORE INTO room_redacted_events (room_id, event_id) VALUES (?1, ?2)",
+            params![item_room_key, event_key],
+        )
+        .map_err(sql_err)?;
+        let deleted_my_rxn = conn
+            .execute(
+                "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
+                params![item_room_key, event_key],
+            )
+            .map_err(sql_err)?
+            > 0;
+        if deleted_my_rxn {
+            conn.execute(
+                "UPDATE room_relation_targets SET is_reaction = 1 WHERE room_id = ?1 AND relation_event_id = ?2",
+                params![item_room_key, event_key],
+            )
+            .map_err(sql_err)?;
+        }
+        conn.execute(
+            "DELETE FROM room_my_reactions WHERE room_id = ?1 AND target_event_id = ?2",
+            params![item_room_key, event_key],
+        )
+        .map_err(sql_err)?;
+        preview_cleared |= clear_room_preview_if_matching_on(conn, &item_room_key, item.id, now)?;
+        let (_, parent_preview_cleared) = scrub_parents_for_redacted_edit_on(
+            conn,
+            &item_room_key,
+            &event_key,
+            deleted_my_rxn,
+            now,
+        )?;
+        preview_cleared |= parent_preview_cleared;
+    }
+    Ok(preview_cleared)
+}
+
 /// Suppresses unverified edit bodies on any cached parent message affected by a redacted event
 /// (`redacted_event_key`) IN PLACE — preserving the message row, `thread_root_id`, timestamp,
 /// reactions, and timeline placement — while clearing matching room previews and queueing
@@ -4278,16 +4379,19 @@ fn scrub_parents_for_redacted_edit_on(
     is_known_reaction: bool,
     now: i64,
 ) -> DomainResult<(bool, bool)> {
-    let known_target: Option<String> = conn
+    let rel_info: Option<(String, i64)> = conn
         .query_row(
-            "SELECT target_event_id FROM room_relation_targets WHERE room_id = ?1 AND relation_event_id = ?2",
+            "SELECT target_event_id, is_reaction FROM room_relation_targets WHERE room_id = ?1 AND relation_event_id = ?2",
             params![room_key, redacted_event_key],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(sql_err)?;
+    let effective_is_reaction =
+        is_known_reaction || rel_info.as_ref().is_some_and(|(_, is_rxn)| *is_rxn != 0);
+    let known_target = rel_info.map(|(target, _)| target);
 
-    let affected_parents: Vec<(String, String)> = if is_known_reaction {
+    let affected_parents: Vec<(String, String)> = if effective_is_reaction {
         let mut stmt = conn
             .prepare(
                 "SELECT id, item_json FROM messages WHERE room_id = ?1 AND applied_edit_id = ?2",
@@ -6636,15 +6740,31 @@ mod tests {
                 && matches!(&legacy_thread_out[0].content, MessageContent::Text(b) if b.plain == "fresh wire original"),
             "legacy edited row with applied_edit_id=NULL must never be trusted on failed lookup"
         );
-        // A known reaction redaction MUST NOT suppress unrelated legacy edited messages!
+        // A reaction removal on the legacy edited message itself MUST NOT blank its body,
+        // including exact `toggle_reaction` ordering (`set_my_reactions_for_target` ->
+        // `record_reaction_redaction` -> delayed Sliding Sync `record_redactions`) AND even if
+        // `remove_my_reaction_by_event_id` ran before `record_redactions`!
         let my_rxn_id = MessageId(Uuid::new_v4());
         store
-            .record_my_reaction(room_id, msg_id, "👍", my_rxn_id)
+            .set_my_reactions_for_target(room_id, legacy_msg_id, &[("👍".into(), my_rxn_id)])
             .unwrap();
+        store.record_reaction_redaction(room_id, my_rxn_id).unwrap();
         let rxn_mutated = store.record_redactions(&[(room_id, my_rxn_id)]).unwrap();
         assert!(
             rxn_mutated.is_empty(),
-            "known reaction redaction must not scrub unrelated legacy edited messages"
+            "toggle_reaction + delayed Sliding Sync reaction redaction must not blank target legacy edited message"
+        );
+        let my_rxn_id2 = MessageId(Uuid::new_v4());
+        store
+            .record_my_reaction(room_id, legacy_msg_id, "❤️", my_rxn_id2)
+            .unwrap();
+        store
+            .remove_my_reaction_by_event_id(room_id, my_rxn_id2)
+            .unwrap();
+        let rxn_mutated2 = store.record_redactions(&[(room_id, my_rxn_id2)]).unwrap();
+        assert!(
+            rxn_mutated2.is_empty(),
+            "reaction redaction after remove_my_reaction_by_event_id must still be recognized via is_reaction=1"
         );
         let still_present = store.get_message(room_id, legacy_msg_id).unwrap().unwrap();
         assert!(matches!(
@@ -6743,6 +6863,76 @@ mod tests {
             .expect("history-first redacted replacement must enqueue parent edit refresh");
         let _ = store
             .complete_pending_edit_refresh(hist_pending, None, None)
+            .unwrap();
+
+        // 1c5b. Same-page parent + redacted replacement when `/m.replace` fails with 503:
+        //       Parent appears BEFORE its wire-redacted replacement in the same `/messages` page
+        //       and `failed_edit_targets` includes the parent -> pre-applying page redactions
+        //       MUST ensure NEITHER the returned `sanitized` slice NOR SQLite carries the deleted
+        //       edit body!
+        let same_page_parent_id = MessageId(Uuid::new_v4());
+        let same_page_edit_id = MessageId(Uuid::new_v4());
+        let mut cached_same_page_parent = sample_echo(
+            room_id,
+            same_page_parent_id,
+            "SECRET SAME-PAGE DELETED EDIT",
+        );
+        cached_same_page_parent.is_edited = true;
+        let sp_seed_fence = store.snapshot_room_read_fence(room_id).unwrap();
+        let sp_edits = HashMap::from([(same_page_parent_id, same_page_edit_id)]);
+        let _ = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                sp_seed_fence,
+                std::slice::from_ref(&cached_same_page_parent),
+                &sp_edits,
+                &empty_origs,
+                &HashSet::from([same_page_parent_id]),
+                &[],
+            )
+            .unwrap();
+        let wire_parent_orig =
+            sample_echo(room_id, same_page_parent_id, "safe original before edit");
+        let mut wire_same_page_redacted_edit = sample_echo(room_id, same_page_edit_id, "");
+        wire_same_page_redacted_edit.content = MessageContent::Redacted;
+        let sp_503_fence = store.snapshot_room_read_fence(room_id).unwrap();
+        let (sp_out, _) = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                sp_503_fence,
+                &[wire_parent_orig, wire_same_page_redacted_edit],
+                &empty_edits,
+                &empty_origs,
+                &empty_checked,
+                &[same_page_parent_id],
+            )
+            .unwrap();
+        let sp_returned_parent = sp_out
+            .iter()
+            .find(|it| it.id == same_page_parent_id)
+            .expect("parent must be returned in sanitized page");
+        assert!(
+            !sp_returned_parent.is_edited
+                && matches!(&sp_returned_parent.content, MessageContent::Text(b) if b.plain == "safe original before edit"),
+            "same-page redacted edit must prevent 503 fallback from returning deleted edit text"
+        );
+        let sp_cached_after = store
+            .get_message(room_id, same_page_parent_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !sp_cached_after.is_edited
+                && matches!(&sp_cached_after.content, MessageContent::Text(b) if b.plain == "safe original before edit"),
+            "same-page redacted edit must not leave deleted edit text in SQLite"
+        );
+        let sp_pending = store
+            .snapshot_pending_edit_refreshes()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.event_id == same_page_parent_id)
+            .expect("failed 503 parent must remain queued for background edit refresh");
+        let _ = store
+            .complete_pending_edit_refresh(sp_pending, None, None)
             .unwrap();
 
         // 1c6. Overlapping history reads vs redacted parent (Finding #1):

@@ -2759,8 +2759,7 @@ impl MessengerEngine {
                 rt.matrix
                     .redact_with_txn(room_id, Uuid::new_v4(), *rxn_id, None)
                     .await?;
-                let _ = rt.store.remove_my_reaction_by_event_id(room_id, *rxn_id);
-                let _ = rt.store.record_redactions(&[(room_id, *rxn_id)]);
+                let _ = rt.store.record_reaction_redaction(room_id, *rxn_id);
             }
             None
         } else {
