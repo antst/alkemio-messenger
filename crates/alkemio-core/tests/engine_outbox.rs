@@ -19507,6 +19507,42 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
     assert!(store.list_outbox_for_room(room_b).unwrap().is_empty());
     assert!(engine.cached_timeline(room_b, None, 20).unwrap().is_empty());
 
+    // Round 4 #5: Regular `enqueue_media_message` paused during staging when the target room is
+    // reset (bumping `membership_gen`) MUST fail at commit and leave 0 outbox/timeline rows.
+    let hold_stage_lock = store.lock_outbox_media().unwrap();
+    let eng_media_reset = engine.clone();
+    let local_bin_reset = local_bin.to_string_lossy().into_owned();
+    let media_reset_task = tokio::spawn(async move {
+        eng_media_reset
+            .enqueue_media_message(EnqueueMediaRequest {
+                room_id: room_b,
+                local_path: local_bin_reset,
+                filename: "pre-reset-regular.png".into(),
+                mime_type: "image/png".into(),
+                caption: None,
+                is_voice_note: false,
+                reply_to: None,
+                thread_root: None,
+                clear_draft_rev: None,
+            })
+            .await
+    });
+    // Wait briefly so `enqueue_media_message` captures `room_b`'s pre-reset `membership_gen` and
+    // enters `spawn_blocking` waiting on `lock_outbox_media()`.
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    store.reset_room_conversation_cache(room_b, None).unwrap();
+    drop(hold_stage_lock);
+    let media_reset_res = media_reset_task.await.unwrap();
+    assert!(
+        matches!(
+            media_reset_res,
+            Err(alkemio_domain::DomainError::InvalidConfig(_))
+        ),
+        "regular media enqueue outliving a room reset must fail with InvalidConfig, got {media_reset_res:?}"
+    );
+    assert!(store.list_outbox_for_room(room_b).unwrap().is_empty());
+    assert!(engine.cached_timeline(room_b, None, 20).unwrap().is_empty());
+
     engine.shutdown().await.unwrap();
     srv.abort();
 }

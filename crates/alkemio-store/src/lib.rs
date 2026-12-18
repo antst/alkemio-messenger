@@ -4469,25 +4469,29 @@ impl LocalStore {
             tx.commit().map_err(sql_err)?;
             return Ok((deleted > 0, 0));
         }
-        let existing: Option<(String, i64)> = tx
+        let existing: Option<String> = tx
             .query_row(
-                "SELECT draft_json, draft_rev FROM drafts WHERE room_id = ?1",
+                "SELECT draft_json FROM drafts WHERE room_id = ?1",
                 params![room_key],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                |r| r.get(0),
             )
             .optional()
             .map_err(sql_err)?;
-        if let Some((raw, prev_rev)) = existing
-            && let Ok(prev) = serde_json::from_str::<Draft>(&raw)
-            && prev.text == draft.text
-            && prev.reply_to_message_id == draft.reply_to_message_id
-            && prev.thread_root_id == draft.thread_root_id
-            && prev.editing_message_id == draft.editing_message_id
-        {
-            if prev_rev > 0 {
-                return Ok((false, prev_rev as u64));
-            }
-            let rev = allocate_draft_rev(&tx)?;
+        let content_unchanged = existing
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Draft>(raw).ok())
+            .is_some_and(|prev| {
+                prev.text == draft.text
+                    && prev.reply_to_message_id == draft.reply_to_message_id
+                    && prev.thread_root_id == draft.thread_root_id
+                    && prev.editing_message_id == draft.editing_message_id
+            });
+        // Always allocate a strictly monotonic `draft_rev` even when text/context match so
+        // retyping the exact same caption while an earlier attachment is staging NEVER inherits
+        // the submitted `draft_rev` (while still returning `changed = false` to suppress no-op
+        // `RoomsUpdated` broadcasts).
+        let rev = allocate_draft_rev(&tx)?;
+        if content_unchanged {
             tx.execute(
                 "UPDATE drafts SET draft_rev = ?1 WHERE room_id = ?2",
                 params![rev as i64, room_key],
@@ -4496,7 +4500,6 @@ impl LocalStore {
             tx.commit().map_err(sql_err)?;
             return Ok((false, rev));
         }
-        let rev = allocate_draft_rev(&tx)?;
         let json = serde_json::to_string(draft).map_err(ser_err)?;
         tx.execute(
             r#"
@@ -4575,21 +4578,19 @@ impl LocalStore {
             tx.commit().map_err(sql_err)?;
             return Ok((deleted > 0, 0));
         }
-        let existing: Option<(String, i64)> = tx
+        let existing: Option<String> = tx
             .query_row(
-                "SELECT text, draft_rev FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
+                "SELECT text FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
                 params![room_key, root_key],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                |r| r.get(0),
             )
             .optional()
             .map_err(sql_err)?;
-        if let Some((prev_text, prev_rev)) = existing
-            && prev_text == text
-        {
-            if prev_rev > 0 {
-                return Ok((false, prev_rev as u64));
-            }
-            let rev = allocate_draft_rev(&tx)?;
+        // Always allocate a strictly monotonic `draft_rev` even when text matches so retyping the
+        // exact same caption while an earlier thread attachment is staging never inherits the
+        // submitted `draft_rev`.
+        let rev = allocate_draft_rev(&tx)?;
+        if existing.as_deref() == Some(text) {
             tx.execute(
                 "UPDATE thread_drafts SET draft_rev = ?1 WHERE room_id = ?2 AND thread_root_id = ?3",
                 params![rev as i64, room_key, root_key],
@@ -4598,7 +4599,6 @@ impl LocalStore {
             tx.commit().map_err(sql_err)?;
             return Ok((false, rev));
         }
-        let rev = allocate_draft_rev(&tx)?;
         tx.execute(
             r#"
             INSERT INTO thread_drafts (room_id, thread_root_id, text, updated_at_ms, draft_rev)
@@ -4699,7 +4699,7 @@ impl LocalStore {
                 .map_err(sql_err)?;
             if current_target_gen != Some(expected_target_gen) {
                 return Err(DomainError::InvalidConfig(
-                    "destination room was reset or left before forward committed".into(),
+                    "target room was reset or left before send committed".into(),
                 ));
             }
         }
@@ -11799,8 +11799,11 @@ mod tests {
             })
             .unwrap();
         assert!(changed_main && rev_main_1 >= 1);
-        // No-op re-save returns the exact same `draft_rev` without reporting `changed == true`.
-        let (noop_main, rev_main_1_again) = store
+        // Re-saving identical text (e.g. user retypes the exact same caption while an earlier
+        // attachment is still staging BEFORE enqueue deletes the original row!) still reports
+        // `changed == false` (no redundant broadcast) while allocating a strictly higher
+        // `draft_rev` so the older `IfRev(rev_main_1)` enqueue MUST NOT delete the newer draft!
+        let (noop_main, rev_main_1_retyped) = store
             .save_draft_with_rev(&Draft {
                 room_id,
                 text: "main attachment caption".into(),
@@ -11811,14 +11814,21 @@ mod tests {
             })
             .unwrap();
         assert!(!noop_main);
-        assert_eq!(rev_main_1_again, rev_main_1);
+        assert!(
+            rev_main_1_retyped > rev_main_1,
+            "retyping identical text while staging must allocate a strictly newer draft_rev"
+        );
 
-        let txn_main_ok = Uuid::new_v4();
-        let echo_main_ok = sample_echo(room_id, MessageId(txn_main_ok), "main attachment caption");
-        let item_main_ok = OutboxItem {
-            txn_id: txn_main_ok,
+        let txn_main_stale = Uuid::new_v4();
+        let echo_main_stale = sample_echo(
             room_id,
-            local_echo_id: MessageId(txn_main_ok),
+            MessageId(txn_main_stale),
+            "main attachment caption",
+        );
+        let item_main_ok = OutboxItem {
+            txn_id: txn_main_stale,
+            room_id,
+            local_echo_id: MessageId(txn_main_stale),
             state: OutboxState::Pending,
             attempts: 0,
             last_error: None,
@@ -11835,42 +11845,12 @@ mod tests {
             },
             created_at_ms: 1_600,
         };
-        assert!(
-            store
-                .enqueue_outbox_with_echo_options(
-                    &item_main_ok,
-                    &echo_main_ok,
-                    OutboxDraftClear::IfRev(rev_main_1),
-                    None,
-                    None,
-                )
-                .unwrap()
-        );
-        assert_eq!(store.get_draft(room_id).unwrap(), None);
-
-        // Re-typing the EXACT same text allocates a strictly higher `draft_rev`; a stale
-        // `IfRev(rev_main_1)` MUST NOT delete the newer draft!
-        let (_, rev_main_2) = store
-            .save_draft_with_rev(&Draft {
-                room_id,
-                text: "main attachment caption".into(),
-                reply_to_message_id: None,
-                thread_root_id: None,
-                editing_message_id: None,
-                updated_at_ms: 1_700,
-            })
-            .unwrap();
-        assert!(rev_main_2 > rev_main_1);
-        let txn_main_keep = Uuid::new_v4();
-        let echo_main_keep = sample_echo(room_id, MessageId(txn_main_keep), "old caption");
-        let mut item_main_keep = item_main_ok;
-        item_main_keep.txn_id = txn_main_keep;
-        item_main_keep.local_echo_id = MessageId(txn_main_keep);
+        // Older `rev_main_1` commit leaves the retyped `rev_main_1_retyped` row intact!
         assert!(
             !store
                 .enqueue_outbox_with_echo_options(
-                    &item_main_keep,
-                    &echo_main_keep,
+                    &item_main_ok,
+                    &echo_main_stale,
                     OutboxDraftClear::IfRev(rev_main_1),
                     None,
                     None,
@@ -11882,17 +11862,42 @@ mod tests {
             Some("main attachment caption")
         );
 
+        // Matching `rev_main_1_retyped` commit DOES consume it atomically.
+        let txn_main_ok = Uuid::new_v4();
+        let echo_main_ok = sample_echo(room_id, MessageId(txn_main_ok), "main attachment caption");
+        let mut item_main_consume = item_main_ok.clone();
+        item_main_consume.txn_id = txn_main_ok;
+        item_main_consume.local_echo_id = MessageId(txn_main_ok);
+        assert!(
+            store
+                .enqueue_outbox_with_echo_options(
+                    &item_main_consume,
+                    &echo_main_ok,
+                    OutboxDraftClear::IfRev(rev_main_1_retyped),
+                    None,
+                    None,
+                )
+                .unwrap()
+        );
+        assert_eq!(store.get_draft(room_id).unwrap(), None);
+
+        // Same ordering for `thread_drafts`: retyping identical caption BEFORE enqueue commits
+        // bumps `draft_rev`, protecting the newer thread draft from the older send's `IfRev`!
         let (changed_th, rev_th_1) = store
             .save_thread_draft_with_rev(room_id, root_id, "submitted caption")
             .unwrap();
-        assert!(changed_th && rev_th_1 > rev_main_2);
-        let txn1 = Uuid::new_v4();
-        let mut echo1 = sample_echo(room_id, MessageId(txn1), "submitted caption");
-        echo1.thread_root_id = Some(root_id);
+        assert!(changed_th && rev_th_1 > rev_main_1_retyped);
+        let (noop_th, rev_th_1_retyped) = store
+            .save_thread_draft_with_rev(room_id, root_id, "submitted caption")
+            .unwrap();
+        assert!(!noop_th && rev_th_1_retyped > rev_th_1);
+        let txn1_stale = Uuid::new_v4();
+        let mut echo1_stale = sample_echo(room_id, MessageId(txn1_stale), "submitted caption");
+        echo1_stale.thread_root_id = Some(root_id);
         let item1 = OutboxItem {
-            txn_id: txn1,
+            txn_id: txn1_stale,
             room_id,
-            local_echo_id: MessageId(txn1),
+            local_echo_id: MessageId(txn1_stale),
             state: OutboxState::Pending,
             attempts: 0,
             last_error: None,
@@ -11912,29 +11917,7 @@ mod tests {
         store
             .enqueue_outbox_with_echo_options(
                 &item1,
-                &echo1,
-                OutboxDraftClear::IfRev(rev_th_1),
-                None,
-                None,
-            )
-            .unwrap();
-        assert_eq!(store.get_thread_draft(room_id, root_id).unwrap(), None);
-
-        // Newer thread draft (even with identical text) is preserved when `IfRev` is older.
-        let (_, rev_th_2) = store
-            .save_thread_draft_with_rev(room_id, root_id, "submitted caption")
-            .unwrap();
-        assert!(rev_th_2 > rev_th_1);
-        let txn2 = Uuid::new_v4();
-        let mut echo2 = sample_echo(room_id, MessageId(txn2), "old caption");
-        echo2.thread_root_id = Some(root_id);
-        let mut item2 = item1.clone();
-        item2.txn_id = txn2;
-        item2.local_echo_id = MessageId(txn2);
-        store
-            .enqueue_outbox_with_echo_options(
-                &item2,
-                &echo2,
+                &echo1_stale,
                 OutboxDraftClear::IfRev(rev_th_1),
                 None,
                 None,
@@ -11944,6 +11927,22 @@ mod tests {
             store.get_thread_draft(room_id, root_id).unwrap().as_deref(),
             Some("submitted caption")
         );
+        let txn1 = Uuid::new_v4();
+        let mut echo1 = sample_echo(room_id, MessageId(txn1), "submitted caption");
+        echo1.thread_root_id = Some(root_id);
+        let mut item1_consume = item1.clone();
+        item1_consume.txn_id = txn1;
+        item1_consume.local_echo_id = MessageId(txn1);
+        store
+            .enqueue_outbox_with_echo_options(
+                &item1_consume,
+                &echo1,
+                OutboxDraftClear::IfRev(rev_th_1_retyped),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.get_thread_draft(room_id, root_id).unwrap(), None);
 
         // Finding #3, Round 2 #6, Round 3 #6: `require_unredacted_source` and
         // `require_target_membership_gen` reject enqueue inside the transaction if source was

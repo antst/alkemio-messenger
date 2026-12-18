@@ -3038,7 +3038,12 @@ impl MessengerEngine {
         req: EnqueueMediaRequest,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
-        self.enqueue_media_message_on(&rt, req, None, None).await
+        // Capture `membership_gen` BEFORE entering `spawn_blocking` file staging so a room reset
+        // or departure that happens while bytes are being staged cannot be followed by a stale
+        // echo/outbox commit.
+        let target_gen = rt.store.room_membership_gen(req.room_id)?;
+        self.enqueue_media_message_on(&rt, req, None, target_gen)
+            .await
     }
 
     async fn enqueue_media_message_on(
