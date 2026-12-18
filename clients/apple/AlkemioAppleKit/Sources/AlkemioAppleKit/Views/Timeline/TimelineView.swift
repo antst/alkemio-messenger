@@ -322,7 +322,14 @@ public struct TimelineView: View {
             scrollToBottomTrigger: scrollToBottomTrigger,
             pinnedSearchMessageId: store.pinnedSearchMessageId,
             onLoadOlderHistory: {
-                Task { await store.hydrateRoomHistory(roomId: room.id, paginateOlder: true) }
+                let expectedRoomId = room.id
+                let expectedSessionEpoch = store.sessionEpoch
+                Task {
+                    guard store.selectedRoomId == expectedRoomId,
+                          store.sessionEpoch == expectedSessionEpoch
+                    else { return }
+                    await store.hydrateRoomHistory(roomId: expectedRoomId, paginateOlder: true)
+                }
             },
             onViewportStateChanged: { reportedRoomId, atBottom, isPositioned in
                 guard reportedRoomId == store.selectedRoomId else { return }
@@ -330,7 +337,14 @@ public struct TimelineView: View {
                 positionedRoomId = isPositioned ? reportedRoomId : nil
             },
             onReachedBottom: {
-                Task { await store.markCurrentRoomReadIfNeeded() }
+                let expectedRoomId = room.id
+                let expectedSessionEpoch = store.sessionEpoch
+                Task {
+                    guard store.selectedRoomId == expectedRoomId,
+                          store.sessionEpoch == expectedSessionEpoch
+                    else { return }
+                    await store.markCurrentRoomReadIfNeeded()
+                }
             },
             rowContent: { row in
                 VStack(alignment: .leading, spacing: 0) {
@@ -1129,6 +1143,13 @@ struct MessageRowView: View {
             showReactionSenders = false
             isHovered = false
         }
+        .onChange(of: item.id) { _, _ in
+            showReactionPicker = false
+            showReactionSenders = false
+            reactionSenders = []
+            isLoadingReactionSenders = false
+            isHovered = false
+        }
         .onChange(of: item.isRedacted) { _, redacted in
             if redacted {
                 showReactionPicker = false
@@ -1318,6 +1339,10 @@ struct MessageRowView: View {
         let eventId = item.id
         Task {
             let loaded = await store.loadMessageReactions(roomId: roomId, targetEventId: eventId)
+            guard self.item.id == eventId,
+                  self.item.roomId == roomId,
+                  self.showReactionSenders
+            else { return }
             reactionSenders = loaded
             isLoadingReactionSenders = false
         }
@@ -1748,4 +1773,3 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     }
 }
 #endif
-

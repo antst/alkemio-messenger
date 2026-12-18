@@ -130,14 +130,33 @@ public enum TimelineViewportPlanner {
         hasCompletedInitialPositioning: Bool,
         hasMoreHistory: Bool,
         isLoadingHistory: Bool,
+        hasRequestedForCurrentEntries: Bool = false,
         currentOffsetY: CGFloat,
         topInset: CGFloat = 0,
         threshold: CGFloat = autoPaginateTopThreshold
     ) -> Bool {
-        guard hasCompletedInitialPositioning, hasMoreHistory, !isLoadingHistory else {
+        guard hasCompletedInitialPositioning,
+              hasMoreHistory,
+              !isLoadingHistory,
+              !hasRequestedForCurrentEntries
+        else {
             return false
         }
         return (currentOffsetY + topInset) <= threshold
+    }
+
+    /// Maps queued entry IDs (e.g. from deferred async height updates) to their current row
+    /// indices in `currentEntryIds`, safely surviving prepends/removals between enqueue and drain.
+    public static func resolveRowIndices(
+        forEntryIds entryIds: Set<String>,
+        inCurrentIds currentEntryIds: [String]
+    ) -> IndexSet {
+        guard !entryIds.isEmpty, !currentEntryIds.isEmpty else { return IndexSet() }
+        var indices = IndexSet()
+        for (idx, id) in currentEntryIds.enumerated() where entryIds.contains(id) {
+            indices.insert(idx)
+        }
+        return indices
     }
 
     /// Walks visible anchor candidates captured synchronously right before a diff and returns the
@@ -395,12 +414,13 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         private var lastReportedViewportState: (roomId: String, atBottom: Bool, isPositioned: Bool)?
         private var isProgrammaticScroll: Bool = false
         private var programmaticAnimationCount: Int = 0
+        private var hasRequestedAutoPaginateForCurrentEntries: Bool = false
 
         private var lastMeasuredWidth: CGFloat = 0
         private var heightCache: [String: CGFloat] = [:]
         private var heightMeasurementEntryById: [String: TimelineListEntry] = [:]
         private var sizingController: NSHostingController<AnyView>?
-        private var pendingHeightNoteIndices: IndexSet = []
+        private var pendingHeightNoteEntryIds: Set<String> = []
         private var isHeightNoteScheduled: Bool = false
 
         init(parent: NativeTimelineListView<RowContent>) {
@@ -563,12 +583,14 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     LoadEarlierHeaderRowView(isLoading: isLoading) { [weak self] in
                         self?.parent.onLoadOlderHistory()
                     }
+                    .id(entry.id)
                 )
             case .message(let row):
                 return AnyView(
                     parent.rowContent(row)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 2)
+                        .id(entry.id)
                 )
             }
         }
@@ -624,6 +646,21 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             }
         }
 
+        private func triggerOlderHistoryIfNeeded() {
+            guard let sv = scrollView,
+                  TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
+                      hasCompletedInitialPositioning: hasCompletedInitialPositioning,
+                      hasMoreHistory: parent.hasMoreHistory,
+                      isLoadingHistory: parent.isLoadingHistory,
+                      hasRequestedForCurrentEntries: hasRequestedAutoPaginateForCurrentEntries,
+                      currentOffsetY: sv.contentView.bounds.origin.y,
+                      topInset: sv.contentInsets.top
+                  )
+            else { return }
+            hasRequestedAutoPaginateForCurrentEntries = true
+            parent.onLoadOlderHistory()
+        }
+
         private func handleViewportDidScroll() {
             guard !isProgrammaticScroll && programmaticAnimationCount == 0 else { return }
             let atBottom = isCurrentlyAtBottom()
@@ -631,17 +668,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             if atBottom && hasCompletedInitialPositioning {
                 parent.onReachedBottom()
             }
-            if let sv = scrollView,
-               TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
-                   hasCompletedInitialPositioning: hasCompletedInitialPositioning,
-                   hasMoreHistory: parent.hasMoreHistory,
-                   isLoadingHistory: parent.isLoadingHistory,
-                   currentOffsetY: sv.contentView.bounds.origin.y,
-                   topInset: sv.contentInsets.top
-               )
-            {
-                parent.onLoadOlderHistory()
-            }
+            triggerOlderHistoryIfNeeded()
         }
 
         private func handleViewportDidResize() {
@@ -706,23 +733,29 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             }
             heightCache[entry.id] = rounded
             heightMeasurementEntryById[entry.id] = entry
-            pendingHeightNoteIndices.insert(row)
+            pendingHeightNoteEntryIds.insert(entry.id)
             guard !isHeightNoteScheduled else { return }
             isHeightNoteScheduled = true
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, let tv = self.tableView else { return }
                     self.isHeightNoteScheduled = false
-                    let indices = self.pendingHeightNoteIndices.filteredIndexSet { $0 < self.entries.count }
-                    self.pendingHeightNoteIndices.removeAll()
+                    let entryIds = self.pendingHeightNoteEntryIds
+                    self.pendingHeightNoteEntryIds.removeAll()
+                    let indices = TimelineViewportPlanner.resolveRowIndices(
+                        forEntryIds: entryIds,
+                        inCurrentIds: self.entries.map(\.id)
+                    )
                     guard !indices.isEmpty else { return }
                     let wasAtBottom = self.isCurrentlyAtBottom()
                     let anchors = self.captureVisibleAnchors()
+                    self.isProgrammaticScroll = true
                     NSAnimationContext.runAnimationGroup { ctx in
                         ctx.duration = 0
                         tv.noteHeightOfRows(withIndexesChanged: indices)
                     }
                     tv.layoutSubtreeIfNeeded()
+                    self.isProgrammaticScroll = false
                     if wasAtBottom {
                         let bounds = self.scrollBounds()
                         self.setOffsetY(
@@ -777,15 +810,20 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
             if roomOrSessionChanged {
                 hasCompletedInitialPositioning = false
+                needsInitialPositioningOnLayout = false
                 snappedUnreadDividerForRoomId = nil
+                programmaticAnimationCount = 0
+                hasRequestedAutoPaginateForCurrentEntries = false
                 lastScrollToMessageId = newParent.scrollToMessageId
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                 heightCache.removeAll()
                 heightMeasurementEntryById.removeAll()
-                pendingHeightNoteIndices.removeAll()
+                pendingHeightNoteEntryIds.removeAll()
                 entries = newEntries
+                isProgrammaticScroll = true
                 tv.reloadData()
                 tv.layoutSubtreeIfNeeded()
+                isProgrammaticScroll = false
                 positionInitialViewport(animated: false)
                 return
             }
@@ -796,6 +834,10 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
             let oldIds = oldEntries.map(\.id)
             let newIds = newEntries.map(\.id)
+            let structureChanged = oldIds != newIds
+            if structureChanged {
+                hasRequestedAutoPaginateForCurrentEntries = false
+            }
             let didPrepend = !MessengerStore.prependedPrefixIds(
                 from: oldItems,
                 to: newItems,
@@ -807,7 +849,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             entries = newEntries
             let width = currentWidth()
 
-            if oldIds == newIds {
+            isProgrammaticScroll = true
+            if !structureChanged {
                 // Non-structural update: refresh changed cells in place without calling
                 // `reloadData()` so SwiftUI `@State` (open popovers, media playback) survives.
                 var changedHeightIndices = IndexSet()
@@ -892,6 +935,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 }
                 tv.layoutSubtreeIfNeeded()
             }
+            isProgrammaticScroll = false
 
             if needsInitialPositioningOnLayout && scrollBounds().viewportHeight > 1 {
                 positionInitialViewport(animated: false)
@@ -1000,6 +1044,9 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             }
 
             reportViewportStateIfChanged()
+            if structureChanged {
+                triggerOlderHistoryIfNeeded()
+            }
         }
 
         private func positionInitialViewport(animated: Bool) {
@@ -1060,6 +1107,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             if isCurrentlyAtBottom() {
                 parent.onReachedBottom()
             }
+            triggerOlderHistoryIfNeeded()
         }
 
         // MARK: - NSTableViewDataSource & NSTableViewDelegate
@@ -1180,7 +1228,8 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         private var boundsObservation: NSKeyValueObservation?
         private var lastReportedViewportState: (roomId: String, atBottom: Bool, isPositioned: Bool)?
         private var isProgrammaticScroll: Bool = false
-        private var isAnimatingProgrammaticScroll: Bool = false
+        private var programmaticAnimationCount: Int = 0
+        private var hasRequestedAutoPaginateForCurrentEntries: Bool = false
 
         init(parent: NativeTimelineListView<RowContent>) {
             self.parent = parent
@@ -1231,11 +1280,13 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     LoadEarlierHeaderRowView(isLoading: isLoading) { [weak self] in
                         self?.parent.onLoadOlderHistory()
                     }
+                    .id(entry.id)
                 )
             case .message(let row):
                 return AnyView(
                     parent.rowContent(row)
                         .padding(.vertical, 2)
+                        .id(entry.id)
                 )
             }
         }
@@ -1284,16 +1335,48 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             return anchors
         }
 
+        private func setOffsetY(_ targetY: CGFloat, animated: Bool) {
+            guard let cv = collectionView else { return }
+            let bounds = scrollBounds()
+            let clamped = TimelineViewportPlanner.clampOffsetY(
+                targetY,
+                minOffsetY: bounds.minOffsetY,
+                maxOffsetY: bounds.maxOffsetY
+            )
+            if abs(cv.contentOffset.y - clamped) <= 0.5 {
+                return
+            }
+            if animated {
+                programmaticAnimationCount += 1
+                UIView.animate(
+                    withDuration: 0.22,
+                    delay: 0,
+                    options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction],
+                    animations: {
+                        cv.contentOffset = CGPoint(x: cv.contentOffset.x, y: clamped)
+                    },
+                    completion: { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.programmaticAnimationCount = max(0, self.programmaticAnimationCount - 1)
+                            self.reportViewportStateIfChanged()
+                        }
+                    }
+                )
+            } else {
+                isProgrammaticScroll = true
+                defer { isProgrammaticScroll = false }
+                cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: clamped), animated: false)
+            }
+        }
+
         private func scrollToBottom(animated: Bool) {
             guard let cv = collectionView else { return }
-            if !entries.isEmpty {
+            if !animated, !entries.isEmpty {
                 let lastPath = IndexPath(item: entries.count - 1, section: 0)
-                if animated {
-                    isAnimatingProgrammaticScroll = true
-                    cv.scrollToItem(at: lastPath, at: .bottom, animated: true)
-                    return
-                }
+                let wasProgrammatic = isProgrammaticScroll
                 isProgrammaticScroll = true
+                defer { isProgrammaticScroll = wasProgrammatic }
                 cv.scrollToItem(at: lastPath, at: .bottom, animated: false)
                 cv.layoutIfNeeded()
                 let bounds = scrollBounds()
@@ -1304,7 +1387,6 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 if abs(cv.contentOffset.y - bottomY) > 0.25 {
                     cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: bottomY), animated: false)
                 }
-                isProgrammaticScroll = false
                 return
             }
             let bounds = scrollBounds()
@@ -1312,16 +1394,27 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 minOffsetY: bounds.minOffsetY,
                 maxOffsetY: bounds.maxOffsetY
             )
-            if abs(cv.contentOffset.y - bottomY) <= 0.25 {
-                return
-            }
-            if animated {
-                isAnimatingProgrammaticScroll = true
-                cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: bottomY), animated: true)
+            setOffsetY(bottomY, animated: animated)
+        }
+
+        private func scrollToMessage(entryIndex idx: Int, animated: Bool) {
+            guard let cv = collectionView else { return }
+            let indexPath = IndexPath(item: idx, section: 0)
+            if let attr = cv.layoutAttributesForItem(at: indexPath) {
+                let bounds = scrollBounds()
+                let targetY = TimelineViewportPlanner.centeredMessageOffsetY(
+                    targetRowMidY: attr.frame.midY,
+                    viewportHeight: bounds.viewportHeight,
+                    minOffsetY: bounds.minOffsetY,
+                    maxOffsetY: bounds.maxOffsetY
+                )
+                setOffsetY(targetY, animated: animated)
             } else {
                 isProgrammaticScroll = true
-                cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: bottomY), animated: false)
+                cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
+                cv.layoutIfNeeded()
                 isProgrammaticScroll = false
+                reportViewportStateIfChanged()
             }
         }
 
@@ -1357,8 +1450,24 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             }
         }
 
+        private func triggerOlderHistoryIfNeeded() {
+            guard let cv = collectionView,
+                  TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
+                      hasCompletedInitialPositioning: hasCompletedInitialPositioning,
+                      hasMoreHistory: parent.hasMoreHistory,
+                      isLoadingHistory: parent.isLoadingHistory,
+                      hasRequestedForCurrentEntries: hasRequestedAutoPaginateForCurrentEntries,
+                      currentOffsetY: cv.contentOffset.y,
+                      topInset: cv.adjustedContentInset.top
+                  )
+            else { return }
+            hasRequestedAutoPaginateForCurrentEntries = true
+            parent.onLoadOlderHistory()
+        }
+
         func applyUpdate(from newParent: NativeTimelineListView<RowContent>, forceReset: Bool) {
             let oldParent = parent
+            let oldEntries = entries
             let oldById = entryById
             let oldItems = oldParent.rows.map(\.item)
             let newEntries = buildEntries(from: newParent)
@@ -1377,6 +1486,22 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             let wasAtBottom = roomOrSessionChanged ? true : isCurrentlyAtBottom()
             let visibleAnchors = roomOrSessionChanged ? [] : captureVisibleAnchors()
 
+            let oldIds = oldEntries.map(\.id)
+            let newIds = newEntries.map(\.id)
+            let structureChanged = oldIds != newIds
+
+            if roomOrSessionChanged {
+                hasCompletedInitialPositioning = false
+                needsInitialPositioningOnLayout = false
+                snappedUnreadDividerForRoomId = nil
+                programmaticAnimationCount = 0
+                hasRequestedAutoPaginateForCurrentEntries = false
+                lastScrollToMessageId = newParent.scrollToMessageId
+                lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+            } else if structureChanged {
+                hasRequestedAutoPaginateForCurrentEntries = false
+            }
+
             entries = newEntries
             entryById = Dictionary(newEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
@@ -1384,7 +1509,6 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
 
             var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
             snapshot.appendSections([0])
-            let newIds = newEntries.map(\.id)
             snapshot.appendItems(newIds, toSection: 0)
             if !roomOrSessionChanged {
                 let reconfigured = newEntries.compactMap { entry -> String? in
@@ -1406,23 +1530,25 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
 
             var pendingAnimatedAction: (() -> Void)?
             var shouldNotifyReachedBottom = false
+            var didCompleteInitialPositioningNow = false
 
             // Apply snapshot AND any synchronous offset adjustment inside ONE CATransaction so
-            // CoreAnimation never renders an intermediate jumped frame.
+            // CoreAnimation never renders an intermediate jumped frame, while suppressing scroll
+            // delegate callbacks during snapshot apply & layout clamping.
             UIView.performWithoutAnimation {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
+                isProgrammaticScroll = true
+                defer { isProgrammaticScroll = false }
                 dataSource.apply(snapshot, animatingDifferences: false)
                 cv.layoutIfNeeded()
 
                 if roomOrSessionChanged {
-                    hasCompletedInitialPositioning = false
-                    snappedUnreadDividerForRoomId = nil
-                    lastScrollToMessageId = newParent.scrollToMessageId
-                    lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                     shouldNotifyReachedBottom = performInitialPositioningInTransaction()
+                    didCompleteInitialPositioningNow = hasCompletedInitialPositioning
                 } else if needsInitialPositioningOnLayout && scrollBounds().viewportHeight > 1 {
                     shouldNotifyReachedBottom = performInitialPositioningInTransaction()
+                    didCompleteInitialPositioningNow = hasCompletedInitialPositioning
                 } else if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
                     // 1. Explicit jump to bottom button (TimelineView already calls markCurrentRoomReadIfNeeded(force: true))
                     lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
@@ -1433,11 +1559,8 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     // 2. Explicit jump to message (search / reply jump)
                     lastScrollToMessageId = targetId
                     if let idx = entryIndex(forMessageId: targetId) {
-                        let indexPath = IndexPath(item: idx, section: 0)
                         pendingAnimatedAction = { [weak self] in
-                            guard let self, let cv = self.collectionView else { return }
-                            self.isAnimatingProgrammaticScroll = true
-                            cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: true)
+                            self?.scrollToMessage(entryIndex: idx, animated: true)
                         }
                     }
                 } else {
@@ -1453,6 +1576,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                         snapToUnreadDividerInTransaction(entryIndex: idx)
                         hasCompletedInitialPositioning = true
                         needsInitialPositioningOnLayout = false
+                        didCompleteInitialPositioningNow = true
                         shouldNotifyReachedBottom = isCurrentlyAtBottom()
                     } else if didPrepend || !wasAtBottom {
                         // 4. Synchronous prepend or scrolled-up anchor preservation (0.0pt exact)
@@ -1463,7 +1587,6 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                             let targetIdx = entryIndex(forMessageIndex: match.newIndex)
                             if targetIdx < entries.count {
                                 let targetPath = IndexPath(item: targetIdx, section: 0)
-                                isProgrammaticScroll = true
                                 cv.scrollToItem(at: targetPath, at: .top, animated: false)
                                 cv.layoutIfNeeded()
                                 if let attr = cv.layoutAttributesForItem(at: targetPath) {
@@ -1476,7 +1599,6 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                     )
                                     cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: targetY), animated: false)
                                 }
-                                isProgrammaticScroll = false
                             }
                         }
                     } else if wasAtBottom {
@@ -1513,12 +1635,17 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             if shouldNotifyReachedBottom {
                 newParent.onReachedBottom()
             }
+            if didCompleteInitialPositioningNow || structureChanged {
+                triggerOlderHistoryIfNeeded()
+            }
         }
 
         private func snapToUnreadDividerInTransaction(entryIndex idx: Int) {
             guard let cv = collectionView else { return }
             let path = IndexPath(item: idx, section: 0)
+            let wasProgrammatic = isProgrammaticScroll
             isProgrammaticScroll = true
+            defer { isProgrammaticScroll = wasProgrammatic }
             cv.scrollToItem(at: path, at: .top, animated: false)
             cv.layoutIfNeeded()
             if let attr = cv.layoutAttributesForItem(at: path) {
@@ -1531,7 +1658,6 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 )
                 cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: targetY), animated: false)
             }
-            isProgrammaticScroll = false
         }
 
         private func performInitialPositioningInTransaction() -> Bool {
@@ -1554,10 +1680,11 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             {
                 lastScrollToMessageId = targetId
                 let path = IndexPath(item: idx, section: 0)
+                let wasProgrammatic = isProgrammaticScroll
                 isProgrammaticScroll = true
+                defer { isProgrammaticScroll = wasProgrammatic }
                 cv.scrollToItem(at: path, at: .centeredVertically, animated: false)
                 cv.layoutIfNeeded()
-                isProgrammaticScroll = false
                 hasCompletedInitialPositioning = true
                 return false
             }
@@ -1578,6 +1705,8 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             UIView.performWithoutAnimation {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
+                isProgrammaticScroll = true
+                defer { isProgrammaticScroll = false }
                 shouldNotifyReachedBottom = performInitialPositioningInTransaction()
                 CATransaction.commit()
             }
@@ -1585,35 +1714,21 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             if shouldNotifyReachedBottom {
                 parent.onReachedBottom()
             }
+            if hasCompletedInitialPositioning {
+                triggerOlderHistoryIfNeeded()
+            }
         }
 
         // MARK: - UIScrollViewDelegate
 
-        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-            isAnimatingProgrammaticScroll = false
-        }
-
-        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-            isAnimatingProgrammaticScroll = false
-            reportViewportStateIfChanged()
-        }
-
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard !isProgrammaticScroll && !isAnimatingProgrammaticScroll else { return }
+            guard !isProgrammaticScroll && programmaticAnimationCount == 0 else { return }
             let atBottom = isCurrentlyAtBottom()
             reportViewportStateIfChanged()
             if atBottom && hasCompletedInitialPositioning {
                 parent.onReachedBottom()
             }
-            if TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
-                hasCompletedInitialPositioning: hasCompletedInitialPositioning,
-                hasMoreHistory: parent.hasMoreHistory,
-                isLoadingHistory: parent.isLoadingHistory,
-                currentOffsetY: scrollView.contentOffset.y,
-                topInset: scrollView.adjustedContentInset.top
-            ) {
-                parent.onLoadOlderHistory()
-            }
+            triggerOlderHistoryIfNeeded()
         }
     }
 }

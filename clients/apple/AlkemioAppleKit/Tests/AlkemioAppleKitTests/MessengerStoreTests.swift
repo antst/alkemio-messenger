@@ -7459,6 +7459,42 @@ final class MessengerStoreTests: XCTestCase {
                 topInset: 12
             )
         )
+        // Round 61 Finding #5: `hasRequestedForCurrentEntries` prevents duplicate dispatch and
+        // infinite retry loops when a failed/empty load leaves `entries` unchanged, while resetting
+        // to `false` on a new prepended batch allows continuing pagination when still near top.
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
+                hasCompletedInitialPositioning: true,
+                hasMoreHistory: true,
+                isLoadingHistory: false,
+                hasRequestedForCurrentEntries: true,
+                currentOffsetY: 0,
+                topInset: 12
+            ),
+            "Must not infinite-retry auto-pagination when entries are unchanged after a failed/empty load"
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
+                hasCompletedInitialPositioning: true,
+                hasMoreHistory: true,
+                isLoadingHistory: false,
+                hasRequestedForCurrentEntries: false,
+                currentOffsetY: 0,
+                topInset: 12
+            ),
+            "After initial positioning or a new prepended batch still within 120pt of top, auto-pagination triggers"
+        )
+        // Round 61 Finding #3: Queued async height-update entry IDs resolve to shifted row indices
+        // after an older page prepends and silently drop IDs that were removed.
+        let resolvedAfterPrepend = TimelineViewportPlanner.resolveRowIndices(
+            forEntryIds: ["msg-a", "msg-deleted"],
+            inCurrentIds: ["__alkemio_load_earlier_header__", "older-1", "older-2", "msg-a", "msg-b"]
+        )
+        XCTAssertEqual(
+            resolvedAfterPrepend,
+            IndexSet(integer: 3),
+            "Entry ID queued before prepend must resolve to its shifted index (3) and drop deleted IDs"
+        )
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
