@@ -852,6 +852,19 @@ impl LocalStore {
         joined_rooms: &[RoomSummary],
         reset_fenced_rooms: &HashSet<RoomId>,
     ) -> DomainResult<usize> {
+        Ok(self
+            .sync_rooms_fenced_with_departed(joined_rooms, reset_fenced_rooms)?
+            .len())
+    }
+
+    /// Variant of [`LocalStore::sync_rooms_fenced`] returning the departed [`RoomId`]s removed
+    /// during reconciliation so the core engine can immediately invalidate in-flight room-scoped
+    /// operations (e.g. pending read receipts) before any subsequent rejoin.
+    pub fn sync_rooms_fenced_with_departed(
+        &self,
+        joined_rooms: &[RoomSummary],
+        reset_fenced_rooms: &HashSet<RoomId>,
+    ) -> DomainResult<Vec<RoomId>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
 
@@ -928,7 +941,7 @@ impl LocalStore {
             map
         };
 
-        let mut removed = 0usize;
+        let mut departed_rooms = Vec::new();
         for id in existing_rows.keys() {
             if !joined_ids.contains(id) {
                 tx.execute("DELETE FROM rooms WHERE id = ?1", params![id])
@@ -951,7 +964,9 @@ impl LocalStore {
                     params![id],
                 )
                 .map_err(sql_err)?;
-                removed += 1;
+                if let Ok(uuid) = Uuid::parse_str(id) {
+                    departed_rooms.push(RoomId(uuid));
+                }
             }
         }
 
@@ -1217,10 +1232,10 @@ impl LocalStore {
         }
 
         tx.commit().map_err(sql_err)?;
-        if removed > 0 {
+        if !departed_rooms.is_empty() {
             self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(removed)
+        Ok(departed_rooms)
     }
 
     /// Persists known redacted `m.reaction` event IDs (even when their parent relation link

@@ -1049,6 +1049,22 @@ impl ActiveRuntime {
     }
 }
 
+fn notify_room_lifecycle_change(
+    room_reset_state: &StdMutex<HashMap<RoomId, RoomResetEntry>>,
+    room_id: RoomId,
+) {
+    let mut map = room_reset_state.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(room_id).or_insert_with(|| RoomResetEntry {
+        active_count: 0,
+        seq: 0,
+        counters: Arc::new(RoomResetCounters::default()),
+        tx: watch::channel(0).0,
+    });
+    entry.seq = entry.seq.saturating_add(1);
+    entry.counters.seq.store(entry.seq, Ordering::SeqCst);
+    let _ = entry.tx.send_replace(entry.seq);
+}
+
 struct LoginCommitContext {
     attempt_seq: u64,
     metadata: AuthMetadata,
@@ -2863,6 +2879,7 @@ impl MessengerEngine {
         let matrix = rt.matrix.clone();
         let store = rt.store.clone();
         let room_reset_lock = rt.room_reset_lock.clone();
+        let room_reset_state = rt.room_reset_state.clone();
         let session_epoch = rt.session_epoch;
         let reconcile_lock = self.reconcile_lock.clone();
         let recheck_lock = self.recheck_lock.clone();
@@ -3105,6 +3122,7 @@ impl MessengerEngine {
             let edit_notify_cb = edit_refresh_notify.clone();
             let matrix_cb = matrix.clone();
             let room_reset_lock_cb = room_reset_lock.clone();
+            let room_reset_state_cb = room_reset_state.clone();
             matrix
                 .run_sliding_sync_loop(
                     stop_rx,
@@ -3120,20 +3138,28 @@ impl MessengerEngine {
                         let edit_notify_inner = edit_notify_cb.clone();
                         let matrix_inner = matrix_cb.clone();
                         let room_reset_lock_inner = room_reset_lock_cb.clone();
+                        let room_reset_state_inner = room_reset_state_cb.clone();
                         async move {
                             // Persist room state, relation links, and dirty markers synchronously
                             // FIRST so aborting reconciliation on shutdown preserves all pending work,
                             // then return immediately so Sliding Sync never stalls behind `/messages`.
-                            {
+                            let departed_rooms = {
                                 let _reset_guard = room_reset_lock_inner.lock().await;
                                 let fenced = matrix_inner
                                     .reset_fenced_rooms_since(&batch.pre_tick_reset_epochs)
                                     .await;
-                                if let Err(err) =
-                                    store_inner.sync_rooms_fenced(&batch.rooms, &fenced)
+                                match store_inner
+                                    .sync_rooms_fenced_with_departed(&batch.rooms, &fenced)
                                 {
-                                    warn!(error = %err, "failed to reconcile synced rooms");
+                                    Ok(ids) => ids,
+                                    Err(err) => {
+                                        warn!(error = %err, "failed to reconcile synced rooms");
+                                        Vec::new()
+                                    }
                                 }
+                            };
+                            for departed_id in departed_rooms {
+                                notify_room_lifecycle_change(&room_reset_state_inner, departed_id);
                             }
                             if let Err(err) =
                                 store_inner.upsert_actor_profiles(&batch.observed_profiles)
@@ -4766,7 +4792,10 @@ impl MessengerEngine {
             return Ok(());
         };
         let marked_unread_fence = if thread_root.is_none() {
-            Some(rt.store.room_marked_unread_fence(room_id)?)
+            let Some(fence) = rt.store.room_marked_unread_fence(room_id)? else {
+                return Ok(());
+            };
+            Some(Some(fence))
         } else {
             None
         };
@@ -5656,6 +5685,9 @@ impl MessengerEngine {
         // leaving the call and departing the room.
         let _call_guard = self.call_lock.lock().await;
         let rt = self.require_runtime().await?;
+        let leave_scope = rt.begin_room_reset(room_id);
+        let leave_seq = leave_scope.seq;
+        let leave_counters = leave_scope.counters.clone();
         let _ = self.leave_call_locked(room_id, None).await;
         rt.matrix.leave_room(room_id).await?;
         rt.matrix.clear_room_in_memory_cache(room_id).await;
@@ -5691,11 +5723,20 @@ impl MessengerEngine {
             if let Ok((reset_epoch, all)) =
                 rt.store.list_conversations_fenced(&ChatFilter::All, false)
             {
-                let _ =
-                    self.events
-                        .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
+                let _ = self.events.send_rooms_snapshot_with_room_reset(
+                    rt.session_epoch,
+                    &rt.store,
+                    reset_epoch,
+                    RoomResetFence {
+                        counters: leave_counters,
+                        expected_seq: leave_seq,
+                        require_idle: false,
+                    },
+                    all,
+                );
             }
         }
+        drop(leave_scope);
         Ok(())
     }
 

@@ -21108,13 +21108,21 @@ async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt(
     let actor_id = ActorId(Uuid::new_v4());
     let room_vc_live = RoomId(Uuid::new_v4());
     let room_vc_cache = RoomId(Uuid::new_v4());
+    let room_missing = RoomId(Uuid::new_v4());
+    let room_leave = RoomId(Uuid::new_v4());
     let pre_reset_ev_live = MessageId(Uuid::new_v4());
     let pre_reset_ev_cache = MessageId(Uuid::new_v4());
+    let missing_ev = MessageId(Uuid::new_v4());
+    let leave_ev = MessageId(Uuid::new_v4());
 
     let receipt_live_entered = Arc::new(Notify::new());
     let receipt_live_release = Arc::new(Notify::new());
     let receipt_cache_entered = Arc::new(Notify::new());
     let receipt_cache_release = Arc::new(Notify::new());
+    let leave_rm_entered = Arc::new(Notify::new());
+    let leave_rm_release = Arc::new(Notify::new());
+    let receipts_sent: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let read_markers_sent: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
@@ -21124,10 +21132,14 @@ async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt(
 
     let live_key = room_vc_live.0.to_string();
     let cache_key = room_vc_cache.0.to_string();
+    let leave_key = room_leave.0.to_string();
     let rl_in = receipt_live_entered.clone();
     let rl_rel = receipt_live_release.clone();
     let rc_in = receipt_cache_entered.clone();
     let rc_rel = receipt_cache_release.clone();
+    let lr_in = leave_rm_entered.clone();
+    let lr_rel = leave_rm_release.clone();
+    let rcpt_s = receipts_sent.clone();
     let rm_s = read_markers_sent.clone();
     let srv = tokio::spawn(async move {
         loop {
@@ -21136,10 +21148,14 @@ async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt(
             };
             let live_key = live_key.clone();
             let cache_key = cache_key.clone();
+            let leave_key = leave_key.clone();
             let rl_in = rl_in.clone();
             let rl_rel = rl_rel.clone();
             let rc_in = rc_in.clone();
             let rc_rel = rc_rel.clone();
+            let lr_in = lr_in.clone();
+            let lr_rel = lr_rel.clone();
+            let rcpt = rcpt_s.clone();
             let rm = rm_s.clone();
             tokio::spawn(async move {
                 let mut raw = Vec::new();
@@ -21180,12 +21196,21 @@ async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt(
                         r#"{"data":{"resetConversation":true}}"#.to_string(),
                     )
                 } else if path.contains("/receipt/") && path.contains(&live_key) {
+                    rcpt.lock().unwrap().push(path.to_string());
                     rl_in.notify_one();
                     rl_rel.notified().await;
                     ("200 OK", "{}".to_string())
                 } else if path.contains("/receipt/") && path.contains(&cache_key) {
+                    rcpt.lock().unwrap().push(path.to_string());
                     rc_in.notify_one();
                     rc_rel.notified().await;
+                    ("200 OK", "{}".to_string())
+                } else if path.contains("/receipt/") {
+                    rcpt.lock().unwrap().push(path.to_string());
+                    ("200 OK", "{}".to_string())
+                } else if path.contains("/read_markers") && path.contains(&leave_key) {
+                    lr_in.notify_one();
+                    lr_rel.notified().await;
                     ("200 OK", "{}".to_string())
                 } else if path.contains("/read_markers") {
                     rm.lock().unwrap().push(path.to_string());
@@ -21318,6 +21343,41 @@ async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt(
         "stale pre-reset mark_read must NEVER dispatch /read_markers: {:?}",
         read_markers_sent.lock().unwrap()
     );
+
+    // (3) Round 73 Finding #1: Absent room row at `mark_read` entry sends ZERO `/receipt` and
+    // ZERO `/read_markers` requests.
+    let before_rcpt_count = receipts_sent.lock().unwrap().len();
+    engine
+        .mark_read(room_missing, missing_ev, false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        receipts_sent.lock().unwrap().len(),
+        before_rcpt_count,
+        "mark_read for an absent room row must not dispatch /receipt"
+    );
+    assert!(
+        read_markers_sent.lock().unwrap().is_empty(),
+        "mark_read for an absent room row must not dispatch /read_markers"
+    );
+
+    // (4) Round 73 Finding #2: `leave_room` immediately signals `room_reset_rx` and aborts an
+    // in-flight `mark_read` whose `/read_markers` HTTP future is stalled (without waiting for
+    // `leave_rm_release`).
+    store
+        .upsert_room(&make_vc_room(room_leave, "Leave Mid-ReadMarkers"))
+        .unwrap();
+    let eng_leave = engine.clone();
+    let leave_mr_task =
+        tokio::spawn(async move { eng_leave.mark_read(room_leave, leave_ev, false, None).await });
+    leave_rm_entered.notified().await;
+    engine.leave_room(room_leave).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), leave_mr_task)
+        .await
+        .expect("leave_room must abort stalled /read_markers future immediately")
+        .unwrap()
+        .unwrap();
+    leave_rm_release.notify_one();
 
     engine.shutdown().await.unwrap();
     srv.abort();
