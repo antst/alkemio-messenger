@@ -1736,7 +1736,9 @@ public final class MessengerStore {
         }
         for (oldIdx, oldItem) in oldTimeline.enumerated() {
             if let newIdx = updatedIndexById[oldItem.id] {
-                if newIdx > oldIdx {
+                let prefixChanged = newIdx > oldIdx
+                    || (newIdx > 0 && zip(oldTimeline[..<oldIdx], updated[..<newIdx]).contains { $0.id != $1.id })
+                if prefixChanged {
                     paginationPrependGeneration &+= 1
                 }
                 return
@@ -5189,7 +5191,15 @@ public final class MessengerStore {
                 try await retireCurrentClient()
             } catch let retireError {
                 guard authTransitionEpoch == expectedTransitionEpoch else { return }
-                if self.client != nil {
+                let isUnauthenticatedSyncError: Bool = {
+                    if case FfiError.Unauthenticated = syncError { return true }
+                    return false
+                }()
+                if sessionEpoch == expectedSessionEpoch,
+                   activeSignOutTask == nil,
+                   !isUnauthenticatedSyncError,
+                   self.client != nil
+                {
                     let msg = describeError(syncError)
                     syncStatus = .disconnected
                     sessionState = .signedIn

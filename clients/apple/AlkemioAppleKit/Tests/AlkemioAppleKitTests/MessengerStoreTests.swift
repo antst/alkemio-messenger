@@ -7923,6 +7923,75 @@ final class MessengerStoreTests: XCTestCase {
         await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
         XCTAssertEqual(store.historyNextBatch, "tok-after-r24-echo")
 
+        // Round 25 Finding #3: `[echo, A, B] -> [older, A, B, confirmed]` keeps `A` at index 1
+        // (`newIdx == oldIdx`), yet the prefix ahead of `A` changed (`[echo] -> [older]`), so
+        // `paginationPrependGeneration` MUST still advance!
+        let tailConfirmedItem = FfiTimelineItem(
+            id: "server-confirmed-tail",
+            matrixEventId: "$server-confirmed-tail",
+            roomId: "room-a",
+            senderId: "@me:alkem.io",
+            senderName: "Me",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "M",
+            senderAvatarColorIndex: 2,
+            timestampMs: 9_000,
+            bodyPlain: "Confirmed echo with later server timestamp",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let olderReplacementPrefix = FfiTimelineItem(
+            id: "msg-0000-prefix-swap",
+            matrixEventId: "$msg-0000-prefix-swap",
+            roomId: "room-a",
+            senderId: "@alice:alkem.io",
+            senderName: "Alice",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 5,
+            bodyPlain: "Older row taking index 0",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let baseRows = Array(store.timeline.prefix(2))
+        mockClient.timelines["room-a"] = [echoFloorItem] + baseRows
+        store.refreshCachedTimeline(for: "room-a")
+        let genBeforePrefixSwap = store.paginationPrependGeneration
+        mockClient.timelines["room-a"] = [olderReplacementPrefix] + baseRows + [tailConfirmedItem]
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            genBeforePrefixSwap + 1,
+            "Prefix swap [echo, A, B] -> [older, A, B, confirmed] must advance paginationPrependGeneration"
+        )
+
         // Round 23 Finding #1:
         // (a) `subscribeEvents` throwing in `bootstrap()` must NOT call `restoreSession()` or `startSync()`.
         let subFailClient = MockAlkemioClient()
@@ -7995,6 +8064,26 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(stickySyncFailClient.issuedSubscriptions.first?.cancelled, false)
         XCTAssertEqual(stickySyncFailStore.syncStatus, .disconnected)
         XCTAssertNotNil(stickySyncFailStore.errorBanner)
+
+        // (e) Round 25 Finding #4: If `startSync()` fails with `FfiError.Unauthenticated` AND
+        // `shutdown()` throws (e.g. retirement timeout), store MUST stay `.signedOut` (never `.signedIn`).
+        let unauthSyncFailClient = MockAlkemioClient()
+        unauthSyncFailClient.restoreResult = true
+        unauthSyncFailClient.startSyncError = FfiError.Unauthenticated(message: "logged out")
+        unauthSyncFailClient.shutdownErrors = [FfiError.Internal(message: "retirement timed out")]
+        let unauthSyncFailStore = MessengerStore(
+            dataDir: "/tmp/alkemio-unauth-syncfail-test",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in unauthSyncFailClient }
+        )
+        await unauthSyncFailStore.bootstrap()
+        XCTAssertEqual(
+            unauthSyncFailStore.sessionState,
+            .signedOut,
+            "FfiError.Unauthenticated from startSync must stay .signedOut even when shutdown throws"
+        )
+        XCTAssertNotNil(unauthSyncFailStore.errorBanner)
 
         XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
             measuredPrependGeneration: genBeforeRefresh,

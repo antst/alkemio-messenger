@@ -593,6 +593,7 @@ public struct TimelineView: View {
                     paginationAnchor = nil
                     return
                 }
+                let prePrependHeightForStep = anchor.prePrependContentHeight
                 if store.isLoadingHistory {
                     // Intermediate event-first prepend while `hydrateRoomHistory` is still in
                     // flight: keep `paginationAnchor` armed for the expanded-window commit!
@@ -613,7 +614,7 @@ public struct TimelineView: View {
                         anchorMessageId: anchor.messageId,
                         expectedPrependGeneration: newPrependGen,
                         desiredMinY: anchor.capturedMinY,
-                        prePrependContentHeight: anchor.prePrependContentHeight,
+                        prePrependContentHeight: prePrependHeightForStep,
                         guardToken: DeferredScrollAdjustmentGuard(
                             expectedRoomId: room.id,
                             expectedSessionEpoch: store.sessionEpoch,
@@ -820,7 +821,9 @@ public struct TimelineView: View {
                 roomId: roomId,
                 paginateOlder: true
             )
-            if paginationAnchor?.roomId == roomId {
+            if paginationAnchor?.roomId == roomId,
+               paginationAnchor?.startPrependGeneration == store.paginationPrependGeneration
+            {
                 paginationAnchor = nil
             }
         }
