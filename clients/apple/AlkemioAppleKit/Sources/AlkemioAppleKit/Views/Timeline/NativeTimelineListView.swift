@@ -831,6 +831,21 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         if let sv = self.scrollView {
                             sv.reflectScrolledClipView(sv.contentView)
                         }
+                        if isTailFollow,
+                           !self.isUserLiveScrolling,
+                           self.programmaticAnimationCount == 0,
+                           !self.entries.isEmpty
+                        {
+                            self.tableView?.layoutSubtreeIfNeeded()
+                            if !self.isCurrentlyAtBottom() {
+                                let latestBounds = self.scrollBounds()
+                                let latestBottomY = TimelineViewportPlanner.bottomOffsetY(
+                                    minOffsetY: latestBounds.minOffsetY,
+                                    maxOffsetY: latestBounds.maxOffsetY
+                                )
+                                self.setOffsetY(latestBottomY, animated: false)
+                            }
+                        }
                         self.reportViewportStateIfChanged()
                         onCompleted?()
                     }
@@ -1997,7 +2012,8 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 pendingReadReceipt: pendingReadReceipt
             ) { [weak self] finished in
                 guard let self, let cv = self.collectionView else { return }
-                if animated && finished && !cv.isTracking && !cv.isDragging {
+                let userInteracting = self.isUserInteractingWithScrollView()
+                if animated && finished && !userInteracting {
                     cv.layoutIfNeeded()
                     if !self.isCurrentlyAtBottom() && !self.entries.isEmpty {
                         UIView.performWithoutAnimation {
@@ -2008,7 +2024,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                         }
                     }
                 }
-                onCompleted?(finished && !cv.isTracking && !cv.isDragging)
+                onCompleted?(finished && !userInteracting)
             }
         }
 
@@ -2028,7 +2044,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 setOffsetY(targetY, animated: animated) { [weak self] finished in
                     guard let self,
                           let cv = self.collectionView,
-                          animated && finished && !cv.isTracking && !cv.isDragging,
+                          animated && finished && !self.isUserInteractingWithScrollView(),
                           let currentIdx = self.entryIndex(forMessageId: targetId)
                     else { return }
                     let currentPath = IndexPath(item: currentIdx, section: 0)
