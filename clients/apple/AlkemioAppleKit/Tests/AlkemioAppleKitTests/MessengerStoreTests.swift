@@ -5802,7 +5802,91 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockTransport.setMicrophoneCalls, [true, false, true])
         await store.leaveActiveCall()
 
+        // Round 16 Finding #1: `CallTrackMuteSerializer` prevents a pending `mute()` (which stops
+        // capture before flipping `isMuted = true`) from beating a newer `unmute()`.
+        let muteSerializer = CallTrackMuteSerializer()
+        let mockPub = MockMutablePublication()
+        let muteGate = AsyncGate()
+        mockPub.muteGate = muteGate
+        var desiredOn = false
+        let muteTask = Task {
+            try? await muteSerializer.mute([mockPub]) { desiredOn }
+        }
+        await muteGate.waitUntilEntered()
+        // While `mute()` is awaiting track stop (`mockPub.isMuted` is still `false`), user toggles ON:
+        desiredOn = true
+        let unmuteTask = Task {
+            try? await muteSerializer.unmute(mockPub) { desiredOn }
+        }
+        mockPub.muteGate = nil
+        await muteGate.release()
+        await muteTask.value
+        await unmuteTask.value
+        XCTAssertFalse(mockPub.isMuted)
+
+        // Round 16 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in flight
+        // passes `enableVideo == false` to `callTransport.connect(...)` and keeps camera OFF!
+        let joinCameraGate = AsyncGate()
+        mockClient.joinCallGate = joinCameraGate
+        let joinVideoTask = Task {
+            await store.startOrJoinCall(roomId: "room-a", isVideo: true)
+        }
+        await joinCameraGate.waitUntilEntered()
+        XCTAssertTrue(store.isCallCameraEnabled)
+        await store.toggleCallCamera()
+        XCTAssertFalse(store.isCallCameraEnabled)
+        mockClient.joinCallGate = nil
+        await joinCameraGate.release()
+        await joinVideoTask.value
+        XCTAssertEqual(mockTransport.lastConnectEnableVideo, false)
+        XCTAssertFalse(store.isCallCameraEnabled)
+
+        // Round 16 Finding #3: A failed/cancelled superseded screen-share attempt after switching
+        // to source B NEVER sets `errorBanner` on the replacement share!
+        store.errorBanner = nil
+        let shareAGate = AsyncGate()
+        mockTransport.startScreenShareGate = shareAGate
+        mockTransport.startScreenShareErrorAfterGate = FfiError.Network(message: "stalled source A")
+        let sourceA = ScreenShareSourceDescriptor(id: "src-a", kind: .display, title: "Source A")
+        let sourceB = ScreenShareSourceDescriptor(id: "src-b", kind: .window, title: "Source B")
+        let shareOpts = ScreenShareOptions(includeSystemAudio: false, showCursor: true, optimization: .sharpText)
+        let shareATask = Task {
+            await store.startScreenShare(source: sourceA, options: shareOpts)
+        }
+        await shareAGate.waitUntilEntered()
+        // Switch to Source B (succeeds cleanly):
+        mockTransport.startScreenShareGate = nil
+        mockTransport.startScreenShareErrorAfterGate = nil
+        await store.startScreenShare(source: sourceB, options: shareOpts)
+        XCTAssertEqual(store.activeScreenShareSource?.id, "src-b")
+        // Now release Source A's stalled failure -> MUST NOT overwrite `errorBanner`!
+        await shareAGate.release()
+        await shareATask.value
+        XCTAssertNil(store.errorBanner)
+        XCTAssertEqual(store.activeScreenShareSource?.id, "src-b")
+        await store.leaveActiveCall()
+
         await store.signOut()
+    }
+}
+
+@MainActor
+private final class MockMutablePublication: CallTrackMuteTarget {
+    var isMuted: Bool = false
+    var muteGate: AsyncGate?
+
+    func mute() async throws {
+        // Mirror LiveKit 2.21.0: stop track (async suspension) BEFORE flipping `isMuted = true`.
+        if let gate = muteGate {
+            await gate.enterAndWait()
+        }
+        isMuted = true
+    }
+
+    func unmute() async throws {
+        // Mirror LiveKit 2.21.0: no-op if `isMuted` is already `false`.
+        guard isMuted else { return }
+        isMuted = false
     }
 }
 
@@ -5819,11 +5903,17 @@ private final class MockCallTransport: CallTransport {
     var disconnectCount: Int = 0
     var setMicrophoneEnableGate: AsyncGate?
     var setMicrophoneCalls: [Bool] = []
+    var lastConnectEnableMic: Bool?
+    var lastConnectEnableVideo: Bool?
+    var startScreenShareGate: AsyncGate?
+    var startScreenShareErrorAfterGate: Error?
     private var micEpoch: UInt64 = 0
 
-    func connect(url: String, token: String, enableVideo: Bool) async throws {
+    func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {
+        lastConnectEnableMic = enableMic
+        lastConnectEnableVideo = enableVideo
         connectionState = .connected
-        isMicEnabled = true
+        isMicEnabled = enableMic
         isCameraEnabled = enableVideo
         emit()
     }
@@ -5858,6 +5948,13 @@ private final class MockCallTransport: CallTransport {
     }
 
     func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws {
+        if let gate = startScreenShareGate {
+            let err = startScreenShareErrorAfterGate
+            await gate.enterAndWait()
+            if let err {
+                throw err
+            }
+        }
         activeScreenShareSource = source
         lastScreenShareOptions = options
         emit()

@@ -265,13 +265,75 @@ public struct CallTransportSnapshot: @unchecked Sendable {
     }
 }
 
+/// Minimal mute/unmute surface for a live track publication so mute/unmute serialization can be
+/// unit-tested directly against LiveKit 2.21.0's track-stop-before-flag-flip ordering.
+@MainActor
+public protocol CallTrackMuteTarget: AnyObject {
+    var isMuted: Bool { get }
+    func mute() async throws
+    func unmute() async throws
+}
+
+extension LocalTrackPublication: CallTrackMuteTarget {}
+
+/// Serializes `mute()` and `unmute()` on an existing publication so a pending `mute()` (which
+/// stops capture before flipping `isMuted = true`) can NEVER beat a newer `unmute()` and leave a
+/// desired-ON publication muted.
+@MainActor
+public final class CallTrackMuteSerializer {
+    private var inFlightMuteTask: Task<Void, Never>?
+
+    public init() {}
+
+    public func reset() {
+        inFlightMuteTask = nil
+    }
+
+    public func mute(
+        _ publications: [any CallTrackMuteTarget],
+        isStillDesiredOn: @escaping @MainActor () -> Bool
+    ) async throws {
+        var firstError: Error?
+        let task = Task { @MainActor in
+            for pub in publications {
+                do {
+                    try await pub.mute()
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
+                // If a newer desired-ON arrived while `mute()` was stopping capture, immediately
+                // re-sync the publication so the old `mute()` never leaves it muted.
+                if isStillDesiredOn(), pub.isMuted {
+                    try? await pub.unmute()
+                }
+            }
+        }
+        inFlightMuteTask = task
+        await task.value
+        if let firstError {
+            throw firstError
+        }
+    }
+
+    public func unmute(
+        _ publication: any CallTrackMuteTarget,
+        isStillDesiredOn: @escaping @MainActor () -> Bool
+    ) async throws {
+        // Wait for any in-flight `mute()` to finish flipping `isMuted = true` before checking
+        // whether we still want the publication unmuted.
+        await inFlightMuteTask?.value
+        guard isStillDesiredOn() else { return }
+        try await publication.unmute()
+    }
+}
+
 /// Protocol abstracting LiveKit room/media transport so `MessengerStore` call lifecycle, ringing,
 /// muting, camera, and Teams-style screen sharing can be unit-tested offline deterministically.
 @MainActor
 public protocol CallTransport: AnyObject {
     var onSnapshotChanged: ((CallTransportSnapshot) -> Void)? { get set }
 
-    func connect(url: String, token: String, enableVideo: Bool) async throws
+    func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws
     func disconnect() async
     func setMicrophone(enabled: Bool) async throws
     func setCamera(enabled: Bool) async throws
@@ -296,6 +358,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     private var isCameraDesired: Bool = false
     private var activeMicPublication: LocalTrackPublication?
     private var activeCameraPublication: LocalTrackPublication?
+    private let micMuteSerializer = CallTrackMuteSerializer()
+    private let cameraMuteSerializer = CallTrackMuteSerializer()
     private var connectionState: CallConnectionState = .disconnected
     private var isMicEnabled: Bool = false
     private var isCameraEnabled: Bool = false
@@ -328,7 +392,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         super.init()
     }
 
-    public func connect(url: String, token: String, enableVideo: Bool) async throws {
+    public func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {
         // Claim a new transport generation immediately and disown any previous room so a delayed
         // disconnect or superseded failed connect can NEVER clear our replacement room/state.
         transportGeneration &+= 1
@@ -345,6 +409,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         cancelPendingScreenSharePublish()
         cancelPendingMicActivation()
         cancelPendingCameraActivation()
+        micMuteSerializer.reset()
+        cameraMuteSerializer.reset()
         let inFlightTracks = Array(self.pendingLocalTracks.values)
         let publishTasks = Array(self.activePublishTasks.values)
         self.room = nil
@@ -356,10 +422,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.pendingLocalTracks.removeAll()
         self.activePublishTasks.removeAll()
         self.isScreenShareDesired = false
-        self.isMicDesired = false
-        self.isCameraDesired = false
-        self.isMicEnabled = false
-        self.isCameraEnabled = false
+        self.isMicDesired = enableMic
+        self.isCameraDesired = enableVideo
+        self.isMicEnabled = enableMic
+        self.isCameraEnabled = enableVideo
         self.connectionState = .connecting
         emitSnapshot()
 
@@ -403,9 +469,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 return
             }
             connectionState = .connected
-            // Only apply startup mic/camera defaults if the user has NOT already toggled them
-            // while `connect()` was establishing the room.
-            if self.micEpoch == initialMicEpoch {
+            // Respect both the initial `connect(enableMic:enableVideo:)` intent AND any toggle
+            // made while `connect()` was tearing down an old room or connecting the new room.
+            let wantMic = (self.micEpoch == initialMicEpoch) ? enableMic : self.isMicDesired
+            if wantMic {
                 do {
                     try await setMicrophone(enabled: true)
                     guard self.transportGeneration == gen, self.room === newRoom else {
@@ -421,27 +488,28 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                         isMicEnabled = false
                     }
                 }
+            } else {
+                isMicEnabled = false
             }
-            if self.cameraEpoch == initialCameraEpoch {
-                if enableVideo {
-                    do {
-                        try await setCamera(enabled: true)
-                        guard self.transportGeneration == gen, self.room === newRoom else {
-                            await Self.stopRetiredRoomCaptures(room: newRoom)
-                            return
-                        }
-                    } catch {
-                        guard self.transportGeneration == gen, self.room === newRoom else {
-                            await Self.stopRetiredRoomCaptures(room: newRoom)
-                            return
-                        }
-                        if self.cameraEpoch == initialCameraEpoch || !self.isCameraDesired {
-                            isCameraEnabled = false
-                        }
+            let wantCamera = (self.cameraEpoch == initialCameraEpoch) ? enableVideo : self.isCameraDesired
+            if wantCamera {
+                do {
+                    try await setCamera(enabled: true)
+                    guard self.transportGeneration == gen, self.room === newRoom else {
+                        await Self.stopRetiredRoomCaptures(room: newRoom)
+                        return
                     }
-                } else {
-                    isCameraEnabled = false
+                } catch {
+                    guard self.transportGeneration == gen, self.room === newRoom else {
+                        await Self.stopRetiredRoomCaptures(room: newRoom)
+                        return
+                    }
+                    if self.cameraEpoch == initialCameraEpoch || !self.isCameraDesired {
+                        isCameraEnabled = false
+                    }
                 }
+            } else {
+                isCameraEnabled = false
             }
             emitSnapshot()
         } catch {
@@ -467,6 +535,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         cancelPendingScreenSharePublish()
         cancelPendingMicActivation()
         cancelPendingCameraActivation()
+        micMuteSerializer.reset()
+        cameraMuteSerializer.reset()
         let inFlightTracks = Array(self.pendingLocalTracks.values)
         let publishTasks = Array(self.activePublishTasks.values)
         self.room = nil
@@ -706,6 +776,16 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             try await track.start()
         } catch {
             try? await track.stop()
+            // Suppress expected cancellation / superseded errors when a screen-share publish was
+            // intentionally replaced, stopped, or the call ended.
+            if expectedShareEpoch != nil,
+               error is CancellationError
+                || Task.isCancelled
+                || !isStillValid()
+                || !self.isScreenShareDesired
+            {
+                return nil
+            }
             throw error
         }
         guard isStillValid() else {
@@ -751,6 +831,16 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             return pub
         } catch {
             try? await track.stop()
+            // Suppress expected cancellation / superseded errors when a screen-share publish was
+            // intentionally replaced, stopped, or the call ended.
+            if expectedShareEpoch != nil,
+               error is CancellationError
+                || Task.isCancelled
+                || !isStillValid()
+                || !self.isScreenShareDesired
+            {
+                return nil
+            }
             throw error
         }
     }
@@ -773,7 +863,12 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 if let trackId { pendingLocalTracks.removeValue(forKey: trackId) }
                 if let track = existing.track, pendingMicTrack === track { pendingMicTrack = nil }
             }
-            try await existing.unmute()
+            try await micMuteSerializer.unmute(existing) { [self] in
+                self.transportGeneration == gen
+                    && self.room === room
+                    && self.micEpoch == myMicEpoch
+                    && self.isMicDesired
+            }
             if self.transportGeneration != gen || self.room !== room {
                 await Self.stopRetiredRoomCaptures(room: room, extraPublication: existing, extraTrack: existing.track)
                 return nil
@@ -811,7 +906,12 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 if let trackId { pendingLocalTracks.removeValue(forKey: trackId) }
                 if let track = existing.track, pendingCameraTrack === track { pendingCameraTrack = nil }
             }
-            try await existing.unmute()
+            try await cameraMuteSerializer.unmute(existing) { [self] in
+                self.transportGeneration == gen
+                    && self.room === room
+                    && self.cameraEpoch == myCameraEpoch
+                    && self.isCameraDesired
+            }
             if self.transportGeneration != gen || self.room !== room {
                 await Self.stopRetiredRoomCaptures(room: room, extraPublication: existing, extraTrack: existing.track)
                 return nil
@@ -832,7 +932,15 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     public func setMicrophone(enabled: Bool) async throws {
-        guard let room else { return }
+        // Always record desired state & advance epoch even if `room == nil` (e.g. toggled while
+        // `connect()` is tearing down an old room or before `newRoom` is installed).
+        guard let room else {
+            micEpoch &+= 1
+            isMicDesired = enabled
+            isMicEnabled = enabled
+            emitSnapshot()
+            return
+        }
         let gen = transportGeneration
         if !enabled {
             // Immediately advance epoch, cancel any stalled enable publish, stop any pending mic
@@ -845,8 +953,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             isMicEnabled = false
             emitSnapshot()
             let micPubs = room.localParticipant.localAudioTracks.filter { $0.source == .microphone }
-            for micPub in micPubs {
-                try await micPub.mute()
+            try await micMuteSerializer.mute(micPubs) { [self] in
+                self.transportGeneration == gen && self.room === room && self.isMicDesired
             }
             if self.transportGeneration == gen, self.room === room, self.micEpoch == myMicEpoch {
                 isMicEnabled = false
@@ -914,7 +1022,15 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     public func setCamera(enabled: Bool) async throws {
-        guard let room else { return }
+        // Always record desired state & advance epoch even if `room == nil` (e.g. toggled while
+        // `connect()` is tearing down an old room or before `newRoom` is installed).
+        guard let room else {
+            cameraEpoch &+= 1
+            isCameraDesired = enabled
+            isCameraEnabled = enabled
+            emitSnapshot()
+            return
+        }
         let gen = transportGeneration
         if !enabled {
             // Immediately advance epoch, cancel any stalled enable publish, stop any pending
@@ -927,8 +1043,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             isCameraEnabled = false
             emitSnapshot()
             let camPubs = room.localParticipant.localVideoTracks.filter { $0.source == .camera }
-            for camPub in camPubs {
-                try await camPub.mute()
+            try await cameraMuteSerializer.mute(camPubs) { [self] in
+                self.transportGeneration == gen && self.room === room && self.isCameraDesired
             }
             if self.transportGeneration == gen, self.room === room, self.cameraEpoch == myCameraEpoch {
                 isCameraEnabled = false

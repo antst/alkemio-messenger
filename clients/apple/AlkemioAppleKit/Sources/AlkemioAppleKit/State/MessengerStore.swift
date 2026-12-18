@@ -242,6 +242,7 @@ public final class MessengerStore {
     private var callSessionEpoch: UInt64 = 0
     private var micToggleEpoch: UInt64 = 0
     private var cameraToggleEpoch: UInt64 = 0
+    private var screenShareAttemptEpoch: UInt64 = 0
     private var incomingCallExpiryTask: Task<Void, Never>?
 
     private var client: AlkemioClientProtocol?
@@ -2938,6 +2939,10 @@ public final class MessengerStore {
             joinToken: nil,
             isVideoInitial: isVideo
         )
+        // Initialize desired mic/camera UI state BEFORE `joinCall(...)` so user toggles made while
+        // joining are captured live and passed to `callTransport.connect(...)`.
+        isCallMicEnabled = true
+        isCallCameraEnabled = isVideo
         showCallStage = true
         if let currentRing = incomingCall {
             let matchesAcceptedEvent = acceptedRing != nil && currentRing.eventId == acceptedRing?.eventId
@@ -2992,7 +2997,8 @@ public final class MessengerStore {
             try await callTransport.connect(
                 url: join.livekitUrl,
                 token: join.jwt,
-                enableVideo: isVideo
+                enableMic: isCallMicEnabled,
+                enableVideo: isCallCameraEnabled
             )
             guard self.sessionEpoch == capturedSession,
                   self.callSessionEpoch == capturedCallEpoch
@@ -3164,16 +3170,26 @@ public final class MessengerStore {
         options: ScreenShareOptions
     ) async {
         guard activeCall != nil else { return }
+        let capturedCallEpoch = callSessionEpoch
+        screenShareAttemptEpoch &+= 1
+        let capturedShareEpoch = screenShareAttemptEpoch
         lastScreenShareOptions = options
         showScreenSharePicker = false
         do {
             try await callTransport.startScreenShare(source: source, options: options)
         } catch {
+            // Suppress expected cancellation and errors from superseded share attempts or ended calls.
+            guard !(error is CancellationError),
+                  self.callSessionEpoch == capturedCallEpoch,
+                  self.screenShareAttemptEpoch == capturedShareEpoch,
+                  self.activeCall != nil
+            else { return }
             errorBanner = "Screen share error: \(describeError(error))"
         }
     }
 
     public func stopScreenShare() async {
+        screenShareAttemptEpoch &+= 1
         do {
             try await callTransport.stopScreenShare()
         } catch {
