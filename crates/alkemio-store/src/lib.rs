@@ -5654,50 +5654,96 @@ impl LocalStore {
         variant: MediaVariant,
     ) -> DomainResult<Option<PathBuf>> {
         let key = media_cache_key(mxc_uri, variant);
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         if self.is_retired() {
             return Err(DomainError::Unavailable(
                 "local store retired by sign-out or shutdown".into(),
             ));
         }
-        let row: Option<String> = conn
-            .query_row(
-                "SELECT file_path FROM media_cache WHERE cache_key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
 
-        let Some(path_str) = row else {
-            return Ok(None);
+        // Run lookup + existence check + conditional LRU touch atomically inside `BEGIN IMMEDIATE`
+        // so another store connection cannot concurrently evict and unlink the blob between
+        // lookup and LRU touch.
+        let begin_err = match conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        {
+            Ok(tx) => {
+                let row: Option<String> = tx
+                    .query_row(
+                        "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                        params![key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                let Some(path_str) = row else {
+                    return Ok(None);
+                };
+                let path = PathBuf::from(&path_str);
+                if !path.exists() {
+                    let cleanup_res: rusqlite::Result<()> = (|| {
+                        tx.execute(
+                            "DELETE FROM media_cache WHERE cache_key = ?1 AND file_path = ?2",
+                            params![key, path_str],
+                        )?;
+                        tx.commit()?;
+                        Ok(())
+                    })();
+                    match cleanup_res {
+                        Ok(()) => {}
+                        Err(err)
+                            if is_disk_full_or_readonly_sql_err(&err) && !self.is_retired() => {}
+                        Err(err) => return Err(sql_err(err)),
+                    }
+                    return Ok(None);
+                }
+
+                let touch_res: rusqlite::Result<usize> = (|| {
+                    let updated = tx.execute(
+                        "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1 AND file_path = ?3",
+                        params![key, now_ms(), path_str],
+                    )?;
+                    if updated == 0 {
+                        return Ok(0);
+                    }
+                    tx.commit()?;
+                    Ok(updated)
+                })();
+                return match touch_res {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(if path.exists() { Some(path) } else { None }),
+                    Err(err)
+                        if is_disk_full_or_readonly_sql_err(&err)
+                            && !self.is_retired()
+                            && path.exists() =>
+                    {
+                        // Full/read-only disk prevented the best-effort LRU touch, but the cached
+                        // blob is intact on disk: still return it so playback and forwarding work.
+                        Ok(Some(path))
+                    }
+                    Err(err) => Err(sql_err(err)),
+                };
+            }
+            Err(err) => err,
         };
-        let path = PathBuf::from(&path_str);
-        if !path.exists() {
-            match conn.execute(
-                "DELETE FROM media_cache WHERE cache_key = ?1 AND file_path = ?2",
-                params![key, path_str],
-            ) {
-                Ok(_) => {}
-                Err(err) if is_disk_full_or_readonly_sql_err(&err) && !self.is_retired() => {}
-                Err(err) => return Err(sql_err(err)),
-            }
-            return Ok(None);
+
+        if is_disk_full_or_readonly_sql_err(&begin_err) && !self.is_retired() {
+            // WAL cannot grow / DB is read-only: fall back to a read-only cache lookup so an
+            // already-indexed intact blob remains readable on a full or read-only disk.
+            let path = conn
+                .query_row(
+                    "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                    params![key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql_err)?
+                .map(PathBuf::from)
+                .filter(|p| p.exists());
+            return Ok(path);
         }
 
-        match conn.execute(
-            "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1 AND file_path = ?3",
-            params![key, now_ms(), path_str],
-        ) {
-            Ok(_) => {}
-            Err(err) if is_disk_full_or_readonly_sql_err(&err) && !self.is_retired() => {
-                // Full/read-only disk prevented the best-effort LRU touch, but the cached blob
-                // is intact on disk: still return it so playback and forwarding keep working.
-            }
-            Err(err) => return Err(sql_err(err)),
-        }
-
-        Ok(Some(path))
+        Err(sql_err(begin_err))
     }
 
     /// Publishes media bytes to a unique immutable per-write blob file (`{key}.{uuid}`),
@@ -13125,6 +13171,47 @@ mod tests {
                 dup_ro_res.unwrap(),
                 first_path,
                 "duplicate put_cached_media must reuse existing live file even when BOTH media_dir and SQLite reject writes"
+            );
+        }
+
+        // Round 21 Finding #2: Two-connection eviction serialization — when connection B holds
+        // `BEGIN IMMEDIATE`, evicts `mxc_evict`, commits, and unlinks the blob while connection A
+        // calls `get_cached_media`, connection A's `BEGIN IMMEDIATE` serializes after B's commit
+        // and MUST return `Ok(None)` (never returning a deleted path after a zero-row LRU update).
+        {
+            let mxc_evict = "mxc://alkem.io/round21-concurrent-evict";
+            let evicted_path = replacement_store
+                .put_cached_media(mxc_evict, MediaVariant::Original, b"evict-me")
+                .unwrap();
+            assert!(evicted_path.exists());
+            let conn_a = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+            let conn_b = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+            let evict_key = media_cache_key(mxc_evict, MediaVariant::Original);
+            let mut raw_b = conn_b.lock().unwrap();
+            let tx_b = raw_b
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let deleted = tx_b
+                .execute(
+                    "DELETE FROM media_cache WHERE cache_key = ?1",
+                    params![evict_key],
+                )
+                .unwrap();
+            assert_eq!(deleted, 1);
+
+            let handle_a = std::thread::spawn(move || {
+                conn_a.get_cached_media(mxc_evict, MediaVariant::Original)
+            });
+            // Let connection A start and queue behind B's `BEGIN IMMEDIATE` write lock.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx_b.commit().unwrap();
+            drop(raw_b);
+            fs::remove_file(&evicted_path).unwrap();
+
+            let res_a = handle_a.join().unwrap().unwrap();
+            assert_eq!(
+                res_a, None,
+                "get_cached_media serialized against concurrent eviction must return Ok(None), never the unlinked path"
             );
         }
 

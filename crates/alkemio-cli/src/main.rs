@@ -383,7 +383,7 @@ async fn cmd_sync(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     }
 
     let (profile, _) = restore_profile(&globals).await?;
-    let mut events = profile.engine.subscribe();
+    let mut events = profile.engine.try_subscribe()?;
     profile.engine.start_sync().await?;
     println!("Sliding Sync started (press Ctrl-C to stop)...");
 
@@ -531,7 +531,12 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     };
     // Subscribe AFTER `enqueue_text_message` so the synchronous enqueue notification does not
     // masquerade as a worker update.
-    let mut events = profile.engine.subscribe();
+    let mut events = match profile.engine.try_subscribe() {
+        Ok(rx) => rx,
+        Err(err) => {
+            return finish_with_shutdown(&profile.engine, Err(err)).await;
+        }
+    };
 
     // Give the background outbox worker a chance to flush and check for immediate failures,
     // without falsely claiming delivery when the projection page is truncated.

@@ -433,8 +433,6 @@ struct SubscriberWakeState {
     pending: bool,
     dropped: bool,
     registered: bool,
-    thread_attempted: bool,
-    has_thread: bool,
 }
 
 struct SubscriberSlot {
@@ -443,28 +441,25 @@ struct SubscriberSlot {
 }
 
 impl SubscriberSlot {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    /// Creates a subscriber slot backed by its own dedicated 1:1 OS wake thread.
+    ///
+    /// Every admitted async subscriber owns an independent OS wake thread so a slow or stalled
+    /// `Waker::wake()` callback can NEVER stall a publisher, Tokio's blocking pool, Tokio runtime
+    /// teardown, or any other subscriber. If the OS refuses to create the thread, subscription
+    /// fails explicitly instead of falling back to a publisher thread or shared wake queue.
+    fn try_spawn(#[cfg(test)] fail_spawn: bool) -> DomainResult<Arc<Self>> {
+        #[cfg(test)]
+        if fail_spawn {
+            return Err(DomainError::Storage(
+                "spawn event subscriber wake thread: simulated OS thread limit".into(),
+            ));
+        }
+        let slot = Arc::new(Self {
             state: StdMutex::new(SubscriberWakeState::default()),
             cvar: std::sync::Condvar::new(),
-        })
-    }
-
-    fn ensure_wake_thread(self: &Arc<Self>) {
-        let should_spawn = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.thread_attempted {
-                false
-            } else {
-                state.thread_attempted = true;
-                true
-            }
-        };
-        if !should_spawn {
-            return;
-        }
-        let slot_bg = Arc::clone(self);
-        let spawned = std::thread::Builder::new()
+        });
+        let slot_bg = Arc::clone(&slot);
+        std::thread::Builder::new()
             .name("alkemio-ev-wake".into())
             .stack_size(256 * 1024)
             .spawn(move || {
@@ -484,112 +479,26 @@ impl SubscriberSlot {
                         w.wake();
                     }
                 }
-            });
-        if spawned.is_ok() {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.has_thread = true;
-            if state.dropped || (state.pending && state.waker.is_some()) {
-                self.cvar.notify_one();
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct FallbackWakeQueue {
-    wakers: VecDeque<std::task::Waker>,
-    closed: bool,
-}
-
-/// Engine-scoped pre-spawned fallback wake dispatcher created once in [`CoreEventBus::try_new`].
-///
-/// Whenever a subscriber's dedicated wake thread could not be spawned (e.g. OS thread pressure),
-/// `notify_subscribers` enqueues its waker here instead of ever calling `Waker::wake()` inline on
-/// a publisher thread — so neither publishers nor healthy subscribers can ever stall!
-struct FallbackWakeDispatcher {
-    state: StdMutex<FallbackWakeQueue>,
-    cvar: std::sync::Condvar,
-}
-
-impl FallbackWakeDispatcher {
-    fn try_spawn() -> DomainResult<Arc<Self>> {
-        let dispatcher = Arc::new(Self {
-            state: StdMutex::new(FallbackWakeQueue::default()),
-            cvar: std::sync::Condvar::new(),
-        });
-        let bg = Arc::clone(&dispatcher);
-        std::thread::Builder::new()
-            .name("alkemio-ev-fallback".into())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                loop {
-                    let waker = {
-                        let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
-                        while !st.closed && st.wakers.is_empty() {
-                            st = bg.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if let Some(w) = st.wakers.pop_front() {
-                            Some(w)
-                        } else if st.closed {
-                            return;
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(w) = waker {
-                        w.wake();
-                    }
-                }
             })
-            .map_err(|e| DomainError::Storage(format!("spawn event fallback wake thread: {e}")))?;
-        Ok(dispatcher)
-    }
-
-    fn enqueue(&self, waker: std::task::Waker) {
-        let rejected = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.closed {
-                st.wakers.push_back(waker);
-                self.cvar.notify_one();
-                None
-            } else {
-                Some(waker)
-            }
-        };
-        drop(rejected);
-    }
-
-    fn close(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.closed = true;
-        self.cvar.notify_one();
+            .map_err(|e| {
+                DomainError::Storage(format!("spawn event subscriber wake thread: {e}"))
+            })?;
+        Ok(slot)
     }
 }
 
 /// Notifies every registered subscriber slot independently after `BusInner` is unlocked:
-/// - Normal path (`has_thread == true`): signals that subscriber's own OS wake thread via
-///   `Condvar::notify_one()` (never touches Tokio's blocking pool, never blocks the publisher,
-///   never blocks other subscribers, and never delays Tokio runtime drop after `force_shutdown`).
-/// - Thread-exhaustion fallback (`has_thread == false`): enqueues the stored `Waker` onto the
-///   pre-spawned engine-level [`FallbackWakeDispatcher`] AFTER notifying all dedicated-thread
-///   subscribers, so `Waker::wake()` NEVER executes on a publisher thread and never stalls
-///   publishers or healthy subscribers.
-fn notify_subscribers(subscribers: Vec<Arc<SubscriberSlot>>, fallback: &FallbackWakeDispatcher) {
-    let mut fallback_wakers = Vec::new();
+/// signals each subscriber's own dedicated 1:1 OS wake thread via `Condvar::notify_one()`, so
+/// `Waker::wake()` NEVER executes on a publisher thread, NEVER touches Tokio's blocking pool,
+/// NEVER blocks other subscribers, and NEVER delays Tokio runtime drop after `force_shutdown`.
+fn notify_subscribers(subscribers: Vec<Arc<SubscriberSlot>>) {
     for slot in subscribers {
         let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.dropped || state.waker.is_none() {
             continue;
         }
-        if state.has_thread {
-            state.pending = true;
-            slot.cvar.notify_one();
-        } else if let Some(waker) = state.waker.take() {
-            fallback_wakers.push(waker);
-        }
-    }
-    for waker in fallback_wakers {
-        fallback.enqueue(waker);
+        state.pending = true;
+        slot.cvar.notify_one();
     }
 }
 
@@ -603,7 +512,6 @@ struct BusInner {
 
 struct BusSendersGuard {
     inner: Arc<StdMutex<BusInner>>,
-    fallback: Arc<FallbackWakeDispatcher>,
 }
 
 impl Drop for BusSendersGuard {
@@ -617,37 +525,35 @@ impl Drop for BusSendersGuard {
                 .filter_map(std::sync::Weak::upgrade)
                 .collect::<Vec<_>>()
         };
-        notify_subscribers(subscribers, &self.fallback);
-        self.fallback.close();
+        notify_subscribers(subscribers);
     }
 }
 
-/// Lock-free-wake fenced event bus backing [`MessengerEngine::subscribe`].
+/// Lock-free-wake fenced event bus backing [`MessengerEngine::try_subscribe`] / [`MessengerEngine::subscribe`].
 ///
 /// Producers NEVER hold `lifecycle_lock`, `runtime`, `room_reset_state`, or the bus mutex while
-/// waking subscribers, and `Waker::wake()` NEVER runs on a publisher thread (each async subscriber
-/// wakes on its own dedicated OS wake thread, falling back to the pre-spawned engine
-/// [`FallbackWakeDispatcher`] if OS thread creation fails). [`CoreEventReceiver`] enforces atomic
-/// lifecycle, session, cross-room store-reset, per-room reset, and shutdown fences on delivery so
-/// stale snapshots are never observed.
+/// waking subscribers, and `Waker::wake()` NEVER runs on a publisher thread or shared dispatcher
+/// (every admitted subscriber owns its own dedicated 1:1 OS wake thread). [`CoreEventReceiver`]
+/// enforces atomic lifecycle, session, cross-room store-reset, per-room reset, and shutdown
+/// fences on delivery so stale snapshots are never observed.
 #[derive(Clone)]
 struct CoreEventBus {
     inner: Arc<StdMutex<BusInner>>,
-    fallback: Arc<FallbackWakeDispatcher>,
     _senders_guard: Arc<BusSendersGuard>,
     shut_down: Arc<AtomicBool>,
     active_session_epoch: Arc<AtomicU64>,
     lifecycle_seq: Arc<AtomicU64>,
+    #[cfg(test)]
+    fail_spawn: Arc<AtomicBool>,
 }
 
 impl CoreEventBus {
-    fn try_new(
+    fn new(
         capacity: usize,
         shut_down: Arc<AtomicBool>,
         active_session_epoch: Arc<AtomicU64>,
         lifecycle_seq: Arc<AtomicU64>,
-    ) -> DomainResult<Self> {
-        let fallback = FallbackWakeDispatcher::try_spawn()?;
+    ) -> Self {
         let inner = Arc::new(StdMutex::new(BusInner {
             capacity: capacity.max(1),
             next_seq: 0,
@@ -657,16 +563,16 @@ impl CoreEventBus {
         }));
         let senders_guard = Arc::new(BusSendersGuard {
             inner: inner.clone(),
-            fallback: fallback.clone(),
         });
-        Ok(Self {
+        Self {
             inner,
-            fallback,
             _senders_guard: senders_guard,
             shut_down,
             active_session_epoch,
             lifecycle_seq,
-        })
+            #[cfg(test)]
+            fail_spawn: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn send_lifecycle_event(
@@ -788,50 +694,83 @@ impl CoreEventBus {
             live
         };
         let count = subscribers.len();
-        notify_subscribers(subscribers, &self.fallback);
+        notify_subscribers(subscribers);
         count
     }
 
-    fn subscribe(&self) -> CoreEventReceiver {
+    fn try_subscribe(&self) -> DomainResult<CoreEventReceiver> {
+        #[cfg(test)]
+        let slot = SubscriberSlot::try_spawn(self.fail_spawn.load(Ordering::Acquire))?;
+        #[cfg(not(test))]
+        let slot = SubscriberSlot::try_spawn()?;
         let next_seq = self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .next_seq;
-        CoreEventReceiver {
+        Ok(CoreEventReceiver {
             inner: self.inner.clone(),
-            slot: SubscriberSlot::new(),
+            slot: Some(slot),
             next_seq,
             shut_down: self.shut_down.clone(),
             active_session_epoch: self.active_session_epoch.clone(),
             lifecycle_seq: self.lifecycle_seq.clone(),
+            #[cfg(test)]
+            fail_spawn: self.fail_spawn.clone(),
+        })
+    }
+
+    fn subscribe(&self) -> CoreEventReceiver {
+        match self.try_subscribe() {
+            Ok(rx) => rx,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "event subscriber wake thread failed to spawn; returning closed receiver"
+                );
+                CoreEventReceiver {
+                    inner: self.inner.clone(),
+                    slot: None,
+                    next_seq: 0,
+                    shut_down: self.shut_down.clone(),
+                    active_session_epoch: self.active_session_epoch.clone(),
+                    lifecycle_seq: self.lifecycle_seq.clone(),
+                    #[cfg(test)]
+                    fail_spawn: self.fail_spawn.clone(),
+                }
+            }
         }
     }
 }
 
-/// Reactive event subscription returned by [`MessengerEngine::subscribe`].
+/// Reactive event subscription returned by [`MessengerEngine::try_subscribe`] / [`MessengerEngine::subscribe`].
 ///
 /// Drops any stamped event whose lifecycle, session epoch, cross-room reset epoch, per-room
 /// reset sequence, or shutdown fence was invalidated before delivery.
 pub struct CoreEventReceiver {
     inner: Arc<StdMutex<BusInner>>,
-    slot: Arc<SubscriberSlot>,
+    slot: Option<Arc<SubscriberSlot>>,
     next_seq: u64,
     shut_down: Arc<AtomicBool>,
     active_session_epoch: Arc<AtomicU64>,
     lifecycle_seq: Arc<AtomicU64>,
+    #[cfg(test)]
+    fail_spawn: Arc<AtomicBool>,
 }
 
 impl Drop for CoreEventReceiver {
     fn drop(&mut self) {
+        let Some(slot) = self.slot.as_ref() else {
+            return;
+        };
         let prev_waker = {
-            let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             state.dropped = true;
             let prev = state.waker.take();
-            self.slot.cvar.notify_one();
+            slot.cvar.notify_one();
             prev
         };
-        // Drop stored waker strictly OUTSIDE `self.slot.state` lock so a reentrant or slow
+        // Drop stored waker strictly OUTSIDE `slot.state` lock so a reentrant or slow
         // waker destructor can never stall or deadlock a concurrent publisher.
         drop(prev_waker);
     }
@@ -847,7 +786,9 @@ impl CoreEventReceiver {
             Closed,
         }
 
-        self.slot.ensure_wake_thread();
+        let Some(slot) = self.slot.as_ref().cloned() else {
+            return Err(broadcast::error::RecvError::Closed);
+        };
         std::future::poll_fn(|cx| {
             let mut cloned_waker: Option<std::task::Waker> = None;
             loop {
@@ -865,13 +806,12 @@ impl CoreEventReceiver {
                             // Strict lock order `BusInner -> slot.state`: install pre-cloned waker
                             // atomically while still holding `BusInner`, and return any replaced
                             // waker to be dropped strictly AFTER both mutexes are released!
-                            let mut state =
-                                self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
                             let prev = state.waker.replace(waker);
                             state.pending = false;
                             if !state.registered {
                                 state.registered = true;
-                                inner.subscribers.push(Arc::downgrade(&self.slot));
+                                inner.subscribers.push(Arc::downgrade(&slot));
                             }
                             PollStep::Parked(prev)
                         } else {
@@ -920,6 +860,9 @@ impl CoreEventReceiver {
     }
 
     pub fn try_recv(&mut self) -> Result<CoreEvent, broadcast::error::TryRecvError> {
+        if self.slot.is_none() {
+            return Err(broadcast::error::TryRecvError::Closed);
+        }
         loop {
             let stamped = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -950,19 +893,47 @@ impl CoreEventReceiver {
         }
     }
 
-    pub fn resubscribe(&self) -> Self {
+    pub fn try_resubscribe(&self) -> DomainResult<Self> {
+        #[cfg(test)]
+        let slot = SubscriberSlot::try_spawn(self.fail_spawn.load(Ordering::Acquire))?;
+        #[cfg(not(test))]
+        let slot = SubscriberSlot::try_spawn()?;
         let next_seq = self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .next_seq;
-        Self {
+        Ok(Self {
             inner: self.inner.clone(),
-            slot: SubscriberSlot::new(),
+            slot: Some(slot),
             next_seq,
             shut_down: self.shut_down.clone(),
             active_session_epoch: self.active_session_epoch.clone(),
             lifecycle_seq: self.lifecycle_seq.clone(),
+            #[cfg(test)]
+            fail_spawn: self.fail_spawn.clone(),
+        })
+    }
+
+    pub fn resubscribe(&self) -> Self {
+        match self.try_resubscribe() {
+            Ok(rx) => rx,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "event subscriber wake thread failed to spawn on resubscribe; returning closed receiver"
+                );
+                Self {
+                    inner: self.inner.clone(),
+                    slot: None,
+                    next_seq: 0,
+                    shut_down: self.shut_down.clone(),
+                    active_session_epoch: self.active_session_epoch.clone(),
+                    lifecycle_seq: self.lifecycle_seq.clone(),
+                    #[cfg(test)]
+                    fail_spawn: self.fail_spawn.clone(),
+                }
+            }
         }
     }
 }
@@ -2080,12 +2051,12 @@ impl MessengerEngine {
         let shut_down = Arc::new(AtomicBool::new(false));
         let active_session_epoch = Arc::new(AtomicU64::new(0));
         let lifecycle_seq = Arc::new(AtomicU64::new(0));
-        let events = CoreEventBus::try_new(
+        let events = CoreEventBus::new(
             512,
             shut_down.clone(),
             active_session_epoch.clone(),
             lifecycle_seq.clone(),
-        )?;
+        );
 
         Ok(Self {
             engine_id: Uuid::new_v4(),
@@ -2142,6 +2113,10 @@ impl MessengerEngine {
             #[cfg(test)]
             before_mark_room_read_broadcast: Arc::new(StdMutex::new(None)),
         })
+    }
+
+    pub fn try_subscribe(&self) -> DomainResult<CoreEventReceiver> {
+        self.events.try_subscribe()
     }
 
     pub fn subscribe(&self) -> CoreEventReceiver {
@@ -10060,13 +10035,12 @@ mod tests {
             .await
             .unwrap(),
         );
-        let events_tx = CoreEventBus::try_new(
+        let events_tx = CoreEventBus::new(
             16,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(1)),
             Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
+        );
 
         // 1. Page-level budget (Finding #4): 20 stalled lookups with a 60ms shared page budget
         //    MUST finish in << 1s (not 20 * 60ms) and queue ALL 20 IDs in `failed_edit_targets`!
@@ -11921,69 +11895,110 @@ mod tests {
         );
         release.wait();
 
-        // Round 20 Finding #1: Simulate OS thread-spawn refusal (`thread_attempted = true,
-        // has_thread = false`) OUTSIDE any Tokio runtime WITH A BLOCKING WAKER (stalls forever
-        // until released), AND a healthy second subscriber registered AFTER it:
-        // - The publisher MUST return immediately (zero inline `Waker::wake()` on publisher)!
-        // - The healthy second subscriber MUST wake immediately!
-        // - The fallback-dispatched subscriber MUST still be woken via `FallbackWakeDispatcher`!
-        let bus = CoreEventBus::try_new(
+        // Round 21 Finding #1: Every admitted subscriber owns its own dedicated 1:1 OS wake
+        // thread (zero shared fallback queue). Verify BOTH:
+        // (a) Two simultaneously stalled blocking subscribers NEVER block each other, a third
+        //     healthy subscriber, publishers, or bus closure!
+        // (b) When OS thread creation fails, `try_subscribe()` fails explicitly with
+        //     `DomainError::Storage`, `subscribe()` returns a closed receiver (never registering
+        //     a shared-queue or publisher-thread waker), and healthy subscribers keep working.
+        let bus = CoreEventBus::new(
             16,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(1)),
             Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
-        let mut rx_no_thread = bus.subscribe();
-        {
-            let mut st = rx_no_thread.slot.state.lock().unwrap();
-            st.thread_attempted = true;
-            st.has_thread = false;
-        }
-        let fb_entered = Arc::new(Barrier::new(2));
-        let fb_release = Arc::new(Barrier::new(2));
-        let waker_fb_block = Waker::from(Arc::new(BlockingWaker {
-            entered: fb_entered.clone(),
-            release: fb_release.clone(),
+        );
+        let mut rx_stalled_a = bus.try_subscribe().unwrap();
+        let entered_a = Arc::new(Barrier::new(2));
+        let release_a = Arc::new(Barrier::new(2));
+        let waker_a = Waker::from(Arc::new(BlockingWaker {
+            entered: entered_a.clone(),
+            release: release_a.clone(),
         }));
-        let mut fb_fut = Box::pin(rx_no_thread.recv());
-        let mut cx_fb = Context::from_waker(&waker_fb_block);
-        assert!(fb_fut.as_mut().poll(&mut cx_fb).is_pending());
+        let mut fut_a = Box::pin(rx_stalled_a.recv());
+        let mut cx_a = Context::from_waker(&waker_a);
+        assert!(fut_a.as_mut().poll(&mut cx_a).is_pending());
 
-        let mut rx_second_healthy = bus.subscribe();
-        let second_woken = Arc::new(AtomicUsize::new(0));
-        let waker_second = Waker::from(Arc::new(CountingWaker(second_woken.clone())));
-        let mut second_fut = Box::pin(rx_second_healthy.recv());
-        let mut cx_second = Context::from_waker(&waker_second);
-        assert!(second_fut.as_mut().poll(&mut cx_second).is_pending());
+        let mut rx_stalled_b = bus.try_subscribe().unwrap();
+        let entered_b = Arc::new(Barrier::new(2));
+        let release_b = Arc::new(Barrier::new(2));
+        let waker_b = Waker::from(Arc::new(BlockingWaker {
+            entered: entered_b.clone(),
+            release: release_b.clone(),
+        }));
+        let mut fut_b = Box::pin(rx_stalled_b.recv());
+        let mut cx_b = Context::from_waker(&waker_b);
+        assert!(fut_b.as_mut().poll(&mut cx_b).is_pending());
 
-        // Publisher runs OUTSIDE Tokio and returns immediately even though `rx_no_thread` blocks!
+        let mut rx_healthy = bus.try_subscribe().unwrap();
+        let healthy_woken = Arc::new(AtomicUsize::new(0));
+        let waker_healthy = Waker::from(Arc::new(CountingWaker(healthy_woken.clone())));
+        let mut fut_healthy = Box::pin(rx_healthy.recv());
+        let mut cx_healthy = Context::from_waker(&waker_healthy);
+        assert!(fut_healthy.as_mut().poll(&mut cx_healthy).is_pending());
+
+        // Simulated OS thread-spawn failure rejects admission instead of sharing a fallback thread.
+        bus.fail_spawn.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(bus.try_subscribe(), Err(DomainError::Storage(_))),
+            "try_subscribe must fail explicitly when OS refuses wake-thread creation"
+        );
+        let mut rx_failed = bus.subscribe();
+        assert!(
+            matches!(
+                rx_failed.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+            ),
+            "infallible subscribe() fallback must return a closed receiver on thread-spawn failure"
+        );
+        let mut failed_fut = Box::pin(rx_failed.recv());
+        assert!(
+            matches!(
+                failed_fut.as_mut().poll(&mut cx_healthy),
+                std::task::Poll::Ready(Err(tokio::sync::broadcast::error::RecvError::Closed))
+            ),
+            "closed receiver must immediately return RecvError::Closed without parking a waker"
+        );
+        drop(failed_fut);
+        bus.fail_spawn.store(false, Ordering::SeqCst);
+
+        // Publisher runs OUTSIDE Tokio and returns immediately even though BOTH `rx_stalled_a`
+        // and `rx_stalled_b` enter `BlockingWaker::wake()` concurrently!
         let pub_started = std::time::Instant::now();
         let _ = bus.send_for_session(1, CoreEvent::RoomsUpdated(Vec::new()));
         assert!(
             pub_started.elapsed() < Duration::from_millis(200),
-            "publisher must never stall on a fallback subscriber's blocking waker"
+            "publisher must never stall on blocking subscriber wakers"
         );
-        fb_entered.wait();
-        // Wait briefly for `rx_second_healthy`'s dedicated wake thread to fire while `rx_no_thread`
-        // is STILL stalled inside `BlockingWaker::wake()`.
+        entered_a.wait();
+        entered_b.wait();
         let wake_deadline = std::time::Instant::now() + Duration::from_millis(500);
-        while second_woken.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < wake_deadline
+        while healthy_woken.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < wake_deadline
         {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            second_woken.load(Ordering::SeqCst),
+            healthy_woken.load(Ordering::SeqCst),
             1,
-            "healthy subscriber registered after a stalled fallback subscriber must still wake immediately"
+            "healthy subscriber must wake immediately while multiple other subscribers are stalled"
         );
-        fb_release.wait();
         assert!(matches!(
-            fb_fut.as_mut().poll(&mut cx_fb),
+            fut_healthy.as_mut().poll(&mut cx_healthy),
             std::task::Poll::Ready(Ok(CoreEvent::RoomsUpdated(_)))
         ));
-        drop(fb_fut);
-        drop(second_fut);
+        release_a.wait();
+        release_b.wait();
+        assert!(matches!(
+            fut_a.as_mut().poll(&mut cx_a),
+            std::task::Poll::Ready(Ok(CoreEvent::RoomsUpdated(_)))
+        ));
+        assert!(matches!(
+            fut_b.as_mut().poll(&mut cx_b),
+            std::task::Poll::Ready(Ok(CoreEvent::RoomsUpdated(_)))
+        ));
+        drop(fut_a);
+        drop(fut_b);
+        drop(fut_healthy);
 
         // Round 20 Finding #2: Replacing a stored waker in `recv()` AND dropping `CoreEventReceiver`
         // MUST drop the old waker strictly OUTSIDE both `BusInner` and `slot.state` mutexes so a

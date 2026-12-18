@@ -417,7 +417,7 @@ async fn run_authenticated_steps(
     });
 
     // 7. Start Sliding Sync (MSC4186 / simplified MSC3575) and wait for SyncStatus::Syncing.
-    let mut events = engine.subscribe();
+    let mut events = engine.try_subscribe()?;
     engine.start_sync().await?;
     let sync_wait = tokio::time::timeout(cfg.timeout, async {
         loop {
@@ -627,7 +627,7 @@ async fn sign_in_live_party(
 
 async fn start_sync_and_wait(engine: &MessengerEngine, timeout: Duration) -> DomainResult<u128> {
     let started = Instant::now();
-    let mut events = engine.subscribe();
+    let mut events = engine.try_subscribe()?;
     engine.start_sync().await?;
     let res = tokio::time::timeout(timeout, async {
         loop {
