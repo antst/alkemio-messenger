@@ -1051,7 +1051,7 @@ public struct TimelineView: View {
                     activePaginationRequest = nil
                 }
             }
-            let didCommit = await store.hydrateRoomHistory(
+            let publishedPrependGen = await store.hydrateRoomHistory(
                 roomId: roomId,
                 paginateOlder: true
             )
@@ -1064,7 +1064,7 @@ public struct TimelineView: View {
                         currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
                         isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                     )
-                if !stillAllowed || !didCommit {
+                if !stillAllowed || publishedPrependGen == nil {
                     if paginationAnchor?.requestId == requestId {
                         paginationAnchor = nil
                     }
@@ -1075,9 +1075,8 @@ public struct TimelineView: View {
                           req.awaitingInitialAnchor,
                           DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
                               stillAllowed: stillAllowed,
-                              didCommitHistory: didCommit,
-                              anchorStartPrependGeneration: req.startPrependGeneration,
-                              currentPrependGeneration: store.paginationPrependGeneration
+                              publishedPrependGeneration: publishedPrependGen,
+                              anchorStartPrependGeneration: req.startPrependGeneration
                           )
                 {
                     paginationAnchor = captureVisiblePaginationAnchor(
@@ -1092,9 +1091,8 @@ public struct TimelineView: View {
                           anchor.requestId == requestId,
                           !DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
                               stillAllowed: stillAllowed,
-                              didCommitHistory: didCommit,
-                              anchorStartPrependGeneration: anchor.startPrependGeneration,
-                              currentPrependGeneration: store.paginationPrependGeneration
+                              publishedPrependGeneration: publishedPrependGen,
+                              anchorStartPrependGeneration: anchor.startPrependGeneration
                           )
                 {
                     paginationAnchor = nil
@@ -2610,15 +2608,17 @@ public enum DeferredScrollAdjustmentGuard {
 
     /// Returns `true` iff a completing pagination request should retain an unconsumed anchor or
     /// capture a late anchor for a queued `.onChange` restore: requires the request to still be
-    /// allowed, `hydrateRoomHistory` to have committed successfully (`didCommitHistory`), and
-    /// `currentPrependGeneration > anchorStartPrependGeneration`.
+    /// allowed and its own persisted rows' publishing generation (`publishedPrependGeneration`) to
+    /// be strictly greater than `anchorStartPrependGeneration`.
     public static func shouldRetainOrCaptureAnchorOnCompletion(
         stillAllowed: Bool,
-        didCommitHistory: Bool,
-        anchorStartPrependGeneration: UInt64,
-        currentPrependGeneration: UInt64
+        publishedPrependGeneration: UInt64?,
+        anchorStartPrependGeneration: UInt64
     ) -> Bool {
-        stillAllowed && didCommitHistory && currentPrependGeneration > anchorStartPrependGeneration
+        guard stillAllowed, let publishedGen = publishedPrependGeneration else {
+            return false
+        }
+        return publishedGen > anchorStartPrependGeneration
     }
 
     /// Returns `true` iff no user scroll, wheel event, or programmatic viewport jump occurred

@@ -7521,34 +7521,29 @@ final class MessengerStoreTests: XCTestCase {
             newPrependGeneration: 6
         ), "Idle prepends with no active pagination request must never synthesize a scroll restore")
 
-        // Round 44 Findings #1 & #2: Completion guard retains/captures anchor for event-first
-        // committed pages (`didCommitHistory == true && currentGen > anchorStartGen`), disarms
-        // once `.onChange` already consumed `currentGen` (`currentGen == anchorStartGen`), and
-        // ALWAYS disarms on failed (`didCommitHistory == false`) or canceled (`stillAllowed == false`)
-        // requests even if an intervening refresh bumped `currentPrependGeneration`.
+        // Round 44/47 Finding #3: Completion guard retains/captures anchor iff `stillAllowed` and
+        // THIS request's own `publishedPrependGeneration > anchorStartPrependGeneration`, and
+        // disarms once `.onChange` consumed that exact generation (even if a later unrelated
+        // update advanced `paginationPrependGeneration`), or on failure (`nil`) / cancellation.
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
             stillAllowed: true,
-            didCommitHistory: true,
-            anchorStartPrependGeneration: 4,
-            currentPrependGeneration: 5
-        ), "Event-first committed page with queued .onChange must retain/capture anchor")
+            publishedPrependGeneration: 6,
+            anchorStartPrependGeneration: 5
+        ), "Event-first committed page with unconsumed publishedGen must retain/capture anchor")
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
             stillAllowed: true,
-            didCommitHistory: true,
-            anchorStartPrependGeneration: 5,
-            currentPrependGeneration: 5
-        ), "Already-consumed or non-prepending committed page must disarm anchor")
+            publishedPrependGeneration: 6,
+            anchorStartPrependGeneration: 6
+        ), "Already-consumed publishedGen=6 must disarm anchor even if store later reached gen 7")
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
             stillAllowed: true,
-            didCommitHistory: false,
-            anchorStartPrependGeneration: 4,
-            currentPrependGeneration: 5
-        ), "Failed fetch must disarm anchor even when an unrelated refresh bumped generation")
+            publishedPrependGeneration: nil,
+            anchorStartPrependGeneration: 5
+        ), "Failed or non-persisting fetch (nil) must disarm anchor")
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
             stillAllowed: false,
-            didCommitHistory: true,
-            anchorStartPrependGeneration: 4,
-            currentPrependGeneration: 5
+            publishedPrependGeneration: 6,
+            anchorStartPrependGeneration: 5
         ), "Canceled fetch must disarm anchor")
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
@@ -7985,8 +7980,12 @@ final class MessengerStoreTests: XCTestCase {
             "Event-first prepend ahead of surviving rows must immediately advance paginationPrependGeneration"
         )
         await histGate.release()
-        let histCommitResult = await histTask.value
-        XCTAssertTrue(histCommitResult, "Event-first successful hydrateRoomHistory commit must return true")
+        let histCommitGen = await histTask.value
+        XCTAssertEqual(
+            histCommitGen,
+            genBeforeEventFirst + 1,
+            "Event-first successful hydrateRoomHistory must return exact publishing generation"
+        )
         mockClient.fetchHistoryGate = nil
         XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
         XCTAssertEqual(store.timeline.last?.id, "msg-3-live-during-pagination")
@@ -8118,21 +8117,21 @@ final class MessengerStoreTests: XCTestCase {
         let failedPrependResult = await echoHistTask.value
         mockClient.fetchHistoryGate = nil
         mockClient.cachedTimelineError = nil
-        XCTAssertFalse(
+        XCTAssertNil(
             failedPrependResult,
-            "Failed hydrateRoomHistory must return false even when an intervening refresh prepended"
+            "Failed hydrateRoomHistory must return nil even when an intervening refresh prepended"
         )
         XCTAssertEqual(
             store.historyNextBatch,
             "tok-older-r24-echo",
             "cachedTimeline failure must not advance historyNextBatch"
         )
-        // Retry succeeds (returns `false` because `olderSameMsRow` was already in `timeline`
+        // Retry succeeds (returns `nil` because `olderSameMsRow` was already in `timeline`
         // before this retry started, so this retry produced no new prepend):
         let retryCommitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertFalse(retryCommitResult)
+        XCTAssertNil(retryCommitResult)
         XCTAssertEqual(store.historyNextBatch, "tok-after-r24-echo")
-        // Brand-new older page that commits and prepends returns `true`:
+        // Brand-new older page that commits and prepends returns its exact publishing generation:
         let brandNewOlderRow = FfiTimelineItem(
             id: "msg-0000-r43-older",
             matrixEventId: "$msg-0000-r43-older",
@@ -8164,10 +8163,11 @@ final class MessengerStoreTests: XCTestCase {
             items: [brandNewOlderRow],
             nextBatch: "tok-after-r43-older"
         )
-        let brandNewCommitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertTrue(brandNewCommitResult, "Committed older page that prepends must return true")
-        // Empty older page (`page.items = []`) returns `false` even if an unrelated prepend
-        // occurred while awaiting, and subsequent call with `historyNextBatch == nil` returns `false`:
+        let genBeforeBrandNew = store.paginationPrependGeneration
+        let brandNewCommitGen = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertEqual(brandNewCommitGen, genBeforeBrandNew + 1, "Committed older page must return exact publishing generation")
+        // Empty older page (`page.items = []`) returns `nil` even if an unrelated prepend
+        // occurred while awaiting, and subsequent call with `historyNextBatch == nil` returns `nil`:
         let emptyGate = AsyncGate()
         mockClient.fetchHistoryGate = emptyGate
         mockClient.historyPages["room-a", default: [:]]["tok-after-r43-older"] = FfiTimelinePage(
@@ -8210,12 +8210,12 @@ final class MessengerStoreTests: XCTestCase {
         await emptyGate.release()
         let emptyCommitResult = await emptyPageTask.value
         mockClient.fetchHistoryGate = nil
-        XCTAssertFalse(
+        XCTAssertNil(
             emptyCommitResult,
-            "Empty older page must return false even when an unrelated prepend occurred mid-flight"
+            "Empty older page must return nil even when an unrelated prepend occurred mid-flight"
         )
         let noMorePagesResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertFalse(noMorePagesResult)
+        XCTAssertNil(noMorePagesResult)
 
         // Round 45/46 Finding #2: `prependedPrefixIds` uses exact `localEchoId` identity matching
         // from Rust/SQLite so mid-timeline confirmations (`[A, echo, B] -> [A, confirmed, B, C]`)
@@ -8304,9 +8304,10 @@ final class MessengerStoreTests: XCTestCase {
             ["older"]
         )
 
-        // Round 46 Finding #3: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
-        // where `TimelineUpdated` (`refreshCachedTimeline`) publishes `extraOlderId` before
-        // `hydrateRoomHistory` finishes MUST return `true`.
+        // Round 46/47 Finding #3: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
+        // where `TimelineUpdated` publishes `extraOlderId` at gen N, and then a later unrelated
+        // refresh advances `paginationPrependGeneration` to N+1 before `hydrateRoomHistory` completes,
+        // MUST return `N` (NOT `N+1`!).
         mockClient.historyPages["room-a", default: [:]][nil] = FfiTimelinePage(
             items: [],
             nextBatch: "tok-r46-edits-only",
@@ -8320,6 +8321,7 @@ final class MessengerStoreTests: XCTestCase {
             nextBatch: "tok-r46-empty-cached",
             persistedMainItemIds: ["extra-older-r46"]
         )
+        let genBeforeEditsOnly = store.paginationPrependGeneration
         let editsOnlyTask = Task {
             await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
         }
@@ -8327,17 +8329,33 @@ final class MessengerStoreTests: XCTestCase {
         let extraOlderRow = makeRow("extra-older-r46", 2, .sent, nil)
         mockClient.timelines["room-a"] = [extraOlderRow] + (mockClient.timelines["room-a"] ?? [])
         store.refreshCachedTimeline(for: "room-a")
+        let genAfterEditsPublish = store.paginationPrependGeneration
+        XCTAssertEqual(genAfterEditsPublish, genBeforeEditsOnly + 1)
+        // Now an unrelated refresh advances generation again to genAfterEditsPublish + 1:
+        let unrelatedAfterEdits = makeRow("unrelated-after-r47", 1, .sent, nil)
+        mockClient.timelines["room-a"] = [unrelatedAfterEdits] + (mockClient.timelines["room-a"] ?? [])
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(store.paginationPrependGeneration, genAfterEditsPublish + 1)
         await editsOnlyGate.release()
-        let editsOnlyResult = await editsOnlyTask.value
+        let editsOnlyGen = await editsOnlyTask.value
         mockClient.fetchHistoryGate = nil
-        XCTAssertTrue(
-            editsOnlyResult,
-            "Edits-only page publishing extraOlderRow via TimelineUpdated must return true"
+        XCTAssertEqual(
+            editsOnlyGen,
+            genAfterEditsPublish,
+            "hydrateRoomHistory must return THIS request's exact publishing generation (N), not the later unrelated generation (N+1)"
+        )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
+                stillAllowed: true,
+                publishedPrependGeneration: editsOnlyGen,
+                anchorStartPrependGeneration: genAfterEditsPublish
+            ),
+            "Once .onChange consumed gen N, completion with publishedGen=N must disarm anchor even though store is at N+1"
         )
 
-        // Round 46 Finding #1: Empty page (`items: []`, `persistedMainItemIds: []`) when SQLite
-        // already holds older cached rows beyond `timelineWindowLimit` MUST NOT expand the window
-        // and MUST return `false`.
+        // Round 46/47 Finding #2: Page with displayable `page.items` but empty `persistedMainItemIds: []`
+        // (e.g. stale/no-membership display fallback) when SQLite already holds older cached rows
+        // beyond `timelineWindowLimit` MUST NOT expand `timelineWindowLimit` and MUST return `nil`.
         let manyCachedRows = (0..<260).map { idx in
             makeRow("r46-cached-\(String(format: "%03d", idx))", Int64(1000 + idx), .sent, nil)
         }
@@ -8352,23 +8370,39 @@ final class MessengerStoreTests: XCTestCase {
             persistedMainItemIds: []
         )
         await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: false)
+        let staleFallbackDisplayRow = makeRow("r47-stale-fallback-display", 500, .sent, nil)
         mockClient.historyPages["room-a", default: [:]]["tok-r46-empty-page"] = FfiTimelinePage(
-            items: [],
+            items: [staleFallbackDisplayRow],
             nextBatch: nil,
             persistedMainItemIds: []
         )
         let genBeforeEmptyBeyondLimit = store.paginationPrependGeneration
         let emptyBeyondLimitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertFalse(
+        XCTAssertNil(
             emptyBeyondLimitResult,
-            "Empty page with no persistedMainItemIds must return false even when SQLite holds older cached rows"
+            "Non-persisted fallback page (persistedMainItemIds == []) must return nil even when page.items is non-empty"
         )
         XCTAssertEqual(
             store.timeline.count,
-            countBeforeEmptyBeyondLimit,
-            "Empty page must NOT expand timelineWindowLimit to expose unrelated cached rows"
+            countBeforeEmptyBeyondLimit + 1,
+            "Non-persisted fallback page must NOT expand timelineWindowLimit to expose unrelated cached rows"
         )
-        XCTAssertEqual(store.paginationPrependGeneration, genBeforeEmptyBeyondLimit)
+        // Restore clean `manyCachedRows` state check with truly empty `items: []` too:
+        mockClient.historyPages["room-a", default: [:]][nil] = FfiTimelinePage(
+            items: [],
+            nextBatch: "tok-r47-truly-empty",
+            persistedMainItemIds: []
+        )
+        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: false)
+        mockClient.historyPages["room-a", default: [:]]["tok-r47-truly-empty"] = FfiTimelinePage(
+            items: [],
+            nextBatch: nil,
+            persistedMainItemIds: []
+        )
+        let trulyEmptyResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertNil(trulyEmptyResult)
+        XCTAssertEqual(store.timeline.count, countBeforeEmptyBeyondLimit)
+        XCTAssertGreaterThanOrEqual(store.paginationPrependGeneration, genBeforeEmptyBeyondLimit)
 
         // Round 25 Finding #3: `[echo, A, B] -> [older, A, B, confirmed]` keeps `A` at index 1
         // (`newIdx == oldIdx`), yet the prefix ahead of `A` changed (`[echo] -> [older]`), so
@@ -9157,7 +9191,7 @@ private extension FfiTimelinePage {
         self.init(
             items: items,
             nextBatch: nextBatch,
-            persistedMainItemIds: []
+            persistedMainItemIds: items.filter { $0.threadRootId == nil }.map(\.id)
         )
     }
 }
