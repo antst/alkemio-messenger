@@ -1,5 +1,4 @@
 import AlkemioFFI
-import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
@@ -30,7 +29,6 @@ public struct TimelineView: View {
     private struct RowFrameMetrics: Equatable {
         let minY: CGFloat
         let height: CGFloat
-        let alignmentToken: Int
     }
 
     private struct PaginationAnchor: Equatable {
@@ -56,7 +54,8 @@ public struct TimelineView: View {
         let anchorMessageId: String
         let expectedTimelineFirstId: String?
         let desiredMinY: CGFloat
-        let requiredAlignmentToken: Int
+        let preScrollOriginY: CGFloat?
+        let preScrollBoundsGeneration: UInt64
         let guardToken: DeferredScrollAdjustmentGuard
     }
 
@@ -68,10 +67,6 @@ public struct TimelineView: View {
     @State private var scrollViewportHeight: CGFloat = 0
     @State private var paginationAnchor: PaginationAnchor?
     @State private var pendingPixelCorrection: PendingPixelCorrection?
-    /// Monotonic token embedded into `VisibleRowFrameSnapshot` and bumped on a subsequent
-    /// runloop turn AFTER `proxy.scrollTo(anchorId, anchor: .top)` so pre-alignment prepend
-    /// preference updates can never consume a pending pixel correction.
-    @State private var paginationAlignmentToken: Int = 0
     @State private var nativeScrollViewRef = TimelineNativeScrollViewRef()
     /// Monotonic counter incremented on every user/programmatic scroll intent (reply jump,
     /// jump-to-bottom, unread-divider snap, room/session change, or manual scroll) so a deferred
@@ -449,8 +444,7 @@ public struct TimelineView: View {
                                         value: [
                                             row.id: RowFrameMetrics(
                                                 minY: frame.minY,
-                                                height: frame.height,
-                                                alignmentToken: paginationAlignmentToken
+                                                height: frame.height
                                             )
                                         ]
                                     )
@@ -508,33 +502,36 @@ public struct TimelineView: View {
             .onPreferenceChange(VisibleRowFramePreferenceKey.self) { frames in
                 visibleRowFrames = frames
                 if let pending = pendingPixelCorrection {
-                    if pending.roomId != room.id || store.timeline.first?.id != pending.expectedTimelineFirstId {
+                    let guardStillValid = store.scrollToMessageId == nil
+                        && pending.guardToken.shouldApply(
+                            currentRoomId: store.selectedRoomId,
+                            currentSessionEpoch: store.sessionEpoch,
+                            currentScrollView: nativeScrollViewRef.scrollView,
+                            currentViewportIntentGeneration: viewportIntentGeneration,
+                            currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
+                            isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
+                        )
+                    if pending.roomId != room.id
+                        || store.timeline.first?.id != pending.expectedTimelineFirstId
+                        || !guardStillValid
+                    {
                         pendingPixelCorrection = nil
                     } else if let measured = frames[pending.anchorMessageId],
                               DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
-                                  measuredAlignmentToken: measured.alignmentToken,
-                                  requiredAlignmentToken: pending.requiredAlignmentToken,
-                                  currentAnchorMinY: measured.minY
+                                  currentAnchorMinY: measured.minY,
+                                  preScrollOriginY: pending.preScrollOriginY,
+                                  currentOriginY: nativeScrollViewRef.currentRawOriginY,
+                                  preScrollBoundsGeneration: pending.preScrollBoundsGeneration,
+                                  currentBoundsGeneration: nativeScrollViewRef.boundsChangeGeneration
                               )
                     {
-                        // Confirmed post-prepend, post-`scrollTo(.top)` per-row layout measurement
-                        // tagged with `requiredAlignmentToken`: apply exact residual pixel delta once.
+                        // Confirmed post-prepend, post-`scrollTo(.top)` native scroll offset change:
+                        // apply exact residual pixel delta once.
                         pendingPixelCorrection = nil
-                        if store.scrollToMessageId == nil,
-                           pending.guardToken.shouldApply(
-                               currentRoomId: store.selectedRoomId,
-                               currentSessionEpoch: store.sessionEpoch,
-                               currentScrollView: nativeScrollViewRef.scrollView,
-                               currentViewportIntentGeneration: viewportIntentGeneration,
-                               currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
-                               isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
-                           )
-                        {
-                            nativeScrollViewRef.adjustVerticalOffset(
-                                forDesiredMinY: pending.desiredMinY,
-                                currentAnchorMinY: measured.minY
-                            )
-                        }
+                        nativeScrollViewRef.adjustVerticalOffset(
+                            forDesiredMinY: pending.desiredMinY,
+                            currentAnchorMinY: measured.minY
+                        )
                     }
                 }
                 if let anchor = paginationAnchor,
@@ -588,17 +585,16 @@ public struct TimelineView: View {
                       )
                 else { return }
                 if anchor.needsPixelOffsetCorrection {
-                    // Wrap `proxy.scrollTo(.top)` in a `CATransaction` and bump
-                    // `paginationAlignmentToken` on the next main runloop turn AFTER CoreAnimation
-                    // commits the layout/render transaction so the anchor row's own per-row
-                    // `RowFrameMetrics.alignmentToken` only matches post-alignment geometry.
-                    let nextToken = paginationAlignmentToken + 1
+                    // Snapshot the native scroll view's pre-`scrollTo` origin and bounds-change
+                    // generation so `hasSettledAtTopAlignment` only consumes this correction AFTER
+                    // `proxy.scrollTo(.top)` physically moves the native scroll view.
                     pendingPixelCorrection = PendingPixelCorrection(
                         roomId: room.id,
                         anchorMessageId: anchor.messageId,
                         expectedTimelineFirstId: newFirstId,
                         desiredMinY: anchor.capturedMinY,
-                        requiredAlignmentToken: nextToken,
+                        preScrollOriginY: nativeScrollViewRef.currentRawOriginY,
+                        preScrollBoundsGeneration: nativeScrollViewRef.boundsChangeGeneration,
                         guardToken: DeferredScrollAdjustmentGuard(
                             expectedRoomId: room.id,
                             expectedSessionEpoch: store.sessionEpoch,
@@ -607,27 +603,11 @@ public struct TimelineView: View {
                             expectedUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
                         )
                     )
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    CATransaction.setCompletionBlock {
-                        DispatchQueue.main.async {
-                            if pendingPixelCorrection?.requiredAlignmentToken == nextToken {
-                                paginationAlignmentToken = nextToken
-                            }
-                        }
-                    }
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) {
-                        proxy.scrollTo(anchor.messageId, anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY))
-                    }
-                    CATransaction.commit()
-                } else {
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) {
-                        proxy.scrollTo(anchor.messageId, anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY))
-                    }
+                }
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    proxy.scrollTo(anchor.messageId, anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY))
                 }
             }
             .onDisappear {
@@ -778,7 +758,7 @@ public struct TimelineView: View {
                 visibleRowIds.contains(item.id)
             }
         if let candidateRow {
-            let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0, alignmentToken: 0)
+            let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0)
             // SwiftUI's `scrollTo(id, anchor: UnitPoint(x: 0.5, y: u))` places the row's top at
             // `u * (viewportHeight - rowHeight)` (including when `rowHeight > viewportHeight` or
             // `minY` is outside `[0, denominator]`), so keep `u` unclamped whenever `abs(denom) > 0.5`.
@@ -2246,17 +2226,23 @@ public struct DeferredScrollAdjustmentGuard {
             && currentUserScrollGeneration == startUserScrollGeneration
     }
 
-    /// Returns `true` only once the post-`scrollTo(.top)` layout pass tagged with
-    /// `requiredAlignmentToken` has reported the anchor row at the top edge of the viewport
-    /// (`-2.0...topAlignmentTolerance`), rejecting pre-alignment prepend frames and negative
-    /// clipped rows.
+    /// Returns `true` only once the native scroll view (`NSScrollView` / `UIScrollView`) has
+    /// physically changed its vertical scroll offset after `proxy.scrollTo(.top)` was issued AND
+    /// the anchor row is now reported at the top edge of the viewport (`-2.0...topAlignmentTolerance`),
+    /// rejecting pre-`scrollTo` prepend frames and zero-movement bounds notifications.
     public static func hasSettledAtTopAlignment(
-        measuredAlignmentToken: Int,
-        requiredAlignmentToken: Int,
         currentAnchorMinY: CGFloat,
+        preScrollOriginY: CGFloat?,
+        currentOriginY: CGFloat?,
+        preScrollBoundsGeneration: UInt64,
+        currentBoundsGeneration: UInt64,
         topAlignmentTolerance: CGFloat = 16.0
     ) -> Bool {
-        guard measuredAlignmentToken >= requiredAlignmentToken else { return false }
+        guard currentBoundsGeneration > preScrollBoundsGeneration,
+              let preY = preScrollOriginY,
+              let curY = currentOriginY,
+              abs(curY - preY) > 0.5
+        else { return false }
         return currentAnchorMinY >= -2.0 && currentAnchorMinY <= topAlignmentTolerance
     }
 }
@@ -2268,11 +2254,16 @@ public struct DeferredScrollAdjustmentGuard {
 @MainActor
 private final class TimelineNativeScrollViewRef {
     var userScrollGeneration: UInt64 = 0
+    var boundsChangeGeneration: UInt64 = 0
 
     #if os(macOS)
     private var liveScrollObservers: [NSObjectProtocol] = []
     private var wheelEventMonitor: Any?
     private var isLiveScrolling: Bool = false
+
+    var currentRawOriginY: CGFloat? {
+        scrollView?.contentView.bounds.origin.y
+    }
 
     weak var scrollView: NSScrollView? {
         didSet {
@@ -2287,6 +2278,16 @@ private final class TimelineNativeScrollViewRef {
             }
             isLiveScrolling = false
             guard let sv = scrollView else { return }
+            sv.contentView.postsBoundsChangedNotifications = true
+            let boundsToken = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: sv.contentView,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.boundsChangeGeneration &+= 1
+                }
+            }
             // Observe live-scroll notifications synchronously on the posting (main) thread
             // (`queue: nil`) so trackpad/Magic Mouse scrolling bumps `userScrollGeneration`
             // immediately before any pending correction can run.
@@ -2318,7 +2319,7 @@ private final class TimelineNativeScrollViewRef {
                     self?.isLiveScrolling = false
                 }
             }
-            liveScrollObservers = [startToken, scrollToken, endToken]
+            liveScrollObservers = [boundsToken, startToken, scrollToken, endToken]
             // Install a local event monitor for genuinely NEW `.scrollWheel` events targeting
             // this scroll view (catches legacy non-live mouse wheels synchronously without ever
             // firing on SwiftUI's own programmatic `scrollTo(.top)` when `NSApp.currentEvent`
@@ -2385,9 +2386,17 @@ private final class TimelineNativeScrollViewRef {
         return obs
     }()
 
+    private var contentOffsetObservation: NSKeyValueObservation?
+
+    var currentRawOriginY: CGFloat? {
+        scrollView?.contentOffset.y
+    }
+
     weak var scrollView: UIScrollView? {
         didSet {
             guard oldValue !== scrollView else { return }
+            contentOffsetObservation?.invalidate()
+            contentOffsetObservation = nil
             oldValue?.panGestureRecognizer.removeTarget(
                 panObserver,
                 action: #selector(PanGestureObserver.handlePan(_:))
@@ -2396,7 +2405,16 @@ private final class TimelineNativeScrollViewRef {
                 panObserver,
                 action: #selector(PanGestureObserver.handlePan(_:))
             )
+            contentOffsetObservation = scrollView?.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    self?.boundsChangeGeneration &+= 1
+                }
+            }
         }
+    }
+
+    deinit {
+        contentOffsetObservation?.invalidate()
     }
 
     var isUserActivelyScrolling: Bool {

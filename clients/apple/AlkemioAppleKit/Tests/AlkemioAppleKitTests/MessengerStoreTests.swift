@@ -592,6 +592,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         if let sendMediaError {
             throw sendMediaError
         }
+        if let clearRev = req.clearDraftRev, savedDraftRevs[req.roomUuid] == clearRev {
+            savedDrafts.removeValue(forKey: req.roomUuid)
+        }
         sentMediaRequests.append(req)
         return FfiOutboxReceipt(txnId: "txn-media", localEchoId: "echo-media")
     }
@@ -7534,14 +7537,104 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.composerText, "Draft turned into reply")
         XCTAssertEqual(mockClient.savedDrafts["room-a"], "Draft turned into reply")
 
-        // Round 14 Finding #4 & #5: `hasSettledAtTopAlignment` rejects pre-alignment tokens AND
-        // negative clipped rows (`-20`), and `shouldBeginPaginationRestore` cancels even the initial
-        // `scrollTo` if the user scrolled via wheel/trackpad/iOS pan during the pagination fetch.
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 1, requiredAlignmentToken: 2, currentAnchorMinY: 8.0))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 2, requiredAlignmentToken: 2, currentAnchorMinY: -20.0))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 2, requiredAlignmentToken: 2, currentAnchorMinY: 500.0))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 2, requiredAlignmentToken: 2, currentAnchorMinY: 0.0))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 2, requiredAlignmentToken: 2, currentAnchorMinY: 12.0))
+        // Round 16 Finding #5: B fails & restores caption -> start retry (editor optimistically
+        // clears) -> user taps Reply in the empty editor while B is in flight -> B fails again ->
+        // next retry succeeds and MUST still pass B's `clearDraftRev` so B's old caption is not
+        // orphaned in SQLite!
+        store.cancelComposerMode()
+        store.onComposerTextChanged("")
+        mockClient.sentMediaRequests.removeAll()
+        let fileOrphanCaption = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r16-orphan-\(UUID().uuidString).txt")
+        try Data("orphan-caption".utf8).write(to: fileOrphanCaption)
+        defer { try? FileManager.default.removeItem(at: fileOrphanCaption) }
+
+        store.onComposerTextChanged("Orphanable caption")
+        store.stagePastedAttachments([PastedAttachment(url: fileOrphanCaption, isTemporary: true)], targetRoomId: "room-a")
+        mockClient.sendMediaError = FfiError.Network(message: "offline 1")
+        await store.submitComposerMessage()
+        let expectedOrphanRev = try XCTUnwrap(mockClient.savedDraftRevs["room-a"])
+        XCTAssertEqual(store.composerText, "Orphanable caption")
+
+        let orphanRetryGate = AsyncGate()
+        mockClient.sendMediaGate = orphanRetryGate
+        defer { Task { await orphanRetryGate.release() } }
+        mockClient.sendMediaError = FfiError.Network(message: "offline 2")
+        let inFlightOrphanRetry = Task { await store.submitComposerMessage() }
+        await orphanRetryGate.waitUntilEntered()
+        XCTAssertEqual(store.composerText, "", "Retry optimistically clears editor while in flight")
+        // User taps Reply in the empty editor while B's retry is in flight:
+        store.beginReply(to: msg1)
+        await orphanRetryGate.release()
+        await inFlightOrphanRetry.value
+        mockClient.sendMediaGate = nil
+
+        XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 1)
+        XCTAssertTrue(
+            store.stagedAttachments(roomId: "room-a")[0].preservedRestoredClearedEditor,
+            "Failed retry whose empty editor entered Reply mode must retain restoredClearedEditor"
+        )
+        XCTAssertEqual(
+            store.stagedAttachments(roomId: "room-a")[0].preservedRestoredPersistedDraftRev,
+            expectedOrphanRev
+        )
+
+        // Next retry succeeds: MUST pass B's original `clearDraftRev` to clean up SQLite!
+        mockClient.sendMediaError = nil
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(
+            mockClient.sentMediaRequests[0].clearDraftRev,
+            expectedOrphanRev,
+            "Next retry after mid-flight empty-editor Reply must still pass clearDraftRev"
+        )
+        XCTAssertNil(mockClient.savedDrafts["room-a"], "Orphaned caption must be cleared from SQLite")
+
+        // Round 16 Finding #6: `hasSettledAtTopAlignment` requires a real native scroll-view
+        // bounds change + vertical origin movement (rejecting pre-`scrollTo` prepend frames and
+        // 0px bounds notifications) AND rejects negative clipped rows (`-20`) or unaligned rows.
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
+            currentAnchorMinY: 8.0,
+            preScrollOriginY: 0.0,
+            currentOriginY: 0.0,
+            preScrollBoundsGeneration: 4,
+            currentBoundsGeneration: 4
+        ), "Pre-scrollTo prepend frame with unchanged bounds generation must be rejected")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
+            currentAnchorMinY: 8.0,
+            preScrollOriginY: 0.0,
+            currentOriginY: 0.0,
+            preScrollBoundsGeneration: 4,
+            currentBoundsGeneration: 5
+        ), "Zero-movement bounds notification must be rejected")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
+            currentAnchorMinY: -20.0,
+            preScrollOriginY: 0.0,
+            currentOriginY: 300.0,
+            preScrollBoundsGeneration: 4,
+            currentBoundsGeneration: 5
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
+            currentAnchorMinY: 500.0,
+            preScrollOriginY: 0.0,
+            currentOriginY: 300.0,
+            preScrollBoundsGeneration: 4,
+            currentBoundsGeneration: 5
+        ))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
+            currentAnchorMinY: 0.0,
+            preScrollOriginY: 0.0,
+            currentOriginY: 300.0,
+            preScrollBoundsGeneration: 4,
+            currentBoundsGeneration: 5
+        ))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
+            currentAnchorMinY: 12.0,
+            preScrollOriginY: 0.0,
+            currentOriginY: 300.0,
+            preScrollBoundsGeneration: 4,
+            currentBoundsGeneration: 5
+        ))
 
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
             startViewportIntentGeneration: 3,

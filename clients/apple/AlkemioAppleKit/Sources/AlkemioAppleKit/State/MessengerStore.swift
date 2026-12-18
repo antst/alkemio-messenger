@@ -2274,12 +2274,14 @@ public final class MessengerStore {
                     {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         if consumeRestoredDraft,
-                           let expectedRev = postClearRetryRev,
-                           (roomDraftRevisions[roomId] ?? 0) == expectedRev,
                            let ownerIdx = remaining.firstIndex(where: { $0.id == draftOwnerId })
                         {
                             let owner = remaining[ownerIdx]
-                            if !hasNewerStaged,
+                            let draftUnchanged = postClearRetryRev.map {
+                                (roomDraftRevisions[roomId] ?? 0) == $0
+                            } ?? false
+                            if draftUnchanged,
+                               !hasNewerStaged,
                                let restoredText = owner.preservedCaption,
                                !restoredText.isEmpty
                             {
@@ -2304,9 +2306,13 @@ public final class MessengerStore {
                                     restoredClearedEditor: false
                                 )
                             } else if retryOwnerClearDraftRev > 0 {
-                                // Editor was cleared on this retry and stays cleared because newer
-                                // files are staged; mark `restoredClearedEditor = true` so the next
-                                // retry still passes `clearDraftRev` to clean up SQLite atomically.
+                                // Editor was optimistically cleared on this attempt and is not being
+                                // restored (either newer files were staged, or the user changed
+                                // composer mode/text—e.g. tapped Reply in the empty editor—while
+                                // this retry was in flight). Keep `restoredClearedEditor = true`
+                                // with `retryOwnerClearDraftRev` so the next retry still passes
+                                // `clearDraftRev` (SQLite's `IfRev` deletes the orphaned caption
+                                // if untouched, or safely no-ops if a newer draft was saved).
                                 remaining[ownerIdx] = owner.withPreservedContext(
                                     caption: owner.preservedCaption,
                                     replyToId: owner.preservedReplyToId,
@@ -3092,12 +3098,14 @@ public final class MessengerStore {
                     {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         if consumeRestoredDraft,
-                           let expectedRev = postClearRetryRev,
-                           (threadDraftRevisions[draftKey] ?? 0) == expectedRev,
                            let ownerIdx = remaining.firstIndex(where: { $0.id == draftOwnerId })
                         {
                             let owner = remaining[ownerIdx]
-                            if !hasNewerStaged,
+                            let draftUnchanged = postClearRetryRev.map {
+                                (threadDraftRevisions[draftKey] ?? 0) == $0
+                            } ?? false
+                            if draftUnchanged,
+                               !hasNewerStaged,
                                let restoredText = owner.preservedCaption,
                                !restoredText.isEmpty
                             {
