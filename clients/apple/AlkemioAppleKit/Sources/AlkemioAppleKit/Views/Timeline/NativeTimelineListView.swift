@@ -382,6 +382,9 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         scrollView.onDidMoveToWindow = { [weak coordinator = context.coordinator] in
             coordinator?.flushDeferredReadReceiptIfActive()
         }
+        scrollView.onUserScrollWheel = { [weak coordinator = context.coordinator] in
+            coordinator?.handleUserScrollInterrupt()
+        }
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
@@ -425,12 +428,18 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
     private final class TimelineNSScrollView: NSScrollView {
         var onDidMoveToWindow: (() -> Void)?
+        var onUserScrollWheel: (() -> Void)?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if window != nil {
                 onDidMoveToWindow?()
             }
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            onUserScrollWheel?()
+            super.scrollWheel(with: event)
         }
     }
 
@@ -557,6 +566,16 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             notifyReachedBottom()
         }
 
+        func handleUserScrollInterrupt() {
+            guard programmaticScrollDepth == 0 else { return }
+            if programmaticAnimationCount > 0 || isAnimatingTailFollow {
+                invalidateInFlightAnimations()
+            }
+            if !isCurrentlyAtBottom() {
+                hasDeferredReadReceiptWhileInactive = false
+            }
+        }
+
         private func notifyLoadOlderHistory() {
             parent.onLoadOlderHistory(parent.roomId, parent.roomSelectionEpoch, parent.sessionEpoch)
         }
@@ -673,6 +692,15 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     self.hasDeferredReadReceiptWhileInactive = false
                 }
             }
+            let didLiveScrollToken = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didLiveScrollNotification,
+                object: scrollView,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleUserScrollInterrupt()
+                }
+            }
             let endLiveScrollToken = NotificationCenter.default.addObserver(
                 forName: NSScrollView.didEndLiveScrollNotification,
                 object: scrollView,
@@ -689,7 +717,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     }
                 }
             }
-            observers = [boundsToken, frameToken, appActiveToken, windowKeyToken, windowMainToken, windowOcclusionToken, liveScrollToken, endLiveScrollToken]
+            observers = [boundsToken, frameToken, appActiveToken, windowKeyToken, windowMainToken, windowOcclusionToken, liveScrollToken, didLiveScrollToken, endLiveScrollToken]
         }
 
         private func buildEntries(from view: NativeTimelineListView<RowContent>) -> [TimelineListEntry] {
@@ -983,10 +1011,11 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 tv.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count))
             }
             tv.layoutSubtreeIfNeeded()
-            if wasAtBottom {
+            if wasAtBottom && !isUserLiveScrolling && programmaticAnimationCount == 0 {
                 let bounds = scrollBounds()
                 setOffsetY(TimelineViewportPlanner.bottomOffsetY(minOffsetY: bounds.minOffsetY, maxOffsetY: bounds.maxOffsetY), animated: false)
-            } else if let match = TimelineViewportPlanner.resolveSurvivingAnchor(candidates: anchors, in: parent.rows.map(\.item)) {
+            } else if programmaticAnimationCount == 0,
+                      let match = TimelineViewportPlanner.resolveSurvivingAnchor(candidates: anchors, in: parent.rows.map(\.item)) {
                 let rowIdx = entryIndex(forMessageIndex: match.newIndex)
                 if rowIdx < entries.count {
                     let bounds = scrollBounds()
@@ -1036,7 +1065,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         }
                         tv.layoutSubtreeIfNeeded()
                     }
-                    if wasAtBottom {
+                    if wasAtBottom && !self.isUserLiveScrolling && self.programmaticAnimationCount == 0 {
                         let bounds = self.scrollBounds()
                         self.setOffsetY(
                             TimelineViewportPlanner.bottomOffsetY(
@@ -1045,7 +1074,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                             ),
                             animated: false
                         )
-                    } else if let match = TimelineViewportPlanner.resolveSurvivingAnchor(
+                    } else if self.programmaticAnimationCount == 0,
+                              let match = TimelineViewportPlanner.resolveSurvivingAnchor(
                         candidates: anchors,
                         in: self.parent.rows.map(\.item)
                     ) {
@@ -1678,7 +1708,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
 
         private func isUserInteractingWithScrollView() -> Bool {
             guard let cv = collectionView else { return false }
-            return cv.isDragging || cv.isTracking || cv.isDecelerating
+            return cv.isDragging || cv.isDecelerating
         }
 
         func flushDeferredReadReceiptIfActive() {
@@ -2253,7 +2283,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                             wasAtBottom: wasAtBottom,
                             programmaticAnimationCount: programmaticAnimationCount,
                             isAnimatingTailFollow: isAnimatingTailFollow,
-                            isUserDragging: cv.isDragging || cv.isTracking || cv.isDecelerating
+                            isUserDragging: cv.isDragging || cv.isDecelerating
                         ) {
                             let shouldAnimate = TimelineViewportPlanner.shouldAnimateTailAppend(
                                 hasCompletedInitialPositioning: hasCompletedInitialPositioning,
