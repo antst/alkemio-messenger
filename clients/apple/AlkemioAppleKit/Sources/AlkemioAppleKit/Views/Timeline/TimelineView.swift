@@ -55,6 +55,10 @@ public struct TimelineView: View {
     @State private var scrollViewportHeight: CGFloat = 0
     @State private var paginationAnchor: PaginationAnchor?
     @State private var nativeScrollViewRef = TimelineNativeScrollViewRef()
+    /// Monotonic counter incremented on every user/programmatic scroll intent (reply jump,
+    /// jump-to-bottom, unread-divider snap, room/session change, or manual scroll) so a deferred
+    /// pagination pixel correction can never override a newer viewport position in the same room.
+    @State private var viewportIntentGeneration: UInt64 = 0
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
     @State private var pendingResetTarget: (roomId: String, sessionEpoch: UInt64)?
 
@@ -484,6 +488,7 @@ public struct TimelineView: View {
                 {
                     // Reader scrolled before the older page prepended: cancel restore.
                     paginationAnchor = nil
+                    viewportIntentGeneration &+= 1
                 }
             }
             .defaultScrollAnchor(.bottom)
@@ -491,6 +496,7 @@ public struct TimelineView: View {
             .onChange(of: store.selectedRoomId) { _, _ in
                 pendingDeleteTarget = nil
                 paginationAnchor = nil
+                viewportIntentGeneration &+= 1
                 visibleRowIds.removeAll()
                 visibleRowFrames.removeAll()
                 nativeScrollViewRef.scrollView = nil
@@ -498,6 +504,7 @@ public struct TimelineView: View {
             .onChange(of: store.sessionEpoch) { _, _ in
                 pendingDeleteTarget = nil
                 paginationAnchor = nil
+                viewportIntentGeneration &+= 1
                 visibleRowIds.removeAll()
                 visibleRowFrames.removeAll()
                 nativeScrollViewRef.scrollView = nil
@@ -524,14 +531,20 @@ public struct TimelineView: View {
                     let adjustmentGuard = DeferredScrollAdjustmentGuard(
                         expectedRoomId: room.id,
                         expectedSessionEpoch: store.sessionEpoch,
-                        expectedScrollView: scrollRef.scrollView
+                        expectedScrollView: scrollRef.scrollView,
+                        expectedViewportIntentGeneration: viewportIntentGeneration,
+                        expectedOriginY: scrollRef.currentOriginY
                     )
                     Task { @MainActor in
-                        guard adjustmentGuard.shouldApply(
-                            currentRoomId: store.selectedRoomId,
-                            currentSessionEpoch: store.sessionEpoch,
-                            currentScrollView: scrollRef.scrollView
-                        ) else { return }
+                        guard store.scrollToMessageId == nil,
+                              adjustmentGuard.shouldApply(
+                                  currentRoomId: store.selectedRoomId,
+                                  currentSessionEpoch: store.sessionEpoch,
+                                  currentScrollView: scrollRef.scrollView,
+                                  currentViewportIntentGeneration: viewportIntentGeneration,
+                                  currentOriginY: scrollRef.currentOriginY
+                              )
+                        else { return }
                         scrollRef.adjustVerticalOffset(forDesiredMinYAfterTopAlign: capturedMinY)
                     }
                 }
@@ -570,6 +583,7 @@ public struct TimelineView: View {
                 if !isAtBottom && hasCompletedInitialPositioningForRoomId == room.id {
                     scrollToBottomButton(unreadCount: room.unreadCount) {
                         paginationAnchor = nil
+                        viewportIntentGeneration &+= 1
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo(Self.bottomAnchorId, anchor: .bottom)
                         }
@@ -607,6 +621,8 @@ public struct TimelineView: View {
             }
             .onChange(of: store.scrollToMessageId) { _, targetId in
                 if let targetId {
+                    paginationAnchor = nil
+                    viewportIntentGeneration &+= 1
                     withAnimation(.easeInOut(duration: 0.2)) {
                         proxy.scrollTo(targetId, anchor: .center)
                     }
@@ -627,6 +643,7 @@ public struct TimelineView: View {
                    store.scrollToMessageId == nil,
                    store.unreadDividerBeforeEventId == nil
                 {
+                    viewportIntentGeneration &+= 1
                     withAnimation(.easeOut(duration: 0.15)) {
                         proxy.scrollTo(Self.bottomAnchorId, anchor: .bottom)
                     }
@@ -723,6 +740,7 @@ public struct TimelineView: View {
 
     private func snapToUnreadDivider(proxy: ScrollViewProxy, roomId: String) {
         snappedUnreadDividerForRoomId = roomId
+        viewportIntentGeneration &+= 1
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
@@ -2078,34 +2096,47 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
 #endif
 
 /// Guards a deferred native scroll-view pixel adjustment so a rapid room switch, session
-/// transition, or scroll-view replacement can never apply an old room's offset delta to a
-/// newly opened conversation.
+/// transition, scroll-view replacement, or any newer user/programmatic scroll in the same room
+/// (reply jump, jump-to-bottom, unread-divider snap, or manual scroll) can never be overridden.
 public struct DeferredScrollAdjustmentGuard {
     public let expectedRoomId: String
     public let expectedSessionEpoch: UInt64
     public weak var expectedScrollView: AnyObject?
+    public let expectedViewportIntentGeneration: UInt64
+    public let expectedOriginY: CGFloat?
 
     public init(
         expectedRoomId: String,
         expectedSessionEpoch: UInt64,
-        expectedScrollView: AnyObject?
+        expectedScrollView: AnyObject?,
+        expectedViewportIntentGeneration: UInt64 = 0,
+        expectedOriginY: CGFloat? = nil
     ) {
         self.expectedRoomId = expectedRoomId
         self.expectedSessionEpoch = expectedSessionEpoch
         self.expectedScrollView = expectedScrollView
+        self.expectedViewportIntentGeneration = expectedViewportIntentGeneration
+        self.expectedOriginY = expectedOriginY
     }
 
     public func shouldApply(
         currentRoomId: String?,
         currentSessionEpoch: UInt64,
-        currentScrollView: AnyObject?
+        currentScrollView: AnyObject?,
+        currentViewportIntentGeneration: UInt64 = 0,
+        currentOriginY: CGFloat? = nil,
+        originTolerance: CGFloat = 2.0
     ) -> Bool {
         guard let expected = expectedScrollView,
               let current = currentScrollView,
               expected === current,
               currentRoomId == expectedRoomId,
-              currentSessionEpoch == expectedSessionEpoch
+              currentSessionEpoch == expectedSessionEpoch,
+              currentViewportIntentGeneration == expectedViewportIntentGeneration
         else { return false }
+        if let expectedY = expectedOriginY, let currentY = currentOriginY {
+            guard abs(currentY - expectedY) <= originTolerance else { return false }
+        }
         return true
     }
 }
@@ -2117,6 +2148,10 @@ public struct DeferredScrollAdjustmentGuard {
 private final class TimelineNativeScrollViewRef {
     #if os(macOS)
     weak var scrollView: NSScrollView?
+
+    var currentOriginY: CGFloat? {
+        scrollView?.contentView.bounds.origin.y
+    }
 
     func adjustVerticalOffset(forDesiredMinYAfterTopAlign desiredMinY: CGFloat) {
         guard let scrollView, let docView = scrollView.documentView else { return }
@@ -2134,6 +2169,10 @@ private final class TimelineNativeScrollViewRef {
     }
     #else
     weak var scrollView: UIScrollView?
+
+    var currentOriginY: CGFloat? {
+        scrollView?.contentOffset.y
+    }
 
     func adjustVerticalOffset(forDesiredMinYAfterTopAlign desiredMinY: CGFloat) {
         guard let scrollView else { return }

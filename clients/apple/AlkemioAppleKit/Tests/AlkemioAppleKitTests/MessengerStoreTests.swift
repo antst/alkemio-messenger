@@ -7087,21 +7087,111 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.composerText, "Important caption", "Storage error on retry must keep restored caption")
         mockClient.roomMembershipGenError = nil
 
-        // Finding #7: DeferredScrollAdjustmentGuard cancels stale pixel corrections on room switch,
-        // session epoch change, scroll-view replacement, or deallocation.
+        // Round 9 Finding #5: Failed attachment batch captured at gen=1 where follow-up lookup
+        // throws must pin `preservedMembershipGen = 1`, so after room resets to gen=2, retry
+        // discards the stale gen=1 batch (and cleans up its temp file) instead of sending into gen=2!
+        mockClient.sentMediaRequests.removeAll()
+        let tempStaleGen1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r9-stale-gen1-\(UUID().uuidString).txt")
+        try Data("stale-gen-1".utf8).write(to: tempStaleGen1)
+        defer { try? FileManager.default.removeItem(at: tempStaleGen1) }
+
+        for att in store.stagedAttachments(roomId: "room-a") {
+            store.removeStagedAttachment(id: att.id)
+        }
+        store.onComposerTextChanged("Gen 1 caption")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: tempStaleGen1, isTemporary: true)],
+            targetRoomId: "room-a",
+            threadRootId: nil
+        )
+        let gen1FailGate = AsyncGate()
+        mockClient.sendMediaGate = gen1FailGate
+        mockClient.sendMediaError = FfiError.Network(message: "post-reset reject")
+        defer { Task { await gen1FailGate.release() } }
+        let gen1FailTask = Task { await store.submitComposerMessage() }
+        await gen1FailGate.waitUntilEntered()
+        // Simulate transient storage error on the follow-up `isRoomMembershipStillValid` lookup!
+        mockClient.roomMembershipGenError = FfiError.Storage(message: "transient busy")
+        mockClient.sendMediaGate = nil
+        await gen1FailGate.release()
+        await gen1FailTask.value
+        mockClient.sendMediaError = nil
+        mockClient.roomMembershipGenError = nil
+
+        let restagedAfterBusy = store.stagedAttachments(roomId: "room-a")
+        XCTAssertEqual(restagedAfterBusy.count, 1)
+        XCTAssertEqual(restagedAfterBusy[0].preservedMembershipGen, 1)
+
+        // Room now resets to gen=2; retrying MUST discard stale gen=1 batch without sending!
+        mockClient.membershipGenByRoomId["room-a"] = 2
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 0, "Stale gen=1 batch must never send into gen=2 room")
+        XCTAssertTrue(store.stagedAttachments(roomId: "room-a").isEmpty, "Stale gen=1 batch must be discarded on retry")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempStaleGen1.path), "Stale gen=1 temp file must be deleted")
+
+        // Finding #7 & Round 9 Finding #6: DeferredScrollAdjustmentGuard cancels stale pixel
+        // corrections on room switch, session epoch change, scroll-view replacement, deallocation,
+        // same-room reply-jump/jump-to-bottom (`viewportIntentGeneration`), or manual scroll (`originY`).
         var scrollViewA: NSObject? = NSObject()
         let scrollViewB = NSObject()
         let guardObj = DeferredScrollAdjustmentGuard(
             expectedRoomId: "room-a",
             expectedSessionEpoch: 3,
-            expectedScrollView: scrollViewA
+            expectedScrollView: scrollViewA,
+            expectedViewportIntentGeneration: 7,
+            expectedOriginY: 420.0
         )
-        XCTAssertTrue(guardObj.shouldApply(currentRoomId: "room-a", currentSessionEpoch: 3, currentScrollView: scrollViewA))
-        XCTAssertFalse(guardObj.shouldApply(currentRoomId: "room-b", currentSessionEpoch: 3, currentScrollView: scrollViewA))
-        XCTAssertFalse(guardObj.shouldApply(currentRoomId: "room-a", currentSessionEpoch: 4, currentScrollView: scrollViewA))
-        XCTAssertFalse(guardObj.shouldApply(currentRoomId: "room-a", currentSessionEpoch: 3, currentScrollView: scrollViewB))
+        XCTAssertTrue(guardObj.shouldApply(
+            currentRoomId: "room-a",
+            currentSessionEpoch: 3,
+            currentScrollView: scrollViewA,
+            currentViewportIntentGeneration: 7,
+            currentOriginY: 420.5
+        ))
+        XCTAssertFalse(guardObj.shouldApply(
+            currentRoomId: "room-b",
+            currentSessionEpoch: 3,
+            currentScrollView: scrollViewA,
+            currentViewportIntentGeneration: 7,
+            currentOriginY: 420.0
+        ))
+        XCTAssertFalse(guardObj.shouldApply(
+            currentRoomId: "room-a",
+            currentSessionEpoch: 4,
+            currentScrollView: scrollViewA,
+            currentViewportIntentGeneration: 7,
+            currentOriginY: 420.0
+        ))
+        XCTAssertFalse(guardObj.shouldApply(
+            currentRoomId: "room-a",
+            currentSessionEpoch: 3,
+            currentScrollView: scrollViewB,
+            currentViewportIntentGeneration: 7,
+            currentOriginY: 420.0
+        ))
+        XCTAssertFalse(guardObj.shouldApply(
+            currentRoomId: "room-a",
+            currentSessionEpoch: 3,
+            currentScrollView: scrollViewA,
+            currentViewportIntentGeneration: 8,
+            currentOriginY: 420.0
+        ), "Same-room reply jump or jump-to-bottom must cancel pending deferred pixel correction")
+        XCTAssertFalse(guardObj.shouldApply(
+            currentRoomId: "room-a",
+            currentSessionEpoch: 3,
+            currentScrollView: scrollViewA,
+            currentViewportIntentGeneration: 7,
+            currentOriginY: 500.0
+        ), "Manual scroll before deferred task runs must cancel pending deferred pixel correction")
         scrollViewA = nil
-        XCTAssertFalse(guardObj.shouldApply(currentRoomId: "room-a", currentSessionEpoch: 3, currentScrollView: nil))
+        XCTAssertFalse(guardObj.shouldApply(
+            currentRoomId: "room-a",
+            currentSessionEpoch: 3,
+            currentScrollView: nil,
+            currentViewportIntentGeneration: 7,
+            currentOriginY: 420.0
+        ))
 
         await store.signOut()
     }

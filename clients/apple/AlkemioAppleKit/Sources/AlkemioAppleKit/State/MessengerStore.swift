@@ -45,6 +45,10 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
     /// Marks items belonging to a previously failed send batch so retrying that batch never
     /// sweeps up newer files staged for the current composer draft.
     public let isFailedRetry: Bool
+    /// Original Rust SQLite room `membership_gen` captured when this failed batch was first
+    /// submitted. Pinned across retries so a transient lookup error can never allow an old
+    /// failed batch to send into a reset/rejoined conversation.
+    public let preservedMembershipGen: Int64?
 
     public var isImage: Bool {
         mimeType.hasPrefix("image/")
@@ -65,7 +69,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         preservedThreadRootId: String? = nil,
         preservedMentionUserIds: [String] = [],
         preservedMentionRoom: Bool = false,
-        isFailedRetry: Bool = false
+        isFailedRetry: Bool = false,
+        preservedMembershipGen: Int64? = nil
     ) {
         self.id = id
         self.fileURL = fileURL
@@ -78,6 +83,7 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         self.preservedMentionUserIds = preservedMentionUserIds
         self.preservedMentionRoom = preservedMentionRoom
         self.isFailedRetry = isFailedRetry
+        self.preservedMembershipGen = preservedMembershipGen
     }
 
     public func withPreservedContext(
@@ -86,7 +92,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         threadRootId: String? = nil,
         mentionUserIds: [String] = [],
         mentionRoom: Bool = false,
-        isFailedRetry: Bool = true
+        isFailedRetry: Bool = true,
+        membershipGen: Int64? = nil
     ) -> StagedAttachment {
         StagedAttachment(
             id: id,
@@ -99,7 +106,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
             preservedThreadRootId: threadRootId,
             preservedMentionUserIds: mentionUserIds,
             preservedMentionRoom: mentionRoom,
-            isFailedRetry: isFailedRetry
+            isFailedRetry: isFailedRetry,
+            preservedMembershipGen: membershipGen ?? preservedMembershipGen
         )
     }
 }
@@ -2047,15 +2055,35 @@ public final class MessengerStore {
 
         // Validate room membership BEFORE removing staged attachments or clearing any composer
         // text / durable draft so a transient storage error preserves the entire batch intact.
+        // Validate room membership BEFORE removing staged attachments or clearing any composer
+        // text / durable draft so a transient storage error preserves the entire batch intact.
+        // For preserved-context retries, also enforce the batch's original `preservedMembershipGen`
+        // so a previously failed batch can NEVER cross a room reset/rejoin on retry.
         var precheckedBatchMembershipGen: Int64?
         if !peekedStaged.isEmpty {
+            let pinnedRetryGen = peekedStaged
+                .filter(\.hasPreservedSendContext)
+                .compactMap(\.preservedMembershipGen)
+                .first
             do {
-                guard let gen = try client.roomMembershipGen(roomUuid: roomId) else {
+                guard let currentGen = try client.roomMembershipGen(roomUuid: roomId) else {
                     let discarded = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
                     cleanupTempAttachments(discarded)
+                    restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
                     return
                 }
-                precheckedBatchMembershipGen = gen
+                if let pinnedRetryGen, currentGen != pinnedRetryGen {
+                    let currentList = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
+                    let staleFailed = currentList.filter(\.hasPreservedSendContext)
+                    let newerDraftAttachments = currentList.filter { !$0.hasPreservedSendContext }
+                    if !newerDraftAttachments.isEmpty {
+                        stagedAttachmentsByRoom[scopeKey] = newerDraftAttachments
+                    }
+                    cleanupTempAttachments(staleFailed)
+                    restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
+                    return
+                }
+                precheckedBatchMembershipGen = pinnedRetryGen ?? currentGen
             } catch {
                 errorBanner = describeError(error)
                 return
@@ -2265,7 +2293,8 @@ public final class MessengerStore {
                                 threadRootId: threadRoot,
                                 mentionUserIds: preservedMentionUsers,
                                 mentionRoom: preservedMentionRm,
-                                isFailedRetry: true
+                                isFailedRetry: true,
+                                membershipGen: batchMembershipGen
                             )
                             if remaining.count > 1 {
                                 for j in 1..<remaining.count {
@@ -2275,7 +2304,8 @@ public final class MessengerStore {
                                         threadRootId: threadRoot,
                                         mentionUserIds: remaining[j].preservedMentionUserIds,
                                         mentionRoom: remaining[j].preservedMentionRoom,
-                                        isFailedRetry: true
+                                        isFailedRetry: true,
+                                        membershipGen: batchMembershipGen
                                     )
                                 }
                             }
@@ -2756,15 +2786,35 @@ public final class MessengerStore {
         let peekedStaged = stagedAttachmentsByRoom[scopeKey] ?? []
         guard !text.isEmpty || !peekedStaged.isEmpty else { return }
 
+        // Validate room membership BEFORE removing staged attachments or clearing any composer
+        // text / durable draft so a transient storage error preserves the entire batch intact.
+        // For preserved-context retries, also enforce the batch's original `preservedMembershipGen`
+        // so a previously failed batch can NEVER cross a room reset/rejoin on retry.
         var precheckedBatchMembershipGen: Int64?
         if !peekedStaged.isEmpty {
+            let pinnedRetryGen = peekedStaged
+                .filter(\.hasPreservedSendContext)
+                .compactMap(\.preservedMembershipGen)
+                .first
             do {
-                guard let gen = try client.roomMembershipGen(roomUuid: roomId) else {
+                guard let currentGen = try client.roomMembershipGen(roomUuid: roomId) else {
                     let discarded = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
                     cleanupTempAttachments(discarded)
+                    restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
                     return
                 }
-                precheckedBatchMembershipGen = gen
+                if let pinnedRetryGen, currentGen != pinnedRetryGen {
+                    let currentList = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
+                    let staleFailed = currentList.filter(\.hasPreservedSendContext)
+                    let newerDraftAttachments = currentList.filter { !$0.hasPreservedSendContext }
+                    if !newerDraftAttachments.isEmpty {
+                        stagedAttachmentsByRoom[scopeKey] = newerDraftAttachments
+                    }
+                    cleanupTempAttachments(staleFailed)
+                    restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
+                    return
+                }
+                precheckedBatchMembershipGen = pinnedRetryGen ?? currentGen
             } catch {
                 errorBanner = describeError(error)
                 return
@@ -2949,7 +2999,8 @@ public final class MessengerStore {
                                 caption: preservedCap,
                                 mentionUserIds: preservedMentionUsers,
                                 mentionRoom: preservedMentionRm,
-                                isFailedRetry: true
+                                isFailedRetry: true,
+                                membershipGen: batchMembershipGen
                             )
                             if remaining.count > 1 {
                                 for j in 1..<remaining.count {
@@ -2957,7 +3008,8 @@ public final class MessengerStore {
                                         caption: remaining[j].preservedCaption,
                                         mentionUserIds: remaining[j].preservedMentionUserIds,
                                         mentionRoom: remaining[j].preservedMentionRoom,
-                                        isFailedRetry: true
+                                        isFailedRetry: true,
+                                        membershipGen: batchMembershipGen
                                     )
                                 }
                             }
