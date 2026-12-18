@@ -5871,16 +5871,15 @@ impl MessengerEngine {
     pub async fn set_room_pinned(&self, room_id: RoomId, pinned: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
         rt.matrix.set_room_pinned(room_id, pinned).await?;
-        if let Some(mut room) = rt.store.get_room(room_id)? {
-            room.is_pinned = pinned;
-            rt.store.upsert_room(&room)?;
-            if let Ok((reset_epoch, all)) =
+        if self.ensure_same_runtime(&rt).await.is_ok()
+            && rt.store.set_room_pinned(room_id, pinned)?.is_some()
+            && !rt.store.is_retired()
+            && let Ok((reset_epoch, all)) =
                 rt.store.list_conversations_fenced(&ChatFilter::All, false)
-            {
-                let _ =
-                    self.events
-                        .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
-            }
+        {
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
         }
         Ok(())
     }
@@ -5888,16 +5887,15 @@ impl MessengerEngine {
     pub async fn set_room_archived(&self, room_id: RoomId, archived: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
         rt.matrix.set_room_archived(room_id, archived).await?;
-        if let Some(mut room) = rt.store.get_room(room_id)? {
-            room.is_archived = archived;
-            rt.store.upsert_room(&room)?;
-            if let Ok((reset_epoch, all)) =
+        if self.ensure_same_runtime(&rt).await.is_ok()
+            && rt.store.set_room_archived(room_id, archived)?.is_some()
+            && !rt.store.is_retired()
+            && let Ok((reset_epoch, all)) =
                 rt.store.list_conversations_fenced(&ChatFilter::All, false)
-            {
-                let _ =
-                    self.events
-                        .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
-            }
+        {
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
         }
         Ok(())
     }

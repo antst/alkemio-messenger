@@ -3214,6 +3214,72 @@ impl LocalStore {
         Ok(Some(room))
     }
 
+    /// Atomically updates `is_pinned` inside a single SQLite transaction without overwriting
+    /// concurrent changes to `is_marked_unread`, `is_muted`, `unread_count`, or `summary_json`.
+    pub fn set_room_pinned(
+        &self,
+        room_id: RoomId,
+        pinned: bool,
+    ) -> DomainResult<Option<RoomSummary>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some(raw): Option<String> = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        room.is_pinned = pinned;
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE rooms SET is_pinned = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![pinned as i64, updated_json, now_ms(), room_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(room))
+    }
+
+    /// Atomically updates `is_archived` inside a single SQLite transaction without overwriting
+    /// concurrent changes to `is_marked_unread`, `is_muted`, `unread_count`, or `summary_json`.
+    pub fn set_room_archived(
+        &self,
+        room_id: RoomId,
+        archived: bool,
+    ) -> DomainResult<Option<RoomSummary>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some(raw): Option<String> = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        room.is_archived = archived;
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE rooms SET is_archived = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![archived as i64, updated_json, now_ms(), room_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(room))
+    }
+
     /// Returns the current `membership_gen` for `room_id`, or `None` if the room is not in `rooms`.
     pub fn room_membership_gen(&self, room_id: RoomId) -> DomainResult<Option<i64>> {
         let conn = self.lock()?;
@@ -12517,6 +12583,31 @@ mod tests {
         // Preserved across Sliding Sync tick.
         store.sync_rooms(&[room.clone()]).unwrap();
         assert!(store.get_room(room_id).unwrap().unwrap().is_marked_unread);
+
+        // Round 76 Finding #2: Atomic pin & archive mutations preserve `is_marked_unread`,
+        // `is_muted`, and `marked_unread_rev` without clobbering concurrent unread marks.
+        let fence_before_pin = store.room_marked_unread_fence(room_id).unwrap();
+        store.set_room_muted(room_id, true).unwrap();
+        let pinned = store.set_room_pinned(room_id, true).unwrap().unwrap();
+        assert!(pinned.is_pinned);
+        assert!(pinned.is_muted);
+        assert!(pinned.is_marked_unread);
+        assert_eq!(
+            store.room_marked_unread_fence(room_id).unwrap(),
+            fence_before_pin
+        );
+        let archived = store.set_room_archived(room_id, true).unwrap().unwrap();
+        assert!(archived.is_archived);
+        assert!(archived.is_pinned);
+        assert!(archived.is_muted);
+        assert!(archived.is_marked_unread);
+        assert_eq!(
+            store.room_marked_unread_fence(room_id).unwrap(),
+            fence_before_pin
+        );
+        store.set_room_archived(room_id, false).unwrap();
+        store.set_room_pinned(room_id, false).unwrap();
+        store.set_room_muted(room_id, false).unwrap();
 
         // Auto-cleared when confirmed read receipt is persisted.
         let read = store
