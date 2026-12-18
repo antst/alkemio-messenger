@@ -1643,11 +1643,17 @@ public final class MessengerStore {
     /// Preserves the unread divider and delivered notifications if `client.markRead(...)` fails
     /// OR if a newer unread message arrives while `markRead` for an older tail is in flight,
     /// while ensuring a late ack for an older event never resurrects an already-cleared divider.
-    public func markCurrentRoomReadIfNeeded(force: Bool = false) async {
+    public func markCurrentRoomReadIfNeeded(force: Bool = false, upToEventId: String? = nil) async {
         guard let roomId = selectedRoomId else { return }
         let isMarkedUnread = selectedRoom?.isMarkedUnread ?? false
-        guard let newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent }) else {
-            if isMarkedUnread, let client {
+        let newest: FfiTimelineItem?
+        if let upToEventId {
+            newest = timeline.first(where: { $0.roomId == roomId && $0.id == upToEventId && $0.sendState == .sent })
+        } else {
+            newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })
+        }
+        guard let newest else {
+            if upToEventId == nil, isMarkedUnread, let client {
                 try? await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
                 refreshCachedRooms(reconcileActiveRoomReadState: false)
             }

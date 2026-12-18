@@ -8817,6 +8817,123 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testWPM3bRound64PinnedBottomReadReceiptAndSameRoomAnimationEpochInvalidation() async {
+        // Finding #1: Queued bottom receipt pinned to `evt-1` MUST NOT advance to a newly
+        // arrived unseen `evt-2` before the user has actually scrolled to `evt-2`.
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-pin",
+                matrixRoomId: "!room-pin:alkem.io",
+                kind: .group,
+                title: "Pinned Read Room",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 2,
+                highlightCount: 0,
+                lastMessageId: "evt-2",
+                lastMessagePreview: "New unseen message",
+                lastMessageTsMs: 2_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+        mockClient.timelines["room-pin"] = [
+            FfiTimelineItem(
+                id: "evt-1",
+                matrixEventId: "$evt-1",
+                roomId: "room-pin",
+                senderId: "peer-1",
+                senderName: "Peer",
+                timestampMs: 1_000,
+                bodyPlain: "Seen message",
+                bodyHtml: nil,
+                richBlocks: [],
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            ),
+            FfiTimelineItem(
+                id: "evt-2",
+                matrixEventId: "$evt-2",
+                roomId: "room-pin",
+                senderId: "peer-1",
+                senderName: "Peer",
+                timestampMs: 2_000,
+                bodyPlain: "Unseen message arrived while queued",
+                bodyHtml: nil,
+                richBlocks: [],
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            )
+        ]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-r64-pin-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom("room-pin")
+        await Task.yield()
+
+        await store.markCurrentRoomReadIfNeeded(upToEventId: "evt-1")
+        XCTAssertEqual(mockClient.markedReadCalls.count, 1)
+        XCTAssertEqual(
+            mockClient.markedReadCalls.last?.eventId,
+            "evt-1",
+            "Pinned bottom receipt must mark evt-1 read and never advance past it to unseen evt-2"
+        )
+
+        // Unknown / redacted pinned ID must be a no-op (never silently fall back to evt-2).
+        await store.markCurrentRoomReadIfNeeded(upToEventId: "evt-missing")
+        XCTAssertEqual(mockClient.markedReadCalls.count, 1)
+
+        // Explicit unpinned force-read (e.g. scroll-to-bottom button) advances to latest evt-2.
+        await store.markCurrentRoomReadIfNeeded(force: true)
+        XCTAssertEqual(mockClient.markedReadCalls.count, 2)
+        XCTAssertEqual(mockClient.markedReadCalls.last?.eventId, "evt-2")
+
+        // Finding #4: Same-room newer viewport command invalidates earlier in-flight jump completion.
+        let earlierJumpEpoch: UInt64 = 1
+        let newerSameRoomJumpEpoch: UInt64 = earlierJumpEpoch &+ 1
+        XCTAssertFalse(
+            TimelineViewportPlanner.isAnimationCompletionValid(
+                capturedEpoch: earlierJumpEpoch,
+                currentEpoch: newerSameRoomJumpEpoch
+            ),
+            "Newer jump in the same room must invalidate older in-flight jump completion"
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.isAnimationCompletionValid(
+                capturedEpoch: newerSameRoomJumpEpoch,
+                currentEpoch: newerSameRoomJumpEpoch
+            )
+        )
+
+        await store.signOut()
+    }
 }
 
 @MainActor

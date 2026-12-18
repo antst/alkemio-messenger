@@ -343,7 +343,7 @@ public struct TimelineView: View {
                 isViewportAtBottom = atBottom
                 positionedRoomId = isPositioned ? reportedRoomId : nil
             },
-            onReachedBottom: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch in
+            onReachedBottom: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch, reportedNewestSentEventId in
                 guard store.selectedRoomId == reportedRoomId,
                       store.roomSelectionEpoch == reportedSelectionEpoch,
                       store.sessionEpoch == reportedSessionEpoch
@@ -353,7 +353,7 @@ public struct TimelineView: View {
                           store.roomSelectionEpoch == reportedSelectionEpoch,
                           store.sessionEpoch == reportedSessionEpoch
                     else { return }
-                    await store.markCurrentRoomReadIfNeeded()
+                    await store.markCurrentRoomReadIfNeeded(upToEventId: reportedNewestSentEventId)
                 }
             },
             rowContent: { row in
