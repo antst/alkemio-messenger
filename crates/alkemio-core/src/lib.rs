@@ -1252,14 +1252,6 @@ pub struct MessengerEngine {
     auth_seq: Arc<AtomicU64>,
     /// Set atomically once terminal `shutdown()` / `force_shutdown()` commits.
     shut_down: Arc<AtomicBool>,
-    /// Lock-free ADR-0008-style SQLite commit gate (`AtomicUsize`). Never blocks
-    /// `force_shutdown()` ("Quit Anyway") or graceful shutdown deadlines even during a stalled
-    /// SQLite WAL checkpoint, while rejecting uncommitted read commits once closed.
-    read_commit_gate: Arc<alkemio_store::SqliteCommitGate>,
-    /// Pure in-memory leaf lock (`false` = open, `true` = closed) wrapping ONLY the ~100ns
-    /// `broadcast::Sender::send()` (zero SQLite, zero disk I/O, zero network, zero `.await`) so
-    /// no `RoomsUpdated` event can ever be broadcast after `force_shutdown()` returns.
-    event_gate: Arc<StdMutex<bool>>,
     /// Broadcast signal set to `true` on terminal shutdown / `force_shutdown()` so in-flight
     /// background lookups (e.g. `actor_avatar_mxc`) abort immediately without holding engine refs.
     shutdown_tx: Arc<watch::Sender<bool>>,
@@ -1448,8 +1440,6 @@ impl MessengerEngine {
             pending_auth: Arc::new(RwLock::new(None)),
             auth_seq: Arc::new(AtomicU64::new(0)),
             shut_down: Arc::new(AtomicBool::new(false)),
-            read_commit_gate: Arc::new(alkemio_store::SqliteCommitGate::new()),
-            event_gate: Arc::new(StdMutex::new(false)),
             shutdown_tx: Arc::new(watch::channel(false).0),
             closing_login_waiters: Arc::new(AtomicUsize::new(0)),
             active_login_exchanges: Arc::new(watch::channel(0).0),
@@ -2011,6 +2001,7 @@ impl MessengerEngine {
                 }
                 let prev = rt_guard.replace(rt.clone());
                 if let Some(ref prev_rt) = prev {
+                    prev_rt.store.retire_lock_free();
                     let _ = prev_rt.cancel_tx.send_replace(true);
                 }
                 if let Ok(mut guard) = active_store.write() {
@@ -2729,8 +2720,16 @@ impl MessengerEngine {
         if let Some(lifecycle_guard) = lifecycle_opt {
             // Synchronous spawn with ZERO `.await` after `shutdown_and_drain()` commits
             // `closed = true`, so cancellation after commit still finishes terminal teardown.
+            // Bound waiting for teardown by the caller's remaining `deadline` (ADR-0008).
             let teardown = self.spawn_terminal_teardown(Some(lifecycle_guard), false, deadline);
-            let _ = teardown.await;
+            match deadline {
+                Some(dl) => {
+                    let _ = tokio::time::timeout_at(dl, teardown).await;
+                }
+                None => {
+                    let _ = teardown.await;
+                }
+            }
         }
         Ok(())
     }
@@ -2768,19 +2767,14 @@ impl MessengerEngine {
     /// detached worker-abort teardown, and returns immediately without joining any locks.
     pub async fn force_shutdown(&self) {
         self.shut_down.store(true, Ordering::Release);
-        self.read_commit_gate.close_lock_free();
         let _ = self.shutdown_tx.send_replace(true);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
-        // Pure in-memory 100ns gate (never held across SQLite/disk/network I/O).
-        {
-            let mut closed = self.event_gate.lock().unwrap_or_else(|e| e.into_inner());
-            *closed = true;
-        }
-        // Interrupt any active SQLite statement/checkpoint without taking `store.lock()`.
+        // Lock-free SQLite retirement (`retired = true` enforced inside `sqlite3_commit_hook` +
+        // `sqlite3_interrupt()`): never blocks on SQLite locks, WAL checkpoints, or subscriber wakers.
         if let Ok(guard) = self.active_store.try_read()
             && let Some(store) = guard.as_ref()
         {
-            store.interrupt();
+            store.retire_lock_free();
         }
         self.tokens.force_shutdown().await;
         drop(self.spawn_terminal_teardown(None, true, None));
@@ -2793,8 +2787,6 @@ impl MessengerEngine {
         deadline: Option<tokio::time::Instant>,
     ) -> JoinHandle<()> {
         let shut_down = self.shut_down.clone();
-        let read_commit_gate = self.read_commit_gate.clone();
-        let event_gate = self.event_gate.clone();
         let shutdown_tx = self.shutdown_tx.clone();
         let pending_auth = self.pending_auth.clone();
         let auth_seq = self.auth_seq.clone();
@@ -2808,18 +2800,12 @@ impl MessengerEngine {
         tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
             shut_down.store(true, Ordering::Release);
-            read_commit_gate.close_lock_free();
             let _ = shutdown_tx.send_replace(true);
             auth_seq.fetch_add(1, Ordering::AcqRel);
-            {
-                let mut closed = event_gate.lock().unwrap_or_else(|e| e.into_inner());
-                *closed = true;
-            }
-            if abort_workers
-                && let Ok(guard) = active_store.try_read()
+            if let Ok(guard) = active_store.try_read()
                 && let Some(store) = guard.as_ref()
             {
-                store.interrupt();
+                store.retire_lock_free();
             }
             if abort_workers {
                 // Forced shutdown ("Quit Anyway") MUST NOT block on `pending_auth.write()`,
@@ -2834,6 +2820,7 @@ impl MessengerEngine {
             let drained_calls = {
                 let mut rt_guard = runtime.write().await;
                 if let Some(prev_rt) = rt_guard.take() {
+                    prev_rt.store.retire_lock_free();
                     let _ = prev_rt.cancel_tx.send_replace(true);
                 }
                 if let Ok(mut guard) = active_store.write() {
@@ -4002,16 +3989,17 @@ impl MessengerEngine {
                 .ok()
                 .flatten()
                 .unwrap_or(event_id);
-            if rt
-                .store
-                .set_room_fully_read_fenced(
-                    room_id,
-                    confirmed_id,
-                    Some(event_id),
-                    marked_unread_fence,
-                )?
-                .is_some()
-            {
+            let updated = match rt.store.set_room_fully_read_fenced(
+                room_id,
+                confirmed_id,
+                Some(event_id),
+                marked_unread_fence,
+            ) {
+                Ok(v) => v,
+                Err(DomainError::Unavailable(_)) if rt.store.is_retired() => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            if updated.is_some() {
                 // Fence room-list broadcast against account replacement (`Arc::ptr_eq`) so a
                 // delayed `mark_read` response from a displaced account can never publish its
                 // room list onto the shared event stream.
@@ -4241,24 +4229,19 @@ impl MessengerEngine {
             }
         }
 
-        // Hold `self.runtime.read()` AND `rt.room_reset_state.lock()` across the single-room
-        // SQLite commit (strict `runtime -> room_reset_state -> store` lock order, zero `.await`
-        // inside) so:
+        // Hold ONLY `rt.room_reset_state.lock()` across the single-room SQLite commit (strict
+        // `room_reset_state -> store` lock order, NEVER holding `self.runtime.read()` across
+        // SQLite so graceful shutdown's `runtime.write()` never stalls behind SQLite):
         // 1. No `begin_room_reset(room_id)` can register between the reset-fence check and SQLite
         //    commit/broadcast.
-        // 2. Concurrent sign-out / account switch / shutdown cannot retire `rt` mid-commit.
-        // 3. `self.read_commit_gate` (lock-free ADR-0008 CAS) aborts uncommitted writes on
-        //    shutdown without EVER blocking `force_shutdown()` on SQLite/WAL checkpoints, and
-        //    pure-RAM `self.event_gate` prevents any `RoomsUpdated` broadcast after shutdown.
+        // 2. Sign-out, account switch, graceful shutdown, and `force_shutdown()` all invoke
+        //    lock-free `store.retire_lock_free()`, enforced atomically inside SQLite `COMMIT` via
+        //    `sqlite3_commit_hook` (no blocking mutexes on shutdown or subscriber wakers).
         let updated = {
-            let active_guard = self.runtime.read().await;
             if self.shut_down.load(Ordering::Acquire)
-                || self.read_commit_gate.is_closed()
+                || rt.store.is_retired()
                 || *rt_cancel.borrow()
                 || *engine_cancel.borrow()
-                || !active_guard
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
             {
                 return Err(cancelled_err());
             }
@@ -4274,31 +4257,24 @@ impl MessengerEngine {
             }
             let updated =
                 if let Some((event_id, confirmed_id, verified_timestamps)) = commit_payload {
-                    rt.store
-                        .set_room_fully_read_fenced_with_timestamps_abortable(
-                            room_id,
-                            confirmed_id,
-                            Some(event_id),
-                            &verified_timestamps,
-                            Some(Some(fence)),
-                            Some(self.read_commit_gate.as_ref()),
-                        )?
-                } else {
-                    rt.store.set_room_marked_unread_fenced_abortable(
+                    rt.store.set_room_fully_read_fenced_with_timestamps(
                         room_id,
-                        false,
-                        fence,
-                        Some(self.read_commit_gate.as_ref()),
+                        confirmed_id,
+                        Some(event_id),
+                        &verified_timestamps,
+                        Some(Some(fence)),
                     )?
+                } else {
+                    rt.store
+                        .set_room_marked_unread_fenced(room_id, false, fence)?
                 };
             if updated.is_some()
                 && !self.shut_down.load(Ordering::Acquire)
+                && !rt.store.is_retired()
                 && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+                && !self.shut_down.load(Ordering::Acquire)
+                && !rt.store.is_retired()
             {
-                let ev_guard = self.event_gate.lock().unwrap_or_else(|e| e.into_inner());
-                if *ev_guard || self.shut_down.load(Ordering::Acquire) {
-                    return Err(cancelled_err());
-                }
                 let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
             }
             drop(reset_map);
@@ -5668,6 +5644,7 @@ impl MessengerEngine {
             let (drained_calls, handle) = {
                 let mut rt_guard = runtime.write().await;
                 let logout_session_id = if let Some(prev_rt) = rt_guard.take() {
+                    prev_rt.store.retire_lock_free();
                     let _ = prev_rt.cancel_tx.send_replace(true);
                     prev_rt.session_id
                 } else {
@@ -9783,17 +9760,11 @@ mod tests {
             .expect("mark_room_as_read should reach pre-commit barrier")
             .unwrap();
 
-        // Exercise non-blocking `force_shutdown()` EVEN WHILE a `SqliteCommitLease` is held
-        // (simulating a stalled SQLite WAL checkpoint): per ADR-0008, `force_shutdown()` MUST
-        // return immediately without waiting on SQLite!
-        let _simulated_stalled_wal_commit = engine
-            .read_commit_gate
-            .try_enter_commit()
-            .expect("commit gate should be open before shutdown");
+        // Exercise strictly non-blocking `force_shutdown()` (zero mutexes on SQLite or
+        // subscriber wakers): `store.retire_lock_free()` retires SQLite via `commit_hook`.
         tokio::time::timeout(Duration::from_millis(500), engine.force_shutdown())
             .await
-            .expect("force_shutdown must never block on an active SQLite commit/WAL checkpoint");
-        drop(_simulated_stalled_wal_commit);
+            .expect("force_shutdown must return immediately without waiting on locks");
         let _ = resume_tx.send(());
 
         let ret_res = ret_task.await.unwrap();
@@ -9818,5 +9789,94 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wp_m3b_round14_force_shutdown_ignores_stalled_subscriber_waker_and_graceful_honors_deadline()
+     {
+        use std::future::Future;
+        use std::sync::Barrier;
+        use std::task::{Context, Wake, Waker};
+
+        // Finding #3: Register a custom `Waker` on `engine.subscribe()` that blocks inside
+        // `wake()` while a sender calls `engine.events.send(...)` on another thread, and prove
+        // `force_shutdown()` STILL returns immediately (< 200ms) without waiting on the waker!
+        struct BlockingWaker {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl Wake for BlockingWaker {
+            fn wake(self: Arc<Self>) {
+                self.entered.wait();
+                self.release.wait();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Url::parse("http://127.0.0.1:9/").unwrap();
+        let cfg = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine = Arc::new(
+            MessengerEngine::new(cfg, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+
+        let mut rx = engine.subscribe();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let waker = Waker::from(Arc::new(BlockingWaker {
+            entered: entered.clone(),
+            release: release.clone(),
+        }));
+        // Poll `rx.recv()` once with our blocking waker so it registers in Tokio's waiter list.
+        let mut recv_fut = Box::pin(rx.recv());
+        let mut cx = Context::from_waker(&waker);
+        assert!(recv_fut.as_mut().poll(&mut cx).is_pending());
+
+        let events_tx = engine.events.clone();
+        let sender_thread = std::thread::spawn(move || {
+            let _ = events_tx.send(CoreEvent::RoomsUpdated(Vec::new()));
+        });
+        entered.wait();
+
+        // While `sender_thread` is stalled inside the subscriber's `Waker::wake()`,
+        // `force_shutdown()` MUST complete immediately!
+        tokio::time::timeout(Duration::from_millis(250), engine.force_shutdown())
+            .await
+            .expect("force_shutdown must never block on a stalled subscriber waker");
+
+        release.wait();
+        sender_thread.join().unwrap();
+
+        // Finding #2: Graceful `shutdown_with_timeout(deadline)` MUST return within its deadline
+        // even if `runtime.write()` is held (simulating a stalled task during teardown)!
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg2 = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir2.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine2 = Arc::new(
+            MessengerEngine::new(cfg2, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        let held_rt_read = engine2.runtime.read().await;
+        let started = tokio::time::Instant::now();
+        engine2
+            .shutdown_with_timeout(Some(Duration::from_millis(120)))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "graceful shutdown_with_timeout must return within deadline even when runtime lock is held"
+        );
+        drop(held_rt_read);
     }
 }

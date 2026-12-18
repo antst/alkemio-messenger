@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
@@ -383,61 +383,11 @@ pub enum OutboxDraftClear {
 }
 
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `alkemio-core`.
-/// Lock-free ADR-0008-style commit gate (`AtomicUsize` high bit = `CLOSED`, lower bits = active
-/// commits). `close_lock_free()` NEVER blocks on SQLite or WAL checkpoints so `force_shutdown()`
-/// ("Quit Anyway") and graceful shutdown deadlines stay strictly non-blocking, while any
-/// uncommitted transaction reaching `try_enter_commit()` after closure rolls back cleanly.
-pub struct SqliteCommitGate {
-    state: AtomicUsize,
-}
-
-const COMMIT_GATE_CLOSED: usize = 1usize << (usize::BITS - 1);
-
-impl Default for SqliteCommitGate {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SqliteCommitGate {
-    pub fn new() -> Self {
-        Self {
-            state: AtomicUsize::new(0),
-        }
-    }
-
-    pub fn close_lock_free(&self) {
-        self.state.fetch_or(COMMIT_GATE_CLOSED, Ordering::AcqRel);
-    }
-
-    pub fn is_closed(&self) -> bool {
-        (self.state.load(Ordering::Acquire) & COMMIT_GATE_CLOSED) != 0
-    }
-
-    pub fn try_enter_commit(&self) -> Option<SqliteCommitLease<'_>> {
-        self.state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                ((cur & COMMIT_GATE_CLOSED) == 0).then(|| cur + 1)
-            })
-            .ok()
-            .map(|_| SqliteCommitLease { gate: self })
-    }
-}
-
-pub struct SqliteCommitLease<'a> {
-    gate: &'a SqliteCommitGate,
-}
-
-impl Drop for SqliteCommitLease<'_> {
-    fn drop(&mut self) {
-        self.gate.state.fetch_sub(1, Ordering::Release);
-    }
-}
-
 /// Enables instant (<16ms) paint of chat lists, timelines, threads, drafts,
 /// multi-level Space/Forum scopes, and crash-safe optimistic send queues.
 pub struct LocalStore {
     conn: Mutex<Connection>,
+    retired: Arc<AtomicBool>,
     interrupt_handle: rusqlite::InterruptHandle,
     account_dir: PathBuf,
     media_dir: PathBuf,
@@ -722,9 +672,18 @@ impl LocalStore {
             tx.commit().map_err(sql_err)?;
         }
 
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_for_hook = retired.clone();
+        // Install SQLite's native `sqlite3_commit_hook` so once `retire_lock_free()` runs on
+        // sign-out, account switch, or shutdown, ANY uncommitted SQLite transaction attempting
+        // `COMMIT` — even one that paused after passing application checks and before `COMMIT`
+        // with no statement running — is atomically converted by SQLite into `ROLLBACK`
+        // (`SQLITE_CONSTRAINT_COMMITHOOK`) without blocking shutdown!
+        conn.commit_hook(Some(move || retired_for_hook.load(Ordering::Acquire)));
         let interrupt_handle = conn.get_interrupt_handle();
         Ok(Self {
             conn: Mutex::new(conn),
+            retired,
             interrupt_handle,
             account_dir: account_dir.to_path_buf(),
             media_dir,
@@ -732,11 +691,16 @@ impl LocalStore {
         })
     }
 
-    /// Signals SQLite `sqlite3_interrupt()` without acquiring `self.conn` so terminal
-    /// `force_shutdown()` can interrupt any running SQLite statement or WAL checkpoint
-    /// without blocking.
-    pub fn interrupt(&self) {
+    /// Lock-free retirement for sign-out, account switch, graceful shutdown, and `force_shutdown`:
+    /// flips `retired = true` (enforced atomically inside SQLite `COMMIT` via `commit_hook`) and
+    /// signals `sqlite3_interrupt()` without acquiring `self.conn`.
+    pub fn retire_lock_free(&self) {
+        self.retired.store(true, Ordering::Release);
         self.interrupt_handle.interrupt();
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     pub fn account_dir(&self) -> &Path {
@@ -3146,29 +3110,15 @@ impl LocalStore {
         marked_unread: bool,
         expected_fence: (i64, i64),
     ) -> DomainResult<Option<RoomSummary>> {
-        self.set_room_marked_unread_fenced_abortable(room_id, marked_unread, expected_fence, None)
-    }
-
-    /// Lock-free commit-gated variant of [`Self::set_room_marked_unread_fenced`]: touches ONLY
-    /// the target room row (never loading unrelated conversations inside `tx`) and claims a
-    /// lock-free [`SqliteCommitGate`] lease right before `tx.commit()` so `force_shutdown()`
-    /// never blocks on SQLite while any uncommitted write rolls back cleanly once the gate closes.
-    pub fn set_room_marked_unread_fenced_abortable(
-        &self,
-        room_id: RoomId,
-        marked_unread: bool,
-        expected_fence: (i64, i64),
-        commit_gate: Option<&SqliteCommitGate>,
-    ) -> DomainResult<Option<RoomSummary>> {
-        if commit_gate.is_some_and(SqliteCommitGate::is_closed) {
+        if self.is_retired() {
             return Err(DomainError::Unavailable(
-                "room read update aborted by shutdown".into(),
+                "local store retired by sign-out or shutdown".into(),
             ));
         }
         let mut conn = self.lock()?;
-        if commit_gate.is_some_and(SqliteCommitGate::is_closed) {
+        if self.is_retired() {
             return Err(DomainError::Unavailable(
-                "room read update aborted by shutdown".into(),
+                "local store retired by sign-out or shutdown".into(),
             ));
         }
         let tx = conn.transaction().map_err(sql_err)?;
@@ -3204,12 +3154,6 @@ impl LocalStore {
             params![marked_unread as i64, updated_json, now_ms(), room_key],
         )
         .map_err(sql_err)?;
-        let _commit_lease = match commit_gate {
-            Some(gate) => Some(gate.try_enter_commit().ok_or_else(|| {
-                DomainError::Unavailable("room read update aborted by shutdown".into())
-            })?),
-            None => None,
-        };
         tx.commit().map_err(sql_err)?;
         Ok(Some(room))
     }
@@ -3392,38 +3336,15 @@ impl LocalStore {
         verified_event_timestamps: &[(MessageId, i64)],
         expected_marked_unread_fence: Option<Option<(i64, i64)>>,
     ) -> DomainResult<Option<RoomSummary>> {
-        self.set_room_fully_read_fenced_with_timestamps_abortable(
-            room_id,
-            fully_read_event_id,
-            read_receipt_event_id,
-            verified_event_timestamps,
-            expected_marked_unread_fence,
-            None,
-        )
-    }
-
-    /// Lock-free commit-gated variant of [`Self::set_room_fully_read_fenced_with_timestamps`]:
-    /// touches ONLY the target room row (never decoding unrelated conversations inside `tx`) and
-    /// claims a lock-free [`SqliteCommitGate`] lease right before `tx.commit()` so
-    /// `force_shutdown()` never blocks on SQLite while any uncommitted write rolls back cleanly.
-    pub fn set_room_fully_read_fenced_with_timestamps_abortable(
-        &self,
-        room_id: RoomId,
-        fully_read_event_id: MessageId,
-        read_receipt_event_id: Option<MessageId>,
-        verified_event_timestamps: &[(MessageId, i64)],
-        expected_marked_unread_fence: Option<Option<(i64, i64)>>,
-        commit_gate: Option<&SqliteCommitGate>,
-    ) -> DomainResult<Option<RoomSummary>> {
-        if commit_gate.is_some_and(SqliteCommitGate::is_closed) {
+        if self.is_retired() {
             return Err(DomainError::Unavailable(
-                "room read update aborted by shutdown".into(),
+                "local store retired by sign-out or shutdown".into(),
             ));
         }
         let mut conn = self.lock()?;
-        if commit_gate.is_some_and(SqliteCommitGate::is_closed) {
+        if self.is_retired() {
             return Err(DomainError::Unavailable(
-                "room read update aborted by shutdown".into(),
+                "local store retired by sign-out or shutdown".into(),
             ));
         }
         let tx = conn.transaction().map_err(sql_err)?;
@@ -3563,12 +3484,6 @@ impl LocalStore {
             ],
         )
         .map_err(sql_err)?;
-        let _commit_lease = match commit_gate {
-            Some(gate) => Some(gate.try_enter_commit().ok_or_else(|| {
-                DomainError::Unavailable("room read update aborted by shutdown".into())
-            })?),
-            None => None,
-        };
         tx.commit().map_err(sql_err)?;
         Ok(Some(room))
     }
@@ -7883,6 +7798,12 @@ fn now_ms() -> i64 {
 }
 
 fn sql_err(err: rusqlite::Error) -> DomainError {
+    if let rusqlite::Error::SqliteFailure(ffi_err, _) = &err
+        && (ffi_err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK
+            || ffi_err.code == rusqlite::ErrorCode::OperationInterrupted)
+    {
+        return DomainError::Unavailable("local store retired by sign-out or shutdown".into());
+    }
     DomainError::Storage(format!("sqlite error: {err}"))
 }
 
@@ -12740,50 +12661,10 @@ mod tests {
             "thread draft must remain untouched when main composer draft is consumed"
         );
 
-        // Finding #1 (Round 13): Lock-free `SqliteCommitGate` NEVER blocks `force_shutdown()`
-        // even while another thread holds a `SqliteCommitLease` (simulating a stalled WAL
-        // checkpoint), AND aborts any uncommitted write once closed!
-        let fence = store.room_marked_unread_fence(room_id).unwrap().unwrap();
-        let ev_id = MessageId(Uuid::new_v4());
-        let gate = std::sync::Arc::new(SqliteCommitGate::new());
-
-        // (a) Closing the gate while a lease is held is strictly lock-free & non-blocking.
-        let active_lease = gate.try_enter_commit().unwrap();
-        gate.close_lock_free();
-        assert!(gate.is_closed());
-        assert!(gate.try_enter_commit().is_none());
-        drop(active_lease);
-
-        // (b) A read update waiting on `store.lock()` when `gate.close_lock_free()` fires
-        //     aborts cleanly without mutating SQLite.
-        let gate2 = std::sync::Arc::new(SqliteCommitGate::new());
-        let conn_guard = store.lock().unwrap();
-        let store_bg = store.clone();
-        let gate_bg = gate2.clone();
-        let handle = std::thread::spawn(move || {
-            store_bg.set_room_fully_read_fenced_with_timestamps_abortable(
-                room_id,
-                ev_id,
-                Some(ev_id),
-                &[(ev_id, 2_000)],
-                Some(Some(fence)),
-                Some(gate_bg.as_ref()),
-            )
-        });
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        gate2.close_lock_free();
-        drop(conn_guard);
-        let res = handle.join().unwrap();
-        assert!(
-            matches!(res, Err(DomainError::Unavailable(_))),
-            "closed SqliteCommitGate must abort uncommitted read update, got {res:?}"
-        );
-        let after = store.get_room(room_id).unwrap().unwrap();
-        assert_eq!(after.unread_count, 3);
-        assert!(after.is_marked_unread);
-
         // Finding #2 (Round 13): A corrupt draft JSON in an UNRELATED room B MUST NOT roll back
         // a valid read receipt or manual unread update in room A!
+        let fence = store.room_marked_unread_fence(room_id).unwrap().unwrap();
+        let ev_id = MessageId(Uuid::new_v4());
         let bad_room_uuid = Uuid::new_v4();
         store
             .upsert_room(&sample_room(
@@ -12802,19 +12683,47 @@ mod tests {
             )
             .unwrap();
         }
-        let open_gate = SqliteCommitGate::new();
         let committed = store
-            .set_room_fully_read_fenced_with_timestamps_abortable(
+            .set_room_fully_read_fenced_with_timestamps(
                 room_id,
                 ev_id,
                 Some(ev_id),
                 &[(ev_id, 2_000)],
                 Some(Some(fence)),
-                Some(&open_gate),
             )
             .unwrap()
             .unwrap();
         assert_eq!(committed.unread_count, 0);
         assert!(!committed.is_marked_unread);
+
+        // Finding #1 (Round 14): Exact open-transaction reproduction — writer updates a room
+        // inside an open SQLite transaction and pauses BEFORE calling `tx.commit()` (no statement
+        // running). `retire_lock_free()` returns immediately without taking `store.lock()`, and
+        // SQLite's own `commit_hook` atomically converts `tx.commit()` into `ROLLBACK`!
+        let mut unread_room = sample_room(room_uuid, RoomKind::Group, false, 3_000, 5);
+        unread_room.is_marked_unread = true;
+        store.upsert_room(&unread_room).unwrap();
+        {
+            let mut conn = store.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "UPDATE rooms SET unread_count = 0, is_marked_unread = 0 WHERE id = ?1",
+                params![room_uuid.to_string()],
+            )
+            .unwrap();
+            // No SQLite statement is currently running; `retire_lock_free()` fires while `conn`
+            // mutex is held (strictly non-blocking!).
+            store.retire_lock_free();
+            let commit_err = tx.commit().map_err(sql_err);
+            assert!(
+                matches!(commit_err, Err(DomainError::Unavailable(_))),
+                "SQLite commit_hook must convert COMMIT on retired store into Unavailable rollback, got {commit_err:?}"
+            );
+        }
+        // Re-open DB (fresh connection) and verify SQLite rolled back the uncommitted UPDATE!
+        let reopened = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let after = reopened.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after.unread_count, 5);
+        assert!(after.is_marked_unread);
     }
 }
