@@ -9308,7 +9308,9 @@ final class MessengerStoreTests: XCTestCase {
         let resetTask = Task {
             await store.resetVirtualContributorConversation(roomId: "room-empty")
         }
-        await Task.yield()
+        while !store.isMutatingRoomInfo {
+            await Task.yield()
+        }
         XCTAssertTrue(
             mockClient.resetVCRooms.isEmpty,
             "VC reset must wait for already-dispatched pre-reset local write to drain before resetting"
@@ -9479,7 +9481,9 @@ final class MessengerStoreTests: XCTestCase {
         let vcResetInFlight = Task {
             await store.resetVirtualContributorConversation(roomId: "room-b")
         }
-        await Task.yield()
+        while !store.isMutatingRoomInfo {
+            await Task.yield()
+        }
         let currentEpochDuringReset = store.manualUnreadEpoch(for: "room-b")
         await store.markCurrentRoomReadIfNeeded(
             target: .pinned(
@@ -9567,6 +9571,113 @@ final class MessengerStoreTests: XCTestCase {
             1,
             "Overlapping non-forced markRead calls for the same (roomId, eventId) must deduplicate to 1 dispatch"
         )
+
+        // Round 72 Finding #2: Per-(roomId, eventId, manualUnreadEpoch) token sets:
+        // (a) Starting a receipt for evt-b-3 while evt-b-2 is in flight MUST NOT evict evt-b-2;
+        //     a second non-forced receipt for evt-b-2 still deduplicates.
+        // (b) After Mark as Unread bumps manualUnreadEpoch, a fresh bottom read for evt-b-2 at
+        //     the new epoch dispatches even while the older epoch's receipt for evt-b-2 is still in flight.
+        mockClient.timelines["room-b"] = [
+            FfiTimelineItem(
+                id: "evt-b-2",
+                matrixEventId: "$evt-b-2",
+                roomId: "room-b",
+                senderId: "peer-1",
+                senderName: "Peer",
+                timestampMs: 4_000,
+                bodyPlain: "Post-reset message 2",
+                bodyHtml: nil,
+                richBlocks: [],
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            ),
+            FfiTimelineItem(
+                id: "evt-b-3",
+                matrixEventId: "$evt-b-3",
+                roomId: "room-b",
+                senderId: "peer-1",
+                senderName: "Peer",
+                timestampMs: 5_000,
+                bodyPlain: "Post-reset message 3",
+                bodyHtml: nil,
+                richBlocks: [],
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            )
+        ]
+        if let idx = mockClient.rooms.firstIndex(where: { $0.id == "room-b" }) {
+            mockClient.rooms[idx].unreadCount = 2
+        }
+        store.refreshCachedRooms()
+        store.selectRoom("room-empty")
+        store.selectRoom("room-b")
+        await Task.yield()
+
+        mockClient.markedReadCalls.removeAll()
+        let gateA = AsyncGate()
+        let gateB = AsyncGate()
+        mockClient.markReadGatesByEventId["evt-b-2"] = gateA
+        mockClient.markReadGatesByEventId["evt-b-3"] = gateB
+        let epoch0 = store.manualUnreadEpoch(for: "room-b")
+
+        let readATask = Task {
+            await store.markCurrentRoomReadIfNeeded(
+                target: .pinned(eventId: "evt-b-2", allowEmptyUnreadClear: false, expectedManualUnreadEpoch: epoch0)
+            )
+        }
+        await gateA.waitUntilEntered()
+
+        let readBTask = Task {
+            await store.markCurrentRoomReadIfNeeded(
+                target: .pinned(eventId: "evt-b-3", allowEmptyUnreadClear: false, expectedManualUnreadEpoch: epoch0)
+            )
+        }
+        await gateB.waitUntilEntered()
+
+        // Duplicate A at epoch0 must still be deduplicated even though B started!
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(eventId: "evt-b-2", allowEmptyUnreadClear: false, expectedManualUnreadEpoch: epoch0)
+        )
+
+        // Now user marks room unread -> bumps epoch0 to epoch1 -> fresh bottom read for A at epoch1
+        // MUST dispatch (not be dropped by epoch0's in-flight A)!
+        await store.setMarkedUnread(roomId: "room-b", markedUnread: true)
+        let epoch1 = store.manualUnreadEpoch(for: "room-b")
+        XCTAssertGreaterThan(epoch1, epoch0)
+
+        mockClient.markReadGatesByEventId.removeValue(forKey: "evt-b-2")
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(eventId: "evt-b-2", allowEmptyUnreadClear: false, expectedManualUnreadEpoch: epoch1)
+        )
+
+        mockClient.markReadGatesByEventId.removeAll()
+        await gateA.release()
+        await gateB.release()
+        await readATask.value
+        await readBTask.value
+
+        let evt2Dispatches = mockClient.markedReadCalls.filter { $0.eventId == "evt-b-2" }.count
+        let evt3Dispatches = mockClient.markedReadCalls.filter { $0.eventId == "evt-b-3" }.count
+        XCTAssertEqual(evt2Dispatches, 2, "evt-b-2 must dedupe duplicate at epoch0 and still dispatch fresh receipt at epoch1")
+        XCTAssertEqual(evt3Dispatches, 1, "evt-b-3 must dispatch once")
 
         await store.signOut()
     }

@@ -336,12 +336,18 @@ public final class MessengerStore {
     private var pendingThreadDraftSaves: [String: (roomId: String, rootId: String, text: String)] = [:]
     private var downloadTransferIdByCacheKey: [String: String] = [:]
     private var typingResetTask: Task<Void, Never>?
+    private struct InFlightMarkReadKey: Hashable {
+        let roomId: String
+        let eventId: String
+        let manualUnreadEpoch: UInt64
+    }
+
     private var highlightClearTask: Task<Void, Never>?
     private var markedUnreadTaskByRoom: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var roomLifetimeEpochByRoom: [String: UInt64] = [:]
     private var roomLifecycleInFlightCountByRoom: [String: Int] = [:]
     private var localMarkUnreadInFlightCountByRoom: [String: Int] = [:]
-    private var inFlightMarkReadByRoom: [String: (token: UUID, eventId: String)] = [:]
+    private var inFlightMarkReadTokens: [InFlightMarkReadKey: Set<UUID>] = [:]
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
     private var urlPreviewCache: [String: FfiUrlPreview] = [:]
     private var inflightUrlPreviewTasks: [String: Task<FfiUrlPreview?, Never>] = [:]
@@ -1128,7 +1134,7 @@ public final class MessengerStore {
         roomLifetimeEpochByRoom.removeAll()
         roomLifecycleInFlightCountByRoom.removeAll()
         localMarkUnreadInFlightCountByRoom.removeAll()
-        inFlightMarkReadByRoom.removeAll()
+        inFlightMarkReadTokens.removeAll()
         manualUnreadEpochByRoom.removeAll()
         syncStatus = .disconnected
         sessionState = .signedOut
@@ -1749,7 +1755,12 @@ public final class MessengerStore {
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
         let capturedRoomLifetime = roomLifetimeEpochByRoom[roomId] ?? 0
-        if !force, inFlightMarkReadByRoom[roomId]?.eventId == capturedTailId {
+        let initialDedupeKey = InFlightMarkReadKey(
+            roomId: roomId,
+            eventId: capturedTailId,
+            manualUnreadEpoch: expectedManualEpoch ?? self.manualUnreadEpoch(for: roomId)
+        )
+        if !force, !(inFlightMarkReadTokens[initialDedupeKey]?.isEmpty ?? true) {
             return
         }
 
@@ -1761,15 +1772,23 @@ public final class MessengerStore {
               (roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0,
               (expectedManualEpoch == nil || self.manualUnreadEpoch(for: roomId) == expectedManualEpoch)
         else { return }
-        if !force, inFlightMarkReadByRoom[roomId]?.eventId == capturedTailId {
+        let activeDedupeKey = InFlightMarkReadKey(
+            roomId: roomId,
+            eventId: capturedTailId,
+            manualUnreadEpoch: expectedManualEpoch ?? self.manualUnreadEpoch(for: roomId)
+        )
+        if !force, !(inFlightMarkReadTokens[activeDedupeKey]?.isEmpty ?? true) {
             return
         }
 
         let markReadToken = UUID()
-        inFlightMarkReadByRoom[roomId] = (token: markReadToken, eventId: capturedTailId)
+        inFlightMarkReadTokens[activeDedupeKey, default: []].insert(markReadToken)
         defer {
-            if inFlightMarkReadByRoom[roomId]?.token == markReadToken {
-                inFlightMarkReadByRoom.removeValue(forKey: roomId)
+            if self.sessionEpoch == capturedEpoch {
+                self.inFlightMarkReadTokens[activeDedupeKey]?.remove(markReadToken)
+                if self.inFlightMarkReadTokens[activeDedupeKey]?.isEmpty == true {
+                    self.inFlightMarkReadTokens.removeValue(forKey: activeDedupeKey)
+                }
             }
         }
 
