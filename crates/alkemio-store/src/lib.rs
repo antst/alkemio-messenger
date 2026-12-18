@@ -368,7 +368,7 @@ impl LocalStore {
         // Preserve the original SQLite filename across the `amsg` -> `alkemio` rename so
         // existing drafts, outbox rows, and staged `outbox-media` attachments remain intact.
         let db_path = account_dir.join("amsg-local.sqlite3");
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .map_err(|e| DomainError::Storage(format!("open sqlite: {e}")))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| DomainError::Storage(format!("init sqlite schema: {e}")))?;
@@ -459,6 +459,57 @@ impl LocalStore {
             [],
         )
         .map_err(sql_err)?;
+        // One-time upgrade migration: pre-`server_ts_observed` databases could have copied
+        // fast client-clock outbox timestamps into `rooms.last_message_ts_ms` and
+        // `rooms.reset_cutoff_ts_ms`. Scrub unverified room timestamps/cutoffs atomically once
+        // on upgrade so Sliding Sync re-establishes authoritative server `origin_server_ts`
+        // (without `a.max(inflated_b)`) and VC resets cannot suppress fresh post-reset replies.
+        let migrated_provenance: bool = conn
+            .query_row(
+                "SELECT 1 FROM kv_meta WHERE key = 'migrated_server_ts_provenance_v1'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(false);
+        if !migrated_provenance {
+            let tx = conn.transaction().map_err(sql_err)?;
+            let room_rows: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, summary_json FROM rooms")
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(sql_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+            };
+            for (room_id_key, raw_json) in room_rows {
+                if let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_json)
+                    && room.last_message_ts_ms.is_some()
+                {
+                    room.last_message_ts_ms = None;
+                    let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+                    tx.execute(
+                        "UPDATE rooms SET last_message_ts_ms = NULL, reset_cutoff_ts_ms = NULL, summary_json = ?1 WHERE id = ?2",
+                        params![updated_json, room_id_key],
+                    )
+                    .map_err(sql_err)?;
+                } else {
+                    tx.execute(
+                        "UPDATE rooms SET last_message_ts_ms = NULL, reset_cutoff_ts_ms = NULL WHERE id = ?1",
+                        params![room_id_key],
+                    )
+                    .map_err(sql_err)?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('migrated_server_ts_provenance_v1', '1')",
+                [],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -10328,5 +10379,92 @@ mod tests {
         server_synced.send_state = SendState::Sent;
         store.upsert_messages_batch(&[server_synced]).unwrap();
         assert_eq!(store.room_latest_cached_ts(dm_id).unwrap(), Some(7_500));
+    }
+
+    #[test]
+    fn upgraded_db_scrubs_inflated_room_ts_and_reset_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm_id = RoomId(Uuid::new_v4());
+        let dm = sample_room(dm_id.0, RoomKind::Direct, false, 12_000_000, 0);
+
+        {
+            let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+            store.upsert_room(&dm).unwrap();
+            // Simulate a pre-migration database where an inflated client-clock outbox timestamp
+            // (`12_000_000`) had already been copied into `rooms.last_message_ts_ms`,
+            // `rooms.reset_cutoff_ts_ms`, and a `messages` row lacking `server_ts_observed`.
+            let conn = store.lock().unwrap();
+            let mut inflated_msg = sample_echo(dm_id, MessageId(Uuid::new_v4()), "old outbox");
+            inflated_msg.timestamp_ms = 12_000_000;
+            inflated_msg.send_state = SendState::Sent;
+            let raw_msg = serde_json::to_string(&inflated_msg).unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json, applied_edit_id, edit_body_suppressed, server_ts_observed)
+                 VALUES (?1, ?2, NULL, 12000000, 'sent', ?3, NULL, 0, 0)",
+                params![inflated_msg.id.0.to_string(), dm_id.0.to_string(), raw_msg],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE rooms SET last_message_ts_ms = 12000000, reset_cutoff_ts_ms = 12000000 WHERE id = ?1",
+                params![dm_id.0.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM kv_meta WHERE key = 'migrated_server_ts_provenance_v1'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Reopening runs the one-time provenance migration and scrubs the inflated timestamps.
+        let reopened = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        assert_eq!(reopened.room_latest_cached_ts(dm_id).unwrap(), None);
+        assert_eq!(
+            reopened
+                .get_room(dm_id)
+                .unwrap()
+                .unwrap()
+                .last_message_ts_ms,
+            None
+        );
+
+        // Resetting the VC room after upgrade and receiving a fresh server reply at 6_000
+        // MUST preserve preview, timestamp, unread_count, and highlight_count!
+        let cutoff = reopened.room_latest_cached_ts(dm_id).unwrap();
+        reopened
+            .reset_room_conversation_cache(dm_id, cutoff)
+            .unwrap();
+        let mut fresh = dm.clone();
+        fresh.last_message_id = Some(MessageId(Uuid::new_v4()));
+        fresh.last_message_ts_ms = Some(6_000);
+        fresh.last_message_preview = Some("Fresh post-upgrade VC reply".into());
+        fresh.unread_count = 1;
+        fresh.highlight_count = 1;
+        reopened.sync_rooms(&[fresh]).unwrap();
+
+        let after_sync = reopened.get_room(dm_id).unwrap().unwrap();
+        assert_eq!(after_sync.last_message_ts_ms, Some(6_000));
+        assert_eq!(
+            after_sync.last_message_preview.as_deref(),
+            Some("Fresh post-upgrade VC reply")
+        );
+        assert_eq!(after_sync.unread_count, 1);
+        assert_eq!(after_sync.highlight_count, 1);
+
+        // Subsequent restarts MUST NOT re-scrub post-migration server-observed timestamps.
+        drop(reopened);
+        let reopened_again = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        assert_eq!(
+            reopened_again
+                .get_room(dm_id)
+                .unwrap()
+                .unwrap()
+                .last_message_ts_ms,
+            Some(6_000)
+        );
+        assert_eq!(
+            reopened_again.room_latest_cached_ts(dm_id).unwrap(),
+            Some(6_000)
+        );
     }
 }
