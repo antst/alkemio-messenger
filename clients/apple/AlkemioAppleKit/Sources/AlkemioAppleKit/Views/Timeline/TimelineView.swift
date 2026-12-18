@@ -315,7 +315,7 @@ public struct TimelineView: View {
             roomSelectionEpoch: store.roomSelectionEpoch,
             sessionEpoch: store.sessionEpoch,
             rows: rows,
-            hasMoreHistory: store.historyNextBatch != nil,
+            historyNextBatch: store.historyNextBatch,
             isLoadingHistory: store.isLoadingHistory,
             unreadDividerBeforeEventId: store.unreadDividerBeforeEventId,
             scrollToMessageId: store.scrollToMessageId,
@@ -323,24 +323,31 @@ public struct TimelineView: View {
             pinnedSearchMessageId: store.pinnedSearchMessageId,
             onLoadOlderHistory: {
                 let expectedRoomId = room.id
+                let expectedRoomSelectionEpoch = store.roomSelectionEpoch
                 let expectedSessionEpoch = store.sessionEpoch
                 Task {
                     guard store.selectedRoomId == expectedRoomId,
+                          store.roomSelectionEpoch == expectedRoomSelectionEpoch,
                           store.sessionEpoch == expectedSessionEpoch
                     else { return }
                     await store.hydrateRoomHistory(roomId: expectedRoomId, paginateOlder: true)
                 }
             },
-            onViewportStateChanged: { reportedRoomId, atBottom, isPositioned in
-                guard reportedRoomId == store.selectedRoomId else { return }
+            onViewportStateChanged: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch, atBottom, isPositioned in
+                guard reportedRoomId == store.selectedRoomId,
+                      reportedSelectionEpoch == store.roomSelectionEpoch,
+                      reportedSessionEpoch == store.sessionEpoch
+                else { return }
                 isViewportAtBottom = atBottom
                 positionedRoomId = isPositioned ? reportedRoomId : nil
             },
             onReachedBottom: {
                 let expectedRoomId = room.id
+                let expectedRoomSelectionEpoch = store.roomSelectionEpoch
                 let expectedSessionEpoch = store.sessionEpoch
                 Task {
                     guard store.selectedRoomId == expectedRoomId,
+                          store.roomSelectionEpoch == expectedRoomSelectionEpoch,
                           store.sessionEpoch == expectedSessionEpoch
                     else { return }
                     await store.markCurrentRoomReadIfNeeded()
@@ -386,7 +393,16 @@ public struct TimelineView: View {
         }
         .onChange(of: room.unreadCount) { _, newUnread in
             if newUnread > 0 && isViewportAtBottom && positionedRoomId == room.id {
-                Task { await store.markCurrentRoomReadIfNeeded() }
+                let expectedRoomId = room.id
+                let expectedRoomSelectionEpoch = store.roomSelectionEpoch
+                let expectedSessionEpoch = store.sessionEpoch
+                Task {
+                    guard store.selectedRoomId == expectedRoomId,
+                          store.roomSelectionEpoch == expectedRoomSelectionEpoch,
+                          store.sessionEpoch == expectedSessionEpoch
+                    else { return }
+                    await store.markCurrentRoomReadIfNeeded()
+                }
             }
         }
         .onDisappear {
@@ -422,7 +438,16 @@ public struct TimelineView: View {
             if !isViewportAtBottom {
                 scrollToBottomButton(unreadCount: room.unreadCount) {
                     scrollToBottomTrigger &+= 1
-                    Task { await store.markCurrentRoomReadIfNeeded(force: true) }
+                    let expectedRoomId = room.id
+                    let expectedRoomSelectionEpoch = store.roomSelectionEpoch
+                    let expectedSessionEpoch = store.sessionEpoch
+                    Task {
+                        guard store.selectedRoomId == expectedRoomId,
+                              store.roomSelectionEpoch == expectedRoomSelectionEpoch,
+                              store.sessionEpoch == expectedSessionEpoch
+                        else { return }
+                        await store.markCurrentRoomReadIfNeeded(force: true)
+                    }
                 }
                 .padding(.trailing, 18)
                 .padding(.bottom, 14)

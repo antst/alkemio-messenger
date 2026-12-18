@@ -7495,6 +7495,37 @@ final class MessengerStoreTests: XCTestCase {
             IndexSet(integer: 3),
             "Entry ID queued before prepend must resolve to its shifted index (3) and drop deleted IDs"
         )
+        // Round 62 Finding #2: Auto-pagination latch resets when either structure OR cursor
+        // (`historyNextBatch`) changes (edits-only page advances cursor), and does NOT reset
+        // when both are unchanged (failed/empty fetch).
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldResetAutoPaginateLatch(
+                structureChanged: false,
+                cursorChanged: true
+            ),
+            "Edits-only history page advancing cursor must reset auto-pagination latch"
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldResetAutoPaginateLatch(
+                structureChanged: true,
+                cursorChanged: false
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldResetAutoPaginateLatch(
+                structureChanged: false,
+                cursorChanged: false
+            ),
+            "Failed fetch with unchanged entries and unchanged cursor must keep auto-pagination latch set"
+        )
+        // Round 62 Finding #4: Animation completion epoch fencing ignores stale room completions.
+        XCTAssertTrue(
+            TimelineViewportPlanner.isAnimationCompletionValid(capturedEpoch: 4, currentEpoch: 4)
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.isAnimationCompletionValid(capturedEpoch: 4, currentEpoch: 5),
+            "Old room's animation completion must not decrement new room's programmaticAnimationCount"
+        )
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
