@@ -8236,6 +8236,33 @@ final class MessengerStoreTests: XCTestCase {
             measuredPrependGeneration: genBeforeRefresh + 1,
             expectedPrependGeneration: genBeforeRefresh + 1
         ))
+        // Round 28 Finding #2: `hasFallbackScrollSettled` passes immediately when no fallback
+        // `scrollTo(.top)` was issued, rejects an unsettled fallback frame (anchor still off-top
+        // and native offset unchanged), and accepts once anchor lands near 0 or offset moves.
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
+            didBringAnchorIntoView: false,
+            currentAnchorMinY: 180.0,
+            baselineOffsetY: nil,
+            currentOffsetY: nil
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
+            didBringAnchorIntoView: true,
+            currentAnchorMinY: 180.0,
+            baselineOffsetY: 0.0,
+            currentOffsetY: 0.0
+        ))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
+            didBringAnchorIntoView: true,
+            currentAnchorMinY: 0.0,
+            baselineOffsetY: 0.0,
+            currentOffsetY: 0.0
+        ))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
+            didBringAnchorIntoView: true,
+            currentAnchorMinY: 12.0,
+            baselineOffsetY: 0.0,
+            currentOffsetY: 240.0
+        ))
 
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
             startViewportIntentGeneration: 3,

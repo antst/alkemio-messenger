@@ -55,9 +55,10 @@ public struct TimelineView: View {
     private struct PendingPixelCorrection {
         let roomId: String
         let anchorMessageId: String
-        let expectedPrependGeneration: UInt64
+        var expectedPrependGeneration: UInt64
         let desiredMinY: CGFloat
         var didBringAnchorIntoView: Bool = false
+        var scrollToBaselineOffsetY: CGFloat? = nil
         let guardToken: DeferredScrollAdjustmentGuard
     }
 
@@ -560,6 +561,36 @@ public struct TimelineView: View {
             .onChange(of: store.paginationPrependGeneration) { _, newPrependGen in
                 guard store.scrollToMessageId == nil else {
                     paginationAnchor = nil
+                    pendingPixelCorrection = nil
+                    return
+                }
+                // Preserve an already-armed `PendingPixelCorrection` across a subsequent
+                // generation bump (e.g. an in-place echo confirmation) so the reader's original
+                // anchor & `desiredMinY` are never discarded before the snap lands.
+                if var existingPending = pendingPixelCorrection,
+                   existingPending.roomId == room.id,
+                   store.timeline.contains(where: { $0.id == existingPending.anchorMessageId }),
+                   existingPending.guardToken.shouldApply(
+                       currentRoomId: store.selectedRoomId,
+                       currentSessionEpoch: store.sessionEpoch,
+                       currentScrollView: nativeScrollViewRef.scrollView,
+                       currentViewportIntentGeneration: viewportIntentGeneration,
+                       currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
+                       isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
+                   )
+                {
+                    existingPending.expectedPrependGeneration = newPrependGen
+                    pendingPixelCorrection = existingPending
+                    if var existingAnchor = paginationAnchor, existingAnchor.roomId == room.id {
+                        if store.isLoadingHistory {
+                            existingAnchor.startPrependGeneration = newPrependGen
+                            existingAnchor.appliedIntermediatePrepend = true
+                            paginationAnchor = existingAnchor
+                        } else {
+                            paginationAnchor = nil
+                        }
+                    }
+                    applyPendingPixelCorrectionIfReady(roomId: room.id, frames: visibleRowFrames, proxy: proxy)
                     return
                 }
                 var resolvedAnchor: PaginationAnchor?
@@ -858,36 +889,47 @@ public struct TimelineView: View {
                 currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
                 isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
             )
+        let requiredGen = max(pending.expectedPrependGeneration, store.paginationPrependGeneration)
         if pending.roomId != roomId
-            || store.paginationPrependGeneration != pending.expectedPrependGeneration
             || !guardStillValid
+            || !store.timeline.contains(where: { $0.id == pending.anchorMessageId })
         {
             pendingPixelCorrection = nil
         } else if let measured = frames[pending.anchorMessageId],
                   DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
                       measuredPrependGeneration: measured.prependGeneration,
-                      expectedPrependGeneration: pending.expectedPrependGeneration
+                      expectedPrependGeneration: requiredGen
+                  ),
+                  DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
+                      didBringAnchorIntoView: pending.didBringAnchorIntoView,
+                      currentAnchorMinY: measured.minY,
+                      baselineOffsetY: pending.scrollToBaselineOffsetY,
+                      currentOffsetY: nativeScrollViewRef.currentOffsetY
                   )
         {
-            // Confirmed post-prepend layout measurement for the anchor row: apply exact residual
-            // pixel delta once.
+            // Confirmed post-prepend layout measurement for the anchor row (and settled off-screen
+            // fallback scroll if one was issued): apply exact residual pixel delta once.
             pendingPixelCorrection = nil
             nativeScrollViewRef.adjustVerticalOffset(
                 forDesiredMinY: pending.desiredMinY,
                 currentAnchorMinY: measured.minY
             )
         } else if !pending.didBringAnchorIntoView,
+                  frames[pending.anchorMessageId] == nil,
+                  !visibleRowIds.contains(pending.anchorMessageId),
                   frames.values.contains(where: {
                       DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
                           measuredPrependGeneration: $0.prependGeneration,
-                          expectedPrependGeneration: pending.expectedPrependGeneration
+                          expectedPrependGeneration: requiredGen
                       )
                   })
         {
-            // Prepend pushed the anchor completely off-screen: bring it back into `LazyVStack`'s
-            // rendered range once via non-animated `scrollTo(.top)` (immune to concurrent tail
-            // growth), then snap to exact `desiredMinY` when its frame reappears on the next pass.
+            // Anchor is truly absent from both `frames` and `visibleRowIds` after the prepend:
+            // bring it back into `LazyVStack`'s rendered range once via non-animated
+            // `scrollTo(.top)` (immune to concurrent tail growth), recording the baseline offset
+            // so we wait for the scroll to settle before snapping to exact `desiredMinY`.
             pending.didBringAnchorIntoView = true
+            pending.scrollToBaselineOffsetY = nativeScrollViewRef.currentOffsetY
             pendingPixelCorrection = pending
             var tx = Transaction()
             tx.disablesAnimations = true
@@ -2338,6 +2380,24 @@ public struct DeferredScrollAdjustmentGuard {
     ) -> Bool {
         measuredPrependGeneration == expectedPrependGeneration
     }
+
+    /// Returns `true` when either no off-screen fallback `scrollTo(.top)` was issued, OR the
+    /// issued fallback scroll has settled (anchor reached top edge or native scroll offset moved).
+    public static func hasFallbackScrollSettled(
+        didBringAnchorIntoView: Bool,
+        currentAnchorMinY: CGFloat,
+        baselineOffsetY: CGFloat?,
+        currentOffsetY: CGFloat?
+    ) -> Bool {
+        guard didBringAnchorIntoView else { return true }
+        if abs(currentAnchorMinY) <= 4.0 {
+            return true
+        }
+        if let baseline = baselineOffsetY, let current = currentOffsetY, abs(current - baseline) > 0.5 {
+            return true
+        }
+        return false
+    }
 }
 
 /// Weakly holds the native backing scroll view (`NSScrollView` on macOS, `UIScrollView` on iOS)
@@ -2351,6 +2411,10 @@ private final class TimelineNativeScrollViewRef {
     private var liveScrollObservers: [NSObjectProtocol] = []
     private var wheelEventMonitor: Any?
     private var isLiveScrolling: Bool = false
+
+    var currentOffsetY: CGFloat? {
+        scrollView?.contentView.bounds.origin.y
+    }
 
     weak var scrollView: NSScrollView? {
         didSet {
@@ -2462,6 +2526,10 @@ private final class TimelineNativeScrollViewRef {
         obs.owner = self
         return obs
     }()
+
+    var currentOffsetY: CGFloat? {
+        scrollView?.contentOffset.y
+    }
 
     weak var scrollView: UIScrollView? {
         didSet {
