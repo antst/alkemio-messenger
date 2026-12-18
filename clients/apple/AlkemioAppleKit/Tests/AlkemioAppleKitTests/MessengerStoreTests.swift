@@ -7526,6 +7526,21 @@ final class MessengerStoreTests: XCTestCase {
             TimelineViewportPlanner.isAnimationCompletionValid(capturedEpoch: 4, currentEpoch: 5),
             "Old room's animation completion must not decrement new room's programmaticAnimationCount"
         )
+        // Round 63 Finding #1: Re-resolving target message ID index after a mid-animation prepend
+        // returns the shifted post-prepend index (and nil if removed) instead of a stale IndexPath.
+        XCTAssertEqual(
+            TimelineViewportPlanner.resolveRowIndex(
+                forEntryId: "search-hit",
+                inCurrentIds: ["older-1", "older-2", "search-hit", "tail"]
+            ),
+            2
+        )
+        XCTAssertNil(
+            TimelineViewportPlanner.resolveRowIndex(
+                forEntryId: "removed-hit",
+                inCurrentIds: ["older-1", "older-2", "tail"]
+            )
+        )
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),

@@ -315,22 +315,24 @@ public struct TimelineView: View {
             roomSelectionEpoch: store.roomSelectionEpoch,
             sessionEpoch: store.sessionEpoch,
             rows: rows,
+            unreadCount: room.unreadCount,
             historyNextBatch: store.historyNextBatch,
             isLoadingHistory: store.isLoadingHistory,
             unreadDividerBeforeEventId: store.unreadDividerBeforeEventId,
             scrollToMessageId: store.scrollToMessageId,
             scrollToBottomTrigger: scrollToBottomTrigger,
             pinnedSearchMessageId: store.pinnedSearchMessageId,
-            onLoadOlderHistory: {
-                let expectedRoomId = room.id
-                let expectedRoomSelectionEpoch = store.roomSelectionEpoch
-                let expectedSessionEpoch = store.sessionEpoch
+            onLoadOlderHistory: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch in
+                guard store.selectedRoomId == reportedRoomId,
+                      store.roomSelectionEpoch == reportedSelectionEpoch,
+                      store.sessionEpoch == reportedSessionEpoch
+                else { return }
                 Task {
-                    guard store.selectedRoomId == expectedRoomId,
-                          store.roomSelectionEpoch == expectedRoomSelectionEpoch,
-                          store.sessionEpoch == expectedSessionEpoch
+                    guard store.selectedRoomId == reportedRoomId,
+                          store.roomSelectionEpoch == reportedSelectionEpoch,
+                          store.sessionEpoch == reportedSessionEpoch
                     else { return }
-                    await store.hydrateRoomHistory(roomId: expectedRoomId, paginateOlder: true)
+                    await store.hydrateRoomHistory(roomId: reportedRoomId, paginateOlder: true)
                 }
             },
             onViewportStateChanged: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch, atBottom, isPositioned in
@@ -341,14 +343,15 @@ public struct TimelineView: View {
                 isViewportAtBottom = atBottom
                 positionedRoomId = isPositioned ? reportedRoomId : nil
             },
-            onReachedBottom: {
-                let expectedRoomId = room.id
-                let expectedRoomSelectionEpoch = store.roomSelectionEpoch
-                let expectedSessionEpoch = store.sessionEpoch
+            onReachedBottom: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch in
+                guard store.selectedRoomId == reportedRoomId,
+                      store.roomSelectionEpoch == reportedSelectionEpoch,
+                      store.sessionEpoch == reportedSessionEpoch
+                else { return }
                 Task {
-                    guard store.selectedRoomId == expectedRoomId,
-                          store.roomSelectionEpoch == expectedRoomSelectionEpoch,
-                          store.sessionEpoch == expectedSessionEpoch
+                    guard store.selectedRoomId == reportedRoomId,
+                          store.roomSelectionEpoch == reportedSelectionEpoch,
+                          store.sessionEpoch == reportedSessionEpoch
                     else { return }
                     await store.markCurrentRoomReadIfNeeded()
                 }
@@ -390,20 +393,6 @@ public struct TimelineView: View {
         .onChange(of: store.sessionEpoch) { _, _ in
             pendingDeleteTarget = nil
             positionedRoomId = nil
-        }
-        .onChange(of: room.unreadCount) { _, newUnread in
-            if newUnread > 0 && isViewportAtBottom && positionedRoomId == room.id {
-                let expectedRoomId = room.id
-                let expectedRoomSelectionEpoch = store.roomSelectionEpoch
-                let expectedSessionEpoch = store.sessionEpoch
-                Task {
-                    guard store.selectedRoomId == expectedRoomId,
-                          store.roomSelectionEpoch == expectedRoomSelectionEpoch,
-                          store.sessionEpoch == expectedSessionEpoch
-                    else { return }
-                    await store.markCurrentRoomReadIfNeeded()
-                }
-            }
         }
         .onDisappear {
             pendingDeleteTarget = nil
