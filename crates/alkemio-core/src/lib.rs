@@ -4751,49 +4751,126 @@ impl MessengerEngine {
         thread_root: Option<MessageId>,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        // Capture `(membership_gen, marked_unread_rev)` BEFORE issuing HTTP so a delayed
-        // `mark_read` acknowledgement can never erase a newer manual "Mark as Unread" toggle
-        // (including after a leave + rejoin cycle that recreates the room row at `rev = 0`).
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        if *rt_cancel.borrow() || *engine_cancel.borrow() || rt.store.is_retired() {
+            return Ok(());
+        }
+        // Capture BOTH room-reset coordination token and `(membership_gen, marked_unread_rev)`
+        // BEFORE issuing any HTTP request so a concurrent VC conversation reset, departure,
+        // session switch, or newer manual "Mark as Unread" aborts before `/read_markers` is
+        // sent and can never clear a newer manual unread mark or mutate post-reset SQLite state.
+        let Some((captured_reset_seq, reset_counters, mut room_reset_rx)) =
+            rt.capture_room_reset_token(room_id)
+        else {
+            return Ok(());
+        };
         let marked_unread_fence = if thread_root.is_none() {
             Some(rt.store.room_marked_unread_fence(room_id)?)
         } else {
             None
         };
-        rt.matrix
-            .mark_read(room_id, event_id, private, thread_root)
-            .await?;
+
+        tokio::select! {
+            biased;
+            _ = rt_cancel.changed() => return Ok(()),
+            _ = engine_cancel.changed() => return Ok(()),
+            _ = room_reset_rx.changed() => return Ok(()),
+            res = rt
+                .matrix
+                .send_read_receipt(room_id, event_id, private, thread_root) => res?,
+        };
+
         if thread_root.is_none() {
+            if *rt_cancel.borrow() || *engine_cancel.borrow() || rt.store.is_retired() {
+                return Ok(());
+            }
+            if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
+                return Ok(());
+            }
+            if let Some(Some(expected)) = marked_unread_fence
+                && rt.store.room_marked_unread_fence(room_id)? != Some(expected)
+            {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = rt_cancel.changed() => return Ok(()),
+                _ = engine_cancel.changed() => return Ok(()),
+                _ = room_reset_rx.changed() => return Ok(()),
+                res = rt
+                    .matrix
+                    .set_read_markers(room_id, event_id, (!private).then_some(event_id)) => res?,
+            };
+            if *rt_cancel.borrow() || *engine_cancel.borrow() || rt.store.is_retired() {
+                return Ok(());
+            }
+            if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
+                return Ok(());
+            }
             // Re-read the server's `m.fully_read` marker (`GET .../account_data/m.fully_read`)
             // because `server-go` returns HTTP 200 even when a stale `/read_markers` request leaves
             // a newer marker in place (`matrix_read_marks.sql:38`), then apply the result through
             // our single monotonic SQLite transaction so an out-of-order delayed GET can never move
             // `fully_read_event_id` backward or delete newer pending candidates.
-            let confirmed_id = rt
-                .matrix
-                .fetch_fully_read(room_id)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(event_id);
-            let updated = match rt.store.set_room_fully_read_fenced(
-                room_id,
-                confirmed_id,
-                Some(event_id),
-                marked_unread_fence,
-            ) {
-                Ok(v) => v,
-                Err(DomainError::Unavailable(_)) if rt.store.is_retired() => return Ok(()),
-                Err(err) => return Err(err),
+            let confirmed_id = tokio::select! {
+                biased;
+                _ = rt_cancel.changed() => return Ok(()),
+                _ = engine_cancel.changed() => return Ok(()),
+                _ = room_reset_rx.changed() => return Ok(()),
+                res = rt.matrix.fetch_fully_read(room_id) => res.ok().flatten().unwrap_or(event_id),
             };
-            if updated.is_some()
-                && !rt.store.is_retired()
-                && let Ok((reset_epoch, cached)) =
-                    rt.store.list_conversations_fenced(&ChatFilter::All, false)
-            {
-                let _ = self.events.send_rooms_snapshot(
+            let cached_for_broadcast = {
+                if self.shut_down.load(Ordering::Acquire)
+                    || rt.store.is_retired()
+                    || *rt_cancel.borrow()
+                    || *engine_cancel.borrow()
+                {
+                    return Ok(());
+                }
+                let reset_map = rt
+                    .room_reset_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !reset_map
+                    .get(&room_id)
+                    .is_none_or(|e| e.active_count == 0 && e.seq == captured_reset_seq)
+                {
+                    return Ok(());
+                }
+                let updated = match rt.store.set_room_fully_read_fenced(
+                    room_id,
+                    confirmed_id,
+                    Some(event_id),
+                    marked_unread_fence,
+                ) {
+                    Ok(v) => v,
+                    Err(DomainError::Unavailable(_)) if rt.store.is_retired() => return Ok(()),
+                    Err(err) => return Err(err),
+                };
+                let cached = if updated.is_some()
+                    && !self.shut_down.load(Ordering::Acquire)
+                    && !rt.store.is_retired()
+                {
+                    rt.store
+                        .list_conversations_fenced(&ChatFilter::All, false)
+                        .ok()
+                } else {
+                    None
+                };
+                drop(reset_map);
+                cached
+            };
+            if let Some((store_reset_epoch, cached)) = cached_for_broadcast {
+                let _ = self.events.send_rooms_snapshot_with_room_reset(
                     rt.session_epoch,
                     &rt.store,
-                    reset_epoch,
+                    store_reset_epoch,
+                    RoomResetFence {
+                        counters: reset_counters,
+                        expected_seq: captured_reset_seq,
+                        require_idle: true,
+                    },
                     cached,
                 );
             }

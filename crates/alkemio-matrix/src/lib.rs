@@ -1544,7 +1544,7 @@ impl MatrixAdapter {
         self.messaging().set_typing(room_id, typing, 15_000).await
     }
 
-    pub async fn mark_read(
+    pub async fn send_read_receipt(
         &self,
         room_id: RoomId,
         event_id: MessageId,
@@ -1553,10 +1553,31 @@ impl MatrixAdapter {
     ) -> DomainResult<()> {
         self.messaging()
             .send_read_receipt(room_id, event_id, private, thread_root)
+            .await
+    }
+
+    pub async fn set_read_markers(
+        &self,
+        room_id: RoomId,
+        fully_read: MessageId,
+        read_receipt: Option<MessageId>,
+    ) -> DomainResult<()> {
+        self.messaging()
+            .set_read_markers(room_id, fully_read, read_receipt)
+            .await
+    }
+
+    pub async fn mark_read(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+        private: bool,
+        thread_root: Option<MessageId>,
+    ) -> DomainResult<()> {
+        self.send_read_receipt(room_id, event_id, private, thread_root)
             .await?;
         if thread_root.is_none() {
-            self.messaging()
-                .set_read_markers(room_id, event_id, (!private).then_some(event_id))
+            self.set_read_markers(room_id, event_id, (!private).then_some(event_id))
                 .await?;
         }
         Ok(())

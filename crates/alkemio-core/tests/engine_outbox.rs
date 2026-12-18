@@ -21096,3 +21096,229 @@ async fn wp_m3b_round9_mark_room_as_read_reset_before_post_and_cancel_during_rea
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let server_name = "alkem.io".to_string();
+    let codec = MatrixIdCodec::new(server_name.clone()).unwrap();
+    let actor_id = ActorId(Uuid::new_v4());
+    let room_vc_live = RoomId(Uuid::new_v4());
+    let room_vc_cache = RoomId(Uuid::new_v4());
+    let pre_reset_ev_live = MessageId(Uuid::new_v4());
+    let pre_reset_ev_cache = MessageId(Uuid::new_v4());
+
+    let receipt_live_entered = Arc::new(Notify::new());
+    let receipt_live_release = Arc::new(Notify::new());
+    let receipt_cache_entered = Arc::new(Notify::new());
+    let receipt_cache_release = Arc::new(Notify::new());
+    let read_markers_sent: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+    let live_key = room_vc_live.0.to_string();
+    let cache_key = room_vc_cache.0.to_string();
+    let rl_in = receipt_live_entered.clone();
+    let rl_rel = receipt_live_release.clone();
+    let rc_in = receipt_cache_entered.clone();
+    let rc_rel = receipt_cache_release.clone();
+    let rm_s = read_markers_sent.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let live_key = live_key.clone();
+            let cache_key = cache_key.clone();
+            let rl_in = rl_in.clone();
+            let rl_rel = rl_rel.clone();
+            let rc_in = rc_in.clone();
+            let rc_rel = rc_rel.clone();
+            let rm = rm_s.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len().saturating_sub(header_end) < content_len {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+
+                let (status, resp_body) = if path.contains("/graphql") {
+                    (
+                        "200 OK",
+                        r#"{"data":{"resetConversation":true}}"#.to_string(),
+                    )
+                } else if path.contains("/receipt/") && path.contains(&live_key) {
+                    rl_in.notify_one();
+                    rl_rel.notified().await;
+                    ("200 OK", "{}".to_string())
+                } else if path.contains("/receipt/") && path.contains(&cache_key) {
+                    rc_in.notify_one();
+                    rc_rel.notified().await;
+                    ("200 OK", "{}".to_string())
+                } else if path.contains("/read_markers") {
+                    rm.lock().unwrap().push(path.to_string());
+                    ("200 OK", "{}".to_string())
+                } else {
+                    ("200 OK", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id,
+            matrix_user_id: codec.format_user(actor_id),
+            device_id: DeviceId("DEV-R72".into()),
+            access_token: "tok-r72".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        actor_id,
+    );
+    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+
+    let make_vc_room = |id: RoomId, title: &str| alkemio_domain::RoomSummary {
+        id,
+        matrix_room_id: codec.format_room(id),
+        kind: alkemio_domain::RoomKind::Direct,
+        title: title.into(),
+        topic: None,
+        avatar_mxc: None,
+        avatar_monogram: "VC".into(),
+        avatar_color_index: 0,
+        unread_count: 1,
+        highlight_count: 0,
+        last_message_id: None,
+        last_message_preview: None,
+        last_message_ts_ms: Some(1_000),
+        typing_actors: vec![],
+        is_pinned: false,
+        is_muted: false,
+        is_archived: false,
+        is_marked_unread: false,
+        draft_text: None,
+        peer_presence: None,
+        fully_read_event_id: None,
+        fully_read_up_to_ts_ms: None,
+        peer_read_event_id: None,
+        peer_read_up_to_ts_ms: None,
+        direct_peer_id: None,
+        is_virtual_contributor: true,
+        active_call_id: None,
+        active_call_participants: vec![],
+        active_call_memberships: vec![],
+        context: None,
+        capabilities: alkemio_domain::RoomCapabilities::default(),
+    };
+
+    // (1) Full VC reset while `/receipt` is in flight aborts `mark_read` immediately and NEVER
+    // sends `/read_markers` for the pre-reset event.
+    store
+        .upsert_room(&make_vc_room(room_vc_live, "VC Live Reset"))
+        .unwrap();
+    let eng_live = engine.clone();
+    let live_task = tokio::spawn(async move {
+        eng_live
+            .mark_read(room_vc_live, pre_reset_ev_live, false, None)
+            .await
+    });
+    receipt_live_entered.notified().await;
+    engine
+        .reset_virtual_contributor_conversation(room_vc_live)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), live_task)
+        .await
+        .expect("mark_read must abort stalled /receipt immediately when VC reset runs")
+        .unwrap()
+        .unwrap();
+    receipt_live_release.notify_one();
+
+    // (2) Even if `/receipt` already completed after `membership_gen` bumped (cache reset),
+    // the pre-`/read_markers` fence MUST still skip `/read_markers`.
+    store
+        .upsert_room(&make_vc_room(room_vc_cache, "VC Cache Reset"))
+        .unwrap();
+    let eng_cache = engine.clone();
+    let cache_task = tokio::spawn(async move {
+        eng_cache
+            .mark_read(room_vc_cache, pre_reset_ev_cache, false, None)
+            .await
+    });
+    receipt_cache_entered.notified().await;
+    store
+        .reset_room_conversation_cache(room_vc_cache, None)
+        .unwrap();
+    receipt_cache_release.notify_one();
+    cache_task.await.unwrap().unwrap();
+
+    assert!(
+        read_markers_sent.lock().unwrap().is_empty(),
+        "stale pre-reset mark_read must NEVER dispatch /read_markers: {:?}",
+        read_markers_sent.lock().unwrap()
+    );
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}
