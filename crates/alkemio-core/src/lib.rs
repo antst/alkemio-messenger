@@ -281,7 +281,7 @@ fn register_media_transfer(
 }
 
 struct ProgressDoneGuard {
-    events: broadcast::Sender<CoreEvent>,
+    events: CoreEventBus,
     transfer_id: String,
     room_id: Option<RoomId>,
     mxc_uri: Option<String>,
@@ -293,7 +293,7 @@ struct ProgressDoneGuard {
 
 impl ProgressDoneGuard {
     fn new(
-        events: broadcast::Sender<CoreEvent>,
+        events: CoreEventBus,
         transfer_id: String,
         room_id: Option<RoomId>,
         mxc_uri: Option<String>,
@@ -344,15 +344,192 @@ impl Drop for ProgressDoneGuard {
     }
 }
 
+#[derive(Debug, Default)]
+struct RoomResetCounters {
+    active_count: AtomicUsize,
+    seq: AtomicU64,
+}
+
+#[derive(Clone, Debug)]
+struct EventFence {
+    session_epoch: Option<u64>,
+    room_reset: Option<(Arc<RoomResetCounters>, u64, bool)>,
+    allow_after_shutdown: bool,
+}
+
+impl EventFence {
+    fn unscoped() -> Self {
+        Self {
+            session_epoch: None,
+            room_reset: None,
+            allow_after_shutdown: false,
+        }
+    }
+
+    fn is_valid(&self, shut_down: &AtomicBool, active_session_epoch: &AtomicU64) -> bool {
+        if !self.allow_after_shutdown && shut_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(expected_epoch) = self.session_epoch
+            && active_session_epoch.load(Ordering::SeqCst) != expected_epoch
+        {
+            return false;
+        }
+        if let Some((ref counters, expected_seq, require_idle)) = self.room_reset {
+            let seq1 = counters.seq.load(Ordering::SeqCst);
+            if seq1 != expected_seq {
+                return false;
+            }
+            if require_idle && counters.active_count.load(Ordering::SeqCst) != 0 {
+                return false;
+            }
+            if counters.seq.load(Ordering::SeqCst) != expected_seq {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StampedCoreEvent {
+    event: CoreEvent,
+    fence: EventFence,
+}
+
+/// Lock-free fenced event bus backing [`MessengerEngine::subscribe`].
+///
+/// Producers NEVER hold `runtime`, `room_reset_state`, or any engine mutex while invoking
+/// `broadcast::Sender::send()` (so a stalled subscriber `Waker::wake()` can never block
+/// sign-out, account switching, room reset, or forced shutdown), while [`CoreEventReceiver`]
+/// enforces atomic session, room-reset, and shutdown fences on delivery so stale snapshots
+/// are never observed even if a producer pauses right before `send()`.
+#[derive(Clone)]
+struct CoreEventBus {
+    tx: broadcast::Sender<StampedCoreEvent>,
+    shut_down: Arc<AtomicBool>,
+    active_session_epoch: Arc<AtomicU64>,
+}
+
+impl CoreEventBus {
+    fn new(
+        capacity: usize,
+        shut_down: Arc<AtomicBool>,
+        active_session_epoch: Arc<AtomicU64>,
+    ) -> Self {
+        let (tx, _) = broadcast::channel(capacity);
+        Self {
+            tx,
+            shut_down,
+            active_session_epoch,
+        }
+    }
+
+    fn send(&self, event: CoreEvent) -> usize {
+        self.send_fenced(event, EventFence::unscoped())
+    }
+
+    fn send_for_session(&self, session_epoch: u64, event: CoreEvent) -> usize {
+        self.send_fenced(
+            event,
+            EventFence {
+                session_epoch: Some(session_epoch),
+                room_reset: None,
+                allow_after_shutdown: false,
+            },
+        )
+    }
+
+    fn send_room_reset_fenced(
+        &self,
+        session_epoch: u64,
+        counters: Arc<RoomResetCounters>,
+        expected_seq: u64,
+        require_idle: bool,
+        event: CoreEvent,
+    ) -> usize {
+        self.send_fenced(
+            event,
+            EventFence {
+                session_epoch: Some(session_epoch),
+                room_reset: Some((counters, expected_seq, require_idle)),
+                allow_after_shutdown: false,
+            },
+        )
+    }
+
+    fn send_fenced(&self, event: CoreEvent, fence: EventFence) -> usize {
+        if !fence.is_valid(&self.shut_down, &self.active_session_epoch) {
+            return 0;
+        }
+        self.tx.send(StampedCoreEvent { event, fence }).unwrap_or(0)
+    }
+
+    fn subscribe(&self) -> CoreEventReceiver {
+        CoreEventReceiver {
+            inner: self.tx.subscribe(),
+            shut_down: self.shut_down.clone(),
+            active_session_epoch: self.active_session_epoch.clone(),
+        }
+    }
+}
+
+/// Reactive event subscription returned by [`MessengerEngine::subscribe`].
+///
+/// Drops any stamped event whose session epoch, room-reset sequence, or shutdown fence was
+/// invalidated before delivery.
+pub struct CoreEventReceiver {
+    inner: broadcast::Receiver<StampedCoreEvent>,
+    shut_down: Arc<AtomicBool>,
+    active_session_epoch: Arc<AtomicU64>,
+}
+
+impl CoreEventReceiver {
+    pub async fn recv(&mut self) -> Result<CoreEvent, broadcast::error::RecvError> {
+        loop {
+            let stamped = self.inner.recv().await?;
+            if stamped
+                .fence
+                .is_valid(&self.shut_down, &self.active_session_epoch)
+            {
+                return Ok(stamped.event);
+            }
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<CoreEvent, broadcast::error::TryRecvError> {
+        loop {
+            let stamped = self.inner.try_recv()?;
+            if stamped
+                .fence
+                .is_valid(&self.shut_down, &self.active_session_epoch)
+            {
+                return Ok(stamped.event);
+            }
+        }
+    }
+
+    pub fn resubscribe(&self) -> Self {
+        Self {
+            inner: self.inner.resubscribe(),
+            shut_down: self.shut_down.clone(),
+            active_session_epoch: self.active_session_epoch.clone(),
+        }
+    }
+}
+
 struct RoomResetEntry {
     active_count: usize,
     seq: u64,
+    counters: Arc<RoomResetCounters>,
     tx: watch::Sender<u64>,
 }
 
 struct RoomResetGuard {
     state: Arc<StdMutex<HashMap<RoomId, RoomResetEntry>>>,
     room_id: RoomId,
+    seq: u64,
+    counters: Arc<RoomResetCounters>,
 }
 
 impl Drop for RoomResetGuard {
@@ -361,12 +538,17 @@ impl Drop for RoomResetGuard {
             && let Some(entry) = map.get_mut(&self.room_id)
         {
             entry.active_count = entry.active_count.saturating_sub(1);
+            entry
+                .counters
+                .active_count
+                .store(entry.active_count, Ordering::SeqCst);
         }
     }
 }
 
 struct ActiveRuntime {
     session_id: Uuid,
+    session_epoch: u64,
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
     store: Arc<LocalStore>,
@@ -398,18 +580,29 @@ impl ActiveRuntime {
         let entry = map.entry(room_id).or_insert_with(|| RoomResetEntry {
             active_count: 0,
             seq: 0,
+            counters: Arc::new(RoomResetCounters::default()),
             tx: watch::channel(0).0,
         });
         entry.active_count = entry.active_count.saturating_add(1);
         entry.seq = entry.seq.saturating_add(1);
+        entry
+            .counters
+            .active_count
+            .store(entry.active_count, Ordering::SeqCst);
+        entry.counters.seq.store(entry.seq, Ordering::SeqCst);
         let _ = entry.tx.send_replace(entry.seq);
         RoomResetGuard {
             state: self.room_reset_state.clone(),
             room_id,
+            seq: entry.seq,
+            counters: entry.counters.clone(),
         }
     }
 
-    fn capture_room_reset_token(&self, room_id: RoomId) -> Option<(u64, watch::Receiver<u64>)> {
+    fn capture_room_reset_token(
+        &self,
+        room_id: RoomId,
+    ) -> Option<(u64, Arc<RoomResetCounters>, watch::Receiver<u64>)> {
         let mut map = self
             .room_reset_state
             .lock()
@@ -417,12 +610,13 @@ impl ActiveRuntime {
         let entry = map.entry(room_id).or_insert_with(|| RoomResetEntry {
             active_count: 0,
             seq: 0,
+            counters: Arc::new(RoomResetCounters::default()),
             tx: watch::channel(0).0,
         });
         if entry.active_count > 0 {
             return None;
         }
-        Some((entry.seq, entry.tx.subscribe()))
+        Some((entry.seq, entry.counters.clone(), entry.tx.subscribe()))
     }
 
     fn is_room_reset_unchanged(&self, room_id: RoomId, expected_seq: u64) -> bool {
@@ -1241,9 +1435,14 @@ pub struct MessengerEngine {
     /// `unsubscribePush` for the SAME actor, so a stalled GraphQL unsubscribe for an old
     /// account can NEVER block a newer account's `register_push_token()` or `logout()`.
     push_locks: Arc<PushLocks>,
-    /// Account-scoped store mirror for synchronous <16ms cached UI reads.
-    /// Populated only after authenticated session activation and cleared on logout.
-    active_store: Arc<StdRwLock<Option<Arc<LocalStore>>>>,
+    /// Account-scoped store mirror for synchronous <16ms cached UI reads, paired with its
+    /// owning monotonic `session_epoch`. Populated only after authenticated session activation
+    /// and cleared on logout / shutdown.
+    active_store: ActiveStoreSlot,
+    /// Currently active session epoch (`0` when signed out or shut down). Checked lock-free by
+    /// [`CoreEventBus`] / [`CoreEventReceiver`] so stale session events are never observed.
+    active_session_epoch: Arc<AtomicU64>,
+    next_session_epoch: Arc<AtomicU64>,
     runtime: Arc<RwLock<Option<Arc<ActiveRuntime>>>>,
     pending_auth: Arc<RwLock<Option<(AuthMetadata, AuthorizationRequest, u64)>>>,
     /// Monotonic counter incremented by `begin_login()`, `logout()`, and terminal `shutdown()`
@@ -1323,7 +1522,7 @@ pub struct MessengerEngine {
     /// refresh so neither rapid double-clicks nor different-emoji clicks can race or overwrite
     /// newer parent-event aggregates in SQLite.
     reaction_toggle_locks: ReactionToggleLocks,
-    events: broadcast::Sender<CoreEvent>,
+    events: CoreEventBus,
     /// Exclusive in-process + cross-process lock on `<data_dir>/.amsg-engine.lock` enforcing
     /// single-writer ownership across both processes and builds sharing the same data directory.
     /// single active `MessengerEngine` ownership per data directory.
@@ -1334,8 +1533,11 @@ pub struct MessengerEngine {
     before_media_stage_blocking: TestBarrier,
     #[cfg(test)]
     before_mark_room_read_commit: TestBarrier,
+    #[cfg(test)]
+    before_mark_room_read_broadcast: TestBarrier,
 }
 
+type ActiveStoreSlot = Arc<StdRwLock<Option<(u64, Arc<LocalStore>)>>>;
 type ReactionToggleLocks = Arc<StdMutex<HashMap<(RoomId, MessageId), std::sync::Weak<Mutex<()>>>>>;
 
 #[cfg(test)]
@@ -1422,7 +1624,9 @@ impl MessengerEngine {
             config.oidc.clone(),
             secure_store,
         )?);
-        let (events, _) = broadcast::channel(512);
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let active_session_epoch = Arc::new(AtomicU64::new(0));
+        let events = CoreEventBus::new(512, shut_down.clone(), active_session_epoch.clone());
 
         Ok(Self {
             engine_id: Uuid::new_v4(),
@@ -1436,10 +1640,12 @@ impl MessengerEngine {
             active_push_registrations: Arc::new(StdMutex::new(Vec::new())),
             push_locks: Arc::new(StdRwLock::new(HashMap::new())),
             active_store: Arc::new(StdRwLock::new(None)),
+            active_session_epoch,
+            next_session_epoch: Arc::new(AtomicU64::new(1)),
             runtime: Arc::new(RwLock::new(None)),
             pending_auth: Arc::new(RwLock::new(None)),
             auth_seq: Arc::new(AtomicU64::new(0)),
-            shut_down: Arc::new(AtomicBool::new(false)),
+            shut_down,
             shutdown_tx: Arc::new(watch::channel(false).0),
             closing_login_waiters: Arc::new(AtomicUsize::new(0)),
             active_login_exchanges: Arc::new(watch::channel(0).0),
@@ -1473,10 +1679,12 @@ impl MessengerEngine {
             before_media_stage_blocking: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             before_mark_room_read_commit: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            before_mark_room_read_broadcast: Arc::new(StdMutex::new(None)),
         })
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+    pub fn subscribe(&self) -> CoreEventReceiver {
         self.events.subscribe()
     }
 
@@ -1755,9 +1963,10 @@ impl MessengerEngine {
                 &session.server_name,
                 session.actor_id,
             );
-            let store = Arc::new(LocalStore::open(
+            let store = Arc::new(LocalStore::open_with_shutdown_flag(
                 &account_dir,
                 self.config.media_cache_max_bytes,
+                self.shut_down.clone(),
             )?);
             let matrix_dir = account_dir.join("matrix-store");
             let codec = MatrixAdapter::validate_store(&session, &matrix_dir).await?;
@@ -1792,6 +2001,8 @@ impl MessengerEngine {
         let outbox_notify = self.outbox_notify.clone();
         let runtime = self.runtime.clone();
         let active_store = self.active_store.clone();
+        let active_session_epoch = self.active_session_epoch.clone();
+        let next_session_epoch = self.next_session_epoch.clone();
         let active_calls = self.active_calls.clone();
         let active_push_subscriptions = self.active_push_subscriptions.clone();
         let active_unconfirmed_endpoints = self.active_unconfirmed_endpoints.clone();
@@ -1973,8 +2184,10 @@ impl MessengerEngine {
             let graphql =
                 AlkemioGraphqlClient::new(http.clone(), graphql_url.clone(), scoped_tokens);
 
+            let session_epoch = next_session_epoch.fetch_add(1, Ordering::SeqCst);
             let rt = Arc::new(ActiveRuntime {
                 session_id: Uuid::new_v4(),
+                session_epoch,
                 matrix,
                 graphql,
                 store: store.clone(),
@@ -1990,13 +2203,14 @@ impl MessengerEngine {
             // Atomically replace `runtime` + `active_store`, drain any previous session's
             // `active_calls`, and capture+queue ALL cross-account `active_push_subscriptions` and
             // `active_unconfirmed_endpoints` for cleanup under strict lock ordering.
-            // Check `shut_down` INSIDE `runtime.write()` (the same lock acquired by
-            // `spawn_terminal_teardown` AFTER setting `shut_down = true`) so concurrent
-            // `force_shutdown()` can never be raced by a late activation publishing a runtime
-            // or starting the outbox worker!
+            // Check `shut_down` both before and after installing `active_store` (and `store`
+            // shares `self.shut_down` directly inside `sqlite3_commit_hook` / `is_retired()`), so
+            // even a concurrent `force_shutdown()` whose `active_store.try_read()` hits this
+            // writer atomically retires `store` before `force_shutdown()` returns!
             let (drained_calls, displaced_pushes, displaced_unconfirmed) = {
                 let mut rt_guard = runtime.write().await;
-                if shut_down.load(Ordering::Acquire) {
+                if shut_down.load(Ordering::SeqCst) {
+                    store.retire_lock_free();
                     return Err(DomainError::Unavailable("engine is shut down".into()));
                 }
                 let prev = rt_guard.replace(rt.clone());
@@ -2004,8 +2218,19 @@ impl MessengerEngine {
                     prev_rt.store.retire_lock_free();
                     let _ = prev_rt.cancel_tx.send_replace(true);
                 }
+                active_session_epoch.store(rt.session_epoch, Ordering::SeqCst);
                 if let Ok(mut guard) = active_store.write() {
-                    *guard = Some(store.clone());
+                    *guard = Some((rt.session_epoch, store.clone()));
+                }
+                if shut_down.load(Ordering::SeqCst) {
+                    if let Ok(mut guard) = active_store.write() {
+                        *guard = None;
+                    }
+                    *rt_guard = None;
+                    active_session_epoch.store(0, Ordering::SeqCst);
+                    store.retire_lock_free();
+                    let _ = rt.cancel_tx.send_replace(true);
+                    return Err(DomainError::Unavailable("engine is shut down".into()));
                 }
                 let calls = if prev.is_some() {
                     active_calls.write().await.drain().map(|(_, c)| c).collect()
@@ -2766,13 +2991,15 @@ impl MessengerEngine {
     /// atomically, closes `TokenManager` lock-free via [`PublishGate`] CAS, schedules
     /// detached worker-abort teardown, and returns immediately without joining any locks.
     pub async fn force_shutdown(&self) {
-        self.shut_down.store(true, Ordering::Release);
+        self.shut_down.store(true, Ordering::SeqCst);
+        self.active_session_epoch.store(0, Ordering::SeqCst);
         let _ = self.shutdown_tx.send_replace(true);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
-        // Lock-free SQLite retirement (`retired = true` enforced inside `sqlite3_commit_hook` +
-        // `sqlite3_interrupt()`): never blocks on SQLite locks, WAL checkpoints, or subscriber wakers.
+        // Lock-free SQLite retirement (`self.shut_down` is shared directly inside every
+        // `LocalStore`'s `sqlite3_commit_hook` + `is_retired()`, and `retire_lock_free()` also
+        // triggers `sqlite3_interrupt()` without taking any SQLite or subscriber lock).
         if let Ok(guard) = self.active_store.try_read()
-            && let Some(store) = guard.as_ref()
+            && let Some((_, store)) = guard.as_ref()
         {
             store.retire_lock_free();
         }
@@ -2788,12 +3015,14 @@ impl MessengerEngine {
     ) -> JoinHandle<()> {
         // Commit terminal shutdown fences and lock-free SQLite retirement SYNCHRONOUSLY before
         // spawning teardown so even if the caller's deadline expires before the spawned task
-        // runs, the engine and active store are ALREADY retired (Finding #3).
-        self.shut_down.store(true, Ordering::Release);
+        // runs (or session activation holds `active_store.write()`), the engine and every store
+        // opened by it are ALREADY retired via `self.shut_down` (`external_retired`).
+        self.shut_down.store(true, Ordering::SeqCst);
+        self.active_session_epoch.store(0, Ordering::SeqCst);
         let _ = self.shutdown_tx.send_replace(true);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
         if let Ok(guard) = self.active_store.try_read()
-            && let Some(store) = guard.as_ref()
+            && let Some((_, store)) = guard.as_ref()
         {
             store.retire_lock_free();
         }
@@ -2804,6 +3033,7 @@ impl MessengerEngine {
         let auth_seq = self.auth_seq.clone();
         let runtime = self.runtime.clone();
         let active_store = self.active_store.clone();
+        let active_session_epoch = self.active_session_epoch.clone();
         let active_calls = self.active_calls.clone();
         let sync_worker = self.sync_worker.clone();
         let outbox_worker = self.outbox_worker.clone();
@@ -2811,11 +3041,12 @@ impl MessengerEngine {
 
         tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
-            shut_down.store(true, Ordering::Release);
+            shut_down.store(true, Ordering::SeqCst);
+            active_session_epoch.store(0, Ordering::SeqCst);
             let _ = shutdown_tx.send_replace(true);
             auth_seq.fetch_add(1, Ordering::AcqRel);
             if let Ok(guard) = active_store.try_read()
-                && let Some(store) = guard.as_ref()
+                && let Some((_, store)) = guard.as_ref()
             {
                 store.retire_lock_free();
             }
@@ -3006,20 +3237,24 @@ impl MessengerEngine {
     }
 
     pub fn save_draft(&self, draft: &Draft) -> DomainResult<u64> {
-        let store = self.require_store()?;
+        let (session_epoch, store) = self.require_store_with_epoch()?;
         let (changed, rev) = store.save_draft_with_rev(draft)?;
         if changed && let Ok(rooms) = store.list_conversations(&ChatFilter::All, false) {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
+            let _ = self
+                .events
+                .send_for_session(session_epoch, CoreEvent::RoomsUpdated(rooms));
         }
         Ok(rev)
     }
 
     pub fn clear_draft(&self, room_id: RoomId) -> DomainResult<()> {
-        let store = self.require_store()?;
+        let (session_epoch, store) = self.require_store_with_epoch()?;
         if store.clear_draft(room_id)?
             && let Ok(rooms) = store.list_conversations(&ChatFilter::All, false)
         {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
+            let _ = self
+                .events
+                .send_for_session(session_epoch, CoreEvent::RoomsUpdated(rooms));
         }
         Ok(())
     }
@@ -3288,15 +3523,13 @@ impl MessengerEngine {
             .await
             .map_err(|e| DomainError::Storage(format!("stage media task failed: {e}")))??;
 
-        if main_draft_cleared {
-            let active_guard = self.runtime.read().await;
-            if active_guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, rt))
-                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
-            {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
-            }
+        if main_draft_cleared
+            && !rt.store.is_retired()
+            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::RoomsUpdated(cached));
         }
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
@@ -4011,18 +4244,13 @@ impl MessengerEngine {
                 Err(DomainError::Unavailable(_)) if rt.store.is_retired() => return Ok(()),
                 Err(err) => return Err(err),
             };
-            if updated.is_some() {
-                // Fence room-list broadcast against account replacement (`Arc::ptr_eq`) so a
-                // delayed `mark_read` response from a displaced account can never publish its
-                // room list onto the shared event stream.
-                let active_guard = self.runtime.read().await;
-                if active_guard
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
-                    && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
-                {
-                    let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
-                }
+            if updated.is_some()
+                && !rt.store.is_retired()
+                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            {
+                let _ = self
+                    .events
+                    .send_for_session(rt.session_epoch, CoreEvent::RoomsUpdated(cached));
             }
         }
         Ok(())
@@ -4032,15 +4260,13 @@ impl MessengerEngine {
     /// ticks; server-side push mute awaits server-go room notification preferences).
     pub async fn set_room_muted(&self, room_id: RoomId, muted: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        if rt.store.set_room_muted(room_id, muted)?.is_some() {
-            let active_guard = self.runtime.read().await;
-            if active_guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
-                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
-            {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
-            }
+        if rt.store.set_room_muted(room_id, muted)?.is_some()
+            && !rt.store.is_retired()
+            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::RoomsUpdated(cached));
         }
         Ok(())
     }
@@ -4057,15 +4283,12 @@ impl MessengerEngine {
             .store
             .set_room_marked_unread(room_id, marked_unread)?
             .is_some()
+            && !rt.store.is_retired()
+            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
         {
-            let active_guard = self.runtime.read().await;
-            if active_guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
-                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
-            {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
-            }
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::RoomsUpdated(cached));
         }
         Ok(())
     }
@@ -4106,7 +4329,8 @@ impl MessengerEngine {
         let Some(fence) = rt.store.room_marked_unread_fence(room_id)? else {
             return Ok(false);
         };
-        let Some((captured_reset_seq, mut room_reset_rx)) = rt.capture_room_reset_token(room_id)
+        let Some((captured_reset_seq, reset_counters, mut room_reset_rx)) =
+            rt.capture_room_reset_token(room_id)
         else {
             return Ok(false);
         };
@@ -4296,16 +4520,29 @@ impl MessengerEngine {
         };
 
         if let Some(cached) = cached_for_broadcast {
-            let active_guard = self.runtime.read().await;
-            if active_guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
-                && !self.shut_down.load(Ordering::Acquire)
-                && !rt.store.is_retired()
-                && rt.is_room_reset_unchanged(room_id, captured_reset_seq)
+            #[cfg(test)]
             {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+                let barrier = self
+                    .before_mark_room_read_broadcast
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some((arrived_tx, resume_rx)) = barrier {
+                    let _ = arrived_tx.send(());
+                    let _ = resume_rx.await;
+                }
             }
+            // Publish lock-free (ZERO `runtime.read()` or `room_reset_state` lock held across
+            // `broadcast::Sender::send()`): `CoreEventReceiver` enforces the atomic session,
+            // room-reset, and shutdown fences on delivery so neither stalled subscriber wakers
+            // nor late pre-reset / pre-shutdown broadcasts can cause stalls or stale snapshots.
+            let _ = self.events.send_room_reset_fenced(
+                rt.session_epoch,
+                reset_counters,
+                captured_reset_seq,
+                true,
+                CoreEvent::RoomsUpdated(cached),
+            );
         }
 
         // Confirm against the current room state (only returning `true` when this call's fenced
@@ -4917,7 +5154,9 @@ impl MessengerEngine {
         room_id: RoomId,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        let _reset_scope = rt.begin_room_reset(room_id);
+        let reset_scope = rt.begin_room_reset(room_id);
+        let reset_seq = reset_scope.seq;
+        let reset_counters = reset_scope.counters.clone();
         // Capture pre-reset replay cutoff BEFORE issuing GraphQL `resetConversation` so any
         // message created AFTER the server commits reset is never suppressed by `reset_cutoff_ts_ms`.
         let pre_reset_cutoff_ts = rt.store.room_latest_cached_ts(room_id)?;
@@ -4925,10 +5164,8 @@ impl MessengerEngine {
         let staged_paths = {
             let _reset_guard = rt.room_reset_lock.lock().await;
             rt.matrix.mark_room_reset(room_id).await;
-            let active_guard = self.runtime.read().await;
-            if active_guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+            if self.active_session_epoch.load(Ordering::SeqCst) == rt.session_epoch
+                && !rt.store.is_retired()
             {
                 Some(
                     rt.store
@@ -4946,12 +5183,34 @@ impl MessengerEngine {
             // after the server committed reset (and before our local clear ran) is restored.
             let _ = rt.store.mark_rooms_dirty(&[room_id]);
             self.reconcile_notify.notify_one();
-            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
-            let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
+            let _ = self.events.send_room_reset_fenced(
+                rt.session_epoch,
+                reset_counters.clone(),
+                reset_seq,
+                false,
+                CoreEvent::TimelineUpdated { room_id },
+            );
+            let _ = self.events.send_room_reset_fenced(
+                rt.session_epoch,
+                reset_counters.clone(),
+                reset_seq,
+                false,
+                CoreEvent::OutboxUpdated { room_id },
+            );
             if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+                let _ = self.events.send_room_reset_fenced(
+                    rt.session_epoch,
+                    reset_counters,
+                    reset_seq,
+                    false,
+                    CoreEvent::RoomsUpdated(all),
+                );
             }
         }
+        // Keep `reset_scope` (`active_count > 0`) alive until AFTER the post-reset `RoomsUpdated`
+        // snapshot is published so no post-reset `mark_room_as_read` can interleave ahead of it,
+        // while still holding ZERO locks across `broadcast::Sender::send()`.
+        drop(reset_scope);
         Ok(())
     }
 
@@ -5642,6 +5901,7 @@ impl MessengerEngine {
         let outbox_notify = self.outbox_notify.clone();
         let runtime = self.runtime.clone();
         let active_store = self.active_store.clone();
+        let active_session_epoch = self.active_session_epoch.clone();
         let pending_auth = self.pending_auth.clone();
         let auth_seq = self.auth_seq.clone();
         let active_calls = self.active_calls.clone();
@@ -5670,6 +5930,7 @@ impl MessengerEngine {
             // Infallible local teardown (zero `?` returns after credentials are deleted):
             let (drained_calls, handle) = {
                 let mut rt_guard = runtime.write().await;
+                active_session_epoch.store(0, Ordering::SeqCst);
                 let logout_session_id = if let Some(prev_rt) = rt_guard.take() {
                     prev_rt.store.retire_lock_free();
                     let _ = prev_rt.cancel_tx.send_replace(true);
@@ -6166,11 +6427,20 @@ impl MessengerEngine {
     }
 
     fn require_store(&self) -> DomainResult<Arc<LocalStore>> {
-        self.active_store
+        self.require_store_with_epoch().map(|(_, store)| store)
+    }
+
+    fn require_store_with_epoch(&self) -> DomainResult<(u64, Arc<LocalStore>)> {
+        let (epoch, store) = self
+            .active_store
             .read()
             .map_err(|_| DomainError::Storage("active store lock poisoned".into()))?
             .clone()
-            .ok_or_else(|| DomainError::Unauthenticated("not signed in".into()))
+            .ok_or_else(|| DomainError::Unauthenticated("not signed in".into()))?;
+        if self.shut_down.load(Ordering::SeqCst) || store.is_retired() {
+            return Err(DomainError::Unavailable("engine is shut down".into()));
+        }
+        Ok((epoch, store))
     }
 }
 
@@ -6201,7 +6471,7 @@ async fn stop_workers(
 async fn spawn_outbox_worker(
     outbox_worker: &RwLock<Option<WorkerHandle>>,
     outbox_notify: &Arc<Notify>,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     rt: Arc<ActiveRuntime>,
     shut_down: &Arc<AtomicBool>,
     retry_backoffs_ms: Vec<u64>,
@@ -6300,7 +6570,7 @@ enum RoomReconcileStatus {
 async fn reconcile_dirty_rooms(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     edit_refresh_notify: &Notify,
 ) -> ReconcileOutcome {
     let Ok(dirty_rooms) = store.list_dirty_rooms() else {
@@ -6361,7 +6631,7 @@ async fn reconcile_dirty_rooms(
 async fn reconcile_single_room(
     matrix: &MatrixAdapter,
     store: &LocalStore,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     edit_refresh_notify: &Notify,
     room_id: RoomId,
 ) -> RoomReconcileStatus {
@@ -6938,7 +7208,7 @@ async fn refresh_edited_items_with_budget(
 async fn refresh_pending_edits(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
 ) -> ReconcileOutcome {
     refresh_pending_edits_with_timeout(matrix, store, events, BACKGROUND_EDIT_REFRESH_TIMEOUT).await
 }
@@ -6946,7 +7216,7 @@ async fn refresh_pending_edits(
 async fn refresh_pending_edits_with_timeout(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     per_target_timeout: Duration,
 ) -> ReconcileOutcome {
     let Ok(targets) = store.snapshot_pending_edit_refreshes() else {
@@ -6988,7 +7258,7 @@ async fn refresh_pending_edits_with_timeout(
 async fn refresh_single_pending_edit(
     matrix: &MatrixAdapter,
     store: &LocalStore,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     target: PendingEditRefresh,
     per_target_timeout: Duration,
 ) -> RoomReconcileStatus {
@@ -7065,7 +7335,7 @@ async fn refresh_single_pending_edit(
 async fn recheck_fully_read_rooms(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
 ) -> ReconcileOutcome {
     let Ok(rooms) = store.list_fully_read_recheck_rooms() else {
         return ReconcileOutcome {
@@ -7111,7 +7381,7 @@ async fn recheck_fully_read_rooms(
 async fn recheck_single_room_fully_read(
     matrix: &MatrixAdapter,
     store: &LocalStore,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     room_id: RoomId,
 ) -> RoomReconcileStatus {
     let snapshot = match store.snapshot_dirty_room(room_id) {
@@ -7219,7 +7489,7 @@ async fn wait_until_retry_at(next_retry_at_ms: Option<i64>) {
 
 async fn drain_outbox_once(
     rt: &ActiveRuntime,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     retry_backoffs_ms: &[u64],
 ) -> Option<i64> {
     let Ok(batch) = rt.store.list_due_pending_outbox(now_ms()) else {
@@ -7414,7 +7684,7 @@ async fn dispatch_outbox_item(
     rt: &ActiveRuntime,
     item: &mut OutboxItem,
     claim_attempt: u32,
-    events: &broadcast::Sender<CoreEvent>,
+    events: &CoreEventBus,
     mut upload_cancel: Option<(watch::Receiver<bool>, TransferCancelGuard)>,
 ) -> Result<(MessageId, Option<MessageContent>), OutboxDispatchFailure> {
     let retryable = |error: DomainError| OutboxDispatchFailure::Error {
@@ -9084,7 +9354,11 @@ mod tests {
             .await
             .unwrap(),
         );
-        let (events_tx, _) = broadcast::channel(16);
+        let events_tx = CoreEventBus::new(
+            16,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(1)),
+        );
 
         // 1. Page-level budget (Finding #4): 20 stalled lookups with a 60ms shared page budget
         //    MUST finish in << 1s (not 20 * 60ms) and queue ALL 20 IDs in `failed_edit_targets`!
@@ -9911,7 +10185,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let active_store_before_sd = engine2
+        let (_, active_store_before_sd) = engine2
             .active_store
             .read()
             .unwrap()
@@ -9936,5 +10210,384 @@ mod tests {
             "shutdown_with_timeout must retire the active LocalStore synchronously before returning"
         );
         drop(held_rt_read);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wp_m3b_round16_mark_read_lock_free_publish_fenced_against_reset_shutdown_and_activation_race()
+     {
+        use std::future::Future;
+        use std::sync::Barrier;
+        use std::task::{Context, Wake, Waker};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct BlockingWaker {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl Wake for BlockingWaker {
+            fn wake(self: Arc<Self>) {
+                self.entered.wait();
+                self.release.wait();
+            }
+        }
+
+        // Mock Matrix + GraphQL server accepting `/read_markers`, `/messages`, `/account_data`,
+        // `/logout`, and GraphQL `resetConversation`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/graphql") {
+                        r#"{"data":{"resetConversation":true}}"#
+                    } else if first_line.contains("/read_markers")
+                        || first_line.contains("/logout")
+                        || first_line.contains("/account_data/")
+                    {
+                        "{}"
+                    } else {
+                        r#"{"start":"s0","chunk":[]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+
+        let seed_unread_room = |store: &LocalStore, room_id: RoomId, sender: ActorId| {
+            let ev_id = MessageId(Uuid::new_v4());
+            let room = RoomSummary {
+                id: room_id,
+                matrix_room_id: codec.format_room(room_id),
+                kind: RoomKind::Direct,
+                title: "VC".into(),
+                topic: None,
+                avatar_mxc: None,
+                avatar_monogram: "VC".into(),
+                avatar_color_index: 0,
+                unread_count: 2,
+                highlight_count: 0,
+                last_message_id: Some(ev_id),
+                last_message_preview: Some("hello".into()),
+                last_message_ts_ms: Some(1_000),
+                typing_actors: vec![],
+                is_pinned: false,
+                is_muted: false,
+                is_archived: false,
+                is_marked_unread: true,
+                draft_text: None,
+                peer_presence: None,
+                fully_read_event_id: None,
+                fully_read_up_to_ts_ms: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
+                direct_peer_id: Some(sender),
+                is_virtual_contributor: true,
+                active_call_id: None,
+                active_call_participants: vec![],
+                active_call_memberships: vec![],
+                context: None,
+                capabilities: alkemio_domain::RoomCapabilities::default(),
+            };
+            store.upsert_room(&room).unwrap();
+            store.set_room_marked_unread(room_id, true).unwrap();
+            store
+                .upsert_message(&TimelineItem {
+                    id: ev_id,
+                    matrix_event_id: codec.format_event(ev_id),
+                    room_id,
+                    sender_id: sender,
+                    sender_name: Some("VC".into()),
+                    sender_avatar_mxc: None,
+                    sender_avatar_monogram: "VC".into(),
+                    sender_avatar_color_index: 0,
+                    timestamp_ms: 1_000,
+                    content: MessageContent::Text(MessageBody {
+                        plain: "hello".into(),
+                        html: None,
+                        mentions: Mentions::default(),
+                    }),
+                    is_edited: false,
+                    reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: vec![],
+                    send_state: SendState::Sent,
+                })
+                .unwrap();
+        };
+
+        // Finding #1: A stalled subscriber waker inside `mark_room_as_read`'s `RoomsUpdated`
+        // broadcast MUST NOT stall `login_with_session()` (account switch) or `logout()`!
+        let dir1 = tempfile::tempdir().unwrap();
+        let cfg1 = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir1.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine1 = Arc::new(
+            MessengerEngine::new(cfg1, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        let actor_a = ActorId(Uuid::new_v4());
+        let actor_b = ActorId(Uuid::new_v4());
+        engine1
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor_a,
+                matrix_user_id: codec.format_user(actor_a),
+                device_id: DeviceId("DEV-A".into()),
+                access_token: "tok-a".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+        let room_f1 = RoomId(Uuid::new_v4());
+        {
+            let store = engine1.require_store().unwrap();
+            seed_unread_room(&store, room_f1, actor_b);
+        }
+
+        let mut rx_blocked = engine1.subscribe();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let waker = Waker::from(Arc::new(BlockingWaker {
+            entered: entered.clone(),
+            release: release.clone(),
+        }));
+        let mut recv_fut = Box::pin(rx_blocked.recv());
+        let mut cx = Context::from_waker(&waker);
+        assert!(recv_fut.as_mut().poll(&mut cx).is_pending());
+
+        // Spawn `mark_room_as_read` on a dedicated blocking-friendly thread so its `wake()`
+        // blocks inside `broadcast::Sender::send()` without tying up the test's Tokio worker.
+        let eng_mark = engine1.clone();
+        let mark_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(eng_mark.mark_room_as_read(room_f1))
+        });
+        entered.wait();
+
+        // While `mark_room_as_read` is stuck inside `BlockingWaker::wake()`, BOTH account switch
+        // AND sign-out MUST complete promptly without blocking on `runtime.write()`!
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            engine1.login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor_b,
+                matrix_user_id: codec.format_user(actor_b),
+                device_id: DeviceId("DEV-B".into()),
+                access_token: "tok-b".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            }),
+        )
+        .await
+        .expect(
+            "account switch must not stall behind a blocked subscriber waker in mark_room_as_read",
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_millis(500), engine1.logout())
+            .await
+            .expect("logout must not stall behind a blocked subscriber waker in mark_room_as_read")
+            .unwrap();
+
+        release.wait();
+        let _ = mark_handle.join().unwrap();
+
+        // Finding #2a: Pre-reset `mark_room_as_read` snapshot paused right before `send()` MUST
+        // NOT be observed after `reset_virtual_contributor_conversation` publishes its snapshot!
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg2 = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir2.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine2 = Arc::new(
+            MessengerEngine::new(cfg2, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        engine2
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor_a,
+                matrix_user_id: codec.format_user(actor_a),
+                device_id: DeviceId("DEV-R".into()),
+                access_token: "tok-r".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+        let room_f2 = RoomId(Uuid::new_v4());
+        {
+            let store = engine2.require_store().unwrap();
+            seed_unread_room(&store, room_f2, actor_b);
+        }
+        let mut rx_f2 = engine2.subscribe();
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        *engine2.before_mark_room_read_broadcast.lock().unwrap() = Some((arrived_tx, resume_rx));
+        let eng2_mark = engine2.clone();
+        let mark2_task = tokio::spawn(async move { eng2_mark.mark_room_as_read(room_f2).await });
+        arrived_rx.await.unwrap();
+
+        // Run reset to completion while `mark_room_as_read` is paused right before `send()`.
+        engine2
+            .reset_virtual_contributor_conversation(room_f2)
+            .await
+            .unwrap();
+        // Release `mark_room_as_read` so it attempts to publish its stale pre-reset snapshot.
+        let _ = resume_tx.send(());
+        let _ = mark2_task.await.unwrap().unwrap();
+
+        let mut seen_rooms_updates = Vec::new();
+        while let Ok(ev) = rx_f2.try_recv() {
+            if let CoreEvent::RoomsUpdated(rooms) = ev {
+                seen_rooms_updates.push(rooms);
+            }
+        }
+        assert_eq!(
+            seen_rooms_updates.len(),
+            1,
+            "only the post-reset RoomsUpdated snapshot may be delivered; pre-reset mark_room_as_read snapshot must be dropped"
+        );
+        let post_reset_room = seen_rooms_updates[0]
+            .iter()
+            .find(|r| r.id == room_f2)
+            .unwrap();
+        assert!(
+            post_reset_room.last_message_preview.is_none(),
+            "delivered RoomsUpdated must be the post-reset cleared preview, not pre-reset 'hello'"
+        );
+
+        // Finding #2b: Pre-shutdown `mark_room_as_read` snapshot paused right before `send()`
+        // MUST NOT be observed after `force_shutdown()` returns!
+        {
+            let store = engine2.require_store().unwrap();
+            seed_unread_room(&store, room_f2, actor_b);
+        }
+        let mut rx_sd = engine2.subscribe();
+        let (arrived_sd_tx, arrived_sd_rx) = oneshot::channel();
+        let (resume_sd_tx, resume_sd_rx) = oneshot::channel();
+        *engine2.before_mark_room_read_broadcast.lock().unwrap() =
+            Some((arrived_sd_tx, resume_sd_rx));
+        let eng2_sd = engine2.clone();
+        let mark_sd_task = tokio::spawn(async move { eng2_sd.mark_room_as_read(room_f2).await });
+        arrived_sd_rx.await.unwrap();
+
+        engine2.force_shutdown().await;
+        let _ = resume_sd_tx.send(());
+        let _ = mark_sd_task.await.unwrap();
+        while let Ok(ev) = rx_sd.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::RoomsUpdated(_)),
+                "post-force_shutdown subscriber must never observe a pre-shutdown RoomsUpdated"
+            );
+        }
+
+        // Finding #3: Even when `active_store.write()` is held during session activation so BOTH
+        // synchronous `active_store.try_read()` calls in `force_shutdown()` + teardown miss it,
+        // `force_shutdown()` MUST still retire the newly installed store atomically so
+        // synchronous `save_draft()` fails and commits nothing!
+        let dir3 = tempfile::tempdir().unwrap();
+        let cfg3 = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir3.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine3 = Arc::new(
+            MessengerEngine::new(cfg3, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        let acct_dir3 = account_storage_dir(
+            dir3.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor_a,
+        );
+        let newly_opened_store = Arc::new(
+            LocalStore::open_with_shutdown_flag(&acct_dir3, 1024 * 1024, engine3.shut_down.clone())
+                .unwrap(),
+        );
+        {
+            // Hold `active_store.write()` on another thread across `force_shutdown()` so BOTH
+            // synchronous `try_read()` calls return `Err(WouldBlock)`, then install
+            // `newly_opened_store` as session activation does!
+            let held = Arc::new(Barrier::new(2));
+            let release_writer = Arc::new(Barrier::new(2));
+            let held_w = held.clone();
+            let release_w = release_writer.clone();
+            let active_slot = engine3.active_store.clone();
+            let store_to_install = newly_opened_store.clone();
+            let writer_thread = std::thread::spawn(move || {
+                let mut active_guard = active_slot.write().unwrap();
+                held_w.wait();
+                release_w.wait();
+                *active_guard = Some((1, store_to_install));
+            });
+            held.wait();
+            engine3.force_shutdown().await;
+            release_writer.wait();
+            writer_thread.join().unwrap();
+        }
+        let room_f3 = RoomId(Uuid::new_v4());
+        let draft = Draft {
+            room_id: room_f3,
+            text: "must-not-commit-after-quit".into(),
+            reply_to_message_id: None,
+            thread_root_id: None,
+            editing_message_id: None,
+            updated_at_ms: 42,
+        };
+        assert!(
+            matches!(
+                engine3.save_draft(&draft),
+                Err(DomainError::Unavailable(_) | DomainError::Unauthenticated(_))
+            ),
+            "synchronous save_draft must reject after force_shutdown even when active_store.write() raced"
+        );
+        assert!(
+            matches!(
+                newly_opened_store.save_draft_with_rev(&draft),
+                Err(DomainError::Unavailable(_))
+            ),
+            "newly installed store itself must reject commits via shared shutdown commit_hook"
+        );
+        let reopened3 = LocalStore::open(&acct_dir3, 1024 * 1024).unwrap();
+        assert!(
+            reopened3.get_draft(room_f3).unwrap().is_none(),
+            "no draft may be persisted after force_shutdown"
+        );
+
+        srv.abort();
     }
 }

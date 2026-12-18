@@ -388,6 +388,7 @@ pub enum OutboxDraftClear {
 pub struct LocalStore {
     conn: Mutex<Connection>,
     retired: Arc<AtomicBool>,
+    external_retired: Arc<AtomicBool>,
     interrupt_handle: rusqlite::InterruptHandle,
     account_dir: PathBuf,
     media_dir: PathBuf,
@@ -396,6 +397,18 @@ pub struct LocalStore {
 
 impl LocalStore {
     pub fn open(account_dir: &Path, media_max_bytes: u64) -> DomainResult<Self> {
+        Self::open_with_shutdown_flag(
+            account_dir,
+            media_max_bytes,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn open_with_shutdown_flag(
+        account_dir: &Path,
+        media_max_bytes: u64,
+        external_retired: Arc<AtomicBool>,
+    ) -> DomainResult<Self> {
         fs::create_dir_all(account_dir)
             .map_err(|e| DomainError::Storage(format!("create account_dir: {e}")))?;
         let media_dir = account_dir.join("media-cache");
@@ -674,17 +687,22 @@ impl LocalStore {
 
         let retired = Arc::new(AtomicBool::new(false));
         let retired_for_hook = retired.clone();
+        let external_for_hook = external_retired.clone();
         // Install SQLite's native `sqlite3_commit_hook` (ADR-0008 SQLite retirement boundary):
-        // once `retire_lock_free()` sets `retired = true` on sign-out, account switch, or
-        // shutdown, any uncommitted transaction reaching `sqlite3_commit_hook` is atomically
-        // converted by SQLite into `ROLLBACK` (`SQLITE_CONSTRAINT_COMMITHOOK`), while a
-        // transaction that already passed `commit_hook` into SQLite's OS WAL write completes
-        // its irrevocable commit boundary without blocking `force_shutdown()`.
-        conn.commit_hook(Some(move || retired_for_hook.load(Ordering::Acquire)));
+        // once `retire_lock_free()` sets `retired = true` OR the owning engine sets its shared
+        // `shut_down` flag (`external_retired = true`) on sign-out, account switch, or shutdown,
+        // any uncommitted transaction reaching `sqlite3_commit_hook` is atomically converted by
+        // SQLite into `ROLLBACK` (`SQLITE_CONSTRAINT_COMMITHOOK`), while a transaction that
+        // already passed `commit_hook` into SQLite's OS WAL write completes its irrevocable
+        // commit boundary without blocking `force_shutdown()`.
+        conn.commit_hook(Some(move || {
+            retired_for_hook.load(Ordering::SeqCst) || external_for_hook.load(Ordering::SeqCst)
+        }));
         let interrupt_handle = conn.get_interrupt_handle();
         Ok(Self {
             conn: Mutex::new(conn),
             retired,
+            external_retired,
             interrupt_handle,
             account_dir: account_dir.to_path_buf(),
             media_dir,
@@ -696,12 +714,12 @@ impl LocalStore {
     /// flips `retired = true` (enforced atomically inside SQLite `COMMIT` via `commit_hook`) and
     /// signals `sqlite3_interrupt()` without acquiring `self.conn`.
     pub fn retire_lock_free(&self) {
-        self.retired.store(true, Ordering::Release);
+        self.retired.store(true, Ordering::SeqCst);
         self.interrupt_handle.interrupt();
     }
 
     pub fn is_retired(&self) -> bool {
-        self.retired.load(Ordering::Acquire)
+        self.retired.load(Ordering::SeqCst) || self.external_retired.load(Ordering::SeqCst)
     }
 
     pub fn account_dir(&self) -> &Path {
@@ -5629,9 +5647,13 @@ impl LocalStore {
         Ok(Some(path))
     }
 
-    /// Publishes media bytes atomically under the cache lock (temp file -> rename -> metadata upsert)
-    /// and evicts older LRU entries while protecting `key` itself so an oversized download
-    /// never returns a deleted path.
+    /// Publishes media bytes to a unique immutable per-write blob file (`{key}.{uuid}`),
+    /// atomically updates the `media_cache` index and LRU evictions in a single `BEGIN IMMEDIATE`
+    /// SQLite transaction, and only unlinks replaced/evicted files AFTER `tx.commit()` succeeds.
+    ///
+    /// If SQLite rejects the commit (e.g. retirement via `commit_hook` after sign-out/shutdown or
+    /// DB error), only this write's unique `blob_path` is removed — a retired session can NEVER
+    /// overwrite or delete a replacement session's valid cached file in the shared `media_dir`.
     pub fn put_cached_media(
         &self,
         mxc_uri: &str,
@@ -5639,63 +5661,80 @@ impl LocalStore {
         bytes: &[u8],
     ) -> DomainResult<PathBuf> {
         let key = media_cache_key(mxc_uri, variant);
-        let path = self.media_dir.join(&key);
-        let tmp_path = self.media_dir.join(format!("{key}.{}.tmp", Uuid::new_v4()));
+        let blob_path = self.media_dir.join(format!("{key}.{}", Uuid::new_v4()));
 
-        // Serialize file publication with metadata + LRU eviction to prevent write/unlink races.
-        let conn = self.lock()?;
-        if self.is_retired() {
-            return Err(DomainError::Unavailable(
-                "local store retired by sign-out or shutdown".into(),
-            ));
-        }
-        let already_indexed: bool = conn
-            .query_row(
-                "SELECT 1 FROM media_cache WHERE cache_key = ?1",
-                params![key],
-                |_| Ok(true),
-            )
-            .optional()
-            .map_err(sql_err)?
-            .unwrap_or(false);
-        fs::write(&tmp_path, bytes)
-            .map_err(|e| DomainError::Storage(format!("write cached media temp file: {e}")))?;
-        if let Err(e) = fs::rename(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(DomainError::Storage(format!(
-                "publish cached media file: {e}"
-            )));
-        }
-
-        if let Err(err) = conn.execute(
-            r#"
-            INSERT INTO media_cache (cache_key, mxc_uri, variant, file_path, size_bytes, last_accessed_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(cache_key) DO UPDATE SET
-                file_path = excluded.file_path,
-                size_bytes = excluded.size_bytes,
-                last_accessed_ms = excluded.last_accessed_ms
-            "#,
-            params![
-                key,
-                mxc_uri,
-                variant.cache_key_suffix(),
-                path.to_string_lossy().to_string(),
-                bytes.len() as i64,
-                now_ms(),
-            ],
-        ) {
-            if !already_indexed {
-                let _ = fs::remove_file(&path);
+        let (prev_path, evicted_paths) = {
+            let mut conn = self.lock()?;
+            if self.is_retired() {
+                return Err(DomainError::Unavailable(
+                    "local store retired by sign-out or shutdown".into(),
+                ));
             }
-            return Err(sql_err(err));
-        }
+            fs::write(&blob_path, bytes)
+                .map_err(|e| DomainError::Storage(format!("write cached media file: {e}")))?;
+            let tx_res: DomainResult<(Option<PathBuf>, Vec<PathBuf>)> = (|| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sql_err)?;
+                let prev: Option<String> = tx
+                    .query_row(
+                        "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                        params![key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                tx.execute(
+                    r#"
+                    INSERT INTO media_cache (cache_key, mxc_uri, variant, file_path, size_bytes, last_accessed_ms)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ON CONFLICT(cache_key) DO UPDATE SET
+                        file_path = excluded.file_path,
+                        size_bytes = excluded.size_bytes,
+                        last_accessed_ms = excluded.last_accessed_ms
+                    "#,
+                    params![
+                        key,
+                        mxc_uri,
+                        variant.cache_key_suffix(),
+                        blob_path.to_string_lossy().to_string(),
+                        bytes.len() as i64,
+                        now_ms(),
+                    ],
+                )
+                .map_err(sql_err)?;
+                let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
+                tx.commit().map_err(sql_err)?;
+                Ok((prev.map(PathBuf::from), evicted))
+            })();
+            match tx_res {
+                Ok(res) => res,
+                Err(err) => {
+                    // Only remove OUR unique UUID blob file — never any path indexed by another session.
+                    let _ = fs::remove_file(&blob_path);
+                    return Err(err);
+                }
+            }
+        };
 
-        self.evict_media_lru(&conn, Some(&key))?;
-        Ok(path)
+        if let Some(prev) = prev_path
+            && prev != blob_path
+        {
+            let _ = fs::remove_file(&prev);
+        }
+        for victim in evicted_paths {
+            if victim != blob_path {
+                let _ = fs::remove_file(&victim);
+            }
+        }
+        Ok(blob_path)
     }
 
-    fn evict_media_lru(&self, conn: &Connection, protected_key: Option<&str>) -> DomainResult<()> {
+    fn evict_media_lru_on(
+        &self,
+        conn: &Connection,
+        protected_key: Option<&str>,
+    ) -> DomainResult<Vec<PathBuf>> {
         let mut total: u64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(size_bytes), 0) FROM media_cache",
@@ -5705,7 +5744,7 @@ impl LocalStore {
             .map_err(sql_err)? as u64;
 
         if total <= self.media_max_bytes {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let mut stmt = conn
@@ -5726,6 +5765,7 @@ impl LocalStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql_err)?;
 
+        let mut paths_to_unlink = Vec::new();
         for (key, file_path, size) in victims {
             if total <= self.media_max_bytes {
                 break;
@@ -5733,12 +5773,15 @@ impl LocalStore {
             if protected_key == Some(key.as_str()) {
                 continue;
             }
-            let _ = fs::remove_file(&file_path);
-            conn.execute("DELETE FROM media_cache WHERE cache_key = ?1", params![key])
-                .map_err(sql_err)?;
+            conn.execute(
+                "DELETE FROM media_cache WHERE cache_key = ?1 AND file_path = ?2",
+                params![key, file_path],
+            )
+            .map_err(sql_err)?;
+            paths_to_unlink.push(PathBuf::from(file_path));
             total = total.saturating_sub(size);
         }
-        Ok(())
+        Ok(paths_to_unlink)
     }
 
     fn lock(&self) -> DomainResult<std::sync::MutexGuard<'_, Connection>> {
@@ -12745,30 +12788,66 @@ mod tests {
         assert_eq!(after.unread_count, 5);
         assert!(after.is_marked_unread);
 
-        // Finding #4 (Round 15): If SQLite rejects the `media_cache` index write AFTER
-        // `put_cached_media` renames the temp file into `media_dir` (e.g. retirement commit hook
-        // or DB error), `put_cached_media` MUST remove the newly published file so it is never
-        // orphaned outside the LRU media cache budget!
+        // Finding #4 (Round 15 & Round 16): If SQLite rejects the `media_cache` index write AFTER
+        // `put_cached_media` writes its unique blob file into `media_dir` (e.g. retirement commit
+        // hook or DB error), `put_cached_media` MUST remove ONLY its own unique file (zero orphan
+        // leak) AND MUST NEVER overwrite or delete a replacement session's valid cached file!
         let orphan_mxc = format!("mxc://alkem.io/{}", Uuid::new_v4());
-        let expected_path = reopened
-            .media_dir
-            .join(media_cache_key(&orphan_mxc, MediaVariant::Original));
+        let orphan_prefix = media_cache_key(&orphan_mxc, MediaVariant::Original);
+        let replacement_store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let replacement_path = replacement_store
+            .put_cached_media(&orphan_mxc, MediaVariant::Original, b"replacement-session")
+            .unwrap();
+        assert!(replacement_path.exists());
         {
             let conn = reopened.lock().unwrap();
             conn.execute_batch(
                 "CREATE TEMP TRIGGER fail_media_cache_insert
                  BEFORE INSERT ON media_cache
                  BEGIN
-                     SELECT RAISE(ABORT, 'simulated retirement between rename and index');
+                     SELECT RAISE(ABORT, 'simulated retirement between write and index');
                  END;",
             )
             .unwrap();
         }
-        let pub_err = reopened.put_cached_media(&orphan_mxc, MediaVariant::Original, b"payload");
+        let pub_err = reopened.put_cached_media(&orphan_mxc, MediaVariant::Original, b"stale-old");
         assert!(pub_err.is_err());
+        assert_eq!(
+            fs::read(&replacement_path).unwrap(),
+            b"replacement-session",
+            "failed/retired old writer must never overwrite or delete replacement session's cached file"
+        );
+        let matching_files: Vec<_> = fs::read_dir(&reopened.media_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&orphan_prefix))
+            .collect();
+        assert_eq!(
+            matching_files.len(),
+            1,
+            "only the replacement session's indexed file may remain (no orphan from failed writer)"
+        );
+
+        // External shared shutdown flag (`open_with_shutdown_flag`) atomically retires the store
+        // and aborts uncommitted SQLite writes via `commit_hook` without acquiring any store lock.
+        let shared_sd = Arc::new(AtomicBool::new(false));
+        let ext_store =
+            LocalStore::open_with_shutdown_flag(dir.path(), 1024 * 1024, shared_sd.clone())
+                .unwrap();
+        assert!(!ext_store.is_retired());
+        shared_sd.store(true, Ordering::SeqCst);
+        assert!(ext_store.is_retired());
+        let draft_err = ext_store.save_draft_with_rev(&Draft {
+            room_id,
+            text: "post-shutdown".into(),
+            reply_to_message_id: None,
+            thread_root_id: None,
+            editing_message_id: None,
+            updated_at_ms: 9999,
+        });
         assert!(
-            !expected_path.exists(),
-            "failed media_cache index write must remove newly renamed file outside LRU budget"
+            matches!(draft_err, Err(DomainError::Unavailable(_))),
+            "shared engine shutdown flag must atomically reject uncommitted SQLite writes, got {draft_err:?}"
         );
     }
 }
