@@ -8363,6 +8363,50 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.timeline.count, countBeforeEmptyBeyondLimit)
         XCTAssertGreaterThanOrEqual(store.paginationPrependGeneration, genBeforeEmptyBeyondLimit)
 
+        // Round 49 Finding #2: If an event-first `refreshCachedTimeline` briefly prepends a
+        // `persistedMainItemIds` row and newer messages trim that row out of `updated` before
+        // `hydrateRoomHistory` commits, `hydrateRoomHistory` MUST return `nil` and NOT increment
+        // `paginationRestoreGeneration`.
+        mockClient.historyPages["room-a", default: [:]][nil] = FfiTimelinePage(
+            items: [],
+            nextBatch: "tok-r49-trimmed",
+            persistedMainItemIds: []
+        )
+        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: false)
+        let r49Gate = AsyncGate()
+        mockClient.fetchHistoryGate = r49Gate
+        mockClient.historyPages["room-a", default: [:]]["tok-r49-trimmed"] = FfiTimelinePage(
+            items: [],
+            nextBatch: nil,
+            persistedMainItemIds: ["r49-briefly-visible"]
+        )
+        let restoreBeforeR49Trim = store.paginationRestoreGeneration
+        let r49Task = Task {
+            await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        }
+        await r49Gate.waitUntilEntered()
+        // Event-first refresh briefly displays `r49-briefly-visible`, recording it in `prependGenerationByItemId`:
+        let r49BriefRow = makeRow("r49-briefly-visible", 1, .sent, nil)
+        mockClient.timelines["room-a"] = [r49BriefRow] + manyCachedRows
+        store.refreshCachedTimeline(for: "room-a")
+        // Newer messages then push `r49-briefly-visible` out of even the expanded window before commit:
+        let newerFlood = (0..<320).map { idx in
+            makeRow("r49-flood-\(String(format: "%03d", idx))", Int64(5000 + idx), .sent, nil)
+        }
+        mockClient.timelines["room-a"] = [r49BriefRow] + newerFlood
+        await r49Gate.release()
+        let r49Result = await r49Task.value
+        mockClient.fetchHistoryGate = nil
+        XCTAssertNil(
+            r49Result,
+            "Round 49 Finding #2: persisted row trimmed out of final `updated` must return nil"
+        )
+        XCTAssertEqual(
+            store.paginationRestoreGeneration,
+            restoreBeforeR49Trim,
+            "Trimmed persisted row must NOT increment paginationRestoreGeneration"
+        )
+
         // Round 25 Finding #3: `[echo, A, B] -> [older, A, B, confirmed]` keeps `A` at index 1
         // (`newIdx == oldIdx`), yet the prefix ahead of `A` changed (`[echo] -> [older]`), so
         // `paginationPrependGeneration` MUST still advance!

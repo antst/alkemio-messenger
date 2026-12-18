@@ -1854,7 +1854,9 @@ public final class MessengerStore {
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
             commitTimelineUpdate(updated)
             guard paginateOlder, !persistedMainIds.isEmpty else { return nil }
+            let updatedIds = Set(updated.map(\.id))
             let publishedGen = persistedMainIds
+                .filter { updatedIds.contains($0) }
                 .compactMap { prependGenerationByItemId[$0] }
                 .filter { $0 > preFetchGen }
                 .max()

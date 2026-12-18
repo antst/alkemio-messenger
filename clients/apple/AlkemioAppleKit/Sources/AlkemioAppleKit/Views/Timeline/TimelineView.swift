@@ -610,13 +610,6 @@ public struct TimelineView: View {
                               measured.prependGeneration == restore.expectedPrependGeneration,
                               measured.height > 0
                     {
-                        if var existingAnchor = paginationAnchor,
-                           existingAnchor.roomId == room.id,
-                           existingAnchor.messageId == restore.messageId
-                        {
-                            existingAnchor.capturedRowHeight = measured.height
-                            paginationAnchor = existingAnchor
-                        }
                         if DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
                             isTopEdgeTarget: restore.isTopEdgeTarget,
                             usedRowHeight: restore.usedRowHeight,
@@ -734,7 +727,10 @@ public struct TimelineView: View {
                     }
                     return
                 }
-                // Consume one-shot immediately so a second scrollTo for this request is impossible.
+                // Consume `paginationAnchor` so `.onChange(of: paginationRestoreGeneration)` fires
+                // at most one initial restore per request (never reused by another generation);
+                // `pendingHeightRestore` handles any pre-settlement row/viewport size refinement
+                // until settled or invalidated by user scroll/intent/new prepend.
                 paginationAnchor = nil
                 // Only restore scroll position if the reader did not scroll (wheel/trackpad/drag)
                 // or jump while the fetch ran.
@@ -2519,8 +2515,9 @@ public enum DeferredScrollAdjustmentGuard {
     }
 
     /// Returns `true` iff `.onChange(of: store.paginationRestoreGeneration)` should fire the
-    /// one-shot scroll restore for `newRestoreGeneration`: matches strictly the request's exact
-    /// stamped `expectedRestoreGeneration` (never nil, never stale, never unrelated).
+    /// initial scroll restore for `newRestoreGeneration`: matches strictly the request's exact
+    /// stamped `expectedRestoreGeneration` (never nil, never stale, never unrelated). Pre-settlement
+    /// row/viewport size refinement is handled separately by `PendingHeightRestore`.
     public static func shouldRestoreForGeneration(
         anchorExpectedRestoreGeneration: UInt64?,
         newRestoreGeneration: UInt64
