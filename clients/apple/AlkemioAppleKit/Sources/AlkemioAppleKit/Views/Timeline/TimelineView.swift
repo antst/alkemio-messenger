@@ -24,15 +24,33 @@ public struct TimelineView: View {
     @State private var visibleTailMessageId: String?
     @State private var hasCompletedInitialPositioningForRoomId: String?
     @State private var snappedUnreadDividerForRoomId: String?
-    /// Captures an actually visible topmost message ID right before older-history pagination so
-    /// prepending earlier messages restores the reader's viewport only if they haven't scrolled away.
+    private struct PaginationAnchor: Equatable {
+        let roomId: String
+        let messageId: String
+        let capturedMinY: CGFloat
+        let anchorUnitY: CGFloat
+    }
+
+    private struct VisibleRowMinYPreferenceKey: PreferenceKey {
+        static let defaultValue: [String: CGFloat] = [:]
+        static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
+            value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+        }
+    }
+
+    /// Captures an actually visible row and its viewport offset right before older-history
+    /// pagination so prepending earlier messages preserves exact offset without jumping — and
+    /// cancels the restore if the user scrolls while the fetch is in flight.
     @State private var visibleRowIds: Set<String> = []
-    @State private var paginationAnchor: (roomId: String, messageId: String)?
+    @State private var visibleRowMinY: [String: CGFloat] = [:]
+    @State private var scrollViewportHeight: CGFloat = 0
+    @State private var paginationAnchor: PaginationAnchor?
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
     @State private var pendingResetTarget: (roomId: String, sessionEpoch: UInt64)?
 
     private static let unreadDividerAnchorId = "__alkemio_unread_divider__"
     private static let bottomAnchorId = "__alkemio_timeline_bottom__"
+    private static let timelineScrollSpace = "alkemio_timeline_scroll_space"
 
     public init(store: MessengerStore) {
         self.store = store
@@ -387,6 +405,16 @@ public struct TimelineView: View {
                             }
                         )
                         .id(row.id)
+                        .background {
+                            if store.historyNextBatch != nil {
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: VisibleRowMinYPreferenceKey.self,
+                                        value: [row.id: geo.frame(in: .named(Self.timelineScrollSpace)).minY]
+                                    )
+                                }
+                            }
+                        }
                         .onAppear {
                             visibleRowIds.insert(row.id)
                             if row.id == lastRowId {
@@ -424,17 +452,40 @@ public struct TimelineView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .coordinateSpace(name: Self.timelineScrollSpace)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { scrollViewportHeight = geo.size.height }
+                        .onChange(of: geo.size.height) { _, newHeight in
+                            scrollViewportHeight = newHeight
+                        }
+                }
+            )
+            .onPreferenceChange(VisibleRowMinYPreferenceKey.self) { frames in
+                visibleRowMinY = frames
+                if let anchor = paginationAnchor,
+                   anchor.roomId == room.id,
+                   let currentMinY = frames[anchor.messageId],
+                   abs(currentMinY - anchor.capturedMinY) > 12
+                {
+                    // Reader scrolled while the older page was fetching: cancel restore.
+                    paginationAnchor = nil
+                }
+            }
             .defaultScrollAnchor(.bottom)
             .id(room.id)
             .onChange(of: store.selectedRoomId) { _, _ in
                 pendingDeleteTarget = nil
                 paginationAnchor = nil
                 visibleRowIds.removeAll()
+                visibleRowMinY.removeAll()
             }
             .onChange(of: store.sessionEpoch) { _, _ in
                 pendingDeleteTarget = nil
                 paginationAnchor = nil
                 visibleRowIds.removeAll()
+                visibleRowMinY.removeAll()
             }
             .onChange(of: store.timeline.first?.id) { _, newFirstId in
                 guard let anchor = paginationAnchor,
@@ -450,7 +501,7 @@ public struct TimelineView: View {
                 var tx = Transaction()
                 tx.disablesAnimations = true
                 withTransaction(tx) {
-                    proxy.scrollTo(anchor.messageId, anchor: .top)
+                    proxy.scrollTo(anchor.messageId, anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY))
                 }
             }
             .onDisappear {
@@ -574,8 +625,25 @@ public struct TimelineView: View {
               store.historyNextBatch != nil,
               !store.isLoadingHistory
         else { return }
-        if let visibleFirstId = store.timeline.first(where: { visibleRowIds.contains($0.id) })?.id {
-            paginationAnchor = (roomId: roomId, messageId: visibleFirstId)
+        let candidateRow = store.timeline.first { item in
+            visibleRowIds.contains(item.id) && (visibleRowMinY[item.id] ?? -1) >= 0
+        } ?? store.timeline.first { item in
+            visibleRowIds.contains(item.id)
+        }
+        if let candidateRow {
+            let minY = visibleRowMinY[candidateRow.id] ?? 0
+            let unitY: CGFloat
+            if scrollViewportHeight > 1 {
+                unitY = min(max(minY / scrollViewportHeight, 0.0), 0.9)
+            } else {
+                unitY = 0.0
+            }
+            paginationAnchor = PaginationAnchor(
+                roomId: roomId,
+                messageId: candidateRow.id,
+                capturedMinY: minY,
+                anchorUnitY: unitY
+            )
         } else {
             paginationAnchor = nil
         }

@@ -1269,7 +1269,12 @@ public final class MessengerStore {
 
     private func refreshUnfilteredJoinedRooms(client: AlkemioClientProtocol) {
         if let joinedAll = try? client.cachedConversations(filter: .all, includeArchived: true) {
-            allJoinedRoomsById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
+            let previousIds = Set(allJoinedRoomsById.keys)
+            let nextById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
+            allJoinedRoomsById = nextById
+            for departedId in previousIds where nextById[departedId] == nil {
+                evictThreadDrafts(forRoomId: departedId)
+            }
         }
     }
 
@@ -2080,7 +2085,9 @@ public final class MessengerStore {
         draftSaveTask = nil
         composerText = ""
         composerMode = .normal
-        persistDraft(roomId: roomId, text: "", mode: .normal)
+        if staged.isEmpty {
+            persistDraft(roomId: roomId, text: "", mode: .normal)
+        }
         roomDraftRevisions[roomId, default: 0] &+= 1
         let postClearRevision = roomDraftRevisions[roomId] ?? 0
         notifyTyping(roomId: roomId, typing: false)
@@ -2407,6 +2414,25 @@ public final class MessengerStore {
         pendingThreadDraftSaves.removeValue(forKey: key)
     }
 
+    private func evictThreadDrafts(forRoomId roomId: String) {
+        let prefix = "\(roomId)|"
+        for key in Array(threadDraftSaveTasks.keys) where key.hasPrefix(prefix) {
+            threadDraftSaveTasks.removeValue(forKey: key)?.cancel()
+        }
+        for key in Array(pendingThreadDraftSaves.keys) where key.hasPrefix(prefix) {
+            pendingThreadDraftSaves.removeValue(forKey: key)
+        }
+        for key in Array(threadDrafts.keys) where key.hasPrefix(prefix) {
+            threadDrafts.removeValue(forKey: key)
+        }
+        for key in Array(threadDraftRevisions.keys) where key.hasPrefix(prefix) {
+            threadDraftRevisions.removeValue(forKey: key)
+        }
+        if selectedRoomId == roomId, case .thread = inspectorMode {
+            threadComposerText = ""
+        }
+    }
+
     private func flushPendingThreadDraft(forKey key: String) {
         threadDraftSaveTasks.removeValue(forKey: key)?.cancel()
         guard let pending = pendingThreadDraftSaves.removeValue(forKey: key) else { return }
@@ -2638,7 +2664,15 @@ public final class MessengerStore {
 
         threadComposerText = ""
         cancelPendingThreadDraft(roomId: roomId, rootId: rootId)
-        saveThreadDraft(roomId: roomId, rootId: rootId, text: "", immediate: true)
+        if staged.isEmpty {
+            saveThreadDraft(roomId: roomId, rootId: rootId, text: "", immediate: true)
+        } else {
+            // Clear optimistic in-memory draft only; let Rust's `clearDraftIfMatches` consume the
+            // durable SQLite thread draft atomically inside the outbox commit transaction so a
+            // failed/aborted media send never loses the durable draft.
+            threadDrafts.removeValue(forKey: draftKey)
+            threadDraftRevisions[draftKey, default: 0] &+= 1
+        }
         let postClearRevision = threadDraftRevisions[draftKey] ?? 0
 
         if !staged.isEmpty {
@@ -2873,37 +2907,57 @@ public final class MessengerStore {
                 ?? allNonArchivedRooms.first(where: { $0.id == roomId })
                 ?? rooms.first(where: { $0.id == roomId })
 
-            if let targetRoom, targetRoom.unreadCount > 0 {
-                if roomId == selectedRoomId {
+            if roomId == selectedRoomId {
+                if timeline.contains(where: { $0.roomId == roomId && $0.sendState == .sent }) {
+                    // Let fenced `markRead` own clearing both `unreadCount` and `isMarkedUnread`.
                     await markCurrentRoomReadIfNeeded(force: true)
-                } else {
-                    var targetEventId = targetRoom.lastMessageId
-                    if targetEventId == nil,
-                       let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 25)
-                    {
-                        targetEventId = cached.last(where: { $0.sendState == .sent })?.id
-                    }
-                    if targetEventId == nil,
-                       let page = try? await client.fetchRoomHistory(roomUuid: roomId, fromToken: nil, limit: 20)
-                    {
-                        targetEventId = page.items.last(where: { $0.sendState == .sent })?.id
-                    }
+                    return
+                }
+                if (targetRoom?.unreadCount ?? 0) == 0 && (targetRoom?.isMarkedUnread ?? false) {
+                    try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
                     guard sessionEpoch == capturedEpoch else { return }
-                    if let targetEventId {
-                        let marked = await markLatestRead(
-                            roomId: roomId,
-                            eventId: targetEventId,
-                            threadRootId: nil
-                        )
-                        guard marked, sessionEpoch == capturedEpoch else { return }
+                    refreshCachedRooms(reconcileActiveRoomReadState: false)
+                    let refreshed = allJoinedRoomsById[roomId]
+                        ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+                        ?? rooms.first(where: { $0.id == roomId })
+                    if let refreshed, refreshed.unreadCount == 0 && !refreshed.isMarkedUnread {
+                        onRoomMarkedRead?(roomId)
                     }
                 }
+                return
             }
 
-            try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
+            // Inactive room: resolve a receipt target (`lastMessageId` -> cached `.sent` -> 1-page
+            // history fetch). Whenever a receipt target exists, let Rust's fenced `markRead` own
+            // clearing `is_marked_unread` so a newer manual unread mark is never bypassed.
+            var targetEventId = targetRoom?.lastMessageId
+            if targetEventId == nil,
+               let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 25)
+            {
+                targetEventId = cached.last(where: { $0.sendState == .sent })?.id
+            }
+            if targetEventId == nil,
+               let page = try? await client.fetchRoomHistory(roomUuid: roomId, fromToken: nil, limit: 20)
+            {
+                targetEventId = page.items.last(where: { $0.sendState == .sent })?.id
+            }
             guard sessionEpoch == capturedEpoch else { return }
-            refreshCachedRooms(reconcileActiveRoomReadState: false)
 
+            if let targetEventId {
+                let marked = await markLatestRead(
+                    roomId: roomId,
+                    eventId: targetEventId,
+                    threadRootId: nil
+                )
+                guard marked, sessionEpoch == capturedEpoch else { return }
+            } else if (targetRoom?.unreadCount ?? 0) == 0 && (targetRoom?.isMarkedUnread ?? false) {
+                try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
+                guard sessionEpoch == capturedEpoch else { return }
+            } else {
+                return
+            }
+
+            refreshCachedRooms(reconcileActiveRoomReadState: false)
             let refreshed = allJoinedRoomsById[roomId]
                 ?? allNonArchivedRooms.first(where: { $0.id == roomId })
                 ?? rooms.first(where: { $0.id == roomId })
@@ -3090,6 +3144,7 @@ public final class MessengerStore {
             try await client.leaveRoom(roomUuid: roomId)
             guard self.sessionEpoch == capturedEpoch else { return }
             allJoinedRoomsById.removeValue(forKey: roomId)
+            evictThreadDrafts(forRoomId: roomId)
             if incomingCall?.roomId == roomId {
                 dismissIncomingCall()
             }
@@ -3731,6 +3786,10 @@ public final class MessengerStore {
         do {
             try await client.resetVirtualContributorConversation(roomUuid: roomId)
             guard self.sessionEpoch == capturedEpoch else { return false }
+            evictThreadDrafts(forRoomId: roomId)
+            if selectedRoomId == roomId, case .thread = inspectorMode {
+                inspectorMode = .none
+            }
             // Bump `searchRequestEpoch` and clear search/pinned state unconditionally so an
             // in-flight pre-reset `runMessageSearch` cannot repopulate `searchResults` with
             // pre-reset hits or let a stale hit be selected back into `timeline`.

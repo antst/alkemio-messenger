@@ -469,6 +469,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
                 }
                 if !preserveUnreadOnMarkReadForOlderTail || latestSentId == nil || latestSentId == eventUuid {
                     rooms[idx].unreadCount = 0
+                    rooms[idx].isMarkedUnread = false
                 }
             }
         }
@@ -6454,24 +6455,36 @@ final class MessengerStoreTests: XCTestCase {
         mockClient.rooms[1].lastMessageId = "evt-b-latest"
         mockClient.timelines["room-b"] = [] // empty local cache
         store.refreshCachedRooms()
-        // Failure path: `markRead` fails -> `onRoomMarkedRead` MUST NOT fire!
+        // Failure path: `markRead` fails -> `onRoomMarkedRead` MUST NOT fire and `setRoomMarkedUnread(false)`
+        // MUST NOT be called when a receipt target exists (Finding #3)!
+        let markedUnreadCallsBefore = mockClient.markedUnreadCalls.count
         mockClient.markReadError = FfiError.Network(message: "offline")
         await store.setMarkedUnread(roomId: "room-b", markedUnread: false)
         XCTAssertTrue(clearedNotifRooms.isEmpty, "Failed markRead must not clear delivered notifications")
-        // Success path: `markRead` succeeds and clears unread -> `onRoomMarkedRead` fires!
+        XCTAssertEqual(mockClient.markedUnreadCalls.count, markedUnreadCallsBefore, "Must not bypass fenced markRead with setRoomMarkedUnread(false)")
+        // Success path: `markRead` succeeds and clears unread -> `onRoomMarkedRead` fires without extra setRoomMarkedUnread!
         mockClient.markReadError = nil
         mockClient.rooms[1].unreadCount = 0
+        mockClient.rooms[1].isMarkedUnread = false
         await store.setMarkedUnread(roomId: "room-b", markedUnread: false)
         XCTAssertTrue(mockClient.markedReadCalls.contains(where: { $0.roomId == "room-b" && $0.eventId == "evt-b-latest" }))
+        XCTAssertEqual(mockClient.markedUnreadCalls.count, markedUnreadCallsBefore, "Fenced markRead owns clearing isMarkedUnread when a receipt target exists")
         XCTAssertEqual(clearedNotifRooms, ["room-b"])
 
-        // Finding #5: Pending debounced thread draft flushes to SQLite on `shutdown()`!
+        // Finding #5: Pending debounced thread draft flushes to SQLite on `shutdown()`, AND
+        // `resetVirtualContributorConversation` evicts in-memory + pending debounced thread drafts!
         store.openThread(rootMessageId: "evt-1")
         store.onThreadComposerTextChanged("Unsaved debounced thread draft")
         try? await store.shutdown()
         XCTAssertEqual(mockClient.storedThreadDrafts["room-a|evt-1"], "Unsaved debounced thread draft")
+        store.onThreadComposerTextChanged("Pending pre-reset thread draft")
+        mockClient.storedThreadDrafts.removeValue(forKey: "room-a|evt-1")
+        _ = await store.resetVirtualContributorConversation(roomId: "room-a")
+        try? await store.shutdown()
+        XCTAssertNil(mockClient.storedThreadDrafts["room-a|evt-1"], "Pending thread draft must be evicted on room reset")
 
-        // Finding #6: Media submit passes `clearDraftIfMatches` for caption, while preserved retry passes `nil`.
+        // Finding #2 & #6: Media submit passes `clearDraftIfMatches` for caption and does NOT
+        // pre-delete the durable thread draft in SQLite before `sendMediaFile` runs!
         let tempMedia = FileManager.default.temporaryDirectory
             .appendingPathComponent("wpm3b-test-\(UUID().uuidString).txt")
         try? Data("hello".utf8).write(to: tempMedia)
@@ -6482,6 +6495,24 @@ final class MessengerStoreTests: XCTestCase {
         store.onComposerTextChanged("Caption to clear atomically")
         await store.submitComposerMessage()
         XCTAssertEqual(mockClient.sentMediaRequests.last?.clearDraftIfMatches, "Caption to clear atomically")
+
+        mockClient.storedThreadDrafts["room-a|evt-1"] = "Durable thread caption"
+        store.openThread(rootMessageId: "evt-1")
+        store.stageAttachments(urls: [tempMedia], targetRoomId: "room-a", threadRootId: "evt-1")
+        let mediaSendGate = AsyncGate()
+        mockClient.sendMediaGate = mediaSendGate
+        defer { Task { await mediaSendGate.release() } }
+        let threadMediaTask = Task {
+            await store.sendThreadReply()
+        }
+        await mediaSendGate.waitUntilEntered()
+        // While `sendMediaFile` is in flight, the durable SQLite thread draft MUST still be intact
+        // (Rust consumes it atomically via `clearDraftIfMatches` inside the outbox commit transaction)!
+        XCTAssertEqual(mockClient.storedThreadDrafts["room-a|evt-1"], "Durable thread caption")
+        mockClient.sendMediaGate = nil
+        await mediaSendGate.release()
+        await threadMediaTask.value
+        XCTAssertEqual(mockClient.sentMediaRequests.last?.clearDraftIfMatches, "Durable thread caption")
 
         // 4. Forward message (5.7): forwards sent messages and rejects redacted/unsent.
         let fwdOk = await store.forwardMessage(sentMsg, to: "room-b")
