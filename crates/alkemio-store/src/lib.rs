@@ -1213,6 +1213,9 @@ impl LocalStore {
         }
 
         tx.commit().map_err(sql_err)?;
+        if removed > 0 {
+            self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(removed)
     }
 
@@ -5707,66 +5710,110 @@ impl LocalStore {
                     "local store retired by sign-out or shutdown".into(),
                 ));
             }
-            if let Err(e) = fs::write(&blob_path, bytes) {
-                let _ = fs::remove_file(&blob_path);
-                return Err(DomainError::Storage(format!(
-                    "write cached media file: {e}"
-                )));
-            }
-            let tx_res: DomainResult<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> = (|| {
+            // Fast-path BEFORE writing to disk (Round 18 Finding #5): if another concurrent
+            // download already indexed a live file for this immutable `(mxc_uri, variant)`, reuse
+            // it immediately without consuming any extra disk space (safe even on a full disk).
+            let existing_before_write: Option<PathBuf> = conn
+                .query_row(
+                    "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                    params![key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql_err)?
+                .map(PathBuf::from)
+                .filter(|p| p.exists());
+            if let Some(existing_path) = existing_before_write {
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sql_err)?;
-                let prev: Option<String> = tx
-                    .query_row(
-                        "SELECT file_path FROM media_cache WHERE cache_key = ?1",
-                        params![key],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_err)?;
-                if let Some(existing_str) = prev {
-                    let existing_path = PathBuf::from(&existing_str);
-                    if existing_path.exists() {
-                        tx.execute(
-                            "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1",
-                            params![key, now_ms()],
-                        )
-                        .map_err(sql_err)?;
-                        let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
-                        tx.commit().map_err(sql_err)?;
-                        return Ok((existing_path, Some(blob_path.clone()), evicted));
-                    }
-                }
                 tx.execute(
-                    r#"
-                    INSERT INTO media_cache (cache_key, mxc_uri, variant, file_path, size_bytes, last_accessed_ms)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                    ON CONFLICT(cache_key) DO UPDATE SET
-                        file_path = excluded.file_path,
-                        size_bytes = excluded.size_bytes,
-                        last_accessed_ms = excluded.last_accessed_ms
-                    "#,
-                    params![
-                        key,
-                        mxc_uri,
-                        variant.cache_key_suffix(),
-                        blob_path.to_string_lossy().to_string(),
-                        bytes.len() as i64,
-                        now_ms(),
-                    ],
+                    "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1",
+                    params![key, now_ms()],
                 )
                 .map_err(sql_err)?;
                 let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
                 tx.commit().map_err(sql_err)?;
-                Ok((blob_path.clone(), None, evicted))
-            })();
-            match tx_res {
-                Ok(res) => res,
-                Err(err) => {
-                    // Only remove OUR unique UUID blob file — never any path indexed by another session.
+                (existing_path, None, evicted)
+            } else {
+                if let Err(e) = fs::write(&blob_path, bytes) {
                     let _ = fs::remove_file(&blob_path);
-                    return Err(err);
+                    // Even if another connection won the race and filled the remaining disk space,
+                    // reuse its live indexed file if present instead of surfacing a spurious error.
+                    let raced_existing: Option<PathBuf> = conn
+                        .query_row(
+                            "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                            params![key],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .map(PathBuf::from)
+                        .filter(|p| p.exists());
+                    if let Some(existing_path) = raced_existing {
+                        return Ok(existing_path);
+                    }
+                    return Err(DomainError::Storage(format!(
+                        "write cached media file: {e}"
+                    )));
+                }
+                let tx_res: DomainResult<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> = (|| {
+                    let tx = conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(sql_err)?;
+                    let prev: Option<String> = tx
+                        .query_row(
+                            "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                            params![key],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(sql_err)?;
+                    if let Some(existing_str) = prev {
+                        let existing_path = PathBuf::from(&existing_str);
+                        if existing_path.exists() {
+                            tx.execute(
+                                "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1",
+                                params![key, now_ms()],
+                            )
+                            .map_err(sql_err)?;
+                            let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
+                            tx.commit().map_err(sql_err)?;
+                            return Ok((existing_path, Some(blob_path.clone()), evicted));
+                        }
+                    }
+                    tx.execute(
+                        r#"
+                        INSERT INTO media_cache (cache_key, mxc_uri, variant, file_path, size_bytes, last_accessed_ms)
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                        ON CONFLICT(cache_key) DO UPDATE SET
+                            file_path = excluded.file_path,
+                            size_bytes = excluded.size_bytes,
+                            last_accessed_ms = excluded.last_accessed_ms
+                        "#,
+                        params![
+                            key,
+                            mxc_uri,
+                            variant.cache_key_suffix(),
+                            blob_path.to_string_lossy().to_string(),
+                            bytes.len() as i64,
+                            now_ms(),
+                        ],
+                    )
+                    .map_err(sql_err)?;
+                    let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
+                    tx.commit().map_err(sql_err)?;
+                    Ok((blob_path.clone(), None, evicted))
+                })(
+                );
+                match tx_res {
+                    Ok(res) => res,
+                    Err(err) => {
+                        // Only remove OUR unique UUID blob file — never any path indexed by another session.
+                        let _ = fs::remove_file(&blob_path);
+                        return Err(err);
+                    }
                 }
             }
         };
@@ -12916,6 +12963,53 @@ mod tests {
             1,
             "duplicate download must unlink its own redundant blob file"
         );
+
+        // Round 18 Finding #4: Sliding Sync departures (`sync_rooms_fenced` deleting a departed
+        // room) MUST bump `room_reset_epoch` so paused pre-departure snapshots are invalidated.
+        let epoch_before_depart = replacement_store
+            .room_reset_epoch_handle()
+            .load(Ordering::SeqCst);
+        let removed_count = replacement_store.sync_rooms(&[]).unwrap();
+        assert!(removed_count >= 1);
+        assert!(
+            replacement_store
+                .room_reset_epoch_handle()
+                .load(Ordering::SeqCst)
+                > epoch_before_depart,
+            "Sliding Sync room departure must bump room_reset_epoch"
+        );
+
+        // Round 18 Finding #5: Even when `media_dir` cannot accept new file writes (simulating
+        // full disk / read-only dir), a duplicate `put_cached_media` for an already-indexed live
+        // file MUST succeed and return the existing path without attempting `fs::write`!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_mode = fs::metadata(&replacement_store.media_dir)
+                .unwrap()
+                .permissions()
+                .mode();
+            fs::set_permissions(
+                &replacement_store.media_dir,
+                fs::Permissions::from_mode(0o555),
+            )
+            .unwrap();
+            let dup_ro_res = replacement_store.put_cached_media(
+                &dup_mxc,
+                MediaVariant::Original,
+                b"immutable-payload",
+            );
+            fs::set_permissions(
+                &replacement_store.media_dir,
+                fs::Permissions::from_mode(orig_mode),
+            )
+            .unwrap();
+            assert_eq!(
+                dup_ro_res.unwrap(),
+                first_path,
+                "duplicate put_cached_media must reuse existing live file before attempting disk write"
+            );
+        }
 
         // External shared shutdown flag (`open_with_shutdown_flag`) atomically retires the store
         // BEFORE schema setup/migrations (Round 17 Finding #4) AND aborts uncommitted writes via

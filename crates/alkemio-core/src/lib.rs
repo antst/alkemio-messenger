@@ -439,6 +439,27 @@ struct BusSendersGuard {
     inner: Arc<StdMutex<BusInner>>,
 }
 
+/// Wakes every subscriber `Waker` independently off the publisher's thread so:
+/// 1. No publisher (`outbox_worker`, `sync_worker`, `mark_room_as_read`, `login_with_session`,
+///    `logout`, `force_shutdown`) can ever stall on a blocking `Waker::wake()`.
+/// 2. One stalled subscriber waker can NEVER prevent other healthy subscribers from waking.
+fn wake_waiters_detached(waiters: Vec<std::task::Waker>) {
+    if waiters.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        for waker in waiters {
+            drop(handle.spawn_blocking(move || waker.wake()));
+        }
+    } else {
+        for waker in waiters {
+            let _ = std::thread::Builder::new()
+                .name("alkemio-event-wake".into())
+                .spawn(move || waker.wake());
+        }
+    }
+}
+
 impl Drop for BusSendersGuard {
     fn drop(&mut self) {
         let waiters = {
@@ -446,9 +467,7 @@ impl Drop for BusSendersGuard {
             inner.closed = true;
             std::mem::take(&mut inner.waiters)
         };
-        for waker in waiters {
-            waker.wake();
-        }
+        wake_waiters_detached(waiters);
     }
 }
 
@@ -494,12 +513,17 @@ impl CoreEventBus {
         }
     }
 
-    fn send_lifecycle_event(&self, lifecycle_seq: u64, event: CoreEvent) -> usize {
+    fn send_lifecycle_event(
+        &self,
+        lifecycle_seq: u64,
+        session_epoch: u64,
+        event: CoreEvent,
+    ) -> usize {
         self.send_fenced(
             event,
             EventFence {
                 lifecycle_seq: Some(lifecycle_seq),
-                session_epoch: None,
+                session_epoch: Some(session_epoch),
                 store_reset_epoch: None,
                 room_reset: None,
                 allow_after_shutdown: false,
@@ -599,11 +623,10 @@ impl CoreEventBus {
             std::mem::take(&mut inner.waiters)
         };
         let woken = waiters.len();
-        // Wake subscribers strictly AFTER dropping `self.inner` mutex so a stalled waker can
-        // never block concurrent publishers (sign-out, account switch, shutdown, sync).
-        for waker in waiters {
-            waker.wake();
-        }
+        // Wake each subscriber independently off the publisher's thread AFTER dropping `self.inner`
+        // so neither the publisher (`outbox_worker`, `logout`, `login`, `force_shutdown`) nor any
+        // other subscriber can ever be stalled by a blocking waker.
+        wake_waiters_detached(waiters);
         woken
     }
 
@@ -2425,7 +2448,7 @@ impl MessengerEngine {
             // shares `self.shut_down` directly inside `sqlite3_commit_hook` / `is_retired()`), so
             // even a concurrent `force_shutdown()` whose `active_store.try_read()` hits this
             // writer atomically retires `store` before `force_shutdown()` returns!
-            let (drained_calls, displaced_pushes, displaced_unconfirmed) = {
+            let (drained_calls, displaced_pushes, displaced_unconfirmed, lc_seq) = {
                 let mut rt_guard = runtime.write().await;
                 if shut_down.load(Ordering::SeqCst) {
                     store.retire_lock_free();
@@ -2437,6 +2460,7 @@ impl MessengerEngine {
                     let _ = prev_rt.cancel_tx.send_replace(true);
                 }
                 active_session_epoch.store(rt.session_epoch, Ordering::SeqCst);
+                let lc_seq = lifecycle_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 if let Ok(mut guard) = active_store.write() {
                     *guard = Some((rt.session_epoch, store.clone()));
                 }
@@ -2446,6 +2470,7 @@ impl MessengerEngine {
                     }
                     *rt_guard = None;
                     active_session_epoch.store(0, Ordering::SeqCst);
+                    lifecycle_seq.fetch_add(1, Ordering::SeqCst);
                     store.retire_lock_free();
                     let _ = rt.cancel_tx.send_replace(true);
                     return Err(DomainError::Unavailable("engine is shut down".into()));
@@ -2524,7 +2549,7 @@ impl MessengerEngine {
                         }
                     }
                 }
-                (calls, old_pushes, old_unconfirmed)
+                (calls, old_pushes, old_unconfirmed, lc_seq)
             };
             for (sub_key, entry_seq, endpoint_bg, tokens_bg, in_flight_guard) in displaced_pushes {
                 let push_locks_bg = push_locks.clone();
@@ -2608,15 +2633,12 @@ impl MessengerEngine {
                 return Err(DomainError::Unavailable("engine is shut down".into()));
             }
 
-            let lc_seq = lifecycle_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            // Release `lifecycle_lock` and yield once so the newly spawned `outbox_worker` is
-            // scheduled out of this Tokio worker's non-stealable LIFO slot BEFORE waking external
-            // subscriber wakers — a stalled `Waker::wake()` can then never block a subsequent
-            // sign-out's `stop_workers()` or `lifecycle_lock`.
+            // Release `lifecycle_lock` before publishing `SessionChanged` (which also wakes
+            // subscribers detached off-thread via `wake_waiters_detached`).
             drop(_lifecycle);
-            tokio::task::yield_now().await;
             let _ = events.send_lifecycle_event(
                 lc_seq,
+                session_epoch,
                 CoreEvent::SessionChanged {
                     authenticated: true,
                 },
@@ -6316,9 +6338,10 @@ impl MessengerEngine {
             let current_actor = logout_ctx.as_ref().map(|(s, _)| s.actor_id);
 
             // Infallible local teardown (zero `?` returns after credentials are deleted):
-            let (drained_calls, handle) = {
+            let (drained_calls, handle, lc_seq) = {
                 let mut rt_guard = runtime.write().await;
                 active_session_epoch.store(0, Ordering::SeqCst);
+                let lc_seq = lifecycle_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 let logout_session_id = if let Some(prev_rt) = rt_guard.take() {
                     prev_rt.store.retire_lock_free();
                     let _ = prev_rt.cancel_tx.send_replace(true);
@@ -6413,7 +6436,7 @@ impl MessengerEngine {
                         confirmed_session: None,
                     }
                 };
-                (calls, handle)
+                (calls, handle, lc_seq)
             };
             if let Ok(mut guard) = active_store.write() {
                 *guard = None;
@@ -6425,12 +6448,12 @@ impl MessengerEngine {
                     let _ = hb.join.await;
                 }
             }
-            let lc_seq = lifecycle_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            // Release `lifecycle_lock` BEFORE broadcasting `SessionChanged` so a stalled
-            // subscriber `Waker::wake()` can never block a subsequent sign-in or sign-out!
+            // Release `lifecycle_lock` before broadcasting `SessionChanged(false)` (stamped with
+            // the `lc_seq` bumped atomically alongside `active_session_epoch = 0` above).
             drop(_lifecycle);
             let _ = events.send_lifecycle_event(
                 lc_seq,
+                0,
                 CoreEvent::SessionChanged {
                     authenticated: false,
                 },
@@ -11346,6 +11369,227 @@ mod tests {
 
         engine1.force_shutdown().await;
         engine3.force_shutdown().await;
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wp_m3b_round18_isolated_subscriber_wakes_outbox_logout_and_lifecycle_fence() {
+        use std::future::Future;
+        use std::sync::Barrier;
+        use std::task::{Context, Wake, Waker};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct BlockingWaker {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl Wake for BlockingWaker {
+            fn wake(self: Arc<Self>) {
+                self.entered.wait();
+                self.release.wait();
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/send/m.room.message/") {
+                        format!(r#"{{"event_id":"${}"}}"#, Uuid::new_v4())
+                    } else if first_line.contains("/logout") {
+                        "{}".into()
+                    } else {
+                        r#"{"start":"s0","chunk":[]}"#.into()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let actor = ActorId(Uuid::new_v4());
+
+        // Finding #1: A stalled first subscriber MUST NOT keep a second healthy subscriber asleep!
+        // Register BOTH `rx_stalled` (with `BlockingWaker`) and `rx_healthy` (awaiting `recv()`),
+        // then trigger `login_with_session` + `logout` while `rx_stalled` remains parked.
+        let dir1 = tempfile::tempdir().unwrap();
+        let cfg1 = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir1.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine1 = Arc::new(
+            MessengerEngine::new(cfg1, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        let mut rx_stalled = engine1.subscribe();
+        let mut rx_healthy = engine1.subscribe();
+        let entered1 = Arc::new(Barrier::new(2));
+        let release1 = Arc::new(Barrier::new(2));
+        let waker1 = Waker::from(Arc::new(BlockingWaker {
+            entered: entered1.clone(),
+            release: release1.clone(),
+        }));
+        let mut stalled_fut = Box::pin(rx_stalled.recv());
+        let mut cx1 = Context::from_waker(&waker1);
+        assert!(stalled_fut.as_mut().poll(&mut cx1).is_pending());
+
+        let healthy_got_false = tokio::spawn(async move {
+            loop {
+                if let Ok(CoreEvent::SessionChanged {
+                    authenticated: false,
+                }) = rx_healthy.recv().await
+                {
+                    return true;
+                }
+            }
+        });
+        // Give `rx_healthy` a moment to register its waker behind `rx_stalled`.
+        tokio::task::yield_now().await;
+
+        engine1
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: codec.format_user(actor),
+                device_id: DeviceId("DEV-R18-1".into()),
+                access_token: "tok-r18-1".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+        entered1.wait();
+
+        // While `rx_stalled` is STILL blocked inside `BlockingWaker::wake()`, `logout()` MUST
+        // succeed AND `rx_healthy` MUST wake up and receive `SessionChanged { authenticated: false }`!
+        tokio::time::timeout(Duration::from_millis(500), engine1.logout())
+            .await
+            .expect("logout must succeed while rx_stalled is blocked")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), healthy_got_false)
+                .await
+                .expect("healthy subscriber must wake and receive SessionChanged(false) even while first subscriber is stalled")
+                .unwrap()
+        );
+        release1.wait();
+        drop(stalled_fut);
+
+        // Finding #2: A stalled subscriber waker triggered by `outbox_worker`'s `TimelineUpdated`
+        // MUST NOT stall `outbox_worker` or block `logout()` from joining `outbox_worker`!
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg2 = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir2.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine2 = Arc::new(
+            MessengerEngine::new(cfg2, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        engine2
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: codec.format_user(actor),
+                device_id: DeviceId("DEV-R18-2".into()),
+                access_token: "tok-r18-2".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+        let mut rx_outbox = engine2.subscribe();
+        let entered2 = Arc::new(Barrier::new(2));
+        let release2 = Arc::new(Barrier::new(2));
+        let waker2 = Waker::from(Arc::new(BlockingWaker {
+            entered: entered2.clone(),
+            release: release2.clone(),
+        }));
+        let mut outbox_fut = Box::pin(rx_outbox.recv());
+        let mut cx2 = Context::from_waker(&waker2);
+        assert!(outbox_fut.as_mut().poll(&mut cx2).is_pending());
+
+        let room_ob = RoomId(Uuid::new_v4());
+        let _ = engine2
+            .enqueue_text_message(
+                room_ob,
+                MessageBody {
+                    plain: "hello outbox".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        entered2.wait();
+
+        // While `rx_outbox` is parked in `BlockingWaker::wake()`, `logout()` MUST join
+        // `outbox_worker` and finish promptly!
+        tokio::time::timeout(Duration::from_millis(500), engine2.logout())
+            .await
+            .expect("logout must not stall joining outbox_worker when an outbox subscriber waker blocks")
+            .unwrap();
+        release2.wait();
+        drop(outbox_fut);
+
+        // Finding #3: Queued `SessionChanged(true)` carries BOTH `lifecycle_seq` AND
+        // `session_epoch`, so clearing `active_session_epoch` to 0 immediately invalidates it
+        // even before `stop_workers()` completes!
+        let mut rx_auth = engine2.subscribe();
+        engine2
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: codec.format_user(actor),
+                device_id: DeviceId("DEV-R18-3".into()),
+                access_token: "tok-r18-3".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+        // Simulate the exact mid-sign-out window (after `active_session_epoch = 0` and
+        // `lifecycle_seq` advance, BEFORE `SessionChanged(false)` is published).
+        engine2.active_session_epoch.store(0, Ordering::SeqCst);
+        engine2.lifecycle_seq.fetch_add(1, Ordering::SeqCst);
+        while let Ok(ev) = rx_auth.try_recv() {
+            assert!(
+                !matches!(
+                    ev,
+                    CoreEvent::SessionChanged {
+                        authenticated: true
+                    }
+                ),
+                "queued SessionChanged(true) must be rejected immediately once sign-out clears active_session_epoch"
+            );
+        }
+
+        engine1.force_shutdown().await;
+        engine2.force_shutdown().await;
         srv.abort();
     }
 }
