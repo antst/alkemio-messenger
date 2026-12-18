@@ -2951,20 +2951,31 @@ impl LocalStore {
         Ok(Some(room))
     }
 
-    /// Returns the monotonic local `marked_unread_rev` counter for `room_id` (`0` if absent) so
-    /// in-flight `mark_read` requests can fence clearing `is_marked_unread` against newer manual
-    /// "Mark as Unread" toggles.
-    pub fn room_marked_unread_rev(&self, room_id: RoomId) -> DomainResult<i64> {
+    /// Returns the current `membership_gen` for `room_id`, or `None` if the room is not in `rooms`.
+    pub fn room_membership_gen(&self, room_id: RoomId) -> DomainResult<Option<i64>> {
         let conn = self.lock()?;
-        let rev: Option<i64> = conn
-            .query_row(
-                "SELECT marked_unread_rev FROM rooms WHERE id = ?1",
-                params![room_id.0.to_string()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        Ok(rev.unwrap_or(0))
+        conn.query_row(
+            "SELECT membership_gen FROM rooms WHERE id = ?1",
+            params![room_id.0.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    /// Returns `(membership_gen, marked_unread_rev)` for `room_id` (`None` if the room row does
+    /// not yet exist) so in-flight `mark_read` requests can fence clearing `is_marked_unread`
+    /// against both newer manual "Mark as Unread" toggles AND leave/rejoin cycles that recreate
+    /// the room row at `marked_unread_rev = 0`.
+    pub fn room_marked_unread_fence(&self, room_id: RoomId) -> DomainResult<Option<(i64, i64)>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT membership_gen, marked_unread_rev FROM rooms WHERE id = ?1",
+            params![room_id.0.to_string()],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)
     }
 
     /// Updates local per-room "Mark as Unread" state atomically across both `is_marked_unread`
@@ -3021,29 +3032,38 @@ impl LocalStore {
         self.set_room_fully_read_fenced(room_id, fully_read_event_id, read_receipt_event_id, None)
     }
 
-    /// Revision-fenced variant of [`Self::set_room_fully_read`]. When
-    /// `expected_marked_unread_rev` is `Some(rev)`, clears `is_marked_unread` ONLY if the room's
-    /// current `marked_unread_rev` still matches `rev` so a delayed `mark_read` ack never erases
-    /// a newer manual "Mark as Unread" toggle.
+    /// Generation- and revision-fenced variant of [`Self::set_room_fully_read`].
+    /// - `None`: unfenced clear of `is_marked_unread` when `read_receipt_event_id` is `Some`.
+    /// - `Some(None)`: room row did not exist when `mark_read` started; never clears a newer
+    ///   manual unread mark on a subsequently created room row.
+    /// - `Some(Some((gen, rev)))`: clears `is_marked_unread` ONLY if the room's current
+    ///   `(membership_gen, marked_unread_rev)` still matches `(gen, rev)`, fencing against both
+    ///   newer manual unread toggles and leave/rejoin cycles that recreate the row at `rev = 0`.
     pub fn set_room_fully_read_fenced(
         &self,
         room_id: RoomId,
         fully_read_event_id: MessageId,
         read_receipt_event_id: Option<MessageId>,
-        expected_marked_unread_rev: Option<i64>,
+        expected_marked_unread_fence: Option<Option<(i64, i64)>>,
     ) -> DomainResult<Option<RoomSummary>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
-        let Some((raw, mut local_read_receipt_ts_ms, current_marked_unread_rev)) = tx
+        let Some((
+            raw,
+            mut local_read_receipt_ts_ms,
+            current_membership_gen,
+            current_marked_unread_rev,
+        )) = tx
             .query_row(
-                "SELECT summary_json, local_read_receipt_ts_ms, marked_unread_rev FROM rooms WHERE id = ?1",
+                "SELECT summary_json, local_read_receipt_ts_ms, membership_gen, marked_unread_rev FROM rooms WHERE id = ?1",
                 params![room_key],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<i64>>(1)?,
                         r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
                     ))
                 },
             )
@@ -3080,9 +3100,14 @@ impl LocalStore {
         //    adoption so an unrelated uncached `m.fully_read` anchor can never delay or drop a
         //    verified local receipt.
         if let Some(receipt_id) = read_receipt_event_id {
-            if expected_marked_unread_rev
-                .is_none_or(|expected| current_marked_unread_rev == expected)
-            {
+            let fence_allows_clear = match expected_marked_unread_fence {
+                None => true,
+                Some(None) => false,
+                Some(Some((exp_gen, exp_rev))) => {
+                    current_membership_gen == exp_gen && current_marked_unread_rev == exp_rev
+                }
+            };
+            if fence_allows_clear {
                 room.is_marked_unread = false;
             }
             let receipt_ts = if receipt_id == fully_read_event_id {
@@ -4575,8 +4600,9 @@ impl LocalStore {
     /// - `draft_clear`: clearing either the full scope (`Scope`), only an exact matching draft
     ///   text (`IfMatches`, preserving newer concurrent edits), or nothing (`None`).
     /// - `require_unredacted_source`: revalidating inside the same SQLite transaction that a
-    ///   forwarded source `(room_id, message_id)` has NOT been redacted while media was being
-    ///   downloaded or staged.
+    ///   forwarded source `(room_id, message_id, expected_membership_gen)` still belongs to the
+    ///   same room membership generation (rejecting source-room reset or departure) and has NOT
+    ///   been redacted while media was being downloaded or staged.
     ///
     /// Returns `Ok(true)` if a main-room `drafts` row was removed (so callers can broadcast
     /// `RoomsUpdated`).
@@ -4585,14 +4611,27 @@ impl LocalStore {
         item: &OutboxItem,
         echo: &TimelineItem,
         draft_clear: OutboxDraftClear<'_>,
-        require_unredacted_source: Option<(RoomId, MessageId)>,
+        require_unredacted_source: Option<(RoomId, MessageId, i64)>,
     ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
 
-        if let Some((src_room, src_msg)) = require_unredacted_source {
+        if let Some((src_room, src_msg, expected_src_gen)) = require_unredacted_source {
             let src_room_key = src_room.0.to_string();
             let src_msg_key = src_msg.0.to_string();
+            let current_src_gen: Option<i64> = tx
+                .query_row(
+                    "SELECT membership_gen FROM rooms WHERE id = ?1",
+                    params![src_room_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if current_src_gen != Some(expected_src_gen) {
+                return Err(DomainError::InvalidConfig(
+                    "source room was reset or left before forward committed".into(),
+                ));
+            }
             if is_event_redacted_on(&tx, &src_room_key, &src_msg_key)? {
                 return Err(DomainError::InvalidConfig(
                     "cannot forward redacted or call events".into(),
@@ -4663,13 +4702,24 @@ impl LocalStore {
                     )
                     .map_err(sql_err)?;
                 } else {
-                    main_draft_cleared = tx
-                        .execute(
-                            "DELETE FROM drafts WHERE room_id = ?1 AND text = ?2",
-                            params![item.room_id.0.to_string(), expected],
+                    let room_key = item.room_id.0.to_string();
+                    let existing_json: Option<String> = tx
+                        .query_row(
+                            "SELECT draft_json FROM drafts WHERE room_id = ?1",
+                            params![room_key],
+                            |r| r.get(0),
                         )
-                        .map_err(sql_err)?
-                        > 0;
+                        .optional()
+                        .map_err(sql_err)?;
+                    if let Some(raw) = existing_json
+                        && let Ok(existing) = serde_json::from_str::<Draft>(&raw)
+                        && existing.text == expected
+                    {
+                        main_draft_cleared = tx
+                            .execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
+                            .map_err(sql_err)?
+                            > 0;
+                    }
                 }
             }
             OutboxDraftClear::IfMatches(_) => {}
@@ -11576,29 +11626,120 @@ mod tests {
         room.last_message_id = Some(msg_id);
         store.upsert_room(&room).unwrap();
 
-        // Finding #7: capture marked_unread_rev before mark_read, then user marks unread ->
-        // delayed fenced mark_read must NOT clear the newer manual unread mark.
-        let rev_before = store.room_marked_unread_rev(room_id).unwrap();
+        // Finding #7 & Round 2 #4: capture `(membership_gen, marked_unread_rev)` before mark_read,
+        // then user marks unread -> delayed fenced mark_read must NOT clear the newer manual unread
+        // mark; AND leave+rejoin recreating the room row at the same `rev == 1` with a higher
+        // `membership_gen` must ALSO preserve the new manual unread mark!
+        let fence_before = store.room_marked_unread_fence(room_id).unwrap();
         store.set_room_marked_unread(room_id, true).unwrap();
-        let rev_after = store.room_marked_unread_rev(room_id).unwrap();
-        assert!(rev_after > rev_before);
+        let fence_after = store.room_marked_unread_fence(room_id).unwrap();
+        assert_ne!(fence_after, fence_before);
         let stale_ack = store
-            .set_room_fully_read_fenced(room_id, msg_id, Some(msg_id), Some(rev_before))
+            .set_room_fully_read_fenced(room_id, msg_id, Some(msg_id), Some(fence_before))
             .unwrap()
             .unwrap();
         assert!(
             stale_ack.is_marked_unread,
             "delayed mark_read ack must not erase newer manual unread mark"
         );
-        // A fresh mark_read capturing `rev_after` DOES clear it.
+        // Leave + rejoin: old fence `(gen1, rev1)` vs recreated room at `(gen2, rev1)` -> MUST preserve!
+        store.remove_room_locally(room_id).unwrap();
+        store.upsert_room(&room).unwrap();
+        store.set_room_marked_unread(room_id, true).unwrap();
+        let fence_rejoined = store.room_marked_unread_fence(room_id).unwrap();
+        assert_eq!(fence_rejoined.unwrap().1, fence_after.unwrap().1);
+        assert_ne!(fence_rejoined.unwrap().0, fence_after.unwrap().0);
+        let stale_rejoin_ack = store
+            .set_room_fully_read_fenced(room_id, msg_id, Some(msg_id), Some(fence_after))
+            .unwrap()
+            .unwrap();
+        assert!(
+            stale_rejoin_ack.is_marked_unread,
+            "delayed mark_read from prior membership_gen must not erase unread mark after leave+rejoin"
+        );
+        // A fresh mark_read capturing `fence_rejoined` DOES clear it.
         let fresh_ack = store
-            .set_room_fully_read_fenced(room_id, msg_id, Some(msg_id), Some(rev_after))
+            .set_room_fully_read_fenced(room_id, msg_id, Some(msg_id), Some(fence_rejoined))
             .unwrap()
             .unwrap();
         assert!(!fresh_ack.is_marked_unread);
 
-        // Finding #6: `OutboxDraftClear::IfMatches` clears matching thread draft atomically while
-        // preserving a newer different draft.
+        // Finding #6 & Round 2 #1: `OutboxDraftClear::IfMatches` clears BOTH main `drafts`
+        // (via `draft_json`) AND `thread_drafts` when matching, preserving newer different drafts.
+        store
+            .save_draft(&Draft {
+                room_id,
+                text: "main attachment caption".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 1_500,
+            })
+            .unwrap();
+        let txn_main_ok = Uuid::new_v4();
+        let echo_main_ok = sample_echo(room_id, MessageId(txn_main_ok), "main attachment caption");
+        let item_main_ok = OutboxItem {
+            txn_id: txn_main_ok,
+            room_id,
+            local_echo_id: MessageId(txn_main_ok),
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            payload: OutboxPayload::Media {
+                local_path: "/tmp/main.bin".into(),
+                filename: "main.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                caption: None,
+                is_voice_note: false,
+                reply_to: None,
+                thread_root: None,
+                uploaded_mxc: None,
+                uploaded_size: None,
+            },
+            created_at_ms: 1_600,
+        };
+        assert!(
+            store
+                .enqueue_outbox_with_echo_options(
+                    &item_main_ok,
+                    &echo_main_ok,
+                    OutboxDraftClear::IfMatches("main attachment caption"),
+                    None,
+                )
+                .unwrap()
+        );
+        assert_eq!(store.get_draft(room_id).unwrap(), None);
+
+        store
+            .save_draft(&Draft {
+                room_id,
+                text: "newer main draft".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 1_700,
+            })
+            .unwrap();
+        let txn_main_keep = Uuid::new_v4();
+        let echo_main_keep = sample_echo(room_id, MessageId(txn_main_keep), "old caption");
+        let mut item_main_keep = item_main_ok;
+        item_main_keep.txn_id = txn_main_keep;
+        item_main_keep.local_echo_id = MessageId(txn_main_keep);
+        assert!(
+            !store
+                .enqueue_outbox_with_echo_options(
+                    &item_main_keep,
+                    &echo_main_keep,
+                    OutboxDraftClear::IfMatches("old caption"),
+                    None,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_draft(room_id).unwrap().map(|d| d.text).as_deref(),
+            Some("newer main draft")
+        );
+
         store
             .save_thread_draft(room_id, root_id, "submitted caption")
             .unwrap();
@@ -11658,13 +11799,14 @@ mod tests {
             Some("newer draft")
         );
 
-        // Finding #3: `require_unredacted_source` rejects enqueue inside the transaction if source
-        // was tombstoned.
+        // Finding #3 & Round 2 #6: `require_unredacted_source` rejects enqueue inside the
+        // transaction if source was tombstoned OR if source room was reset / departed!
+        let src_gen = store.room_membership_gen(room_id).unwrap().unwrap();
         let redacted_src = MessageId(Uuid::new_v4());
         store.record_redactions(&[(room_id, redacted_src)]).unwrap();
         let txn3 = Uuid::new_v4();
         let echo3 = sample_echo(room_id, MessageId(txn3), "forwarded");
-        let mut item3 = item1;
+        let mut item3 = item1.clone();
         item3.txn_id = txn3;
         item3.local_echo_id = MessageId(txn3);
         assert!(matches!(
@@ -11672,7 +11814,24 @@ mod tests {
                 &item3,
                 &echo3,
                 OutboxDraftClear::None,
-                Some((room_id, redacted_src)),
+                Some((room_id, redacted_src, src_gen)),
+            ),
+            Err(DomainError::InvalidConfig(_))
+        ));
+        // Unredacted source whose room was reset (bumping membership_gen) is also rejected.
+        let unredacted_src = MessageId(Uuid::new_v4());
+        store.reset_room_conversation_cache(room_id, None).unwrap();
+        let txn4 = Uuid::new_v4();
+        let echo4 = sample_echo(room_id, MessageId(txn4), "forwarded after reset");
+        let mut item4 = item1;
+        item4.txn_id = txn4;
+        item4.local_echo_id = MessageId(txn4);
+        assert!(matches!(
+            store.enqueue_outbox_with_echo_options(
+                &item4,
+                &echo4,
+                OutboxDraftClear::None,
+                Some((room_id, unredacted_src, src_gen)),
             ),
             Err(DomainError::InvalidConfig(_))
         ));

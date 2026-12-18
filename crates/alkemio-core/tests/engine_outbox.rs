@@ -18725,7 +18725,9 @@ async fn wp_m3b_forward_message_thread_drafts_and_mark_unread() {
                 }
                 let req_body = String::from_utf8_lossy(&raw[header_end..]).to_string();
 
-                if path == src_img_path {
+                if path == src_img_path
+                    || path.starts_with("/_matrix/client/v1/media/download/alkem.io/")
+                {
                     let headers = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         img_bytes.len()
@@ -19082,7 +19084,9 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
                 let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
                 let first_line = header_str.lines().next().unwrap_or("");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("");
-                if path == src_img_path {
+                if path == src_img_path
+                    || path.starts_with("/_matrix/client/v1/media/download/alkem.io/")
+                {
                     dl_in.notify_one();
                     dl_rel.notified().await;
                     let headers = format!(
@@ -19315,6 +19319,132 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
         engine.get_thread_draft(room_a, root_id).unwrap().as_deref(),
         Some("newer thread draft")
     );
+
+    // Round 2 #1: Main-composer attachment with caption + `clear_draft_if_matches` MUST succeed
+    // (parsing `draft_json` rather than querying a nonexistent `text` column) and clear ONLY the
+    // matching main draft while preserving a newer different main draft.
+    engine
+        .save_draft(&alkemio_domain::Draft {
+            room_id: room_a,
+            text: "main attachment caption".into(),
+            reply_to_message_id: None,
+            thread_root_id: None,
+            editing_message_id: None,
+            updated_at_ms: 2_000,
+        })
+        .unwrap();
+    engine
+        .enqueue_media_message(EnqueueMediaRequest {
+            room_id: room_a,
+            local_path: local_bin.to_string_lossy().into_owned(),
+            filename: "main-att.png".into(),
+            mime_type: "image/png".into(),
+            caption: Some(MessageBody {
+                plain: "main attachment caption".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: None,
+            clear_draft_if_matches: Some("main attachment caption".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(engine.get_draft(room_a).unwrap(), None);
+
+    engine
+        .save_draft(&alkemio_domain::Draft {
+            room_id: room_a,
+            text: "newer main draft".into(),
+            reply_to_message_id: None,
+            thread_root_id: None,
+            editing_message_id: None,
+            updated_at_ms: 2_100,
+        })
+        .unwrap();
+    engine
+        .enqueue_media_message(EnqueueMediaRequest {
+            room_id: room_a,
+            local_path: local_bin.to_string_lossy().into_owned(),
+            filename: "main-att2.png".into(),
+            mime_type: "image/png".into(),
+            caption: Some(MessageBody {
+                plain: "older main caption".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: None,
+            clear_draft_if_matches: Some("older main caption".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.get_draft(room_a).unwrap().map(|d| d.text).as_deref(),
+        Some("newer main draft")
+    );
+
+    // Round 2 #6: Media forward paused mid-download when the source room is RESET (bumping
+    // `membership_gen`) MUST fail at outbox commit with InvalidConfig and enqueue 0 rows in room_b.
+    let reset_img_msg = MessageId(Uuid::new_v4());
+    let reset_img_mxc = format!("mxc://alkem.io/{}", Uuid::new_v4());
+    store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: reset_img_msg,
+            matrix_event_id: codec.format_event(reset_img_msg),
+            room_id: room_a,
+            sender_id: peer_id,
+            sender_name: Some("Peer".into()),
+            sender_avatar_mxc: None,
+            sender_avatar_monogram: "P".into(),
+            sender_avatar_color_index: 0,
+            timestamp_ms: 2_500,
+            content: alkemio_domain::MessageContent::Image {
+                caption: Some(MessageBody {
+                    plain: "Pre-reset image".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                }),
+                media: alkemio_domain::MediaAttachment {
+                    mxc_uri: reset_img_mxc,
+                    filename: Some("pre-reset.png".into()),
+                    mime_type: Some("image/png".into()),
+                    size_bytes: Some(img_bytes.len() as u64),
+                    width: None,
+                    height: None,
+                    duration_ms: None,
+                    thumbnail_mxc_uri: None,
+                },
+            },
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
+    let eng_fwd_reset = engine.clone();
+    let fwd_reset_task = tokio::spawn(async move {
+        eng_fwd_reset
+            .forward_message(room_a, reset_img_msg, room_b)
+            .await
+    });
+    dl_entered.notified().await;
+    store.reset_room_conversation_cache(room_a, None).unwrap();
+    dl_release.notify_one();
+    let fwd_reset_res = fwd_reset_task.await.unwrap();
+    assert!(
+        matches!(
+            fwd_reset_res,
+            Err(alkemio_domain::DomainError::InvalidConfig(_))
+        ),
+        "forward whose source room was reset mid-download must fail with InvalidConfig, got {fwd_reset_res:?}"
+    );
+    assert!(store.list_outbox_for_room(room_b).unwrap().is_empty());
+    assert!(engine.cached_timeline(room_b, None, 20).unwrap().is_empty());
 
     engine.shutdown().await.unwrap();
     srv.abort();

@@ -2962,7 +2962,7 @@ impl MessengerEngine {
         reply_to: Option<MessageId>,
         thread_root: Option<MessageId>,
         draft_clear: OutboxDraftClear<'_>,
-        require_unredacted_source: Option<(RoomId, MessageId)>,
+        require_unredacted_source: Option<(RoomId, MessageId, i64)>,
     ) -> DomainResult<OutboxItem> {
         if body.html.is_none() {
             body.html = format_message_markdown(&body.plain);
@@ -3042,7 +3042,7 @@ impl MessengerEngine {
         &self,
         rt: &Arc<ActiveRuntime>,
         req: EnqueueMediaRequest,
-        require_unredacted_source: Option<(RoomId, MessageId)>,
+        require_unredacted_source: Option<(RoomId, MessageId, i64)>,
     ) -> DomainResult<OutboxItem> {
         let now = now_ms();
         let txn_id = Uuid::new_v4();
@@ -3169,7 +3169,13 @@ impl MessengerEngine {
         target_room_id: RoomId,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
-        let source_ref = Some((source_room_id, message_id));
+        let source_gen = rt
+            .store
+            .room_membership_gen(source_room_id)?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("source room {} not found", source_room_id.0))
+            })?;
+        let source_ref = Some((source_room_id, message_id, source_gen));
         if rt.store.is_event_redacted(source_room_id, message_id)? {
             return Err(DomainError::InvalidConfig(
                 "cannot forward redacted or call events".into(),
@@ -3270,7 +3276,7 @@ impl MessengerEngine {
     async fn forward_media_on(
         &self,
         rt: &Arc<ActiveRuntime>,
-        source_ref: Option<(RoomId, MessageId)>,
+        source_ref: Option<(RoomId, MessageId, i64)>,
         target_room_id: RoomId,
         media: MediaAttachment,
         mut caption: Option<MessageBody>,
@@ -3811,10 +3817,11 @@ impl MessengerEngine {
         thread_root: Option<MessageId>,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        // Capture the local `marked_unread_rev` BEFORE issuing HTTP so a delayed `mark_read`
-        // acknowledgement can never erase a newer manual "Mark as Unread" toggle.
-        let marked_unread_rev = if thread_root.is_none() {
-            Some(rt.store.room_marked_unread_rev(room_id)?)
+        // Capture `(membership_gen, marked_unread_rev)` BEFORE issuing HTTP so a delayed
+        // `mark_read` acknowledgement can never erase a newer manual "Mark as Unread" toggle
+        // (including after a leave + rejoin cycle that recreates the room row at `rev = 0`).
+        let marked_unread_fence = if thread_root.is_none() {
+            Some(rt.store.room_marked_unread_fence(room_id)?)
         } else {
             None
         };
@@ -3840,7 +3847,7 @@ impl MessengerEngine {
                     room_id,
                     confirmed_id,
                     Some(event_id),
-                    marked_unread_rev,
+                    marked_unread_fence,
                 )?
                 .is_some()
             {
