@@ -3,6 +3,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
 /// Unified Telegram-grade Conversation Timeline & Composer canvas.
@@ -35,6 +37,7 @@ public struct TimelineView: View {
         let initialFirstMessageId: String?
         let capturedMinY: CGFloat
         let anchorUnitY: CGFloat
+        let needsPixelOffsetCorrection: Bool
     }
 
     private struct VisibleRowFramePreferenceKey: PreferenceKey {
@@ -51,6 +54,7 @@ public struct TimelineView: View {
     @State private var visibleRowFrames: [String: RowFrameMetrics] = [:]
     @State private var scrollViewportHeight: CGFloat = 0
     @State private var paginationAnchor: PaginationAnchor?
+    @State private var nativeScrollViewRef = TimelineNativeScrollViewRef()
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
     @State private var pendingResetTarget: (roomId: String, sessionEpoch: UInt64)?
 
@@ -458,6 +462,7 @@ public struct TimelineView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
+                .background(TimelineScrollViewFinder(ref: nativeScrollViewRef))
             }
             .coordinateSpace(name: Self.timelineScrollSpace)
             .background(
@@ -510,6 +515,13 @@ public struct TimelineView: View {
                 tx.disablesAnimations = true
                 withTransaction(tx) {
                     proxy.scrollTo(anchor.messageId, anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY))
+                }
+                if anchor.needsPixelOffsetCorrection {
+                    let capturedMinY = anchor.capturedMinY
+                    let scrollRef = nativeScrollViewRef
+                    Task { @MainActor in
+                        scrollRef.adjustVerticalOffset(forDesiredMinYAfterTopAlign: capturedMinY)
+                    }
                 }
             }
             .onDisappear {
@@ -659,15 +671,17 @@ public struct TimelineView: View {
             // `u * (viewportHeight - rowHeight)` (including when `rowHeight > viewportHeight` or
             // `minY` is outside `[0, denominator]`), so keep `u` unclamped whenever `abs(denom) > 0.5`.
             let denominator = scrollViewportHeight - metrics.height
-            let unitY: CGFloat = abs(denominator) > 0.5
-                ? (metrics.minY / denominator)
-                : 0.0
+            let hasZeroDenominator = abs(denominator) <= 0.5
+            let unitY: CGFloat = hasZeroDenominator
+                ? 0.0
+                : (metrics.minY / denominator)
             paginationAnchor = PaginationAnchor(
                 roomId: roomId,
                 messageId: candidateRow.id,
                 initialFirstMessageId: store.timeline.first?.id,
                 capturedMinY: metrics.minY,
-                anchorUnitY: unitY
+                anchorUnitY: unitY,
+                needsPixelOffsetCorrection: hasZeroDenominator && abs(metrics.minY) > 0.5
             )
         } else {
             paginationAnchor = nil
@@ -2047,6 +2061,96 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         @objc private func triggerOpenThread(_ sender: Any?) { onOpenThread?() }
         @objc private func triggerEdit(_ sender: Any?) { onEdit?() }
         @objc private func triggerDelete(_ sender: Any?) { onDelete?() }
+    }
+}
+#endif
+
+/// Weakly holds the native backing scroll view (`NSScrollView` on macOS, `UIScrollView` on iOS)
+/// so older-history pagination can restore exact pixel scroll offset even when a visible anchor
+/// row's height equals the viewport height (`UnitPoint` zero-denominator singularity).
+@MainActor
+private final class TimelineNativeScrollViewRef {
+    #if os(macOS)
+    weak var scrollView: NSScrollView?
+
+    func adjustVerticalOffset(forDesiredMinYAfterTopAlign desiredMinY: CGFloat) {
+        guard let scrollView, let docView = scrollView.documentView else { return }
+        let clipView = scrollView.contentView
+        let visibleHeight = clipView.bounds.height
+        let docHeight = docView.bounds.height
+        let maxY = max(0, docHeight - visibleHeight)
+        let currentOrigin = clipView.bounds.origin
+        let adjustedY = docView.isFlipped
+            ? (currentOrigin.y - desiredMinY)
+            : (currentOrigin.y + desiredMinY)
+        let clampedY = min(max(adjustedY, 0), maxY)
+        clipView.scroll(to: NSPoint(x: currentOrigin.x, y: clampedY))
+        scrollView.reflectScrolledClipView(clipView)
+    }
+    #else
+    weak var scrollView: UIScrollView?
+
+    func adjustVerticalOffset(forDesiredMinYAfterTopAlign desiredMinY: CGFloat) {
+        guard let scrollView else { return }
+        let minY = -scrollView.adjustedContentInset.top
+        let maxY = max(
+            minY,
+            scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+        )
+        let clampedY = min(max(scrollView.contentOffset.y - desiredMinY, minY), maxY)
+        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: clampedY), animated: false)
+    }
+    #endif
+}
+
+#if os(macOS)
+private struct TimelineScrollViewFinder: NSViewRepresentable {
+    let ref: TimelineNativeScrollViewRef
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { [weak view] in
+            if let sv = view?.enclosingScrollView {
+                ref.scrollView = sv
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let sv = nsView.enclosingScrollView {
+            ref.scrollView = sv
+        }
+    }
+}
+#else
+private struct TimelineScrollViewFinder: UIViewRepresentable {
+    let ref: TimelineNativeScrollViewRef
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        DispatchQueue.main.async { [weak view] in
+            ref.scrollView = Self.findEnclosingScrollView(from: view)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if let sv = Self.findEnclosingScrollView(from: uiView) {
+            ref.scrollView = sv
+        }
+    }
+
+    private static func findEnclosingScrollView(from view: UIView?) -> UIScrollView? {
+        var cursor = view?.superview
+        while let current = cursor {
+            if let sv = current as? UIScrollView {
+                return sv
+            }
+            cursor = current.superview
+        }
+        return nil
     }
 }
 #endif

@@ -133,6 +133,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var markReadGatesByEventId: [String: AsyncGate] = [:]
     var preserveUnreadOnMarkReadForOlderTail: Bool = false
     var mutedCalls: [(roomId: String, muted: Bool)] = []
+    var markRoomAsReadCalls: [String] = []
+    var markRoomAsReadResult: Bool?
+    var membershipGenByRoomId: [String: Int64] = [:]
     var urlPreviewsByUrl: [String: FfiUrlPreview] = [:]
     var fetchUrlPreviewError: Error?
     var fetchedPreviewUrls: [String] = []
@@ -501,8 +504,31 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         refreshedDirectPeerRooms.append(roomUuid)
         return rooms.first(where: { $0.id == roomUuid })?.isVirtualContributor ?? false
     }
+    func roomMembershipGen(roomUuid: String) throws -> Int64? {
+        guard rooms.contains(where: { $0.id == roomUuid }) else { return nil }
+        return membershipGenByRoomId[roomUuid] ?? 1
+    }
+    func markRoomAsRead(roomUuid: String) async throws -> Bool {
+        markRoomAsReadCalls.append(roomUuid)
+        if let markReadError {
+            throw markReadError
+        }
+        if let override = markRoomAsReadResult {
+            return override
+        }
+        if preserveUnreadOnMarkReadForOlderTail {
+            return false
+        }
+        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+            rooms[idx].unreadCount = 0
+            rooms[idx].isMarkedUnread = false
+            return true
+        }
+        return false
+    }
     func resetVirtualContributorConversation(roomUuid: String) async throws {
         resetVCRooms.append(roomUuid)
+        membershipGenByRoomId[roomUuid] = (membershipGenByRoomId[roomUuid] ?? 1) + 1
         timelines[roomUuid] = []
         let prefix = "\(roomUuid)|"
         for key in Array(storedThreadDrafts.keys) where key.hasPrefix(prefix) {
@@ -544,6 +570,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
             await gate.enterAndWait()
         } else if let sendMediaGate {
             await sendMediaGate.enterAndWait()
+        }
+        if let expectedGen = req.expectedMembershipGen {
+            let currentGen = try roomMembershipGen(roomUuid: req.roomUuid)
+            if currentGen != expectedGen {
+                throw FfiError.Storage(message: "stale room membership generation")
+            }
         }
         if let sendMediaError {
             throw sendMediaError
@@ -6493,13 +6525,13 @@ final class MessengerStoreTests: XCTestCase {
         await store.setMarkedUnread(roomId: "room-b", markedUnread: false)
         XCTAssertTrue(clearedNotifRooms.isEmpty, "Failed markRead must not clear delivered notifications")
         XCTAssertEqual(mockClient.markedUnreadCalls.count, markedUnreadCallsBefore, "Must not bypass fenced markRead with setRoomMarkedUnread(false)")
-        // Success path: `markRead` succeeds and clears unread -> `onRoomMarkedRead` fires without extra setRoomMarkedUnread!
+        // Success path: `markRoomAsRead` succeeds and clears unread -> `onRoomMarkedRead` fires without extra setRoomMarkedUnread!
         mockClient.markReadError = nil
         mockClient.rooms[1].unreadCount = 0
         mockClient.rooms[1].isMarkedUnread = false
         await store.setMarkedUnread(roomId: "room-b", markedUnread: false)
-        XCTAssertTrue(mockClient.markedReadCalls.contains(where: { $0.roomId == "room-b" && $0.eventId == "evt-b-latest" }))
-        XCTAssertEqual(mockClient.markedUnreadCalls.count, markedUnreadCallsBefore, "Fenced markRead owns clearing isMarkedUnread when a receipt target exists")
+        XCTAssertTrue(mockClient.markRoomAsReadCalls.contains("room-b"))
+        XCTAssertEqual(mockClient.markedUnreadCalls.count, markedUnreadCallsBefore, "Authoritative markRoomAsRead owns clearing isMarkedUnread")
         XCTAssertEqual(clearedNotifRooms, ["room-b"])
 
         // Finding #5: Pending debounced thread draft flushes to SQLite on `shutdown()`, AND
@@ -6572,18 +6604,21 @@ final class MessengerStoreTests: XCTestCase {
         mockClient.sendMediaError = nil
         XCTAssertEqual(store.threadComposerText, "", "Stale pre-reset failure must not restore draft into reset room")
 
-        // Finding #5 & #6: Sidebar Mark as Read on a SELECTED unread room prefers authoritative
-        // `room.lastMessageId` over a stale `timeline.last` (and works identically on a cold timeline)!
+        // Sidebar Mark as Read delegates authoritatively to Rust `client.markRoomAsRead(roomUuid:)`,
+        // dismissing notifications and unread divider ONLY when Rust confirms `true`.
+        mockClient.markRoomAsReadCalls.removeAll()
+        clearedNotifRooms.removeAll()
         mockClient.rooms[0].unreadCount = 2
         mockClient.rooms[0].lastMessageId = "evt-a-server-latest"
-        mockClient.timelines["room-a"] = [sentMsg] // stale older item `evt-1`
+        mockClient.timelines["room-a"] = [sentMsg]
         store.selectRoom("room-a")
         store.refreshCachedRooms()
         await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
-        XCTAssertTrue(mockClient.markedReadCalls.contains(where: { $0.roomId == "room-a" && $0.eventId == "evt-a-server-latest" }))
+        XCTAssertEqual(mockClient.markRoomAsReadCalls, ["room-a"])
+        XCTAssertEqual(clearedNotifRooms, ["room-a"])
 
-        // Finding #7: When `unreadCount == 0` but `isMarkedUnread == true` (e.g. preserved newer
-        // manual unread mark), `reconcileReadStateAfterMarkRead` MUST NOT invoke `onRoomMarkedRead`!
+        // When Rust `markRoomAsRead` returns `false` (e.g. preserved newer manual unread mark),
+        // Swift MUST NOT invoke `onRoomMarkedRead`!
         clearedNotifRooms.removeAll()
         mockClient.rooms[0].unreadCount = 0
         mockClient.rooms[0].isMarkedUnread = true
@@ -6772,13 +6807,32 @@ final class MessengerStoreTests: XCTestCase {
         await gateGen1.release()
         await gen1Task.value
 
-        // Finding #2: Multi-file batch must abort before sending file #2 if the room resets mid-batch.
+        // Finding #1 & #2: Multi-file batch passes `expectedMembershipGen`, aborts before sending
+        // file #2 if the room resets mid-batch, AND cleans up remaining temporary clipboard files.
         mockClient.sentMediaRequests.removeAll()
+        let tempClip1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r7-clip1-\(UUID().uuidString).txt")
+        let tempClip2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r7-clip2-\(UUID().uuidString).txt")
+        try Data("clip1".utf8).write(to: tempClip1)
+        try Data("clip2".utf8).write(to: tempClip2)
+        defer {
+            try? FileManager.default.removeItem(at: tempClip1)
+            try? FileManager.default.removeItem(at: tempClip2)
+        }
+        let expectedBatchGen = try XCTUnwrap(mockClient.roomMembershipGen(roomUuid: "room-a"))
         let batchGate = AsyncGate()
         mockClient.sendMediaGate = batchGate
         defer { Task { await batchGate.release() } }
         store.toggleInspector(.none)
-        store.stageAttachments(urls: [file1, file2], targetRoomId: "room-a", threadRootId: nil)
+        store.stagePastedAttachments(
+            [
+                PastedAttachment(url: tempClip1, isTemporary: true),
+                PastedAttachment(url: tempClip2, isTemporary: true)
+            ],
+            targetRoomId: "room-a",
+            threadRootId: nil
+        )
         let batchTask = Task { await store.submitComposerMessage() }
         await batchGate.waitUntilEntered()
         _ = await store.resetVirtualContributorConversation(roomId: "room-a")
@@ -6787,13 +6841,68 @@ final class MessengerStoreTests: XCTestCase {
         await batchTask.value
         XCTAssertEqual(
             mockClient.sentMediaRequests.count,
-            1,
-            "Multi-file batch must not send subsequent files after room reset/departure"
+            0,
+            "Room reset mid-send must reject stale membershipGen and abort subsequent files"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: tempClip1.path),
+            "Early batch abort must delete failed file #1 temporary clipboard file"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: tempClip2.path),
+            "Early batch abort must delete remaining un-sent temporary clipboard files"
         )
 
-        // Finding #4: In-flight captioned main-composer send must suppress projecting the retained
-        // SQLite draft back into `rooms` and `composerText` across refresh and room switches,
-        // while allowing a NEWER draft typed mid-flight to persist normally.
+        // Verify a normal send passes the exact current `expectedMembershipGen`.
+        let currentGenBeforeNormal = try XCTUnwrap(mockClient.roomMembershipGen(roomUuid: "room-a"))
+        XCTAssertGreaterThan(currentGenBeforeNormal, expectedBatchGen)
+        store.stageAttachments(urls: [file1], targetRoomId: "room-a", threadRootId: nil)
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].expectedMembershipGen, currentGenBeforeNormal)
+
+        // Finding #1 (Rust-side race): If Rust advances `membershipGen` BEFORE Swift learns of
+        // the reset, file #2 fails with stale membership gen and cleans up temp files without re-staging.
+        mockClient.sentMediaRequests.removeAll()
+        let tempClip3 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r7-clip3-\(UUID().uuidString).txt")
+        let tempClip4 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r7-clip4-\(UUID().uuidString).txt")
+        try Data("clip3".utf8).write(to: tempClip3)
+        try Data("clip4".utf8).write(to: tempClip4)
+        defer {
+            try? FileManager.default.removeItem(at: tempClip3)
+            try? FileManager.default.removeItem(at: tempClip4)
+        }
+        let rustRaceGate = AsyncGate()
+        mockClient.sendMediaGateQueue = [rustRaceGate]
+        defer { Task { await rustRaceGate.release() } }
+        store.stagePastedAttachments(
+            [
+                PastedAttachment(url: tempClip3, isTemporary: true),
+                PastedAttachment(url: tempClip4, isTemporary: true)
+            ],
+            targetRoomId: "room-a",
+            threadRootId: nil
+        )
+        let rustRaceTask = Task { await store.submitComposerMessage() }
+        await rustRaceGate.waitUntilEntered()
+        // Advance Rust membership gen directly without notifying Swift's `roomLifetimeGenByRoomId`.
+        mockClient.membershipGenByRoomId["room-a"] = (mockClient.membershipGenByRoomId["room-a"] ?? 1) + 1
+        await rustRaceGate.release()
+        await rustRaceTask.value
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 0, "Stale Rust membershipGen must reject send")
+        XCTAssertTrue(
+            store.stagedAttachments(roomId: "room-a").isEmpty,
+            "Stale membershipGen rejection must not re-stage batch"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempClip3.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempClip4.path))
+
+        // Finding #3 & #4: In-flight captioned main-composer send must suppress projecting the
+        // retained SQLite draft back into `rooms` and `composerText` across refresh, room switches,
+        // AND in-memory UI mode changes like `beginReply` (only lifting when a NEWER persisted
+        // SQLite `saveDraft` produces a higher `draft_rev`).
         let mainGate = AsyncGate()
         mockClient.sendMediaGate = mainGate
         defer { Task { await mainGate.release() } }
@@ -6803,40 +6912,16 @@ final class MessengerStoreTests: XCTestCase {
         let mainTask = Task { await store.submitComposerMessage() }
         await mainGate.waitUntilEntered()
 
-        store.refreshCachedRooms()
-        XCTAssertNil(
-            store.rooms.first(where: { $0.id == "room-a" })?.draftText,
-            "refreshCachedRooms must suppress stale SQLite main draft while captioned send is in flight"
-        )
-        store.selectRoom("room-b")
-        store.selectRoom("room-a")
-        XCTAssertEqual(
-            store.composerText,
-            "",
-            "Switching away and back mid-send must not resurrect submitted main caption"
-        )
-
-        // Typing a brand-new draft mid-flight advances the revision and must NOT be suppressed.
-        store.onComposerTextChanged("Newer mid-flight draft")
-        store.selectRoom("room-b")
-        store.selectRoom("room-a")
-        XCTAssertEqual(store.composerText, "Newer mid-flight draft")
-        mockClient.sendMediaGate = nil
-        await mainGate.release()
-        await mainTask.value
-
-        // Finding #5: Sidebar Mark as Read picks the newest `.sent` target by timestamp recency.
-        mockClient.markedReadCalls.removeAll()
-        let newerSentItem = FfiTimelineItem(
-            id: "evt-newer-timeline",
-            matrixEventId: "$evt-newer-timeline",
+        let replyTargetItem = FfiTimelineItem(
+            id: "evt-reply-target",
+            matrixEventId: "$evt-reply-target",
             roomId: "room-a",
             senderId: "actor-alice",
             senderName: "Alice",
             timestampMs: 5_000,
-            bodyPlain: "Fresh message",
+            bodyPlain: "Reply target",
             bodyHtml: nil,
-            richBlocks: [.paragraph(spans: [.text(text: "Fresh message")])],
+            richBlocks: [.paragraph(spans: [.text(text: "Reply target")])],
             mediaMxcUri: nil,
             mediaMimeType: nil,
             mediaFilename: nil,
@@ -6849,48 +6934,46 @@ final class MessengerStoreTests: XCTestCase {
             reactions: [],
             sendState: .sent
         )
-        mockClient.rooms[0].unreadCount = 1
-        mockClient.rooms[0].lastMessageId = "evt-stale-summary"
-        mockClient.rooms[0].lastMessageTsMs = 1_000
-        mockClient.timelines["room-a"] = [newerSentItem]
+        // Clicking Reply bumps in-memory `roomDraftRevisions` without persisting a new SQLite draft;
+        // suppression MUST remain active!
+        store.beginReply(to: replyTargetItem)
+        store.refreshCachedRooms()
+        XCTAssertNil(
+            store.rooms.first(where: { $0.id == "room-a" })?.draftText,
+            "beginReply must not lift in-flight SQLite main draft suppression"
+        )
+        store.selectRoom("room-b")
         store.selectRoom("room-a")
-        store.refreshCachedRooms()
-        await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
         XCTAssertEqual(
-            mockClient.markedReadCalls.last?.eventId,
-            "evt-newer-timeline",
-            "Mark as Read must prefer newer `.sent` timeline event over stale room.lastMessageId"
+            store.composerText,
+            "",
+            "Switching away and back mid-send after beginReply must not resurrect submitted main caption"
         )
 
-        mockClient.rooms[0].unreadCount = 1
-        mockClient.rooms[0].lastMessageId = "evt-newest-summary"
-        mockClient.rooms[0].lastMessageTsMs = 9_000
-        store.refreshCachedRooms()
-        await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
-        XCTAssertEqual(
-            mockClient.markedReadCalls.last?.eventId,
-            "evt-newest-summary",
-            "Mark as Read must prefer newer room.lastMessageId over older timeline event"
-        )
+        // Typing a brand-new draft mid-flight persists a higher SQLite `draft_rev` and lifts suppression.
+        store.onComposerTextChanged("Newer mid-flight draft")
+        store.selectRoom("room-b")
+        store.selectRoom("room-a")
+        XCTAssertEqual(store.composerText, "Newer mid-flight draft")
+        mockClient.sendMediaGate = nil
+        await mainGate.release()
+        await mainTask.value
 
-        // Finding #6: `setMarkedUnread(false)` suspended in `fetchRoomHistory` must NOT clear
-        // a newer manual `setMarkedUnread(true)` issued while the fetch was in flight.
-        let histGate = AsyncGate()
-        mockClient.fetchHistoryGate = histGate
-        defer { Task { await histGate.release() } }
-        let clearTask = Task {
-            await store.setMarkedUnread(roomId: "room-empty", markedUnread: false)
-        }
-        await histGate.waitUntilEntered()
-        // User explicitly marks `room-empty` unread again while clear's history fetch is in flight.
-        await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
-        mockClient.fetchHistoryGate = nil
-        await histGate.release()
-        await clearTask.value
-        XCTAssertTrue(
-            mockClient.rooms[2].isMarkedUnread,
-            "Stale setMarkedUnread(false) fallback must not clear a newer manual Mark as Unread"
-        )
+        // Finding #4 & #5 (Swift): `setMarkedUnread(false)` delegates to Rust `markRoomAsRead`,
+        // clearing unread divider and calling `onRoomMarkedRead` ONLY when Rust confirms `true`.
+        var dismissedNotifRooms: [String] = []
+        store.onRoomMarkedRead = { dismissedNotifRooms.append($0) }
+        mockClient.markRoomAsReadCalls.removeAll()
+        mockClient.markRoomAsReadResult = false
+        await store.setMarkedUnread(roomId: "room-empty", markedUnread: false)
+        XCTAssertEqual(mockClient.markRoomAsReadCalls, ["room-empty"])
+        XCTAssertTrue(dismissedNotifRooms.isEmpty, "markRoomAsRead returning false must not dismiss notifications")
+
+        mockClient.markRoomAsReadResult = true
+        await store.setMarkedUnread(roomId: "room-empty", markedUnread: false)
+        XCTAssertEqual(mockClient.markRoomAsReadCalls, ["room-empty", "room-empty"])
+        XCTAssertEqual(dismissedNotifRooms, ["room-empty"])
+        mockClient.markRoomAsReadResult = nil
 
         await store.signOut()
     }
