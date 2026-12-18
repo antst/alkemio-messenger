@@ -9949,6 +9949,20 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertNotEqual(resolvedBinAudio.path, binCachedAudio.path)
 
+        let binCachedAac = tempDir.appendingPathComponent("jkl012.\(UUID().uuidString)")
+        try? Data("fake-aac-bin".utf8).write(to: binCachedAac)
+        let resolvedBinAac = AVPlayableFileResolver.playableURL(
+            for: binCachedAac,
+            filename: "recording.bin",
+            mimeType: "audio/aac"
+        )
+        XCTAssertEqual(
+            resolvedBinAac.pathExtension,
+            "aac",
+            "ADTS audio/aac must resolve to .aac rather than .m4a"
+        )
+        XCTAssertNotEqual(resolvedBinAac.path, binCachedAac.path)
+
         await store.signOut()
     }
 }

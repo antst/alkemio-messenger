@@ -513,6 +513,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         private var animationEpoch: UInt64 = 0
         private var hasRequestedAutoPaginateForCurrentEntries: Bool = false
         private var hasDeferredReadReceiptWhileInactive: Bool = false
+        private var isUserLiveScrolling: Bool = false
 
         @discardableResult
         private func withProgrammaticScroll<T>(_ body: () -> T) -> T {
@@ -549,6 +550,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             guard hasDeferredReadReceiptWhileInactive,
                   hasCompletedInitialPositioning,
                   programmaticAnimationCount == 0,
+                  !isUserLiveScrolling,
                   isCurrentlyAtBottom(),
                   canAcknowledgeReadReceiptNow()
             else { return }
@@ -664,13 +666,30 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    self.isUserLiveScrolling = true
                     if self.programmaticAnimationCount > 0 || self.isAnimatingTailFollow {
                         self.invalidateInFlightAnimations()
                     }
                     self.hasDeferredReadReceiptWhileInactive = false
                 }
             }
-            observers = [boundsToken, frameToken, appActiveToken, windowKeyToken, windowMainToken, windowOcclusionToken, liveScrollToken]
+            let endLiveScrollToken = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification,
+                object: scrollView,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isUserLiveScrolling = false
+                    if self.hasCompletedInitialPositioning
+                        && self.programmaticAnimationCount == 0
+                        && self.isCurrentlyAtBottom()
+                    {
+                        self.notifyReachedBottom()
+                    }
+                }
+            }
+            observers = [boundsToken, frameToken, appActiveToken, windowKeyToken, windowMainToken, windowOcclusionToken, liveScrollToken, endLiveScrollToken]
         }
 
         private func buildEntries(from view: NativeTimelineListView<RowContent>) -> [TimelineListEntry] {
@@ -915,7 +934,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 hasDeferredReadReceiptWhileInactive = false
             }
             reportViewportStateIfChanged()
-            if atBottom && hasCompletedInitialPositioning {
+            if atBottom && hasCompletedInitialPositioning && !isUserLiveScrolling {
                 notifyReachedBottom()
             }
             triggerOlderHistoryIfNeeded()
@@ -1076,6 +1095,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 snappedUnreadDividerForRoomId = nil
                 hasRequestedAutoPaginateForCurrentEntries = false
                 hasDeferredReadReceiptWhileInactive = false
+                isUserLiveScrolling = false
                 lastScrollToMessageId = newParent.scrollToMessageId
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                 heightCache.removeAll()
@@ -1342,7 +1362,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 didPrepend: didPrepend,
                 wasAtBottom: wasAtBottom,
                 programmaticAnimationCount: programmaticAnimationCount,
-                isAnimatingTailFollow: isAnimatingTailFollow
+                isAnimatingTailFollow: isAnimatingTailFollow,
+                isUserDragging: isUserLiveScrolling
             ) {
                 // Reader is at bottom: stay pinned to tail (smoothly on new tail message,
                 // synchronously on cold hydration / height growth).
@@ -1399,6 +1420,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
             if !didStartTailAnimation,
                !shouldNotifyReachedBottom,
+               !isUserLiveScrolling,
                newParent.unreadCount > oldParent.unreadCount,
                hasCompletedInitialPositioning,
                programmaticAnimationCount == 0,
@@ -1654,10 +1676,16 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             )
         }
 
+        private func isUserInteractingWithScrollView() -> Bool {
+            guard let cv = collectionView else { return false }
+            return cv.isDragging || cv.isTracking || cv.isDecelerating
+        }
+
         func flushDeferredReadReceiptIfActive() {
             guard hasDeferredReadReceiptWhileInactive,
                   hasCompletedInitialPositioning,
                   programmaticAnimationCount == 0,
+                  !isUserInteractingWithScrollView(),
                   isCurrentlyAtBottom(),
                   canAcknowledgeReadReceiptNow()
             else { return }
@@ -2225,7 +2253,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                             wasAtBottom: wasAtBottom,
                             programmaticAnimationCount: programmaticAnimationCount,
                             isAnimatingTailFollow: isAnimatingTailFollow,
-                            isUserDragging: cv.isDragging || cv.isTracking
+                            isUserDragging: cv.isDragging || cv.isTracking || cv.isDecelerating
                         ) {
                             let shouldAnimate = TimelineViewportPlanner.shouldAnimateTailAppend(
                                 hasCompletedInitialPositioning: hasCompletedInitialPositioning,
@@ -2279,6 +2307,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
 
                     if !didStartTailAnimation,
                        !shouldNotifyReachedBottom,
+                       !isUserInteractingWithScrollView(),
                        newParent.unreadCount > oldParent.unreadCount,
                        hasCompletedInitialPositioning,
                        programmaticAnimationCount == 0,
@@ -2391,6 +2420,23 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             hasDeferredReadReceiptWhileInactive = false
         }
 
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            guard !decelerate,
+                  hasCompletedInitialPositioning,
+                  programmaticAnimationCount == 0,
+                  isCurrentlyAtBottom()
+            else { return }
+            notifyReachedBottom()
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            guard hasCompletedInitialPositioning,
+                  programmaticAnimationCount == 0,
+                  isCurrentlyAtBottom()
+            else { return }
+            notifyReachedBottom()
+        }
+
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard programmaticScrollDepth == 0 && programmaticAnimationCount == 0 else { return }
             let atBottom = isCurrentlyAtBottom()
@@ -2398,7 +2444,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 hasDeferredReadReceiptWhileInactive = false
             }
             reportViewportStateIfChanged()
-            if atBottom && hasCompletedInitialPositioning {
+            if atBottom && hasCompletedInitialPositioning && !isUserInteractingWithScrollView() {
                 notifyReachedBottom()
             }
             triggerOlderHistoryIfNeeded()
