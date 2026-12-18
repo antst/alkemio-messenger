@@ -173,6 +173,7 @@ public struct IncomingCallRing: Identifiable, Equatable, Sendable {
     public let callerName: String
     public let callId: String
     public let eventId: String
+    public let memberEventId: String?
     public let isVideo: Bool
     public let timestampMs: Int64
     public let expiresAtMs: Int64
@@ -184,6 +185,7 @@ public struct IncomingCallRing: Identifiable, Equatable, Sendable {
         callerName: String,
         callId: String,
         eventId: String,
+        memberEventId: String? = nil,
         isVideo: Bool,
         timestampMs: Int64,
         expiresAtMs: Int64
@@ -194,6 +196,7 @@ public struct IncomingCallRing: Identifiable, Equatable, Sendable {
         self.callerName = callerName
         self.callId = callId
         self.eventId = eventId
+        self.memberEventId = memberEventId
         self.isVideo = isVideo
         self.timestampMs = timestampMs
         self.expiresAtMs = expiresAtMs
@@ -573,6 +576,22 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         var removedPending = false
 
         for entry in pendingSnapshot {
+            #if !os(macOS)
+            // On iOS, if a newer share adopted this reused publication on the same room, do not
+            // unpublish it out from under the newer share.
+            let adoptedByNewerShare = self.transportGeneration == targetGen
+                && self.room === entry.room
+                && (self.screenShareEpoch != stopEpoch || self.isScreenShareDesired)
+                && (self.activeScreenSharePublication === entry.publication
+                    || self.activeScreenSharePublication?.sid == entry.publication.sid)
+            if adoptedByNewerShare {
+                self.pendingStopScreenSharePublications.removeAll { existing in
+                    existing.publication === entry.publication
+                }
+                removedPending = true
+                continue
+            }
+            #endif
             do {
                 try await entry.room.localParticipant.unpublish(publication: entry.publication)
                 self.pendingStopScreenSharePublications.removeAll { existing in
@@ -597,6 +616,29 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         }
 
         if let targetActive {
+            #if !os(macOS)
+            // On iOS, `setScreenShare(enabled: true)` can reuse the same `LocalTrackPublication`
+            // across a rapid stop -> start. If a newer `startScreenShare` started while we awaited
+            // pending cleanup, do NOT unpublish the reused publication out from under it.
+            let supersededByNewShare = self.transportGeneration == targetGen
+                && self.room === targetRoom
+                && (self.screenShareEpoch != stopEpoch || self.isScreenShareDesired)
+            if !supersededByNewShare {
+                do {
+                    try await targetRoom.localParticipant.unpublish(publication: targetActive)
+                    if self.screenShareEpoch == stopEpoch,
+                       self.transportGeneration == targetGen,
+                       self.room === targetRoom,
+                       self.activeScreenSharePublication === targetActive
+                    {
+                        activeScreenSharePublication = nil
+                        activeScreenShareSource = nil
+                    }
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
+            }
+            #else
             // Do NOT clear tracked publication/source if `unpublish` throws so the UI still
             // reflects the live shared track and allows retrying stop.
             do {
@@ -611,6 +653,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             } catch {
                 if firstError == nil { firstError = error }
             }
+            #endif
         } else if firstError == nil,
                   self.screenShareEpoch == stopEpoch,
                   !self.isScreenShareDesired,

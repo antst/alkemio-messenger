@@ -697,10 +697,11 @@ public final class MessengerStore {
         draftSaveTask?.cancel()
         typingResetTask?.cancel()
         errorBanner = nil
-        // Disconnect LiveKit locally and clear call UI immediately so local credential teardown
-        // (`client.logout()`) is NEVER blocked on a slow/stalled remote `leaveCallAttempt` HTTP
-        // request. Rust `MessengerEngine::logout()` drains `active_calls` and queues remote
-        // `leave_call` cleanup asynchronously after wiping local credentials.
+        // Clear call UI state synchronously and run `callTransport.disconnect()` concurrently so
+        // local credential teardown (`client.logout()`) is NEVER blocked on slow/stalled LiveKit
+        // media unpublishing or remote `leaveCallAttempt` HTTP requests. Rust
+        // `MessengerEngine::logout()` drains `active_calls` and queues remote `leave_call` cleanup
+        // asynchronously after wiping local credentials.
         dismissIncomingCall()
         if let current = activeCall {
             callSessionEpoch &+= 1
@@ -708,12 +709,22 @@ public final class MessengerStore {
             showCallStage = false
             showScreenSharePicker = false
             activeCallRoomIds.remove(current.roomId)
-            await callTransport.disconnect()
+            callConnectionState = .disconnected
+            activeScreenShareSource = nil
+            let transport = callTransport
+            Task { @MainActor in
+                await transport.disconnect()
+            }
         } else if callConnectionState != .disconnected {
             callSessionEpoch &+= 1
             showCallStage = false
             showScreenSharePicker = false
-            await callTransport.disconnect()
+            callConnectionState = .disconnected
+            activeScreenShareSource = nil
+            let transport = callTransport
+            Task { @MainActor in
+                await transport.disconnect()
+            }
         }
 
         var remoteRevocationWarning: String?
@@ -1026,7 +1037,7 @@ public final class MessengerStore {
             if let ring = incomingCall,
                let room = rooms.first(where: { $0.id == ring.roomId })
                    ?? allNonArchivedRooms.first(where: { $0.id == ring.roomId }),
-               !room.activeCallParticipants.contains(ring.callerId)
+               !Self.isIncomingCallActive(ring, in: room)
             {
                 dismissIncomingCall()
             }
@@ -1062,7 +1073,8 @@ public final class MessengerStore {
             let isVideo,
             let eventId,
             let timestampMs,
-            let expiresAtMs
+            let expiresAtMs,
+            let memberEventId
         ):
             // Ignore self-originated rings, already-expired rings, or rings for a call we are already in.
             guard callerId != myActorId else { return }
@@ -1073,11 +1085,6 @@ public final class MessengerStore {
             }
             let knownRoom = rooms.first(where: { $0.id == roomId })
                 ?? allNonArchivedRooms.first(where: { $0.id == roomId })
-            // Drop stale rings if the room is known locally and the caller is not an active
-            // call participant in that room.
-            if let knownRoom, !knownRoom.activeCallParticipants.contains(callerId) {
-                return
-            }
             let roomTitle = knownRoom?.title ?? "Conversation"
             let resolvedCaller = (callerName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
                 ?? displayName(for: callerId)
@@ -1088,10 +1095,16 @@ public final class MessengerStore {
                 callerName: resolvedCaller,
                 callId: callId,
                 eventId: eventId,
+                memberEventId: memberEventId,
                 isVideo: isVideo,
                 timestampMs: timestampMs,
                 expiresAtMs: expiresAtMs
             )
+            // Drop stale rings if the room is known locally and the ring's membership/call is no
+            // longer active in that room.
+            if let knownRoom, !Self.isIncomingCallActive(ring, in: knownRoom) {
+                return
+            }
             incomingCall = ring
             scheduleIncomingCallExpiry(for: ring)
         case .callDeclined(let roomId, let declinerId, let notificationEventId, let callId):
@@ -1155,10 +1168,10 @@ public final class MessengerStore {
             }
             if let ring = incomingCall,
                let ringRoom = allNonArchivedRooms.first(where: { $0.id == ring.roomId }),
-               ringRoom.activeCallId == nil && ringRoom.activeCallParticipants.isEmpty
+               !Self.isIncomingCallActive(ring, in: ringRoom)
             {
-                // Auto-dismiss ring if the room's call ended while ringing.
-                incomingCall = nil
+                // Auto-dismiss ring if the room's call/membership ended or was replaced while ringing.
+                dismissIncomingCall()
             }
         } catch {
             errorBanner = describeError(error)
@@ -2940,6 +2953,23 @@ public final class MessengerStore {
         }
     }
 
+    /// Matches Rust `alkemio-core`'s active-ring validation rules:
+    /// 1) `room.activeCallParticipants` must contain `ring.callerId`, AND
+    /// 2) if `ring.memberEventId` is non-empty, `room.activeCallMemberEventIds` must contain it,
+    ///    otherwise if `ring.callId` is non-empty, `room.activeCallId` must equal `ring.callId`.
+    public static func isIncomingCallActive(_ ring: IncomingCallRing, in room: FfiRoomSummary) -> Bool {
+        guard room.activeCallParticipants.contains(ring.callerId) else {
+            return false
+        }
+        if let memberEv = ring.memberEventId, !memberEv.isEmpty {
+            return room.activeCallMemberEventIds.contains(memberEv)
+        }
+        if !ring.callId.isEmpty {
+            return room.activeCallId == ring.callId
+        }
+        return true
+    }
+
     public func acceptIncomingCall(asVideo: Bool) async {
         guard let ring = incomingCall else { return }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
@@ -2947,7 +2977,7 @@ public final class MessengerStore {
         guard nowMs < ring.expiresAtMs else { return }
         if let room = rooms.first(where: { $0.id == ring.roomId })
             ?? allNonArchivedRooms.first(where: { $0.id == ring.roomId }),
-           !room.activeCallParticipants.contains(ring.callerId)
+           !Self.isIncomingCallActive(ring, in: room)
         {
             return
         }
