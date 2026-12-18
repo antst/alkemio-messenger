@@ -55,7 +55,7 @@ public enum AVPlayableFileResolver {
     static func inferredExtension(filename: String?, mimeType: String?) -> String {
         if let filename, !filename.isEmpty {
             let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
-            if !ext.isEmpty && ext.count <= 8 {
+            if knownPlayableExtensions.contains(ext) {
                 return ext
             }
         }

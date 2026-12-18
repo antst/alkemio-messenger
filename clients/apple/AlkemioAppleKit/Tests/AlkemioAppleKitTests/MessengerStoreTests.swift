@@ -9912,6 +9912,43 @@ final class MessengerStoreTests: XCTestCase {
             )
         )
 
+        // Round 78 Finding #1: Active user drag cancels tail-follow even if `isAnimatingTailFollow` or `wasAtBottom`.
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldFollowTailOnUpdate(
+                didPrepend: false,
+                wasAtBottom: true,
+                programmaticAnimationCount: 1,
+                isAnimatingTailFollow: true,
+                isUserDragging: true
+            ),
+            "Active user drag must suppress tail-follow even while tail-follow animation was active"
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldFollowTailOnUpdate(
+                didPrepend: false,
+                wasAtBottom: true,
+                programmaticAnimationCount: 0,
+                isAnimatingTailFollow: false,
+                isUserDragging: true
+            )
+        )
+
+        // Round 78 Finding #3: Unrecognized attachment suffix (`recording.bin`) must fall through
+        // to the recognized MIME type (`audio/mp4` -> `.m4a`).
+        let binCachedAudio = tempDir.appendingPathComponent("ghi789.\(UUID().uuidString)")
+        try? Data("fake-m4a-bin".utf8).write(to: binCachedAudio)
+        let resolvedBinAudio = AVPlayableFileResolver.playableURL(
+            for: binCachedAudio,
+            filename: "recording.bin",
+            mimeType: "audio/mp4"
+        )
+        XCTAssertEqual(
+            resolvedBinAudio.pathExtension,
+            "m4a",
+            "Generic .bin filename suffix must fall through to audio/mp4 -> .m4a"
+        )
+        XCTAssertNotEqual(resolvedBinAudio.path, binCachedAudio.path)
+
         await store.signOut()
     }
 }

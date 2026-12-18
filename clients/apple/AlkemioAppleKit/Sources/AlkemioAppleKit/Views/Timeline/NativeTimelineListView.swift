@@ -267,8 +267,10 @@ public enum TimelineViewportPlanner {
         didPrepend: Bool,
         wasAtBottom: Bool,
         programmaticAnimationCount: Int,
-        isAnimatingTailFollow: Bool
+        isAnimatingTailFollow: Bool,
+        isUserDragging: Bool = false
     ) -> Bool {
+        guard !isUserDragging else { return false }
         if isAnimatingTailFollow { return true }
         return !didPrepend && wasAtBottom && programmaticAnimationCount == 0
     }
@@ -655,7 +657,20 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     self.flushDeferredReadReceiptIfActive()
                 }
             }
-            observers = [boundsToken, frameToken, appActiveToken, windowKeyToken, windowMainToken, windowOcclusionToken]
+            let liveScrollToken = NotificationCenter.default.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification,
+                object: scrollView,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.programmaticAnimationCount > 0 || self.isAnimatingTailFollow {
+                        self.invalidateInFlightAnimations()
+                    }
+                    self.hasDeferredReadReceiptWhileInactive = false
+                }
+            }
+            observers = [boundsToken, frameToken, appActiveToken, windowKeyToken, windowMainToken, windowOcclusionToken, liveScrollToken]
         }
 
         private func buildEntries(from view: NativeTimelineListView<RowContent>) -> [TimelineListEntry] {
@@ -1704,7 +1719,29 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     self?.flushDeferredReadReceiptIfActive()
                 }
             }
-            observers = [appActiveToken, sceneActiveToken]
+            let windowVisibleToken = NotificationCenter.default.addObserver(
+                forName: UIWindow.didBecomeVisibleNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let target = note.object as? UIWindow, target !== self.collectionView?.window { return }
+                    self.flushDeferredReadReceiptIfActive()
+                }
+            }
+            let windowKeyToken = NotificationCenter.default.addObserver(
+                forName: UIWindow.didBecomeKeyNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let target = note.object as? UIWindow, target !== self.collectionView?.window { return }
+                    self.flushDeferredReadReceiptIfActive()
+                }
+            }
+            observers = [appActiveToken, sceneActiveToken, windowVisibleToken, windowKeyToken]
             boundsObservation?.invalidate()
             boundsObservation = collectionView.observe(\.bounds, options: [.new]) { [weak self] cv, _ in
                 MainActor.assumeIsolated {
@@ -2187,7 +2224,8 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                             didPrepend: didPrepend,
                             wasAtBottom: wasAtBottom,
                             programmaticAnimationCount: programmaticAnimationCount,
-                            isAnimatingTailFollow: isAnimatingTailFollow
+                            isAnimatingTailFollow: isAnimatingTailFollow,
+                            isUserDragging: cv.isDragging || cv.isTracking
                         ) {
                             let shouldAnimate = TimelineViewportPlanner.shouldAnimateTailAppend(
                                 hasCompletedInitialPositioning: hasCompletedInitialPositioning,
@@ -2345,6 +2383,13 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         }
 
         // MARK: - UIScrollViewDelegate
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            if programmaticAnimationCount > 0 || isAnimatingTailFollow {
+                invalidateInFlightAnimations()
+            }
+            hasDeferredReadReceiptWhileInactive = false
+        }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard programmaticScrollDepth == 0 && programmaticAnimationCount == 0 else { return }
