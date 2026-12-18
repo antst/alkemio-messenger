@@ -5901,6 +5901,41 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertFalse(replacementThrew)
         XCTAssertTrue(replacementPub.isMuted)
 
+        // Round 24 Finding #1: Per-target serial loops ensure that when `pubA.mute()` is stalled
+        // on an `AsyncGate`, `reconcile(targets: [pubA, pubB], desiredMuted: true)` still mutes
+        // live `pubB` immediately without waiting behind `pubA` — and `isEligible` skips retired targets!
+        let pubA = MockMutablePublication()
+        let pubB = MockMutablePublication()
+        let pubAGate = AsyncGate()
+        pubA.muteGate = pubAGate
+        var retiredIds = Set<ObjectIdentifier>()
+        let multiTask = Task {
+            try? await muteSerializer.reconcile(
+                targets: [pubA, pubB],
+                desiredMuted: true,
+                isEligible: { !retiredIds.contains(ObjectIdentifier($0)) }
+            )
+        }
+        await pubAGate.waitUntilEntered()
+        // Yield briefly so `pubB`'s independent per-target loop runs while `pubA` is still gated.
+        for _ in 0..<20 where !pubB.isMuted {
+            await Task.yield()
+        }
+        XCTAssertTrue(pubB.isMuted, "Live sibling pubB must mute immediately without waiting for stalled pubA")
+        XCTAssertFalse(pubA.isMuted, "pubA is still stalled at pubAGate")
+        // Mark `pubA` retired before releasing `pubAGate` and queueing an unmute on both:
+        retiredIds.insert(ObjectIdentifier(pubA))
+        pubA.muteGate = nil
+        await pubAGate.release()
+        await multiTask.value
+        try? await muteSerializer.reconcile(
+            targets: [pubA, pubB],
+            desiredMuted: false,
+            isEligible: { !retiredIds.contains(ObjectIdentifier($0)) }
+        )
+        XCTAssertTrue(pubA.isMuted, "Retired pubA must be skipped by isEligible and stay muted")
+        XCTAssertFalse(pubB.isMuted, "Eligible pubB must unmute cleanly")
+
         // Round 16 & 17 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in
         // flight preserves `enableMic == true` AND passes `enableVideo == false` to `connect(...)`!
         let joinCameraGate = AsyncGate()

@@ -276,59 +276,77 @@ public protocol CallTrackMuteTarget: AnyObject {
 
 extension LocalTrackPublication: CallTrackMuteTarget {}
 
-/// Single-runner reconcile loop for `mute()` / `unmute()` on an existing publication so no
-/// `ON -> OFF -> ON -> OFF` sequence of any length can ever overlap `mute()` and `unmute()`.
+/// Per-target serial reconcile loops for `mute()` / `unmute()` on existing publications:
+/// - On any single publication, `mute()` and `unmute()` are strictly serialized so no
+///   `ON -> OFF -> ON -> OFF` sequence of any length can ever overlap.
+/// - Across distinct publications, each target runs its own independent serial loop so a stalled
+///   or retiring publication can NEVER block muting/unmuting a live sibling publication.
 @MainActor
 public final class CallTrackMuteSerializer {
-    private var desiredMuted: Bool?
-    private var latestTargets: [any CallTrackMuteTarget] = []
+    private final class TargetRunner {
+        var desiredMuted: Bool?
+        var drainTask: Task<Void, Never>?
+        var lastStepError: Error?
+        var isEligible: ((any CallTrackMuteTarget) -> Bool)?
+    }
+
+    private let runners = NSMapTable<AnyObject, TargetRunner>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: [.strongMemory]
+    )
     private var generation: UInt64 = 0
-    private var drainTask: Task<Void, Never>?
-    private var lastStepError: Error?
 
     public init() {}
 
     public func reset() {
         generation &+= 1
-        desiredMuted = nil
-        latestTargets = []
-        drainTask = nil
-        lastStepError = nil
+        runners.removeAllObjects()
     }
 
     public func reconcile(
         targets: [any CallTrackMuteTarget],
-        desiredMuted: Bool
+        desiredMuted: Bool,
+        isEligible: ((any CallTrackMuteTarget) -> Bool)? = nil
     ) async throws {
-        self.desiredMuted = desiredMuted
-        if !targets.isEmpty {
-            self.latestTargets = targets
-        }
+        guard !targets.isEmpty else { return }
         let callerGen = generation
-        if drainTask == nil {
-            let myGen = generation
-            let task = Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer {
-                    if self.generation == myGen {
-                        self.drainTask = nil
+        var pairs: [(target: any CallTrackMuteTarget, runner: TargetRunner, task: Task<Void, Never>)] = []
+        pairs.reserveCapacity(targets.count)
+
+        for target in targets {
+            if let isEligible, !isEligible(target) {
+                continue
+            }
+            let runner: TargetRunner
+            if let existing = runners.object(forKey: target) {
+                runner = existing
+            } else {
+                runner = TargetRunner()
+                runners.setObject(runner, forKey: target)
+            }
+            runner.desiredMuted = desiredMuted
+            runner.isEligible = isEligible
+            let task: Task<Void, Never>
+            if let existingTask = runner.drainTask {
+                task = existingTask
+            } else {
+                let myGen = generation
+                let newTask = Task { @MainActor [weak self, weak target] in
+                    guard let self, let target else { return }
+                    defer {
+                        if self.generation == myGen {
+                            runner.drainTask = nil
+                        }
                     }
-                }
-                while self.generation == myGen,
-                      let wantMuted = self.desiredMuted,
-                      !self.latestTargets.isEmpty
-                {
-                    let targetsSnapshot = self.latestTargets
-                    var didWork = false
-                    self.lastStepError = nil
-                    for target in targetsSnapshot {
-                        guard self.generation == myGen else { return }
-                        guard self.desiredMuted == wantMuted else {
-                            didWork = true
+                    while self.generation == myGen,
+                          let wantMuted = runner.desiredMuted
+                    {
+                        if let check = runner.isEligible, !check(target) {
+                            runner.lastStepError = nil
                             break
                         }
+                        runner.lastStepError = nil
                         if target.isMuted != wantMuted {
-                            didWork = true
                             do {
                                 if wantMuted {
                                     try await target.mute()
@@ -338,28 +356,37 @@ public final class CallTrackMuteSerializer {
                                 guard self.generation == myGen else { return }
                             } catch {
                                 guard self.generation == myGen else { return }
-                                if self.lastStepError == nil {
-                                    self.lastStepError = error
-                                }
+                                runner.lastStepError = error
                             }
                         }
-                    }
-                    guard self.generation == myGen else { return }
-                    if !didWork || self.latestTargets.allSatisfy({ $0.isMuted == self.desiredMuted }) {
-                        if self.desiredMuted == wantMuted {
+                        guard self.generation == myGen else { return }
+                        if runner.desiredMuted == wantMuted {
                             break
                         }
                     }
-                    if self.lastStepError != nil && self.desiredMuted == wantMuted {
-                        break
-                    }
                 }
+                runner.drainTask = newTask
+                task = newTask
             }
-            drainTask = task
+            pairs.append((target: target, runner: runner, task: task))
         }
-        await drainTask?.value
-        if self.generation == callerGen, self.desiredMuted == desiredMuted, let err = self.lastStepError {
-            throw err
+
+        var firstError: Error?
+        for pair in pairs {
+            await pair.task.value
+            if firstError == nil,
+               self.generation == callerGen,
+               pair.runner.desiredMuted == desiredMuted,
+               let err = pair.runner.lastStepError
+            {
+                if let check = pair.runner.isEligible, !check(pair.target) {
+                    continue
+                }
+                firstError = err
+            }
+        }
+        if let firstError {
+            throw firstError
         }
     }
 }
@@ -906,6 +933,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         return true
     }
 
+    private func isEligibleMuteTarget(_ target: any CallTrackMuteTarget) -> Bool {
+        guard let pub = target as? LocalTrackPublication else { return true }
+        return isEligibleReusablePublication(pub)
+    }
+
     /// Single invariant for superseded mic/camera publications:
     /// - Retired room, orphaned duplicate, or retiring track -> stop track + mute directly (never reused).
     /// - Current-room reusable publication -> NEVER call raw `track.stop()` or raw `pub.mute()`;
@@ -931,7 +963,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             try? await pub.track?.stop()
             try? await pub.mute()
         } else if !isDesired {
-            try? await serializer.reconcile(targets: [pub], desiredMuted: true)
+            try? await serializer.reconcile(
+                targets: [pub],
+                desiredMuted: true,
+                isEligible: { [weak self] target in self?.isEligibleMuteTarget(target) ?? false }
+            )
         }
     }
 
@@ -960,7 +996,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             defer {
                 if let trackId { pendingLocalTracks.removeValue(forKey: trackId) }
             }
-            try await micMuteSerializer.reconcile(targets: [existing], desiredMuted: false)
+            try await micMuteSerializer.reconcile(
+                targets: [existing],
+                desiredMuted: false,
+                isEligible: { [weak self] target in self?.isEligibleMuteTarget(target) ?? false }
+            )
             if self.transportGeneration != gen || self.room !== room {
                 await Self.stopRetiredRoomCaptures(room: room, extraPublication: existing, extraTrack: existing.track)
                 return nil
@@ -1000,7 +1040,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             defer {
                 if let trackId { pendingLocalTracks.removeValue(forKey: trackId) }
             }
-            try await cameraMuteSerializer.reconcile(targets: [existing], desiredMuted: false)
+            try await cameraMuteSerializer.reconcile(
+                targets: [existing],
+                desiredMuted: false,
+                isEligible: { [weak self] target in self?.isEligibleMuteTarget(target) ?? false }
+            )
             if self.transportGeneration != gen || self.room !== room {
                 await Self.stopRetiredRoomCaptures(room: room, extraPublication: existing, extraTrack: existing.track)
                 return nil
@@ -1034,7 +1078,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                     $0.source == .microphone && self.isEligibleReusablePublication($0)
                 }
                 if !micPubs.isEmpty {
-                    try await micMuteSerializer.reconcile(targets: micPubs, desiredMuted: true)
+                    try await micMuteSerializer.reconcile(
+                        targets: micPubs,
+                        desiredMuted: true,
+                        isEligible: { [weak self] target in self?.isEligibleMuteTarget(target) ?? false }
+                    )
                 }
                 if self.transportGeneration == gen, self.room === room, self.micEpoch == myMicEpoch, isRoomConnected {
                     isMicEnabled = false
@@ -1126,7 +1174,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                     $0.source == .camera && self.isEligibleReusablePublication($0)
                 }
                 if !camPubs.isEmpty {
-                    try await cameraMuteSerializer.reconcile(targets: camPubs, desiredMuted: true)
+                    try await cameraMuteSerializer.reconcile(
+                        targets: camPubs,
+                        desiredMuted: true,
+                        isEligible: { [weak self] target in self?.isEligibleMuteTarget(target) ?? false }
+                    )
                 }
                 if self.transportGeneration == gen, self.room === room, self.cameraEpoch == myCameraEpoch, isRoomConnected {
                     isCameraEnabled = false
