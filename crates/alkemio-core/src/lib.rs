@@ -4063,11 +4063,20 @@ impl MessengerEngine {
         if *rt_cancel.borrow() || *engine_cancel.borrow() {
             return Err(cancelled_err());
         }
+        // Re-check `(membership_gen, marked_unread_rev)` AFTER any `/messages` pagination and
+        // BEFORE dispatching `/read_markers` so a concurrent room reset, departure, or explicit
+        // re-mark as unread can never mark a post-reset message read on the server.
+        if rt.store.room_marked_unread_fence(room_id)? != Some(fence) {
+            return Ok(false);
+        }
 
         let updated = if let Some((event_id, event_server_ts)) = target_event {
-            rt.matrix
-                .mark_room_read_unthreaded(room_id, event_id)
-                .await?;
+            tokio::select! {
+                biased;
+                _ = rt_cancel.changed() => return Err(cancelled_err()),
+                _ = engine_cancel.changed() => return Err(cancelled_err()),
+                res = rt.matrix.mark_room_read_unthreaded(room_id, event_id) => res?,
+            };
             if *rt_cancel.borrow() || *engine_cancel.borrow() {
                 return Err(cancelled_err());
             }

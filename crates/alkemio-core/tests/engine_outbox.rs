@@ -20774,3 +20774,271 @@ async fn wp_m3b_round8_thread_reply_unthreaded_receipt_cancelled_history_and_sta
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn wp_m3b_round9_mark_room_as_read_reset_before_post_and_cancel_during_read_markers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server_name = "alkem.io".to_string();
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+    let actor_id = ActorId(Uuid::new_v4());
+    let peer_id = ActorId(Uuid::new_v4());
+
+    let room_reset = RoomId(Uuid::new_v4());
+    let ev_post_reset = MessageId(Uuid::new_v4());
+    let room_post_cancel = RoomId(Uuid::new_v4());
+    let ev_cached_sent = MessageId(Uuid::new_v4());
+
+    let read_markers_sent: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reset_hist_entered = Arc::new(tokio::sync::Notify::new());
+    let reset_hist_release = Arc::new(tokio::sync::Notify::new());
+    let post_rm_entered = Arc::new(tokio::sync::Notify::new());
+    let post_rm_release = Arc::new(tokio::sync::Notify::new());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+    let peer_mxid = codec.format_user(peer_id);
+    let reset_room_key = room_reset.0.to_string();
+    let post_cancel_room_key = room_post_cancel.0.to_string();
+    let post_reset_chunk = serde_json::json!({
+        "chunk": [
+            {
+                "type": "m.room.message",
+                "event_id": codec.format_event(ev_post_reset),
+                "sender": peer_mxid,
+                "origin_server_ts": 9_000,
+                "content": { "msgtype": "m.text", "body": "post-reset msg" }
+            }
+        ]
+    })
+    .to_string();
+
+    let rm_s = read_markers_sent.clone();
+    let rh_in = reset_hist_entered.clone();
+    let rh_rel = reset_hist_release.clone();
+    let pm_in = post_rm_entered.clone();
+    let pm_rel = post_rm_release.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rm = rm_s.clone();
+            let rh_in = rh_in.clone();
+            let rh_rel = rh_rel.clone();
+            let pm_in = pm_in.clone();
+            let pm_rel = pm_rel.clone();
+            let reset_room_key = reset_room_key.clone();
+            let post_cancel_room_key = post_cancel_room_key.clone();
+            let post_reset_chunk = post_reset_chunk.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len().saturating_sub(header_end) < content_len {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+
+                let (status, resp_body) =
+                    if path.contains("/read_markers") && path.contains(&post_cancel_room_key) {
+                        rm.lock().unwrap().push(path.to_string());
+                        pm_in.notify_one();
+                        pm_rel.notified().await;
+                        ("200 OK", "{}".to_string())
+                    } else if path.contains("/read_markers") {
+                        rm.lock().unwrap().push(path.to_string());
+                        ("200 OK", "{}".to_string())
+                    } else if path.contains("/messages") && path.contains(&reset_room_key) {
+                        rh_in.notify_one();
+                        rh_rel.notified().await;
+                        ("200 OK", post_reset_chunk)
+                    } else {
+                        ("200 OK", "{}".to_string())
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id,
+            matrix_user_id: codec.format_user(actor_id),
+            device_id: DeviceId("DEV-R9".into()),
+            access_token: "tok-r9".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        actor_id,
+    );
+    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+
+    let make_room =
+        |id: RoomId, title: &str, unread: u32, ts: Option<i64>| alkemio_domain::RoomSummary {
+            id,
+            matrix_room_id: codec.format_room(id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: title.into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "R9".into(),
+            avatar_color_index: 0,
+            unread_count: unread,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: ts,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: true,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+
+    // Finding #2: Room resets while `/messages` is in flight -> `/messages` returns a post-reset
+    // message -> `mark_room_as_read` MUST re-check the room generation BEFORE dispatching
+    // `/read_markers`, return `Ok(false)`, and send ZERO `/read_markers` requests!
+    store
+        .upsert_room(&make_room(room_reset, "Reset Mid-History", 1, Some(8_000)))
+        .unwrap();
+    let eng_reset = engine.clone();
+    let reset_task = tokio::spawn(async move { eng_reset.mark_room_as_read(room_reset).await });
+    reset_hist_entered.notified().await;
+    store
+        .reset_room_conversation_cache(room_reset, None)
+        .unwrap();
+    reset_hist_release.notify_one();
+    let reset_res = reset_task.await.unwrap().unwrap();
+    assert!(
+        !reset_res,
+        "stale mark_room_as_read after room reset must return false"
+    );
+    assert!(
+        !read_markers_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains(&room_reset.0.to_string())),
+        "stale mark_room_as_read must NEVER dispatch /read_markers into a reset room"
+    );
+
+    // Finding #1: Cancellation/shutdown while `POST /read_markers` is stalled MUST abort
+    // immediately (WITHOUT waiting for `post_rm_release`!) and return `Unavailable`.
+    store
+        .upsert_room(&make_room(
+            room_post_cancel,
+            "Cancel Mid-POST",
+            1,
+            Some(5_000),
+        ))
+        .unwrap();
+    store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: ev_cached_sent,
+            matrix_event_id: codec.format_event(ev_cached_sent),
+            room_id: room_post_cancel,
+            sender_id: peer_id,
+            sender_name: Some("Peer".into()),
+            sender_avatar_mxc: None,
+            sender_avatar_monogram: "P".into(),
+            sender_avatar_color_index: 0,
+            timestamp_ms: 5_000,
+            content: alkemio_domain::MessageContent::Text(MessageBody {
+                plain: "cached server msg".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
+
+    let eng_post = engine.clone();
+    let post_task = tokio::spawn(async move { eng_post.mark_room_as_read(room_post_cancel).await });
+    post_rm_entered.notified().await;
+    engine.shutdown().await.unwrap();
+    // Intentionally DO NOT notify `post_rm_release` yet: `post_task` must abort immediately!
+    let post_res = tokio::time::timeout(std::time::Duration::from_secs(2), post_task)
+        .await
+        .expect("mark_room_as_read must abort stalled /read_markers immediately on shutdown")
+        .unwrap();
+    assert!(
+        matches!(post_res, Err(alkemio_domain::DomainError::Unavailable(_))),
+        "cancelled /read_markers POST must return Unavailable, got {post_res:?}"
+    );
+    post_rm_release.notify_one();
+
+    srv.abort();
+}
