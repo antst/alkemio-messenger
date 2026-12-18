@@ -9740,6 +9740,83 @@ final class MessengerStoreTests: XCTestCase {
             "Both post-rejoin and released pre-leave mock calls should now be recorded"
         )
 
+        // Round 74 Finding #3: Opening a room with `unreadCount == 0` and trailing `fullyReadEventId`
+        // (`selectRoom`) routes through `markCurrentRoomReadIfNeeded`, so a concurrent initial-positioning
+        // `onReachedBottom` for the same tail event deduplicates to a SINGLE `client.markRead` call!
+        mockClient.rooms.removeAll { $0.id == "room-open-dedupe" }
+        mockClient.rooms.append(
+            FfiRoomSummary(
+                id: "room-open-dedupe",
+                matrixRoomId: "!room-open-dedupe:alkem.io",
+                kind: .group,
+                title: "Open Dedupe Room",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: "evt-open-tail",
+                lastMessagePreview: "Tail message",
+                lastMessageTsMs: 6_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        )
+        mockClient.timelines["room-open-dedupe"] = [
+            FfiTimelineItem(
+                id: "evt-open-tail",
+                matrixEventId: "$evt-open-tail",
+                roomId: "room-open-dedupe",
+                senderId: "peer-1",
+                senderName: "Peer",
+                timestampMs: 6_000,
+                bodyPlain: "Tail message",
+                bodyHtml: nil,
+                richBlocks: [],
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            )
+        ]
+        store.refreshCachedRooms()
+        mockClient.markedReadCalls.removeAll()
+        let openDedupeGate = AsyncGate()
+        mockClient.markReadGatesByEventId["evt-open-tail"] = openDedupeGate
+
+        store.selectRoom("room-open-dedupe")
+        await openDedupeGate.waitUntilEntered()
+
+        // Fire concurrent initial-positioning bottom receipt for the same tail event:
+        let openEpoch = store.manualUnreadEpoch(for: "room-open-dedupe")
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(
+                eventId: "evt-open-tail",
+                allowEmptyUnreadClear: false,
+                expectedManualUnreadEpoch: openEpoch
+            )
+        )
+
+        await openDedupeGate.release()
+        // Allow selectRoom's background Task to finish cleanly
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            mockClient.markedReadCalls.filter { $0.eventId == "evt-open-tail" }.count,
+            1,
+            "selectRoom trailing-marker receipt and concurrent initial-positioning onReachedBottom must deduplicate to 1 markRead call"
+        )
+
         await store.signOut()
     }
 }

@@ -1650,20 +1650,12 @@ public final class MessengerStore {
                newest.sendState == .sent,
                newest.id != initialFullyReadEventId
             {
-                let capturedTailId = newest.id
-                let marked = await self.markLatestRead(
-                    roomId: roomId,
-                    eventId: capturedTailId,
-                    threadRootId: nil
-                )
-                guard marked,
-                      self.sessionEpoch == capturedEpoch,
-                      self.roomSelectionEpoch == capturedSelection,
-                      self.selectedRoomId == roomId
-                else { return }
-                self.reconcileReadStateAfterMarkRead(
-                    roomId: roomId,
-                    ackedEventId: capturedTailId
+                await self.markCurrentRoomReadIfNeeded(
+                    target: .pinned(
+                        eventId: newest.id,
+                        allowEmptyUnreadClear: false,
+                        expectedManualUnreadEpoch: self.manualUnreadEpoch(for: roomId)
+                    )
                 )
             }
         }
