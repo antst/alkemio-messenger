@@ -16,6 +16,7 @@ public struct TimelineView: View {
     @State private var showComposerEmojiPicker: Bool = false
     @State private var composerInsertion: ComposerInsertionRequest?
     @State private var isViewportAtBottom: Bool = true
+    @State private var positionedRoomId: String?
     @State private var scrollToBottomTrigger: UInt64 = 0
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
     @State private var pendingResetTarget: (roomId: String, sessionEpoch: UInt64)?
@@ -268,6 +269,8 @@ public struct TimelineView: View {
         let myActorId = store.myActorId
         let dividerEventId = store.unreadDividerBeforeEventId
         let highlightedId = store.scrollToMessageId
+        let linkPreviewsEnabled = store.linkPreviewsEnabled
+        let activeTransfers = store.activeMediaTransfers
         var rows: [TimelineRowModel] = []
         rows.reserveCapacity(items.count)
         var previous: FfiTimelineItem?
@@ -282,6 +285,7 @@ public struct TimelineView: View {
                 room: room,
                 myActorId: myActorId
             )
+            let hasActiveUpload = item.sendState == .localEcho && activeTransfers[item.id] != nil
             rows.append(
                 TimelineRowModel(
                     item: item,
@@ -293,6 +297,8 @@ public struct TimelineView: View {
                     isOutgoing: isOutgoing,
                     isReadByPeer: isReadByPeer,
                     isHighlighted: highlightedId == item.id,
+                    hasActiveUpload: hasActiveUpload,
+                    linkPreviewsEnabled: linkPreviewsEnabled,
                     replyTarget: replyTarget,
                     replyTargetSenderName: replyTargetSenderName
                 )
@@ -318,8 +324,10 @@ public struct TimelineView: View {
             onLoadOlderHistory: {
                 Task { await store.hydrateRoomHistory(roomId: room.id, paginateOlder: true) }
             },
-            onAtBottomChanged: { atBottom in
+            onViewportStateChanged: { reportedRoomId, atBottom, isPositioned in
+                guard reportedRoomId == store.selectedRoomId else { return }
                 isViewportAtBottom = atBottom
+                positionedRoomId = isPositioned ? reportedRoomId : nil
             },
             onReachedBottom: {
                 Task { await store.markCurrentRoomReadIfNeeded() }
@@ -352,15 +360,18 @@ public struct TimelineView: View {
         )
         .onChange(of: store.selectedRoomId) { _, _ in
             pendingDeleteTarget = nil
+            positionedRoomId = nil
         }
         .onChange(of: store.roomSelectionEpoch) { _, _ in
             pendingDeleteTarget = nil
+            positionedRoomId = nil
         }
         .onChange(of: store.sessionEpoch) { _, _ in
             pendingDeleteTarget = nil
+            positionedRoomId = nil
         }
         .onChange(of: room.unreadCount) { _, newUnread in
-            if newUnread > 0 && isViewportAtBottom {
+            if newUnread > 0 && isViewportAtBottom && positionedRoomId == room.id {
                 Task { await store.markCurrentRoomReadIfNeeded() }
             }
         }

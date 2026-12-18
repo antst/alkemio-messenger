@@ -7367,6 +7367,71 @@ final class MessengerStoreTests: XCTestCase {
                 contentHeight: 2000
             )
         )
+        // Non-zero bottom inset (e.g. iOS keyboard open): short room with `contentHeight <= viewportHeight`
+        // but `contentHeight + bottomInset > viewportHeight` MUST NOT falsely report `isAtBottom == true` at top!
+        XCTAssertFalse(
+            TimelineViewportPlanner.isAtBottom(
+                currentOffsetY: 0,
+                viewportHeight: 600,
+                contentHeight: 500,
+                topInset: 0,
+                bottomInset: 300
+            ),
+            "Room with contentHeight <= viewportHeight but keyboard bottomInset=300 at offset 0 is NOT at bottom"
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.isAtBottom(
+                currentOffsetY: 185,
+                viewportHeight: 600,
+                contentHeight: 500,
+                topInset: 0,
+                bottomInset: 300
+            ),
+            "Scrolled within 24pt of maxOffsetY=200 with keyboard inset IS at bottom"
+        )
+        // Cold room hydration & unread divider deferral:
+        XCTAssertFalse(
+            TimelineViewportPlanner.canCompleteInitialPositioning(
+                rowCount: 0,
+                unreadDividerBeforeEventId: nil,
+                hasUnreadDividerRow: false
+            ),
+            "Empty unhydrated room must not complete initial positioning"
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.canCompleteInitialPositioning(
+                rowCount: 10,
+                unreadDividerBeforeEventId: "evt-unread",
+                hasUnreadDividerRow: false
+            ),
+            "Room expecting an unread divider row that has not hydrated yet must defer initial positioning"
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.canCompleteInitialPositioning(
+                rowCount: 10,
+                unreadDividerBeforeEventId: "evt-unread",
+                hasUnreadDividerRow: true
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldAnimateTailAppend(
+                hasCompletedInitialPositioning: true,
+                hadPreviousTail: false,
+                isNewTail: true,
+                scrollToMessageId: nil,
+                unreadDividerBeforeEventId: nil
+            ),
+            "Cold hydration ([] -> [m1..m50]) must snap without animation"
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldAnimateTailAppend(
+                hasCompletedInitialPositioning: true,
+                hadPreviousTail: true,
+                isNewTail: true,
+                scrollToMessageId: nil,
+                unreadDividerBeforeEventId: nil
+            )
+        )
         // 5. Auto-pagination near top edge (only after initial positioning completes)
         XCTAssertFalse(
             TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
