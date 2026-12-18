@@ -5456,6 +5456,82 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNil(store.activeCall)
         XCTAssertFalse(store.showCallStage)
 
+        // Round 10 Findings #2 & #3:
+        // - Legacy ring (`memberEventId: nil, callId: ""`) initially matches `$mem-1`/`call-1`.
+        // - While Call A teardown is suspended:
+        //   (1) Caller B replaces membership with `$mem-2`/`call-2` (old membership gone!).
+        //   (2) A newer ring (`evt-ring-c`) arrives for `room-a`.
+        // - Releasing teardown MUST NOT call `joinCall` with stale `call-1`, AND MUST leave the
+        //   newer `evt-ring-c` intact!
+        await store.startOrJoinCall(roomId: "room-a", isVideo: false)
+        XCTAssertEqual(store.activeCall?.roomId, "room-a")
+        mockClient.rooms[1].activeCallId = "call-1"
+        mockClient.rooms[1].activeCallParticipants = ["actor-peer"]
+        mockClient.rooms[1].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-1", callId: "call-1")
+        ]
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-b",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "",
+                isVideo: false,
+                eventId: "evt-legacy-b",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: nil
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-legacy-b")
+        let joinedCountBeforeR10 = mockClient.joinedCalls.count
+        let r10TeardownGate = AsyncGate()
+        mockTransport.disconnectGate = r10TeardownGate
+        let acceptLegacyTask = Task {
+            await store.acceptIncomingCall(asVideo: false)
+        }
+        await r10TeardownGate.waitUntilEntered()
+        // Caller B replaces membership with `$mem-2`/`call-2`, and a newer ring `evt-ring-c` arrives:
+        mockClient.rooms[1].activeCallId = "call-2"
+        mockClient.rooms[1].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-2", callId: "call-2")
+        ]
+        mockClient.rooms[0].activeCallId = "call-c"
+        mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-c", callId: "call-c")
+        ]
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-a",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-c",
+                isVideo: false,
+                eventId: "evt-ring-c",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: "$mem-c"
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-ring-c")
+        mockTransport.disconnectGate = nil
+        await r10TeardownGate.release()
+        await acceptLegacyTask.value
+        XCTAssertEqual(mockClient.joinedCalls.count, joinedCountBeforeR10)
+        XCTAssertNil(store.activeCall)
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-ring-c")
+        // Clean up `room-a`/`room-b` call state for remaining assertions.
+        mockClient.rooms[0].activeCallId = nil
+        mockClient.rooms[0].activeCallParticipants = []
+        mockClient.rooms[0].activeCallMemberships = []
+        mockClient.rooms[1].activeCallId = nil
+        mockClient.rooms[1].activeCallParticipants = []
+        mockClient.rooms[1].activeCallMemberships = []
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+
         // Round 3 Finding #4: VC reset clears `pinnedSearchMessage`, `searchResults`, and
         // `isLoadingHistory` so a deleted search hit is never reinserted on `refreshCachedTimeline`.
         store.selectRoom("room-a")

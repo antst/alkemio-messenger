@@ -324,12 +324,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.connectionState = .connecting
         emitSnapshot()
 
-        // Single owner for tearing down `oldRoom`: stop local screen-share capture tracks directly
-        // via `track.stop()` (never launching a competing `localParticipant.unpublish` against
-        // `oldRoom` that could remove publications before `oldRoom.disconnect()` sees them), and
-        // let `oldRoom.disconnect()` own room publication teardown.
-        let tracksToStop: [Track] = ([oldPub?.track] + pendingPubs.map(\.publication.track)).compactMap { $0 }
-        for track in tracksToStop {
+        // Single owner for tearing down `oldRoom`: stop ALL local capture tracks (mic, camera,
+        // and screen share) directly via `track.stop()` without removing publications or racing
+        // `localParticipant.unpublish` against `oldRoom.disconnect()`, and let `oldRoom.disconnect()`
+        // own room signaling/publication teardown.
+        for track in Self.collectLocalTracksToStop(oldRoom: oldRoom, oldPub: oldPub, pendingPubs: pendingPubs) {
             Task {
                 try? await track.stop()
             }
@@ -417,11 +416,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.connectionState = .disconnected
         emitSnapshot()
 
-        // Single owner for tearing down `oldRoom`: stop local screen-share capture tracks directly
-        // via `track.stop()` without racing `localParticipant.unpublish` against `oldRoom.disconnect()`,
-        // and close `oldRoom` immediately so mic/camera stop transmitting right away.
-        let tracksToStop: [Track] = ([oldPub?.track] + pendingPubs.map(\.publication.track)).compactMap { $0 }
-        for track in tracksToStop {
+        // Single owner for tearing down `oldRoom`: stop ALL local capture tracks (mic, camera,
+        // and screen share) directly via `track.stop()` without racing `localParticipant.unpublish`
+        // against `oldRoom.disconnect()`, and close `oldRoom` immediately so mic/camera/screen
+        // stop capturing right away even if LiveKit leave signaling is delayed.
+        for track in Self.collectLocalTracksToStop(oldRoom: oldRoom, oldPub: oldPub, pendingPubs: pendingPubs) {
             Task {
                 try? await track.stop()
             }
@@ -434,6 +433,32 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 try? await entry.room.localParticipant.unpublish(publication: entry.publication)
             }
         }
+    }
+
+    private static func collectLocalTracksToStop(
+        oldRoom: Room?,
+        oldPub: LocalTrackPublication?,
+        pendingPubs: [(room: Room, publication: LocalTrackPublication, source: ScreenShareSourceDescriptor)]
+    ) -> [Track] {
+        var seen = Set<ObjectIdentifier>()
+        var tracks: [Track] = []
+        func appendIfNew(_ track: Track?) {
+            guard let track else { return }
+            let id = ObjectIdentifier(track)
+            if seen.insert(id).inserted {
+                tracks.append(track)
+            }
+        }
+        if let oldRoom {
+            for pub in oldRoom.localParticipant.trackPublications.values {
+                appendIfNew(pub.track)
+            }
+        }
+        appendIfNew(oldPub?.track)
+        for entry in pendingPubs {
+            appendIfNew(entry.publication.track)
+        }
+        return tracks
     }
 
     public func setMicrophone(enabled: Bool) async throws {

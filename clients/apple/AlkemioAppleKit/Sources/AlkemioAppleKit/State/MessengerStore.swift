@@ -2867,7 +2867,8 @@ public final class MessengerStore {
         roomId: String,
         isVideo: Bool,
         explicitCallId: String? = nil,
-        acceptedRing: IncomingCallRing? = nil
+        acceptedRing: IncomingCallRing? = nil,
+        acceptedMembership: FfiActiveCallMembership? = nil
     ) async {
         guard let client else { return }
         let capturedSession = sessionEpoch
@@ -2896,21 +2897,28 @@ public final class MessengerStore {
         }
 
         // Revalidate an accepted incoming ring AFTER previous-call teardown and IMMEDIATELY BEFORE
-        // dispatching `joinCall` so a ring that expired or whose caller hung up during teardown
-        // never joins a stale call.
+        // dispatching `joinCall` so a ring that expired or whose exact matched membership was
+        // replaced/ended during teardown never joins a stale call. Scope any ring dismissal
+        // strictly to `acceptedRing.eventId` so a newer incoming ring delivered during teardown
+        // is never wiped out.
         if let acceptedRing {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
             guard nowMs < acceptedRing.expiresAtMs else {
-                dismissIncomingCall()
+                if incomingCall?.eventId == acceptedRing.eventId {
+                    dismissIncomingCall()
+                }
                 showCallStage = false
                 showScreenSharePicker = false
                 return
             }
             refreshUnfilteredJoinedRooms(client: client)
             guard let currentRoom = allJoinedRoomsById[acceptedRing.roomId],
-                  Self.matchingActiveCallMembership(for: acceptedRing, in: currentRoom) != nil
+                  Self.matchingActiveCallMembership(for: acceptedRing, in: currentRoom) != nil,
+                  acceptedMembership == nil || currentRoom.activeCallMemberships.contains(acceptedMembership!)
             else {
-                dismissIncomingCall()
+                if incomingCall?.eventId == acceptedRing.eventId {
+                    dismissIncomingCall()
+                }
                 showCallStage = false
                 showScreenSharePicker = false
                 return
@@ -3043,7 +3051,8 @@ public final class MessengerStore {
             roomId: ring.roomId,
             isVideo: asVideo,
             explicitCallId: resolvedCallId,
-            acceptedRing: ring
+            acceptedRing: ring,
+            acceptedMembership: matched
         )
     }
 
