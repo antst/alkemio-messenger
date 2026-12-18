@@ -344,6 +344,27 @@ impl Drop for ProgressDoneGuard {
     }
 }
 
+struct RoomResetEntry {
+    active_count: usize,
+    seq: u64,
+    tx: watch::Sender<u64>,
+}
+
+struct RoomResetGuard {
+    state: Arc<StdMutex<HashMap<RoomId, RoomResetEntry>>>,
+    room_id: RoomId,
+}
+
+impl Drop for RoomResetGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.lock()
+            && let Some(entry) = map.get_mut(&self.room_id)
+        {
+            entry.active_count = entry.active_count.saturating_sub(1);
+        }
+    }
+}
+
 struct ActiveRuntime {
     session_id: Uuid,
     matrix: Arc<MatrixAdapter>,
@@ -359,9 +380,59 @@ struct ActiveRuntime {
     /// Serializes `reset_virtual_contributor_conversation`'s epoch bump + cache clear against
     /// Sliding Sync `sync_rooms_fenced` commits so a pre-reset preview can never slip back in.
     room_reset_lock: Arc<Mutex<()>>,
+    /// Per-room reset coordination tracked from the start of `reset_virtual_contributor_conversation`
+    /// (before GraphQL `resetConversation` runs) through local cache reset completion so
+    /// `mark_room_as_read` aborts and refuses to post receipts across an in-flight reset.
+    room_reset_state: Arc<StdMutex<HashMap<RoomId, RoomResetEntry>>>,
     /// Active cancellable media uploads & downloads keyed by transfer ID.
     active_transfers: ActiveTransfers,
     next_transfer_attempt: Arc<AtomicU64>,
+}
+
+impl ActiveRuntime {
+    fn begin_room_reset(&self, room_id: RoomId) -> RoomResetGuard {
+        let mut map = self
+            .room_reset_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(room_id).or_insert_with(|| RoomResetEntry {
+            active_count: 0,
+            seq: 0,
+            tx: watch::channel(0).0,
+        });
+        entry.active_count = entry.active_count.saturating_add(1);
+        entry.seq = entry.seq.saturating_add(1);
+        let _ = entry.tx.send_replace(entry.seq);
+        RoomResetGuard {
+            state: self.room_reset_state.clone(),
+            room_id,
+        }
+    }
+
+    fn capture_room_reset_token(&self, room_id: RoomId) -> Option<(u64, watch::Receiver<u64>)> {
+        let mut map = self
+            .room_reset_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(room_id).or_insert_with(|| RoomResetEntry {
+            active_count: 0,
+            seq: 0,
+            tx: watch::channel(0).0,
+        });
+        if entry.active_count > 0 {
+            return None;
+        }
+        Some((entry.seq, entry.tx.subscribe()))
+    }
+
+    fn is_room_reset_unchanged(&self, room_id: RoomId, expected_seq: u64) -> bool {
+        let map = self
+            .room_reset_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&room_id)
+            .is_none_or(|e| e.active_count == 0 && e.seq == expected_seq)
+    }
 }
 
 struct LoginCommitContext {
@@ -1261,6 +1332,8 @@ pub struct MessengerEngine {
     before_shutdown_lifecycle_lock: TestBarrier,
     #[cfg(test)]
     before_media_stage_blocking: TestBarrier,
+    #[cfg(test)]
+    before_mark_room_read_commit: TestBarrier,
 }
 
 type ReactionToggleLocks = Arc<StdMutex<HashMap<(RoomId, MessageId), std::sync::Weak<Mutex<()>>>>>;
@@ -1398,6 +1471,8 @@ impl MessengerEngine {
             before_shutdown_lifecycle_lock: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             before_media_stage_blocking: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            before_mark_room_read_commit: Arc::new(StdMutex::new(None)),
         })
     }
 
@@ -1907,6 +1982,7 @@ impl MessengerEngine {
                 cancel_tx: watch::channel(false).0,
                 inflight_url_previews: Arc::new(StdMutex::new(HashMap::new())),
                 room_reset_lock: Arc::new(Mutex::new(())),
+                room_reset_state: Arc::new(StdMutex::new(HashMap::new())),
                 active_transfers: Arc::new(StdMutex::new(HashMap::new())),
                 next_transfer_attempt: Arc::new(AtomicU64::new(1)),
             });
@@ -3995,6 +4071,10 @@ impl MessengerEngine {
         let Some(fence) = rt.store.room_marked_unread_fence(room_id)? else {
             return Ok(false);
         };
+        let Some((captured_reset_seq, mut room_reset_rx)) = rt.capture_room_reset_token(room_id)
+        else {
+            return Ok(false);
+        };
 
         let mut page_server_timestamps: Vec<(MessageId, i64)> = Vec::new();
         let target_event: Option<(MessageId, Option<i64>)> =
@@ -4004,7 +4084,7 @@ impl MessengerEngine {
                     // Paginate `/messages` backwards until a decoded `.sent` timeline message is
                     // found or history is genuinely exhausted (`next_batch == None`). A repeated
                     // or empty continuation token fails instead of misclassifying the room as
-                    // empty, and session switch / shutdown aborts any in-flight page fetch.
+                    // empty, and session switch / shutdown / room reset aborts any in-flight fetch.
                     let mut cursor: Option<String> = None;
                     let mut seen_tokens: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
@@ -4013,14 +4093,21 @@ impl MessengerEngine {
                         if *rt_cancel.borrow() || *engine_cancel.borrow() {
                             return Err(cancelled_err());
                         }
+                        if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
+                            return Ok(false);
+                        }
                         let page = tokio::select! {
                             biased;
                             _ = rt_cancel.changed() => return Err(cancelled_err()),
                             _ = engine_cancel.changed() => return Err(cancelled_err()),
+                            _ = room_reset_rx.changed() => return Ok(false),
                             res = rt.matrix.fetch_messages(room_id, cursor.as_deref(), 50) => res?,
                         };
                         if *rt_cancel.borrow() || *engine_cancel.borrow() {
                             return Err(cancelled_err());
+                        }
+                        if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
+                            return Ok(false);
                         }
                         let sent_items: Vec<(MessageId, i64)> = page
                             .items
@@ -4063,32 +4150,37 @@ impl MessengerEngine {
         if *rt_cancel.borrow() || *engine_cancel.borrow() {
             return Err(cancelled_err());
         }
-        // Re-check `(membership_gen, marked_unread_rev)` AFTER any `/messages` pagination and
-        // BEFORE dispatching `/read_markers` so a concurrent room reset, departure, or explicit
-        // re-mark as unread can never mark a post-reset message read on the server.
-        if rt.store.room_marked_unread_fence(room_id)? != Some(fence) {
+        // Re-check BOTH in-flight conversation reset coordination AND SQLite
+        // `(membership_gen, marked_unread_rev)` AFTER any `/messages` pagination and BEFORE
+        // dispatching `/read_markers` so a concurrent reset, departure, or explicit re-mark as
+        // unread can never mark a post-reset message read on the server.
+        if !rt.is_room_reset_unchanged(room_id, captured_reset_seq)
+            || rt.store.room_marked_unread_fence(room_id)? != Some(fence)
+        {
             return Ok(false);
         }
 
-        let updated = if let Some((event_id, event_server_ts)) = target_event {
+        let commit_payload = if let Some((event_id, event_server_ts)) = target_event {
             tokio::select! {
                 biased;
                 _ = rt_cancel.changed() => return Err(cancelled_err()),
                 _ = engine_cancel.changed() => return Err(cancelled_err()),
+                _ = room_reset_rx.changed() => return Ok(false),
                 res = rt.matrix.mark_room_read_unthreaded(room_id, event_id) => res?,
             };
             if *rt_cancel.borrow() || *engine_cancel.borrow() {
                 return Err(cancelled_err());
             }
+            if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
+                return Ok(false);
+            }
             let confirmed_id = tokio::select! {
                 biased;
                 _ = rt_cancel.changed() => return Err(cancelled_err()),
                 _ = engine_cancel.changed() => return Err(cancelled_err()),
+                _ = room_reset_rx.changed() => return Ok(false),
                 res = rt.matrix.fetch_fully_read(room_id) => res.ok().flatten().unwrap_or(event_id),
             };
-            if *rt_cancel.borrow() || *engine_cancel.borrow() {
-                return Err(cancelled_err());
-            }
             let mut verified_timestamps: Vec<(MessageId, i64)> = Vec::new();
             if let Some(ts) = event_server_ts {
                 verified_timestamps.push((event_id, ts));
@@ -4100,28 +4192,56 @@ impl MessengerEngine {
             {
                 verified_timestamps.push((confirmed_id, cts));
             }
-            rt.store.set_room_fully_read_fenced_with_timestamps(
-                room_id,
-                confirmed_id,
-                Some(event_id),
-                &verified_timestamps,
-                Some(Some(fence)),
-            )?
+            Some((event_id, confirmed_id, verified_timestamps))
         } else {
-            rt.store
-                .set_room_marked_unread_fenced(room_id, false, fence)?
+            None
         };
 
-        if updated.is_some() {
+        #[cfg(test)]
+        {
+            let hook = self.before_mark_room_read_commit.lock().unwrap().take();
+            if let Some((arrived, resume)) = hook {
+                let _ = arrived.send(());
+                let _ = resume.await;
+            }
+        }
+
+        // Hold `self.runtime.read()` across the SQLite commit + broadcast (strict `runtime -> store`
+        // lock order, zero `.await` inside) so concurrent sign-out / account switch / shutdown
+        // cannot retire `rt` mid-commit and a retired runtime can never mutate SQLite.
+        let updated = {
             let active_guard = self.runtime.read().await;
-            if active_guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+            if *rt_cancel.borrow()
+                || *engine_cancel.borrow()
+                || !active_guard
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+            {
+                return Err(cancelled_err());
+            }
+            if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
+                return Ok(false);
+            }
+            let updated =
+                if let Some((event_id, confirmed_id, verified_timestamps)) = commit_payload {
+                    rt.store.set_room_fully_read_fenced_with_timestamps(
+                        room_id,
+                        confirmed_id,
+                        Some(event_id),
+                        &verified_timestamps,
+                        Some(Some(fence)),
+                    )?
+                } else {
+                    rt.store
+                        .set_room_marked_unread_fenced(room_id, false, fence)?
+                };
+            if updated.is_some()
                 && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
             {
                 let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
             }
-        }
+            updated
+        };
 
         // Confirm against the current room state (only returning `true` when this call's fenced
         // write was accepted AND the room is now both `unread_count == 0` and `!is_marked_unread`).
@@ -4732,6 +4852,7 @@ impl MessengerEngine {
         room_id: RoomId,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
+        let _reset_scope = rt.begin_room_reset(room_id);
         // Capture pre-reset replay cutoff BEFORE issuing GraphQL `resetConversation` so any
         // message created AFTER the server commits reset is never suppressed by `reset_cutoff_ts_ms`.
         let pre_reset_cutoff_ts = rt.store.room_latest_cached_ts(room_id)?;
@@ -4739,7 +4860,11 @@ impl MessengerEngine {
         let staged_paths = {
             let _reset_guard = rt.room_reset_lock.lock().await;
             rt.matrix.mark_room_reset(room_id).await;
-            if self.ensure_same_runtime(&rt).await.is_ok() {
+            let active_guard = self.runtime.read().await;
+            if active_guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+            {
                 Some(
                     rt.store
                         .reset_room_conversation_cache(room_id, pre_reset_cutoff_ts)?,
@@ -9322,5 +9447,297 @@ mod tests {
         }
 
         engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wp_m3b_round10_mark_room_as_read_reset_in_flight_and_runtime_retirement_before_commit()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server_name = "alkem.io".to_string();
+        let codec = MatrixIdCodec::new(&server_name).unwrap();
+        let actor_id = ActorId(Uuid::new_v4());
+        let peer_id = ActorId(Uuid::new_v4());
+
+        let room_reset = RoomId(Uuid::new_v4());
+        let ev_post_reset = MessageId(Uuid::new_v4());
+        let room_retire = RoomId(Uuid::new_v4());
+        let ev_retire_sent = MessageId(Uuid::new_v4());
+
+        let read_markers_sent: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let reset_hist_entered = Arc::new(Notify::new());
+        let reset_hist_release = Arc::new(Notify::new());
+        let gql_reset_entered = Arc::new(Notify::new());
+        let gql_reset_release = Arc::new(Notify::new());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+        let peer_mxid = codec.format_user(peer_id);
+        let reset_room_key = room_reset.0.to_string();
+        let post_reset_chunk = serde_json::json!({
+            "chunk": [
+                {
+                    "type": "m.room.message",
+                    "event_id": codec.format_event(ev_post_reset),
+                    "sender": peer_mxid,
+                    "origin_server_ts": 9_500,
+                    "content": { "msgtype": "m.text", "body": "post-reset msg" }
+                }
+            ]
+        })
+        .to_string();
+
+        let rm_s = read_markers_sent.clone();
+        let rh_in = reset_hist_entered.clone();
+        let rh_rel = reset_hist_release.clone();
+        let gr_in = gql_reset_entered.clone();
+        let gr_rel = gql_reset_release.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let rm = rm_s.clone();
+                let rh_in = rh_in.clone();
+                let rh_rel = rh_rel.clone();
+                let gr_in = gr_in.clone();
+                let gr_rel = gr_rel.clone();
+                let reset_room_key = reset_room_key.clone();
+                let post_reset_chunk = post_reset_chunk.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let first_line = header_str.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let content_len: usize = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len().saturating_sub(header_end) < content_len {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                    }
+
+                    let (status, resp_body) = if path.starts_with("/graphql") {
+                        gr_in.notify_one();
+                        gr_rel.notified().await;
+                        (
+                            "200 OK",
+                            r#"{"data":{"resetConversation":true}}"#.to_string(),
+                        )
+                    } else if path.contains("/read_markers") {
+                        rm.lock().unwrap().push(path.to_string());
+                        ("200 OK", "{}".to_string())
+                    } else if path.contains("/account_data/m.fully_read") {
+                        ("404 Not Found", "{}".to_string())
+                    } else if path.contains("/messages") && path.contains(&reset_room_key) {
+                        rh_in.notify_one();
+                        rh_rel.notified().await;
+                        ("200 OK", post_reset_chunk)
+                    } else {
+                        ("200 OK", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            server_name.clone(),
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine = Arc::new(
+            MessengerEngine::new(cfg, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: server_name.clone(),
+                actor_id,
+                matrix_user_id: codec.format_user(actor_id),
+                device_id: DeviceId("DEV-R10".into()),
+                access_token: "tok-r10".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+
+        let acct_dir = account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            &server_name,
+            actor_id,
+        );
+        let store = LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+        let make_room = |id: RoomId, title: &str, unread: u32, ts: Option<i64>| RoomSummary {
+            id,
+            matrix_room_id: codec.format_room(id),
+            kind: RoomKind::Direct,
+            title: title.into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "R10".into(),
+            avatar_color_index: 0,
+            unread_count: unread,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: ts,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: true,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+
+        // Finding #1: `mark_room_as_read` is paused in `/messages` -> `reset_virtual_contributor_conversation`
+        // starts and pauses in GraphQL `resetConversation` (BEFORE local `membership_gen` bumps!) ->
+        // `mark_room_as_read` MUST abort immediately and dispatch ZERO `/read_markers`!
+        store
+            .upsert_room(&make_room(room_reset, "Reset In-Flight", 1, Some(9_000)))
+            .unwrap();
+        let eng_mr = engine.clone();
+        let mr_task = tokio::spawn(async move { eng_mr.mark_room_as_read(room_reset).await });
+        reset_hist_entered.notified().await;
+
+        let eng_rst = engine.clone();
+        let rst_task = tokio::spawn(async move {
+            eng_rst
+                .reset_virtual_contributor_conversation(room_reset)
+                .await
+        });
+        gql_reset_entered.notified().await;
+
+        // `mark_room_as_read` must already have aborted via `room_reset_rx` BEFORE `/messages` even releases!
+        let mr_res = tokio::time::timeout(Duration::from_secs(2), mr_task)
+            .await
+            .expect("mark_room_as_read must abort immediately when conversation reset begins")
+            .unwrap()
+            .unwrap();
+        assert!(!mr_res);
+        assert!(
+            !read_markers_sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains(&room_reset.0.to_string())),
+            "mark_room_as_read must never dispatch /read_markers across an in-flight reset"
+        );
+        // Calling `mark_room_as_read` while reset is STILL active also returns `Ok(false)` immediately!
+        assert!(!engine.mark_room_as_read(room_reset).await.unwrap());
+
+        reset_hist_release.notify_one();
+        gql_reset_release.notify_one();
+        rst_task.await.unwrap().unwrap();
+
+        // Finding #2: `mark_room_as_read` pauses right before the SQLite commit (`before_mark_room_read_commit`)
+        // -> `engine.shutdown()` retires the runtime -> resuming MUST observe the retired runtime
+        // under `self.runtime.read()`, return `Unavailable`, and NEVER mutate SQLite!
+        store
+            .upsert_room(&make_room(room_retire, "Retire Pre-Commit", 2, Some(5_000)))
+            .unwrap();
+        store
+            .upsert_message(&TimelineItem {
+                id: ev_retire_sent,
+                matrix_event_id: codec.format_event(ev_retire_sent),
+                room_id: room_retire,
+                sender_id: peer_id,
+                sender_name: Some("Peer".into()),
+                sender_avatar_mxc: None,
+                sender_avatar_monogram: "P".into(),
+                sender_avatar_color_index: 0,
+                timestamp_ms: 5_000,
+                content: MessageContent::Text(MessageBody {
+                    plain: "cached".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                }),
+                is_edited: false,
+                reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: vec![],
+                send_state: SendState::Sent,
+            })
+            .unwrap();
+
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        *engine.before_mark_room_read_commit.lock().unwrap() = Some((arrived_tx, resume_rx));
+
+        let eng_ret = engine.clone();
+        let ret_task = tokio::spawn(async move { eng_ret.mark_room_as_read(room_retire).await });
+        tokio::time::timeout(Duration::from_secs(3), arrived_rx)
+            .await
+            .expect("mark_room_as_read should reach pre-commit barrier")
+            .unwrap();
+
+        engine.shutdown().await.unwrap();
+        let _ = resume_tx.send(());
+
+        let ret_res = ret_task.await.unwrap();
+        assert!(
+            matches!(ret_res, Err(DomainError::Unavailable(_))),
+            "retired runtime must abort before SQLite commit, got {ret_res:?}"
+        );
+        let after_retire = store.get_room(room_retire).unwrap().unwrap();
+        assert_eq!(
+            after_retire.unread_count, 2,
+            "retired runtime must not clear unread_count in SQLite"
+        );
+        assert!(
+            after_retire.is_marked_unread,
+            "retired runtime must not clear is_marked_unread in SQLite"
+        );
+
+        srv.abort();
     }
 }
