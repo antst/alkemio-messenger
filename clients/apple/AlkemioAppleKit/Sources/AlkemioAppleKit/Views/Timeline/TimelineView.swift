@@ -35,10 +35,9 @@ public struct TimelineView: View {
         let requestId: UUID?
         let roomId: String
         let messageId: String
-        let scrollTargetId: String
         var startPrependGeneration: UInt64
         let capturedMinY: CGFloat
-        let anchorUnitY: CGFloat
+        var capturedRowHeight: CGFloat
         let startViewportIntentGeneration: UInt64
         let startUserScrollGeneration: UInt64
         var appliedIntermediatePrepend: Bool = false
@@ -518,16 +517,24 @@ public struct TimelineView: View {
             )
             .onPreferenceChange(VisibleRowFramePreferenceKey.self) { frames in
                 visibleRowFrames = frames
-                if let anchor = paginationAnchor,
+                if var anchor = paginationAnchor,
                    anchor.roomId == room.id,
-                   !anchor.appliedIntermediatePrepend,
                    store.paginationPrependGeneration == anchor.startPrependGeneration,
-                   let currentMetrics = frames[anchor.messageId],
-                   abs(currentMetrics.minY - anchor.capturedMinY) > 12
+                   let currentMetrics = frames[anchor.messageId]
                 {
-                    // Reader scrolled before the older page prepended: cancel restore.
-                    paginationAnchor = nil
-                    viewportIntentGeneration &+= 1
+                    if !anchor.appliedIntermediatePrepend,
+                       abs(currentMetrics.minY - anchor.capturedMinY) > 12
+                    {
+                        // Reader scrolled before the older page prepended: cancel restore.
+                        paginationAnchor = nil
+                        viewportIntentGeneration &+= 1
+                    } else if currentMetrics.height > 0 {
+                        // Track live row height changes (e.g. reaction/edit growth while fetch is
+                        // in flight) so restore-time anchor resolution stays 0.0pt accurate even
+                        // if the prepend pushes the row off-screen.
+                        anchor.capturedRowHeight = currentMetrics.height
+                        paginationAnchor = anchor
+                    }
                 }
             }
             .defaultScrollAnchor(.bottom)
@@ -591,10 +598,19 @@ public struct TimelineView: View {
                     paginationAnchor = nil
                     return
                 }
+                let measuredHeight = visibleRowFrames[anchor.messageId]?.height
+                let currentRowHeight = (measuredHeight ?? 0) > 0 ? measuredHeight! : anchor.capturedRowHeight
+                let target = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+                    rowId: anchor.messageId,
+                    rowMinY: anchor.capturedMinY,
+                    rowHeight: currentRowHeight,
+                    viewportHeight: scrollViewportHeight
+                )
                 if store.isLoadingHistory {
                     // Intermediate event-first prepend while `hydrateRoomHistory` is still in
                     // flight: keep `paginationAnchor` armed for the expanded-window commit!
                     anchor.startPrependGeneration = newPrependGen
+                    anchor.capturedRowHeight = currentRowHeight
                     anchor.appliedIntermediatePrepend = true
                     paginationAnchor = anchor
                 } else {
@@ -604,8 +620,8 @@ public struct TimelineView: View {
                 tx.disablesAnimations = true
                 withTransaction(tx) {
                     proxy.scrollTo(
-                        anchor.scrollTargetId,
-                        anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY)
+                        target.scrollTargetId,
+                        anchor: UnitPoint(x: 0.5, y: target.anchorUnitY)
                     )
                 }
             }
@@ -733,54 +749,39 @@ public struct TimelineView: View {
         roomId: String,
         requestId: UUID? = nil
     ) -> PaginationAnchor? {
-        // Prefer a visible `.sent` row that fits naturally inside the viewport so a leading
-        // local-echo confirmation cannot invalidate the anchor ID.
-        let sentNaturalFitRow = store.timeline.first { item in
-            guard item.sendState == .sent,
-                  visibleRowIds.contains(item.id),
-                  let metrics = visibleRowFrames[item.id]
-            else { return false }
-            let denom = scrollViewportHeight - metrics.height
-            guard denom > 0.5 else { return false }
-            return metrics.minY >= 0 && metrics.minY <= denom
-        }
-        let anyNaturalFitRow = sentNaturalFitRow ?? store.timeline.first { item in
+        // Prefer a visible `.sent` row whose top edge is inside `[1, viewportHeight]` (its 1pt
+        // top-edge anchor is completely invariant to reaction/edit height growth!), falling back
+        // to any measured visible row before an unmeasured `visibleRowIds` fallback.
+        let hasTopEdgeInViewport: (FfiTimelineItem) -> Bool = { item in
             guard visibleRowIds.contains(item.id),
-                  let metrics = visibleRowFrames[item.id]
+                  let metrics = visibleRowFrames[item.id],
+                  metrics.height > 0
             else { return false }
-            let denom = scrollViewportHeight - metrics.height
-            guard denom > 0.5 else { return false }
-            return metrics.minY >= 0 && metrics.minY <= denom
+            return metrics.minY >= 1 && metrics.minY <= scrollViewportHeight
         }
-        let candidateRow = anyNaturalFitRow
-            ?? store.timeline.first { item in
-                item.sendState == .sent
-                    && visibleRowIds.contains(item.id)
-                    && (visibleRowFrames[item.id]?.minY ?? -1) >= 0
-            }
-            ?? store.timeline.first { item in
-                visibleRowIds.contains(item.id) && (visibleRowFrames[item.id]?.minY ?? -1) >= 0
-            }
-            ?? store.timeline.first { item in
-                visibleRowIds.contains(item.id)
-            }
+        let hasMeasuredFrame: (FfiTimelineItem) -> Bool = { item in
+            guard visibleRowIds.contains(item.id),
+                  let metrics = visibleRowFrames[item.id],
+                  metrics.height > 0
+            else { return false }
+            return true
+        }
+        let candidateRow = store.timeline.first { $0.sendState == .sent && hasTopEdgeInViewport($0) }
+            ?? store.timeline.first { hasTopEdgeInViewport($0) }
+            ?? store.timeline.first { $0.sendState == .sent && hasMeasuredFrame($0) }
+            ?? store.timeline.first { hasMeasuredFrame($0) }
+            ?? store.timeline.first { $0.sendState == .sent && visibleRowIds.contains($0.id) }
+            ?? store.timeline.first { visibleRowIds.contains($0.id) }
         guard let candidateRow else { return nil }
         let metrics = visibleRowFrames[candidateRow.id]
             ?? RowFrameMetrics(minY: 0, height: 0)
-        let target = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: candidateRow.id,
-            rowMinY: metrics.minY,
-            rowHeight: metrics.height,
-            viewportHeight: scrollViewportHeight
-        )
         return PaginationAnchor(
             requestId: requestId,
             roomId: roomId,
             messageId: candidateRow.id,
-            scrollTargetId: target.scrollTargetId,
             startPrependGeneration: store.paginationPrependGeneration,
             capturedMinY: metrics.minY,
-            anchorUnitY: target.anchorUnitY,
+            capturedRowHeight: metrics.height,
             startViewportIntentGeneration: viewportIntentGeneration,
             startUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
         )
@@ -2215,7 +2216,7 @@ public enum DeferredScrollAdjustmentGuard {
         rowHeight: CGFloat,
         viewportHeight: CGFloat
     ) -> TimelineScrollAnchorTarget {
-        guard viewportHeight > 2 else {
+        guard rowHeight > 0 && viewportHeight > 2 else {
             return TimelineScrollAnchorTarget(scrollTargetId: rowId, anchorUnitY: 0)
         }
         let span = viewportHeight - 1

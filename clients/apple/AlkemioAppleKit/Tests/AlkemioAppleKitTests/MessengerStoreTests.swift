@@ -7333,6 +7333,52 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(fullViewportTarget.anchorUnitY, 0)
         XCTAssertEqual(simulatedMinY(fullViewportTarget, "msg-full", 600, 600), 0, accuracy: 0.001)
 
+        // Round 32 Finding #1: Re-resolving at restore time after row growth (e.g. reaction/edit)
+        // or viewport resize keeps 0.0pt drift for a clipped viewport-height row (captured at minY=-64).
+        let grown632 = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "msg-vh",
+            rowMinY: -64,
+            rowHeight: 632,
+            viewportHeight: 600
+        )
+        XCTAssertEqual(grown632.scrollTargetId, DeferredScrollAdjustmentGuard.rowBottomAnchorId("msg-vh"))
+        XCTAssertGreaterThanOrEqual(grown632.anchorUnitY, 0)
+        XCTAssertLessThanOrEqual(grown632.anchorUnitY, 1)
+        XCTAssertEqual(simulatedMinY(grown632, "msg-vh", 632, 600), -64, accuracy: 0.001)
+
+        let grown700 = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "msg-vh",
+            rowMinY: -64,
+            rowHeight: 700,
+            viewportHeight: 600
+        )
+        XCTAssertEqual(grown700.scrollTargetId, "msg-vh")
+        XCTAssertGreaterThanOrEqual(grown700.anchorUnitY, 0)
+        XCTAssertLessThanOrEqual(grown700.anchorUnitY, 1)
+        XCTAssertEqual(simulatedMinY(grown700, "msg-vh", 700, 600), -64, accuracy: 0.001)
+
+        let resizedViewport = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "msg-vh",
+            rowMinY: -64,
+            rowHeight: 600,
+            viewportHeight: 800
+        )
+        XCTAssertEqual(resizedViewport.scrollTargetId, DeferredScrollAdjustmentGuard.rowBottomAnchorId("msg-vh"))
+        XCTAssertGreaterThanOrEqual(resizedViewport.anchorUnitY, 0)
+        XCTAssertLessThanOrEqual(resizedViewport.anchorUnitY, 1)
+        XCTAssertEqual(simulatedMinY(resizedViewport, "msg-vh", 600, 800), -64, accuracy: 0.001)
+
+        // Round 32 Finding #2: Missing/unmeasured frame (rowHeight == 0) MUST fall back to `.top`
+        // of the row itself (`rowId`, `0.0`), NEVER `rowBottomAnchorId`.
+        let unmeasuredTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "msg-unmeasured",
+            rowMinY: 0,
+            rowHeight: 0,
+            viewportHeight: 600
+        )
+        XCTAssertEqual(unmeasuredTarget.scrollTargetId, "msg-unmeasured")
+        XCTAssertEqual(unmeasuredTarget.anchorUnitY, 0)
+
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
         // and a subsequent retry clears SQLite + composer cleanly once storage recovers!
