@@ -495,9 +495,15 @@ public struct TimelineView: View {
                 if let pending = pendingPixelCorrection {
                     if pending.roomId != room.id || store.timeline.first?.id != pending.expectedTimelineFirstId {
                         pendingPixelCorrection = nil
-                    } else if let measured = frames[pending.anchorMessageId] {
-                        // Confirmed post-prepend layout measurement for the anchor row: apply
-                        // the exact residual pixel delta once and clear pending state.
+                    } else if let measured = frames[pending.anchorMessageId],
+                              DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
+                                  currentAnchorMinY: measured.minY,
+                                  desiredMinY: pending.desiredMinY
+                              )
+                    {
+                        // Confirmed post-prepend, post-`scrollTo(.top)` layout measurement for the
+                        // anchor row (ignoring earlier pre-`scrollTo` prepend frames where the row
+                        // was pushed down): apply the exact residual pixel delta once and clear.
                         pendingPixelCorrection = nil
                         if store.scrollToMessageId == nil,
                            pending.guardToken.shouldApply(
@@ -2180,19 +2186,31 @@ public struct DeferredScrollAdjustmentGuard {
     public static func residualMinYDelta(desiredMinY: CGFloat, currentAnchorMinY: CGFloat) -> CGFloat {
         desiredMinY - currentAnchorMinY
     }
+
+    /// Returns `true` only once SwiftUI's `scrollTo(anchorId, anchor: .top)` has settled the
+    /// anchor row near the top of the viewport, ignoring earlier pre-`scrollTo` prepend layout
+    /// frames where the anchor was temporarily pushed down by the newly prepended rows.
+    public static func hasSettledAtTopAlignment(
+        currentAnchorMinY: CGFloat,
+        desiredMinY: CGFloat,
+        topAlignmentTolerance: CGFloat = 24.0
+    ) -> Bool {
+        currentAnchorMinY <= topAlignmentTolerance || abs(currentAnchorMinY - desiredMinY) <= 1.0
+    }
 }
 
 /// Weakly holds the native backing scroll view (`NSScrollView` on macOS, `UIScrollView` on iOS)
-/// and tracks real user live-scroll events so older-history pagination can restore exact pixel
-/// scroll offset for viewport-height rows without racing SwiftUI's own `scrollTo(.top)` layout.
+/// and tracks real user live-scroll & wheel events so older-history pagination can restore exact
+/// pixel scroll offset for viewport-height rows without mistaking SwiftUI's own `scrollTo(.top)`
+/// layout pass for fresh user input.
 @MainActor
 private final class TimelineNativeScrollViewRef {
     var userScrollGeneration: UInt64 = 0
 
     #if os(macOS)
     private var liveScrollObservers: [NSObjectProtocol] = []
+    private var wheelEventMonitor: Any?
     private var isLiveScrolling: Bool = false
-    private var isApplyingProgrammaticAdjustment: Bool = false
 
     weak var scrollView: NSScrollView? {
         didSet {
@@ -2201,11 +2219,15 @@ private final class TimelineNativeScrollViewRef {
                 NotificationCenter.default.removeObserver(token)
             }
             liveScrollObservers.removeAll()
+            if let monitor = wheelEventMonitor {
+                NSEvent.removeMonitor(monitor)
+                wheelEventMonitor = nil
+            }
             isLiveScrolling = false
             guard let sv = scrollView else { return }
-            sv.contentView.postsBoundsChangedNotifications = true
-            // Observe synchronously on the posting (main) thread (`queue: nil`) so a user scroll
-            // updates `userScrollGeneration` BEFORE any queued layout/async work can run.
+            // Observe live-scroll notifications synchronously on the posting (main) thread
+            // (`queue: nil`) so trackpad/Magic Mouse scrolling bumps `userScrollGeneration`
+            // immediately before any pending correction can run.
             let startToken = NotificationCenter.default.addObserver(
                 forName: NSScrollView.willStartLiveScrollNotification,
                 object: sv,
@@ -2234,23 +2256,21 @@ private final class TimelineNativeScrollViewRef {
                     self?.isLiveScrolling = false
                 }
             }
-            // Also catch legacy non-live mouse-wheel or scrollbar-drag bounds changes synchronously
-            // without firing on SwiftUI's own programmatic `scrollTo(.top)` layout pass.
-            let boundsToken = NotificationCenter.default.addObserver(
-                forName: NSView.boundsDidChangeNotification,
-                object: sv.contentView,
-                queue: nil
-            ) { [weak self] _ in
+            liveScrollObservers = [startToken, scrollToken, endToken]
+            // Install a local event monitor for genuinely NEW `.scrollWheel` events targeting
+            // this scroll view (catches legacy non-live mouse wheels synchronously without ever
+            // firing on SwiftUI's own programmatic `scrollTo(.top)` when `NSApp.currentEvent`
+            // still holds an earlier wheel event).
+            wheelEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
                 MainActor.assumeIsolated {
-                    guard let self, !self.isApplyingProgrammaticAdjustment else { return }
-                    if let eventType = NSApp.currentEvent?.type,
-                       eventType == .scrollWheel || eventType == .leftMouseDragged
-                    {
+                    guard let self, let sv = self.scrollView, event.window === sv.window else { return }
+                    let localPoint = sv.convert(event.locationInWindow, from: nil)
+                    if sv.bounds.contains(localPoint) {
                         self.userScrollGeneration &+= 1
                     }
                 }
+                return event
             }
-            liveScrollObservers = [startToken, scrollToken, endToken, boundsToken]
         }
     }
 
@@ -2272,8 +2292,6 @@ private final class TimelineNativeScrollViewRef {
             ? (currentOrigin.y - delta)
             : (currentOrigin.y + delta)
         let clampedY = min(max(adjustedY, 0), maxY)
-        isApplyingProgrammaticAdjustment = true
-        defer { isApplyingProgrammaticAdjustment = false }
         clipView.scroll(to: NSPoint(x: currentOrigin.x, y: clampedY))
         scrollView.reflectScrolledClipView(clipView)
     }
@@ -2281,6 +2299,9 @@ private final class TimelineNativeScrollViewRef {
     deinit {
         for token in liveScrollObservers {
             NotificationCenter.default.removeObserver(token)
+        }
+        if let monitor = wheelEventMonitor {
+            NSEvent.removeMonitor(monitor)
         }
     }
     #else

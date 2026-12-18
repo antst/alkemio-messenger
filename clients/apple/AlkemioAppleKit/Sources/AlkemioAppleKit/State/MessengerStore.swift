@@ -49,6 +49,12 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
     /// submitted. Pinned across retries so a transient lookup error can never allow an old
     /// failed batch to send into a reset/rejoined conversation.
     public let preservedMembershipGen: Int64?
+    /// In-memory composer/thread draft revision at which THIS specific attachment restored its
+    /// caption into the editor. Bound per-attachment so an unrelated overlapping failed send
+    /// prepended ahead of it can never consume or discard this attachment's restored draft.
+    public let preservedRestoredDraftRev: UInt64?
+    /// Durable SQLite `draft_rev` owned by THIS specific attachment's restored caption.
+    public let preservedRestoredPersistedDraftRev: UInt64?
 
     public var isImage: Bool {
         mimeType.hasPrefix("image/")
@@ -70,7 +76,9 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         preservedMentionUserIds: [String] = [],
         preservedMentionRoom: Bool = false,
         isFailedRetry: Bool = false,
-        preservedMembershipGen: Int64? = nil
+        preservedMembershipGen: Int64? = nil,
+        preservedRestoredDraftRev: UInt64? = nil,
+        preservedRestoredPersistedDraftRev: UInt64? = nil
     ) {
         self.id = id
         self.fileURL = fileURL
@@ -84,6 +92,8 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         self.preservedMentionRoom = preservedMentionRoom
         self.isFailedRetry = isFailedRetry
         self.preservedMembershipGen = preservedMembershipGen
+        self.preservedRestoredDraftRev = preservedRestoredDraftRev
+        self.preservedRestoredPersistedDraftRev = preservedRestoredPersistedDraftRev
     }
 
     public func withPreservedContext(
@@ -93,7 +103,9 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
         mentionUserIds: [String] = [],
         mentionRoom: Bool = false,
         isFailedRetry: Bool = true,
-        membershipGen: Int64? = nil
+        membershipGen: Int64? = nil,
+        restoredDraftRev: UInt64? = nil,
+        restoredPersistedDraftRev: UInt64? = nil
     ) -> StagedAttachment {
         StagedAttachment(
             id: id,
@@ -107,7 +119,9 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
             preservedMentionUserIds: mentionUserIds,
             preservedMentionRoom: mentionRoom,
             isFailedRetry: isFailedRetry,
-            preservedMembershipGen: membershipGen ?? preservedMembershipGen
+            preservedMembershipGen: membershipGen ?? preservedMembershipGen,
+            preservedRestoredDraftRev: restoredDraftRev,
+            preservedRestoredPersistedDraftRev: restoredPersistedDraftRev
         )
     }
 }
@@ -350,11 +364,6 @@ public final class MessengerStore {
     /// in-flight attachment/text send can restore its caption even across a room switch
     /// without ever clobbering newer typing in that room.
     private var roomDraftRevisions: [String: UInt64] = [:]
-    /// Per-staging-scope draft revision, durable SQLite `draft_rev`, and membership generation at
-    /// which a failed captioned attachment restored its caption into the composer. Lets a valid
-    /// retry consume the durable draft atomically via `clearDraftRev`, while letting a stale-batch
-    /// discard clear SQLite throwing before dropping ownership (without ever clobbering newer typing).
-    private var restoredFailedDraftRevisionByScope: [String: (rev: UInt64, persistedDraftRev: UInt64, membershipGen: Int64?)] = [:]
 
     /// Monotonically increasing session generation counter used to discard stale async
     /// completions from an earlier session or a previously selected room.
@@ -1768,9 +1777,6 @@ public final class MessengerStore {
         composerMode = .reply(target: item)
         if let roomId = selectedRoomId {
             roomDraftRevisions[roomId, default: 0] &+= 1
-            restoredFailedDraftRevisionByScope.removeValue(
-                forKey: stagingScopeKey(roomId: roomId, threadRootId: nil)
-            )
         }
     }
 
@@ -1807,7 +1813,6 @@ public final class MessengerStore {
             let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
             pendingMentionsByScope.removeValue(forKey: scopeKey)
             roomDraftRevisions[roomId, default: 0] &+= 1
-            restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
         }
     }
 
@@ -1826,7 +1831,6 @@ public final class MessengerStore {
                 pendingMentionsByScope.removeValue(forKey: scopeKey)
             }
             roomDraftRevisions[roomId, default: 0] &+= 1
-            restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
         }
     }
 
@@ -2017,7 +2021,6 @@ public final class MessengerStore {
             }
         }
         stagedAttachmentsByRoom.removeAll()
-        restoredFailedDraftRevisionByScope.removeAll()
     }
 
     private func cleanupTempAttachmentIfNeeded(_ attachment: StagedAttachment) {
@@ -2062,13 +2065,12 @@ public final class MessengerStore {
         // current-generation items cleanly.
         var precheckedBatchMembershipGen: Int64?
         if !peekedStaged.isEmpty {
+            let currentDraftRev = roomDraftRevisions[roomId] ?? 0
             do {
                 guard let currentGen = try client.roomMembershipGen(roomUuid: roomId) else {
-                    if let restored = restoredFailedDraftRevisionByScope[scopeKey],
-                       (roomDraftRevisions[roomId] ?? 0) == restored.rev
-                    {
-                        // Clear durable SQLite draft BEFORE dropping ownership or deleting files
-                        // so a storage error never leaves an unowned stale caption on disk.
+                    if peekedStaged.contains(where: { $0.preservedRestoredDraftRev == currentDraftRev }) {
+                        // Clear durable SQLite draft BEFORE discarding files so a storage error
+                        // never leaves an unowned stale caption on disk.
                         _ = try client.saveDraft(
                             roomUuid: roomId,
                             text: "",
@@ -2076,7 +2078,6 @@ public final class MessengerStore {
                             threadRootUuid: nil,
                             editingUuid: nil
                         )
-                        restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
                         draftSaveTask?.cancel()
                         draftSaveTask = nil
                         composerText = ""
@@ -2086,8 +2087,6 @@ public final class MessengerStore {
                         }
                         pendingMentionsByScope.removeValue(forKey: scopeKey)
                         roomDraftRevisions[roomId, default: 0] &+= 1
-                    } else {
-                        restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
                     }
                     let discarded = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
                     cleanupTempAttachments(discarded)
@@ -2102,28 +2101,23 @@ public final class MessengerStore {
                         $0.preservedMembershipGen == nil || $0.preservedMembershipGen == currentGen
                     }
                     if !staleFailed.isEmpty {
-                        if let restored = restoredFailedDraftRevisionByScope[scopeKey],
-                           restored.membershipGen != nil && restored.membershipGen != currentGen
-                        {
-                            if (roomDraftRevisions[roomId] ?? 0) == restored.rev {
-                                _ = try client.saveDraft(
-                                    roomUuid: roomId,
-                                    text: "",
-                                    replyToUuid: nil,
-                                    threadRootUuid: nil,
-                                    editingUuid: nil
-                                )
-                                draftSaveTask?.cancel()
-                                draftSaveTask = nil
-                                composerText = ""
-                                composerMode = .normal
-                                if let idx = rooms.firstIndex(where: { $0.id == roomId }) {
-                                    rooms[idx].draftText = nil
-                                }
-                                pendingMentionsByScope.removeValue(forKey: scopeKey)
-                                roomDraftRevisions[roomId, default: 0] &+= 1
+                        if staleFailed.contains(where: { $0.preservedRestoredDraftRev == currentDraftRev }) {
+                            _ = try client.saveDraft(
+                                roomUuid: roomId,
+                                text: "",
+                                replyToUuid: nil,
+                                threadRootUuid: nil,
+                                editingUuid: nil
+                            )
+                            draftSaveTask?.cancel()
+                            draftSaveTask = nil
+                            composerText = ""
+                            composerMode = .normal
+                            if let idx = rooms.firstIndex(where: { $0.id == roomId }) {
+                                rooms[idx].draftText = nil
                             }
-                            restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
+                            pendingMentionsByScope.removeValue(forKey: scopeKey)
+                            roomDraftRevisions[roomId, default: 0] &+= 1
                         }
                         let draftAttachments = peekedStaged.filter { !$0.hasPreservedSendContext }
                         let surviving = validFailed + draftAttachments
@@ -2157,22 +2151,28 @@ public final class MessengerStore {
                 stagedAttachmentsByRoom[scopeKey] = draftAttachments
             }
             let currentRev = roomDraftRevisions[roomId] ?? 0
-            let restoredEntry = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
-            let consumeRestoredDraft = draftAttachments.isEmpty && restoredEntry != nil && restoredEntry?.rev == currentRev
+            // Identify the EXACT attachment owning the currently restored composer caption (if any),
+            // so an unrelated overlapping failed send prepended ahead of it can NEVER consume its draft.
+            let draftOwnerId: UUID? = draftAttachments.isEmpty
+                ? failedBatch.first(where: { $0.preservedRestoredDraftRev == currentRev })?.id
+                : nil
+            let consumeRestoredDraft = draftOwnerId != nil
             var postClearRetryRev: UInt64?
-            var retryClearDraftRev: UInt64 = 0
+            var retryOwnerClearDraftRev: UInt64 = 0
             var consumedRetrySelections: [SelectedMention] = []
-            if consumeRestoredDraft {
+            if consumeRestoredDraft,
+               let ownerAtt = failedBatch.first(where: { $0.id == draftOwnerId })
+            {
                 consumedRetrySelections = pendingMentionsByScope.removeValue(forKey: scopeKey) ?? []
                 draftSaveTask?.cancel()
                 draftSaveTask = nil
-                if let existingRev = restoredEntry?.persistedDraftRev, existingRev > 0 {
-                    retryClearDraftRev = existingRev
-                } else if let cap = failedBatch.first?.preservedCaption, !cap.isEmpty {
-                    retryClearDraftRev = persistDraft(roomId: roomId, text: cap, mode: currentMode)
+                if let existingRev = ownerAtt.preservedRestoredPersistedDraftRev, existingRev > 0 {
+                    retryOwnerClearDraftRev = existingRev
+                } else if let cap = ownerAtt.preservedCaption, !cap.isEmpty {
+                    retryOwnerClearDraftRev = persistDraft(roomId: roomId, text: cap, mode: currentMode)
                 }
                 // Clear optimistic editor state only; let Rust's `clearDraftRev` clear the durable
-                // SQLite draft atomically inside the outbox commit transaction.
+                // SQLite draft atomically when the owning attachment commits to the outbox.
                 composerText = ""
                 composerMode = .normal
                 if let idx = rooms.firstIndex(where: { $0.id == roomId }) {
@@ -2188,11 +2188,11 @@ public final class MessengerStore {
                 return
             }
             let retryInFlightKey = self.mainInFlightKey(roomId: roomId, roomGen: capturedRetryRoomGen)
-            let suppressRetryDraft = consumeRestoredDraft && retryClearDraftRev > 0
+            let suppressRetryDraft = consumeRestoredDraft && retryOwnerClearDraftRev > 0
             if suppressRetryDraft {
                 inFlightMainAttachmentCounts[retryInFlightKey, default: 0] += 1
                 let previousSuppressed = inFlightMainSuppressedDraftRevByKey[retryInFlightKey] ?? 0
-                inFlightMainSuppressedDraftRevByKey[retryInFlightKey] = max(previousSuppressed, retryClearDraftRev)
+                inFlightMainSuppressedDraftRevByKey[retryInFlightKey] = max(previousSuppressed, retryOwnerClearDraftRev)
             }
             defer {
                 if suppressRetryDraft,
@@ -2209,13 +2209,15 @@ public final class MessengerStore {
                 }
             }
             var remaining = failedBatch
-            for (index, att) in failedBatch.enumerated() {
+            for att in failedBatch {
                 guard self.sessionEpoch == capturedEpoch,
                       (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRetryRoomGen
                 else {
                     cleanupTempAttachments(remaining)
                     break
                 }
+                let attClearDraftRev: UInt64? =
+                    (att.id == draftOwnerId && retryOwnerClearDraftRev > 0) ? retryOwnerClearDraftRev : nil
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
                     targetRoomId: roomId,
@@ -2229,7 +2231,7 @@ public final class MessengerStore {
                         userIds: att.preservedMentionUserIds,
                         mentionRoom: att.preservedMentionRoom
                     ),
-                    clearDraftRev: (index == 0 && retryClearDraftRev > 0) ? retryClearDraftRev : nil,
+                    clearDraftRev: attClearDraftRev,
                     expectedMembershipGen: batchMembershipGen
                 )
                 if ok {
@@ -2241,16 +2243,12 @@ public final class MessengerStore {
                        isRoomMembershipStillValid(client: client, roomId: roomId, expectedGen: batchMembershipGen)
                     {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
-                        var merged = remaining
-                        if let newer = stagedAttachmentsByRoom[scopeKey] {
-                            merged.append(contentsOf: newer)
-                        }
-                        stagedAttachmentsByRoom[scopeKey] = merged
                         if consumeRestoredDraft,
                            let expectedRev = postClearRetryRev,
                            (roomDraftRevisions[roomId] ?? 0) == expectedRev,
                            !hasNewerStaged,
-                           let restoredText = remaining.first?.preservedCaption,
+                           let ownerIdx = remaining.firstIndex(where: { $0.id == draftOwnerId }),
+                           let restoredText = remaining[ownerIdx].preservedCaption,
                            !restoredText.isEmpty
                         {
                             let restoredPersistedRev = persistDraft(roomId: roomId, text: restoredText, mode: currentMode)
@@ -2261,12 +2259,24 @@ public final class MessengerStore {
                             if !consumedRetrySelections.isEmpty {
                                 pendingMentionsByScope[scopeKey] = consumedRetrySelections
                             }
-                            restoredFailedDraftRevisionByScope[scopeKey] = (
-                                rev: roomDraftRevisions[roomId] ?? 0,
-                                persistedDraftRev: restoredPersistedRev,
-                                membershipGen: batchMembershipGen
+                            let owner = remaining[ownerIdx]
+                            remaining[ownerIdx] = owner.withPreservedContext(
+                                caption: owner.preservedCaption,
+                                replyToId: owner.preservedReplyToId,
+                                threadRootId: owner.preservedThreadRootId,
+                                mentionUserIds: owner.preservedMentionUserIds,
+                                mentionRoom: owner.preservedMentionRoom,
+                                isFailedRetry: true,
+                                membershipGen: owner.preservedMembershipGen ?? batchMembershipGen,
+                                restoredDraftRev: roomDraftRevisions[roomId] ?? 0,
+                                restoredPersistedDraftRev: restoredPersistedRev
                             )
                         }
+                        var merged = remaining
+                        if let newer = stagedAttachmentsByRoom[scopeKey] {
+                            merged.append(contentsOf: newer)
+                        }
+                        stagedAttachmentsByRoom[scopeKey] = merged
                     } else {
                         cleanupTempAttachments(remaining)
                     }
@@ -2370,6 +2380,20 @@ public final class MessengerStore {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         let restoreCaptionToComposer =
                             index == 0 && !text.isEmpty && draftUnchanged && !hasNewerStaged
+                        var restoredDraftRevForAtt: UInt64?
+                        var restoredPersistedRevForAtt: UInt64?
+                        if restoreCaptionToComposer {
+                            let restoredPersistedRev = persistDraft(roomId: roomId, text: text, mode: currentMode)
+                            if self.selectedRoomId == roomId && composerText.isEmpty {
+                                composerText = text
+                                composerMode = currentMode
+                            }
+                            if !submittedSelections.isEmpty {
+                                pendingMentionsByScope[scopeKey] = submittedSelections
+                            }
+                            restoredDraftRevForAtt = roomDraftRevisions[roomId] ?? 0
+                            restoredPersistedRevForAtt = restoredPersistedRev
+                        }
                         if !remaining.isEmpty {
                             // Always preserve failed-batch identity (`isFailedRetry: true`) and
                             // original send context even when restoring the caption to the composer,
@@ -2385,7 +2409,9 @@ public final class MessengerStore {
                                 mentionUserIds: preservedMentionUsers,
                                 mentionRoom: preservedMentionRm,
                                 isFailedRetry: true,
-                                membershipGen: batchMembershipGen
+                                membershipGen: batchMembershipGen,
+                                restoredDraftRev: restoredDraftRevForAtt,
+                                restoredPersistedDraftRev: restoredPersistedRevForAtt
                             )
                             if remaining.count > 1 {
                                 for j in 1..<remaining.count {
@@ -2406,21 +2432,6 @@ public final class MessengerStore {
                             merged.append(contentsOf: newer)
                         }
                         stagedAttachmentsByRoom[scopeKey] = merged
-                        if restoreCaptionToComposer {
-                            let restoredPersistedRev = persistDraft(roomId: roomId, text: text, mode: currentMode)
-                            if self.selectedRoomId == roomId && composerText.isEmpty {
-                                composerText = text
-                                composerMode = currentMode
-                            }
-                            if !submittedSelections.isEmpty {
-                                pendingMentionsByScope[scopeKey] = submittedSelections
-                            }
-                            restoredFailedDraftRevisionByScope[scopeKey] = (
-                                rev: roomDraftRevisions[roomId] ?? 0,
-                                persistedDraftRev: restoredPersistedRev,
-                                membershipGen: batchMembershipGen
-                            )
-                        }
                     } else {
                         cleanupTempAttachments(remaining)
                     }
@@ -2883,20 +2894,16 @@ public final class MessengerStore {
 
         var precheckedBatchMembershipGen: Int64?
         if !peekedStaged.isEmpty {
+            let currentThreadDraftRev = threadDraftRevisions[draftKey] ?? 0
             do {
                 guard let currentGen = try client.roomMembershipGen(roomUuid: roomId) else {
-                    if let restored = restoredFailedDraftRevisionByScope[scopeKey],
-                       (threadDraftRevisions[draftKey] ?? 0) == restored.rev
-                    {
+                    if peekedStaged.contains(where: { $0.preservedRestoredDraftRev == currentThreadDraftRev }) {
                         try client.clearThreadDraft(roomUuid: roomId, threadRootUuid: rootId)
-                        restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
                         cancelPendingThreadDraft(roomId: roomId, rootId: rootId)
                         threadDrafts.removeValue(forKey: draftKey)
                         threadComposerText = ""
                         pendingMentionsByScope.removeValue(forKey: scopeKey)
                         threadDraftRevisions[draftKey, default: 0] &+= 1
-                    } else {
-                        restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
                     }
                     let discarded = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
                     cleanupTempAttachments(discarded)
@@ -2911,18 +2918,13 @@ public final class MessengerStore {
                         $0.preservedMembershipGen == nil || $0.preservedMembershipGen == currentGen
                     }
                     if !staleFailed.isEmpty {
-                        if let restored = restoredFailedDraftRevisionByScope[scopeKey],
-                           restored.membershipGen != nil && restored.membershipGen != currentGen
-                        {
-                            if (threadDraftRevisions[draftKey] ?? 0) == restored.rev {
-                                try client.clearThreadDraft(roomUuid: roomId, threadRootUuid: rootId)
-                                cancelPendingThreadDraft(roomId: roomId, rootId: rootId)
-                                threadDrafts.removeValue(forKey: draftKey)
-                                threadComposerText = ""
-                                pendingMentionsByScope.removeValue(forKey: scopeKey)
-                                threadDraftRevisions[draftKey, default: 0] &+= 1
-                            }
-                            restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
+                        if staleFailed.contains(where: { $0.preservedRestoredDraftRev == currentThreadDraftRev }) {
+                            try client.clearThreadDraft(roomUuid: roomId, threadRootUuid: rootId)
+                            cancelPendingThreadDraft(roomId: roomId, rootId: rootId)
+                            threadDrafts.removeValue(forKey: draftKey)
+                            threadComposerText = ""
+                            pendingMentionsByScope.removeValue(forKey: scopeKey)
+                            threadDraftRevisions[draftKey, default: 0] &+= 1
                         }
                         let draftAttachments = peekedStaged.filter { !$0.hasPreservedSendContext }
                         let surviving = validFailed + draftAttachments
@@ -2953,21 +2955,25 @@ public final class MessengerStore {
                 stagedAttachmentsByRoom[scopeKey] = draftAttachments
             }
             let currentRev = threadDraftRevisions[draftKey] ?? 0
-            let restoredEntry = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
-            let consumeRestoredDraft = draftAttachments.isEmpty && restoredEntry != nil && restoredEntry?.rev == currentRev
+            let draftOwnerId: UUID? = draftAttachments.isEmpty
+                ? failedBatch.first(where: { $0.preservedRestoredDraftRev == currentRev })?.id
+                : nil
+            let consumeRestoredDraft = draftOwnerId != nil
             var postClearRetryRev: UInt64?
-            var retryClearDraftRev: UInt64 = 0
+            var retryOwnerClearDraftRev: UInt64 = 0
             var consumedRetrySelections: [SelectedMention] = []
-            if consumeRestoredDraft {
+            if consumeRestoredDraft,
+               let ownerAtt = failedBatch.first(where: { $0.id == draftOwnerId })
+            {
                 consumedRetrySelections = pendingMentionsByScope.removeValue(forKey: scopeKey) ?? []
                 cancelPendingThreadDraft(roomId: roomId, rootId: rootId)
-                if let existingRev = restoredEntry?.persistedDraftRev, existingRev > 0 {
-                    retryClearDraftRev = existingRev
-                } else if let cap = failedBatch.first?.preservedCaption, !cap.isEmpty {
-                    retryClearDraftRev = writeThreadDraftToStore(roomId: roomId, rootId: rootId, text: cap)
+                if let existingRev = ownerAtt.preservedRestoredPersistedDraftRev, existingRev > 0 {
+                    retryOwnerClearDraftRev = existingRev
+                } else if let cap = ownerAtt.preservedCaption, !cap.isEmpty {
+                    retryOwnerClearDraftRev = writeThreadDraftToStore(roomId: roomId, rootId: rootId, text: cap)
                 }
                 // Clear optimistic editor state only; let Rust's `clearDraftRev` clear the durable
-                // SQLite thread draft atomically inside the outbox commit transaction.
+                // SQLite thread draft atomically when the owning attachment commits to the outbox.
                 threadComposerText = ""
                 threadDrafts.removeValue(forKey: draftKey)
                 threadDraftRevisions[draftKey, default: 0] &+= 1
@@ -2993,13 +2999,15 @@ public final class MessengerStore {
                 }
             }
             var remaining = failedBatch
-            for (index, att) in failedBatch.enumerated() {
+            for att in failedBatch {
                 guard self.sessionEpoch == capturedEpoch,
                       (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRetryRoomGen
                 else {
                     cleanupTempAttachments(remaining)
                     break
                 }
+                let attClearDraftRev: UInt64? =
+                    (att.id == draftOwnerId && retryOwnerClearDraftRev > 0) ? retryOwnerClearDraftRev : nil
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
                     targetRoomId: roomId,
@@ -3013,7 +3021,7 @@ public final class MessengerStore {
                         userIds: att.preservedMentionUserIds,
                         mentionRoom: att.preservedMentionRoom
                     ),
-                    clearDraftRev: (index == 0 && retryClearDraftRev > 0) ? retryClearDraftRev : nil,
+                    clearDraftRev: attClearDraftRev,
                     expectedMembershipGen: batchMembershipGen
                 )
                 if ok {
@@ -3025,16 +3033,12 @@ public final class MessengerStore {
                        isRoomMembershipStillValid(client: client, roomId: roomId, expectedGen: batchMembershipGen)
                     {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
-                        var merged = remaining
-                        if let newer = stagedAttachmentsByRoom[scopeKey] {
-                            merged.append(contentsOf: newer)
-                        }
-                        stagedAttachmentsByRoom[scopeKey] = merged
                         if consumeRestoredDraft,
                            let expectedRev = postClearRetryRev,
                            (threadDraftRevisions[draftKey] ?? 0) == expectedRev,
                            !hasNewerStaged,
-                           let restoredText = remaining.first?.preservedCaption,
+                           let ownerIdx = remaining.firstIndex(where: { $0.id == draftOwnerId }),
+                           let restoredText = remaining[ownerIdx].preservedCaption,
                            !restoredText.isEmpty
                         {
                             cancelPendingThreadDraft(roomId: roomId, rootId: rootId)
@@ -3054,12 +3058,22 @@ public final class MessengerStore {
                             if !consumedRetrySelections.isEmpty {
                                 pendingMentionsByScope[scopeKey] = consumedRetrySelections
                             }
-                            restoredFailedDraftRevisionByScope[scopeKey] = (
-                                rev: threadDraftRevisions[draftKey] ?? 0,
-                                persistedDraftRev: restoredPersistedRev,
-                                membershipGen: batchMembershipGen
+                            let owner = remaining[ownerIdx]
+                            remaining[ownerIdx] = owner.withPreservedContext(
+                                caption: owner.preservedCaption,
+                                mentionUserIds: owner.preservedMentionUserIds,
+                                mentionRoom: owner.preservedMentionRoom,
+                                isFailedRetry: true,
+                                membershipGen: owner.preservedMembershipGen ?? batchMembershipGen,
+                                restoredDraftRev: threadDraftRevisions[draftKey] ?? 0,
+                                restoredPersistedDraftRev: restoredPersistedRev
                             )
                         }
+                        var merged = remaining
+                        if let newer = stagedAttachmentsByRoom[scopeKey] {
+                            merged.append(contentsOf: newer)
+                        }
+                        stagedAttachmentsByRoom[scopeKey] = merged
                     } else {
                         cleanupTempAttachments(remaining)
                     }
@@ -3150,34 +3164,8 @@ public final class MessengerStore {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         let restoreCaptionToComposer =
                             index == 0 && !text.isEmpty && draftUnchanged && !hasNewerStaged
-                        if !remaining.isEmpty {
-                            let preservedCap = (index == 0 && !text.isEmpty) ? text : nil
-                            let preservedMentionUsers = (index == 0 && !text.isEmpty) ? threadMentions.userIds : []
-                            let preservedMentionRm = (index == 0 && !text.isEmpty) ? threadMentions.mentionRoom : false
-                            remaining[0] = remaining[0].withPreservedContext(
-                                caption: preservedCap,
-                                mentionUserIds: preservedMentionUsers,
-                                mentionRoom: preservedMentionRm,
-                                isFailedRetry: true,
-                                membershipGen: batchMembershipGen
-                            )
-                            if remaining.count > 1 {
-                                for j in 1..<remaining.count {
-                                    remaining[j] = remaining[j].withPreservedContext(
-                                        caption: remaining[j].preservedCaption,
-                                        mentionUserIds: remaining[j].preservedMentionUserIds,
-                                        mentionRoom: remaining[j].preservedMentionRoom,
-                                        isFailedRetry: true,
-                                        membershipGen: batchMembershipGen
-                                    )
-                                }
-                            }
-                        }
-                        var merged = remaining
-                        if let newer = stagedAttachmentsByRoom[scopeKey] {
-                            merged.append(contentsOf: newer)
-                        }
-                        stagedAttachmentsByRoom[scopeKey] = merged
+                        var restoredDraftRevForAtt: UInt64?
+                        var restoredPersistedRevForAtt: UInt64?
                         if restoreCaptionToComposer {
                             cancelPendingThreadDraft(roomId: roomId, rootId: rootId)
                             let restoredPersistedRev = writeThreadDraftToStore(
@@ -3196,12 +3184,39 @@ public final class MessengerStore {
                             if !submittedSelections.isEmpty {
                                 pendingMentionsByScope[scopeKey] = submittedSelections
                             }
-                            restoredFailedDraftRevisionByScope[scopeKey] = (
-                                rev: threadDraftRevisions[draftKey] ?? 0,
-                                persistedDraftRev: restoredPersistedRev,
-                                membershipGen: batchMembershipGen
-                            )
+                            restoredDraftRevForAtt = threadDraftRevisions[draftKey] ?? 0
+                            restoredPersistedRevForAtt = restoredPersistedRev
                         }
+                        if !remaining.isEmpty {
+                            let preservedCap = (index == 0 && !text.isEmpty) ? text : nil
+                            let preservedMentionUsers = (index == 0 && !text.isEmpty) ? threadMentions.userIds : []
+                            let preservedMentionRm = (index == 0 && !text.isEmpty) ? threadMentions.mentionRoom : false
+                            remaining[0] = remaining[0].withPreservedContext(
+                                caption: preservedCap,
+                                mentionUserIds: preservedMentionUsers,
+                                mentionRoom: preservedMentionRm,
+                                isFailedRetry: true,
+                                membershipGen: batchMembershipGen,
+                                restoredDraftRev: restoredDraftRevForAtt,
+                                restoredPersistedDraftRev: restoredPersistedRevForAtt
+                            )
+                            if remaining.count > 1 {
+                                for j in 1..<remaining.count {
+                                    remaining[j] = remaining[j].withPreservedContext(
+                                        caption: remaining[j].preservedCaption,
+                                        mentionUserIds: remaining[j].preservedMentionUserIds,
+                                        mentionRoom: remaining[j].preservedMentionRoom,
+                                        isFailedRetry: true,
+                                        membershipGen: batchMembershipGen
+                                    )
+                                }
+                            }
+                        }
+                        var merged = remaining
+                        if let newer = stagedAttachmentsByRoom[scopeKey] {
+                            merged.append(contentsOf: newer)
+                        }
+                        stagedAttachmentsByRoom[scopeKey] = merged
                     } else {
                         cleanupTempAttachments(remaining)
                     }

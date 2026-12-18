@@ -7402,6 +7402,69 @@ final class MessengerStoreTests: XCTestCase {
             "Valid retry must pass clearDraftRev for atomic SQLite draft consumption"
         )
 
+        // Round 12 Finding #3: Send B fails and restores its caption, then earlier Send A fails
+        // and is prepended ahead of B -> retrying MUST pass `clearDraftRev == nil` on A and pass
+        // B's `clearDraftRev` ONLY on B!
+        mockClient.sentMediaRequests.removeAll()
+        let fileA = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r12-A-\(UUID().uuidString).txt")
+        let fileB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r12-B-\(UUID().uuidString).txt")
+        try Data("A".utf8).write(to: fileA)
+        try Data("B".utf8).write(to: fileB)
+        defer {
+            try? FileManager.default.removeItem(at: fileA)
+            try? FileManager.default.removeItem(at: fileB)
+        }
+        let gateA = AsyncGate()
+        let gateB = AsyncGate()
+        mockClient.sendMediaGateQueue = [gateA, gateB]
+        mockClient.sendMediaError = FfiError.Network(message: "fail both")
+        defer {
+            Task {
+                await gateA.release()
+                await gateB.release()
+            }
+        }
+        store.onComposerTextChanged("")
+        store.stagePastedAttachments([PastedAttachment(url: fileA, isTemporary: true)], targetRoomId: "room-a")
+        let taskA = Task { await store.submitComposerMessage() }
+        await gateA.waitUntilEntered()
+
+        store.onComposerTextChanged("Caption owned by B")
+        store.stagePastedAttachments([PastedAttachment(url: fileB, isTemporary: true)], targetRoomId: "room-a")
+        let taskB = Task { await store.submitComposerMessage() }
+        await gateB.waitUntilEntered()
+
+        // Fail B first (restoring B's caption to composer & SQLite), then fail A (prepended ahead of B):
+        await gateB.release()
+        await taskB.value
+        let expectedBDraftRev = try XCTUnwrap(mockClient.savedDraftRevs["room-a"])
+        await gateA.release()
+        await taskA.value
+        mockClient.sendMediaError = nil
+
+        let mergedAB = store.stagedAttachments(roomId: "room-a")
+        XCTAssertEqual(mergedAB.count, 2)
+        XCTAssertEqual(mergedAB[0].filename, fileA.lastPathComponent)
+        XCTAssertEqual(mergedAB[1].filename, fileB.lastPathComponent)
+        XCTAssertNil(mergedAB[0].preservedRestoredPersistedDraftRev)
+        XCTAssertEqual(mergedAB[1].preservedRestoredPersistedDraftRev, expectedBDraftRev)
+
+        // Retry both: A MUST pass `clearDraftRev == nil`, B MUST pass `expectedBDraftRev`!
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 2)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].filename, fileA.lastPathComponent)
+        XCTAssertNil(mockClient.sentMediaRequests[0].clearDraftRev, "Prepended unrelated attachment A must not consume B's restored draft")
+        XCTAssertEqual(mockClient.sentMediaRequests[1].filename, fileB.lastPathComponent)
+        XCTAssertEqual(mockClient.sentMediaRequests[1].clearDraftRev, expectedBDraftRev, "Only owning attachment B may consume its restored draft")
+
+        // Round 12 Finding #5: Pre-`scrollTo(.top)` prepend frames where the anchor was pushed down
+        // must NOT satisfy `hasSettledAtTopAlignment`, while post-`scrollTo(.top)` frames do.
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(currentAnchorMinY: 500.0, desiredMinY: 120.0))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(currentAnchorMinY: 12.0, desiredMinY: 120.0))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(currentAnchorMinY: 0.0, desiredMinY: -60.0))
+
         await store.signOut()
     }
 }
