@@ -4206,12 +4206,18 @@ impl MessengerEngine {
             }
         }
 
-        // Hold `self.runtime.read()` across the SQLite commit + broadcast (strict `runtime -> store`
-        // lock order, zero `.await` inside) so concurrent sign-out / account switch / shutdown
-        // cannot retire `rt` mid-commit and a retired runtime can never mutate SQLite.
+        // Hold `self.runtime.read()` AND `rt.room_reset_state.lock()` across the SQLite commit +
+        // broadcast (strict `runtime -> room_reset_state -> store` lock order, zero `.await`
+        // inside) so:
+        // 1. No `begin_room_reset(room_id)` can register between the reset-fence check and SQLite
+        //    commit/broadcast.
+        // 2. Concurrent sign-out / account switch / shutdown cannot retire `rt` mid-commit.
+        // 3. `self.shut_down` is checked inside the SQLite lock + pre-commit + pre-broadcast so
+        //    non-blocking `force_shutdown()` never leaves a late write or broadcast behind.
         let updated = {
             let active_guard = self.runtime.read().await;
-            if *rt_cancel.borrow()
+            if self.shut_down.load(Ordering::Acquire)
+                || *rt_cancel.borrow()
                 || *engine_cancel.borrow()
                 || !active_guard
                     .as_ref()
@@ -4219,27 +4225,47 @@ impl MessengerEngine {
             {
                 return Err(cancelled_err());
             }
-            if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
+            let reset_map = rt
+                .room_reset_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !reset_map
+                .get(&room_id)
+                .is_none_or(|e| e.active_count == 0 && e.seq == captured_reset_seq)
+            {
                 return Ok(false);
             }
             let updated =
                 if let Some((event_id, confirmed_id, verified_timestamps)) = commit_payload {
-                    rt.store.set_room_fully_read_fenced_with_timestamps(
-                        room_id,
-                        confirmed_id,
-                        Some(event_id),
-                        &verified_timestamps,
-                        Some(Some(fence)),
-                    )?
-                } else {
                     rt.store
-                        .set_room_marked_unread_fenced(room_id, false, fence)?
+                        .set_room_fully_read_fenced_with_timestamps_abortable(
+                            room_id,
+                            confirmed_id,
+                            Some(event_id),
+                            &verified_timestamps,
+                            Some(Some(fence)),
+                            Some(self.shut_down.as_ref()),
+                        )?
+                } else {
+                    rt.store.set_room_marked_unread_fenced_abortable(
+                        room_id,
+                        false,
+                        fence,
+                        Some(self.shut_down.as_ref()),
+                    )?
                 };
+            if self.shut_down.load(Ordering::Acquire) {
+                return Err(cancelled_err());
+            }
             if updated.is_some()
                 && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
             {
+                if self.shut_down.load(Ordering::Acquire) {
+                    return Err(cancelled_err());
+                }
                 let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
             }
+            drop(reset_map);
             updated
         };
 
@@ -9712,6 +9738,7 @@ mod tests {
         let (arrived_tx, arrived_rx) = oneshot::channel();
         let (resume_tx, resume_rx) = oneshot::channel();
         *engine.before_mark_room_read_commit.lock().unwrap() = Some((arrived_tx, resume_rx));
+        let mut events_rx = engine.subscribe();
 
         let eng_ret = engine.clone();
         let ret_task = tokio::spawn(async move { eng_ret.mark_room_as_read(room_retire).await });
@@ -9720,23 +9747,30 @@ mod tests {
             .expect("mark_room_as_read should reach pre-commit barrier")
             .unwrap();
 
-        engine.shutdown().await.unwrap();
+        // Exercise non-blocking `force_shutdown()` (returns immediately without waiting for locks).
+        engine.force_shutdown().await;
         let _ = resume_tx.send(());
 
         let ret_res = ret_task.await.unwrap();
         assert!(
             matches!(ret_res, Err(DomainError::Unavailable(_))),
-            "retired runtime must abort before SQLite commit, got {ret_res:?}"
+            "force_shutdown must abort before SQLite commit, got {ret_res:?}"
         );
         let after_retire = store.get_room(room_retire).unwrap().unwrap();
         assert_eq!(
             after_retire.unread_count, 2,
-            "retired runtime must not clear unread_count in SQLite"
+            "force_shutdown must not clear unread_count in SQLite"
         );
         assert!(
             after_retire.is_marked_unread,
-            "retired runtime must not clear is_marked_unread in SQLite"
+            "force_shutdown must not clear is_marked_unread in SQLite"
         );
+        while let Ok(ev) = events_rx.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::RoomsUpdated(_)),
+                "force_shutdown must not broadcast RoomsUpdated from aborted mark_room_as_read"
+            );
+        }
 
         srv.abort();
     }

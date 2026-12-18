@@ -535,7 +535,7 @@ async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_
 
     let (base, recorded) = spawn_mock_server(move |req| {
         let base_url = base_for_handler.lock().unwrap().clone().unwrap();
-        if req.method == "POST" && req.path == "/sfu/get" {
+        if req.method == "POST" && req.path == "/livekit/jwt/sfu/get" {
             let body = serde_json::to_vec(&json!({
                 "url": "wss://livekit.alkem.io",
                 "jwt": "lk-jwt-token"
@@ -556,10 +556,12 @@ async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_
         if req.method == "GET"
             && req.path == "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports"
         {
+            // Match production `https://alkem.io/livekit/jwt` (subpath WITHOUT trailing slash).
+            let lk_url = format!("{base_url}livekit/jwt");
             let body = serde_json::to_vec(&json!({
                 "rtc_transports": [{
                     "type": "livekit",
-                    "livekit_service_url": base_url
+                    "livekit_service_url": lk_url
                 }]
             }))
             .unwrap();

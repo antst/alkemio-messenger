@@ -102,9 +102,17 @@ impl<'a> CallOps<'a> {
         let openid = self.request_openid_token().await?;
 
         let matrix_room_id = self.codec.format_room(room_id);
-        let sfu_get_url = lk_service_url
-            .join("sfu/get")
-            .map_err(|e| DomainError::Protocol(format!("bad sfu/get url: {e}")))?;
+        let mut sfu_get_url = lk_service_url.clone();
+        sfu_get_url
+            .path_segments_mut()
+            .map_err(|_| {
+                DomainError::Protocol(format!(
+                    "non-hierarchical livekit_service_url: {lk_service_url}"
+                ))
+            })?
+            .pop_if_empty()
+            .push("sfu")
+            .push("get");
 
         let lk: LiveKitJwtResp = self
             .http

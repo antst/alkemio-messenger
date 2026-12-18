@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
@@ -3084,7 +3085,25 @@ impl LocalStore {
         marked_unread: bool,
         expected_fence: (i64, i64),
     ) -> DomainResult<Option<RoomSummary>> {
+        self.set_room_marked_unread_fenced_abortable(room_id, marked_unread, expected_fence, None)
+    }
+
+    /// Abortable variant of [`Self::set_room_marked_unread_fenced`]: checks `abort_flag`
+    /// immediately after acquiring the SQLite connection lock AND right before committing the
+    /// transaction so forced shutdown never leaves a late write behind after returning.
+    pub fn set_room_marked_unread_fenced_abortable(
+        &self,
+        room_id: RoomId,
+        marked_unread: bool,
+        expected_fence: (i64, i64),
+        abort_flag: Option<&AtomicBool>,
+    ) -> DomainResult<Option<RoomSummary>> {
         let mut conn = self.lock()?;
+        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(DomainError::Unavailable(
+                "room read update aborted by shutdown".into(),
+            ));
+        }
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let Some((raw, current_gen, current_rev)) = tx
@@ -3118,6 +3137,11 @@ impl LocalStore {
             params![marked_unread as i64, updated_json, now_ms(), room_key],
         )
         .map_err(sql_err)?;
+        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(DomainError::Unavailable(
+                "room read update aborted by shutdown".into(),
+            ));
+        }
         tx.commit().map_err(sql_err)?;
         Ok(Some(room))
     }
@@ -3300,7 +3324,34 @@ impl LocalStore {
         verified_event_timestamps: &[(MessageId, i64)],
         expected_marked_unread_fence: Option<Option<(i64, i64)>>,
     ) -> DomainResult<Option<RoomSummary>> {
+        self.set_room_fully_read_fenced_with_timestamps_abortable(
+            room_id,
+            fully_read_event_id,
+            read_receipt_event_id,
+            verified_event_timestamps,
+            expected_marked_unread_fence,
+            None,
+        )
+    }
+
+    /// Abortable variant of [`Self::set_room_fully_read_fenced_with_timestamps`]: checks
+    /// `abort_flag` immediately after acquiring the SQLite connection lock AND right before
+    /// `tx.commit()` so forced shutdown never commits a late read update after returning.
+    pub fn set_room_fully_read_fenced_with_timestamps_abortable(
+        &self,
+        room_id: RoomId,
+        fully_read_event_id: MessageId,
+        read_receipt_event_id: Option<MessageId>,
+        verified_event_timestamps: &[(MessageId, i64)],
+        expected_marked_unread_fence: Option<Option<(i64, i64)>>,
+        abort_flag: Option<&AtomicBool>,
+    ) -> DomainResult<Option<RoomSummary>> {
         let mut conn = self.lock()?;
+        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(DomainError::Unavailable(
+                "room read update aborted by shutdown".into(),
+            ));
+        }
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let Some((
@@ -3438,6 +3489,11 @@ impl LocalStore {
             ],
         )
         .map_err(sql_err)?;
+        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(DomainError::Unavailable(
+                "room read update aborted by shutdown".into(),
+            ));
+        }
         tx.commit().map_err(sql_err)?;
         Ok(Some(room))
     }
@@ -5037,20 +5093,25 @@ impl LocalStore {
                 }
             }
             OutboxDraftClear::IfRev(rev) if rev > 0 => {
-                if let Some(root_id) = echo.thread_root_id {
+                // `draft_rev` is allocated from a single global monotonic sequence
+                // (`kv_meta['draft_rev_seq']`) shared across `drafts` and `thread_drafts`.
+                // Matching by `(room_id, draft_rev)` across both tables clears the exact
+                // originating composer's draft even when the main composer replies to a pinned
+                // thread message from search (`echo.thread_root_id.is_some()` while `rev` belongs
+                // to `drafts`), without ever touching the thread's own draft!
+                main_draft_cleared = tx
+                    .execute(
+                        "DELETE FROM drafts WHERE room_id = ?1 AND draft_rev = ?2",
+                        params![item.room_id.0.to_string(), rev as i64],
+                    )
+                    .map_err(sql_err)?
+                    > 0;
+                if !main_draft_cleared {
                     tx.execute(
-                        "DELETE FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2 AND draft_rev = ?3",
-                        params![item.room_id.0.to_string(), root_id.0.to_string(), rev as i64],
+                        "DELETE FROM thread_drafts WHERE room_id = ?1 AND draft_rev = ?2",
+                        params![item.room_id.0.to_string(), rev as i64],
                     )
                     .map_err(sql_err)?;
-                } else {
-                    main_draft_cleared = tx
-                        .execute(
-                            "DELETE FROM drafts WHERE room_id = ?1 AND draft_rev = ?2",
-                            params![item.room_id.0.to_string(), rev as i64],
-                        )
-                        .map_err(sql_err)?
-                        > 0;
                 }
             }
             OutboxDraftClear::IfRev(_) => {}
@@ -12525,5 +12586,109 @@ mod tests {
             2,
             "scrubbed local_read_receipt_ts_ms must allow Sliding Sync unread counts to surface"
         );
+    }
+
+    #[test]
+    fn round11_if_rev_clears_originating_draft_across_thread_routing_and_abort_flag_blocks_commit()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(LocalStore::open(dir.path(), 1024 * 1024).unwrap());
+        let room_uuid = Uuid::new_v4();
+        let room_id = RoomId(room_uuid);
+        let root_id = MessageId(Uuid::new_v4());
+        let mut room = sample_room(room_uuid, RoomKind::Group, false, 2_000, 3);
+        room.is_marked_unread = true;
+        store.upsert_room(&room).unwrap();
+
+        // Finding #4: Main composer holds a draft (`rev_main`), thread composer holds its own
+        // draft (`rev_thread`). Sending a main-composer reply routed into `root_id` with
+        // `OutboxDraftClear::IfRev(rev_main)` MUST clear main `drafts` and preserve `thread_drafts`!
+        let (_, rev_main) = store
+            .save_draft_with_rev(&Draft {
+                room_id,
+                text: "main composer caption replying to pinned thread msg".into(),
+                reply_to_message_id: Some(root_id),
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+        let (_, _rev_thread) = store
+            .save_thread_draft_with_rev(room_id, root_id, "separate thread draft")
+            .unwrap();
+        let txn = Uuid::new_v4();
+        let mut echo = sample_echo(room_id, MessageId(txn), "caption");
+        echo.thread_root_id = Some(root_id);
+        let item = OutboxItem {
+            txn_id: txn,
+            room_id,
+            local_echo_id: MessageId(txn),
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            payload: OutboxPayload::Text {
+                body: MessageBody {
+                    plain: "caption".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                reply_to: Some(root_id),
+                thread_root: Some(root_id),
+            },
+            created_at_ms: 1_500,
+        };
+        let cleared_main = store
+            .enqueue_outbox_with_echo_options(
+                &item,
+                &echo,
+                OutboxDraftClear::IfRev(rev_main),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            cleared_main,
+            "IfRev(rev_main) must clear main drafts even when echo.thread_root_id is Some"
+        );
+        assert!(store.get_draft(room_id).unwrap().is_none());
+        assert_eq!(
+            store.get_thread_draft(room_id, root_id).unwrap().as_deref(),
+            Some("separate thread draft"),
+            "thread draft must remain untouched when main composer draft is consumed"
+        );
+
+        // Finding #2: Holding the SQLite mutex while `abort_flag` flips to `true` (forced
+        // shutdown) MUST abort `set_room_fully_read_fenced_with_timestamps_abortable` immediately
+        // after acquiring the lock with ZERO mutation on disk!
+        let fence = store.room_marked_unread_fence(room_id).unwrap().unwrap();
+        let ev_id = MessageId(Uuid::new_v4());
+        let abort_flag = std::sync::Arc::new(AtomicBool::new(false));
+
+        let guard = store.lock().unwrap();
+        let store_bg = store.clone();
+        let flag_bg = abort_flag.clone();
+        let handle = std::thread::spawn(move || {
+            store_bg.set_room_fully_read_fenced_with_timestamps_abortable(
+                room_id,
+                ev_id,
+                Some(ev_id),
+                &[(ev_id, 2_000)],
+                Some(Some(fence)),
+                Some(flag_bg.as_ref()),
+            )
+        });
+        // Give the worker thread a moment to block on `store.lock()`, then trip forced shutdown.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        abort_flag.store(true, Ordering::Release);
+        drop(guard);
+
+        let res = handle.join().unwrap();
+        assert!(
+            matches!(res, Err(DomainError::Unavailable(_))),
+            "abort_flag tripped while waiting on SQLite lock must abort commit, got {res:?}"
+        );
+        let after = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after.unread_count, 3);
+        assert!(after.is_marked_unread);
     }
 }
