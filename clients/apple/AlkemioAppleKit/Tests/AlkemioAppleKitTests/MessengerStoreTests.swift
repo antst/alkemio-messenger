@@ -6067,6 +6067,67 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(failedRetryBatchError, "\(FfiError.Network(message: "second retry mute error"))")
         XCTAssertTrue(failRetryPubB.isMuted)
 
+        // Round 28 Finding #1: Fixpoint await — `pubA` fails its first mute, then while `pubB` is
+        // still held on `fixpointGateB`, a retry on `pubA` starts and is held on `fixpointRetryGateA`.
+        // Releasing `fixpointGateB` while `pubA`'s retry is STILL in flight MUST NOT let the
+        // original batch return early; once `fixpointRetryGateA` releases (failing), the original
+        // batch completes and throws the retry error!
+        let fpPubA = MockMutablePublication()
+        let fpPubB = MockMutablePublication()
+        let fpGateA1 = AsyncGate()
+        let fpGateA1Finished = AsyncGate()
+        let fpRetryGateA = AsyncGate()
+        let fpGateB = AsyncGate()
+        defer {
+            Task {
+                await fpGateA1.release()
+                await fpRetryGateA.release()
+                await fpGateB.release()
+            }
+        }
+        fpPubA.muteGate = fpGateA1
+        fpPubA.muteFinishedGate = fpGateA1Finished
+        fpPubA.muteErrorAfterGate = FfiError.Network(message: "fixpoint first error")
+        fpPubB.muteGate = fpGateB
+        var fpBatchCompleted = false
+        var fpBatchError: String?
+        let fpBatchTask = Task {
+            do {
+                try await muteSerializer.reconcile(targets: [fpPubA, fpPubB], desiredMuted: true)
+            } catch {
+                fpBatchError = "\(error)"
+            }
+            fpBatchCompleted = true
+        }
+        await fpGateA1.waitUntilEntered()
+        await fpGateB.waitUntilEntered()
+        fpPubA.muteGate = nil
+        await fpGateA1.release()
+        await fpGateA1Finished.waitUntilReleased()
+        fpPubA.muteFinishedGate = nil
+        // Start retry on `fpPubA` held on `fpRetryGateA` while `fpPubB` is still held:
+        fpPubA.muteGate = fpRetryGateA
+        fpPubA.muteErrorAfterGate = FfiError.Network(message: "fixpoint retry error")
+        let fpRetryTask = Task {
+            _ = try? await muteSerializer.reconcile(targets: [fpPubA], desiredMuted: true)
+        }
+        await fpRetryGateA.waitUntilEntered()
+        // Release `fpPubB` while `fpPubA`'s retry is STILL held: original batch MUST NOT return yet!
+        fpPubB.muteGate = nil
+        await fpGateB.release()
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+        XCTAssertTrue(fpPubB.isMuted)
+        XCTAssertFalse(fpBatchCompleted, "Original batch must wait for in-flight retry on fpPubA before returning")
+        // Now release `fpRetryGateA` (failing): original batch finishes and throws the retry error!
+        fpPubA.muteGate = nil
+        await fpRetryGateA.release()
+        await fpRetryTask.value
+        await fpBatchTask.value
+        XCTAssertTrue(fpBatchCompleted)
+        XCTAssertEqual(fpBatchError, "\(FfiError.Network(message: "fixpoint retry error"))")
+
         // Round 16 & 17 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in
         // flight preserves `enableMic == true` AND passes `enableVideo == false` to `connect(...)`!
         let joinCameraGate = AsyncGate()

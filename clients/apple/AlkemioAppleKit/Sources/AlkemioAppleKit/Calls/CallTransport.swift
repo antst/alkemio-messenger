@@ -372,11 +372,16 @@ public final class CallTrackMuteSerializer {
             pairs.append((target: target, runner: runner, task: task))
         }
 
-        for pair in pairs {
-            await pair.task.value
-            if self.generation == callerGen, let followUpTask = pair.runner.drainTask {
-                await followUpTask.value
+        while self.generation == callerGen {
+            guard let pending = pairs.first(where: { pair in
+                pair.runner.desiredMuted == desiredMuted
+                    && (pair.runner.isEligible?(pair.target) ?? true)
+                    && (isEligible?(pair.target) ?? true)
+                    && pair.runner.drainTask != nil
+            }), let task = pending.runner.drainTask else {
+                break
             }
+            await task.value
         }
         guard self.generation == callerGen else { return }
         for pair in pairs {
