@@ -321,6 +321,12 @@ public final class MessengerStore {
     /// Per-(room, threadRoot) revision counter incremented on every draft write/clear so a
     /// failed in-flight thread send never overwrites a newer draft typed afterward.
     private var threadDraftRevisions: [String: UInt64] = [:]
+    /// Thread scopes (`roomId|rootId`) currently awaiting an in-flight media send so reopening
+    /// the thread does not fall back to SQLite and resurrect the caption currently being sent.
+    private var inFlightThreadAttachmentScopes: Set<String> = []
+    /// Monotonic per-room lifetime counter (incremented on leave/depart/reset, NEVER removed)
+    /// so stale failed sends from a prior membership can never overwrite drafts after rejoin/reset.
+    private var roomLifetimeGenByRoomId: [String: UInt64] = [:]
     /// Per-room revision counter incremented on every main draft write/clear so a failed
     /// in-flight attachment/text send can restore its caption even across a room switch
     /// without ever clobbering newer typing in that room.
@@ -1030,6 +1036,8 @@ public final class MessengerStore {
         pendingThreadDraftSaves.removeAll()
         threadDrafts.removeAll()
         threadDraftRevisions.removeAll()
+        inFlightThreadAttachmentScopes.removeAll()
+        roomLifetimeGenByRoomId.removeAll()
         roomDraftRevisions.removeAll()
         roomMembers = []
         roomMembersByActorId = [:]
@@ -2083,13 +2091,20 @@ public final class MessengerStore {
 
         draftSaveTask?.cancel()
         draftSaveTask = nil
+        var submittedMainDraftRev: UInt64 = 0
+        if !staged.isEmpty && !rawComposerText.isEmpty {
+            submittedMainDraftRev = persistDraft(roomId: roomId, text: rawComposerText, mode: currentMode)
+        }
         composerText = ""
         composerMode = .normal
         if staged.isEmpty {
-            persistDraft(roomId: roomId, text: "", mode: .normal)
+            _ = persistDraft(roomId: roomId, text: "", mode: .normal)
+        } else if let idx = rooms.firstIndex(where: { $0.id == roomId }) {
+            rooms[idx].draftText = nil
         }
         roomDraftRevisions[roomId, default: 0] &+= 1
         let postClearRevision = roomDraftRevisions[roomId] ?? 0
+        let capturedRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
         notifyTyping(roomId: roomId, typing: false)
 
         if !staged.isEmpty {
@@ -2113,13 +2128,15 @@ public final class MessengerStore {
                     captionPlain: caption,
                     filenameOverride: att.filename,
                     mentionOverrides: (index == 0 && !text.isEmpty) ? mentions : (userIds: [], mentionRoom: false),
-                    clearDraftIfMatches: (index == 0 && !rawComposerText.isEmpty) ? rawComposerText : nil
+                    clearDraftRev: (index == 0 && submittedMainDraftRev > 0) ? submittedMainDraftRev : nil
                 )
                 if ok {
                     remaining.removeFirst()
                     cleanupTempAttachmentIfNeeded(att)
                 } else {
-                    if self.sessionEpoch == capturedEpoch {
+                    if self.sessionEpoch == capturedEpoch,
+                       (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen
+                    {
                         let draftUnchanged = (roomDraftRevisions[roomId] ?? 0) == postClearRevision
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         let restoreCaptionToComposer =
@@ -2245,7 +2262,7 @@ public final class MessengerStore {
         filenameOverride: String? = nil,
         inheritMainComposerMode: Bool = true,
         mentionOverrides: (userIds: [String], mentionRoom: Bool)? = nil,
-        clearDraftIfMatches: String? = nil
+        clearDraftRev: UInt64? = nil
     ) async -> Bool {
         if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
             return false
@@ -2283,7 +2300,7 @@ public final class MessengerStore {
                     threadRootUuid: threadRootId,
                     mentionUserIds: captionMentions.userIds,
                     mentionRoom: captionMentions.mentionRoom,
-                    clearDraftIfMatches: clearDraftIfMatches
+                    clearDraftRev: clearDraftRev
                 )
             )
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else {
@@ -2415,6 +2432,7 @@ public final class MessengerStore {
     }
 
     private func evictThreadDrafts(forRoomId roomId: String) {
+        roomLifetimeGenByRoomId[roomId, default: 0] &+= 1
         let prefix = "\(roomId)|"
         for key in Array(threadDraftSaveTasks.keys) where key.hasPrefix(prefix) {
             threadDraftSaveTasks.removeValue(forKey: key)?.cancel()
@@ -2425,8 +2443,8 @@ public final class MessengerStore {
         for key in Array(threadDrafts.keys) where key.hasPrefix(prefix) {
             threadDrafts.removeValue(forKey: key)
         }
-        for key in Array(threadDraftRevisions.keys) where key.hasPrefix(prefix) {
-            threadDraftRevisions.removeValue(forKey: key)
+        for key in Array(inFlightThreadAttachmentScopes) where key.hasPrefix(prefix) {
+            inFlightThreadAttachmentScopes.remove(key)
         }
         if selectedRoomId == roomId, case .thread = inspectorMode {
             threadComposerText = ""
@@ -2455,13 +2473,15 @@ public final class MessengerStore {
         }
     }
 
-    private func writeThreadDraftToStore(roomId: String, rootId: String, text: String) {
-        guard let client else { return }
+    @discardableResult
+    private func writeThreadDraftToStore(roomId: String, rootId: String, text: String) -> UInt64 {
+        guard let client else { return 0 }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             try? client.clearThreadDraft(roomUuid: roomId, threadRootUuid: rootId)
+            return 0
         } else {
-            try? client.saveThreadDraft(roomUuid: roomId, threadRootUuid: rootId, text: text)
+            return (try? client.saveThreadDraft(roomUuid: roomId, threadRootUuid: rootId, text: text)) ?? 0
         }
     }
 
@@ -2469,6 +2489,9 @@ public final class MessengerStore {
         let key = threadDraftKey(roomId: roomId, rootId: rootId)
         if let cached = threadDrafts[key] {
             return cached
+        }
+        if inFlightThreadAttachmentScopes.contains(key) {
+            return ""
         }
         if let stored = try? client?.getThreadDraft(roomUuid: roomId, threadRootUuid: rootId),
            !stored.isEmpty
@@ -2664,18 +2687,29 @@ public final class MessengerStore {
 
         threadComposerText = ""
         cancelPendingThreadDraft(roomId: roomId, rootId: rootId)
+        var submittedThreadDraftRev: UInt64 = 0
         if staged.isEmpty {
             saveThreadDraft(roomId: roomId, rootId: rootId, text: "", immediate: true)
         } else {
-            // Clear optimistic in-memory draft only; let Rust's `clearDraftIfMatches` consume the
+            if !rawThreadText.isEmpty {
+                submittedThreadDraftRev = writeThreadDraftToStore(
+                    roomId: roomId,
+                    rootId: rootId,
+                    text: rawThreadText
+                )
+            }
+            // Clear optimistic in-memory draft only; let Rust's `clearDraftRev` consume the
             // durable SQLite thread draft atomically inside the outbox commit transaction so a
             // failed/aborted media send never loses the durable draft.
             threadDrafts.removeValue(forKey: draftKey)
             threadDraftRevisions[draftKey, default: 0] &+= 1
         }
         let postClearRevision = threadDraftRevisions[draftKey] ?? 0
+        let capturedRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
 
         if !staged.isEmpty {
+            inFlightThreadAttachmentScopes.insert(draftKey)
+            defer { inFlightThreadAttachmentScopes.remove(draftKey) }
             var remaining = staged
             for (index, att) in staged.enumerated() {
                 let caption = (index == 0 && !text.isEmpty) ? text : nil
@@ -2688,13 +2722,15 @@ public final class MessengerStore {
                     captionPlain: caption,
                     filenameOverride: att.filename,
                     mentionOverrides: (index == 0 && !text.isEmpty) ? threadMentions : (userIds: [], mentionRoom: false),
-                    clearDraftIfMatches: (index == 0 && !rawThreadText.isEmpty) ? rawThreadText : nil
+                    clearDraftRev: (index == 0 && submittedThreadDraftRev > 0) ? submittedThreadDraftRev : nil
                 )
                 if ok {
                     remaining.removeFirst()
                     cleanupTempAttachmentIfNeeded(att)
                 } else {
-                    if self.sessionEpoch == capturedEpoch {
+                    if self.sessionEpoch == capturedEpoch,
+                       (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen
+                    {
                         let draftUnchanged = (threadDraftRevisions[draftKey] ?? 0) == postClearRevision
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         let restoreCaptionToComposer =
@@ -2907,30 +2943,17 @@ public final class MessengerStore {
                 ?? allNonArchivedRooms.first(where: { $0.id == roomId })
                 ?? rooms.first(where: { $0.id == roomId })
 
+            // Resolve a receipt target identically for BOTH selected and inactive rooms
+            // (active timeline -> `room.lastMessageId` -> cached `.sent` -> 1-page history fetch).
+            // Whenever a receipt target exists, let Rust's fenced `markRead` own clearing
+            // `is_marked_unread` so a newer manual unread mark is never bypassed.
+            var targetEventId: String?
             if roomId == selectedRoomId {
-                if timeline.contains(where: { $0.roomId == roomId && $0.sendState == .sent }) {
-                    // Let fenced `markRead` own clearing both `unreadCount` and `isMarkedUnread`.
-                    await markCurrentRoomReadIfNeeded(force: true)
-                    return
-                }
-                if (targetRoom?.unreadCount ?? 0) == 0 && (targetRoom?.isMarkedUnread ?? false) {
-                    try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
-                    guard sessionEpoch == capturedEpoch else { return }
-                    refreshCachedRooms(reconcileActiveRoomReadState: false)
-                    let refreshed = allJoinedRoomsById[roomId]
-                        ?? allNonArchivedRooms.first(where: { $0.id == roomId })
-                        ?? rooms.first(where: { $0.id == roomId })
-                    if let refreshed, refreshed.unreadCount == 0 && !refreshed.isMarkedUnread {
-                        onRoomMarkedRead?(roomId)
-                    }
-                }
-                return
+                targetEventId = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
             }
-
-            // Inactive room: resolve a receipt target (`lastMessageId` -> cached `.sent` -> 1-page
-            // history fetch). Whenever a receipt target exists, let Rust's fenced `markRead` own
-            // clearing `is_marked_unread` so a newer manual unread mark is never bypassed.
-            var targetEventId = targetRoom?.lastMessageId
+            if targetEventId == nil {
+                targetEventId = targetRoom?.lastMessageId
+            }
             if targetEventId == nil,
                let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 25)
             {
@@ -2950,6 +2973,10 @@ public final class MessengerStore {
                     threadRootId: nil
                 )
                 guard marked, sessionEpoch == capturedEpoch else { return }
+                if roomId == selectedRoomId {
+                    reconcileReadStateAfterMarkRead(roomId: roomId, ackedEventId: targetEventId)
+                    return
+                }
             } else if (targetRoom?.unreadCount ?? 0) == 0 && (targetRoom?.isMarkedUnread ?? false) {
                 try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
                 guard sessionEpoch == capturedEpoch else { return }
@@ -4574,11 +4601,12 @@ public final class MessengerStore {
         }
     }
 
-    private func persistDraft(roomId: String, text: String, mode: ComposerMode? = nil) {
+    @discardableResult
+    private func persistDraft(roomId: String, text: String, mode: ComposerMode? = nil) -> UInt64 {
         if let idx = rooms.firstIndex(where: { $0.id == roomId }) {
             rooms[idx].draftText = text.isEmpty ? nil : text
         }
-        guard let client else { return }
+        guard let client else { return 0 }
         let effectiveMode = mode ?? composerMode
         let replyId: String?
         let editingId: String?
@@ -4593,13 +4621,13 @@ public final class MessengerStore {
             replyId = nil
             editingId = target.id
         }
-        try? client.saveDraft(
+        return (try? client.saveDraft(
             roomUuid: roomId,
             text: text,
             replyToUuid: replyId,
             threadRootUuid: nil,
             editingUuid: editingId
-        )
+        )) ?? 0
     }
 
     private func flushPendingDraftNow() {

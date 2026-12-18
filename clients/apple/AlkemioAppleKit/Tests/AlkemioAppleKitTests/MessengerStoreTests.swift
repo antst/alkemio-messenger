@@ -273,14 +273,24 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func getThreadDraft(roomUuid: String, threadRootUuid: String) throws -> String? {
         storedThreadDrafts["\(roomUuid)|\(threadRootUuid)"]
     }
-    func saveThreadDraft(roomUuid: String, threadRootUuid: String, text: String) throws {
+    var draftRevSeq: UInt64 = 0
+    var savedDraftRevs: [String: UInt64] = [:]
+    var storedThreadDraftRevs: [String: UInt64] = [:]
+    func saveThreadDraft(roomUuid: String, threadRootUuid: String, text: String) throws -> UInt64 {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = "\(roomUuid)|\(threadRootUuid)"
         if trimmed.isEmpty {
             storedThreadDrafts.removeValue(forKey: key)
-        } else {
-            storedThreadDrafts[key] = text
+            storedThreadDraftRevs.removeValue(forKey: key)
+            return 0
         }
+        if storedThreadDrafts[key] == text, let existing = storedThreadDraftRevs[key] {
+            return existing
+        }
+        draftRevSeq &+= 1
+        storedThreadDrafts[key] = text
+        storedThreadDraftRevs[key] = draftRevSeq
+        return draftRevSeq
     }
     func clearThreadDraft(roomUuid: String, threadRootUuid: String) throws {
         storedThreadDrafts.removeValue(forKey: "\(roomUuid)|\(threadRootUuid)")
@@ -489,6 +499,11 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func resetVirtualContributorConversation(roomUuid: String) async throws {
         resetVCRooms.append(roomUuid)
         timelines[roomUuid] = []
+        let prefix = "\(roomUuid)|"
+        for key in Array(storedThreadDrafts.keys) where key.hasPrefix(prefix) {
+            storedThreadDrafts.removeValue(forKey: key)
+            storedThreadDraftRevs.removeValue(forKey: key)
+        }
     }
     func sendCallNotify(roomUuid: String, callId: String, joinToken: String, isVideo: Bool) async throws -> String {
         callNotifies.append((roomUuid, callId, joinToken, isVideo))
@@ -500,8 +515,16 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func restoreSession() async throws -> Bool { restoreResult }
     func retryOutboxItem(txnUuid: String) async throws {}
-    func saveDraft(roomUuid: String, text: String, replyToUuid: String?, threadRootUuid: String?, editingUuid: String?) throws {
+    func saveDraft(roomUuid: String, text: String, replyToUuid: String?, threadRootUuid: String?, editingUuid: String?) throws -> UInt64 {
         savedDrafts[roomUuid] = text
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            savedDraftRevs.removeValue(forKey: roomUuid)
+            return 0
+        }
+        draftRevSeq &+= 1
+        savedDraftRevs[roomUuid] = draftRevSeq
+        return draftRevSeq
     }
     func searchMessages(term: String, roomUuids: [String]?, limit: UInt32, nextBatch: String?) async throws -> FfiSearchResults {
         if let searchMessagesGate {
@@ -6483,8 +6506,9 @@ final class MessengerStoreTests: XCTestCase {
         try? await store.shutdown()
         XCTAssertNil(mockClient.storedThreadDrafts["room-a|evt-1"], "Pending thread draft must be evicted on room reset")
 
-        // Finding #2 & #6: Media submit passes `clearDraftIfMatches` for caption and does NOT
-        // pre-delete the durable thread draft in SQLite before `sendMediaFile` runs!
+        // Finding #1, #2, #3: Media submit captures monotonic `clearDraftRev`, reopening a thread
+        // while attachment send is in flight does NOT resurrect the submitted caption from SQLite,
+        // and a stale failed send from before room reset NEVER overwrites a post-reset draft!
         let tempMedia = FileManager.default.temporaryDirectory
             .appendingPathComponent("wpm3b-test-\(UUID().uuidString).txt")
         try? Data("hello".utf8).write(to: tempMedia)
@@ -6494,7 +6518,8 @@ final class MessengerStoreTests: XCTestCase {
         store.stageAttachments(urls: [tempMedia], targetRoomId: "room-a")
         store.onComposerTextChanged("Caption to clear atomically")
         await store.submitComposerMessage()
-        XCTAssertEqual(mockClient.sentMediaRequests.last?.clearDraftIfMatches, "Caption to clear atomically")
+        XCTAssertEqual(mockClient.sentMediaRequests.last?.clearDraftRev, mockClient.savedDraftRevs["room-a"])
+        XCTAssertNotNil(mockClient.sentMediaRequests.last?.clearDraftRev)
 
         mockClient.storedThreadDrafts["room-a|evt-1"] = "Durable thread caption"
         store.openThread(rootMessageId: "evt-1")
@@ -6506,13 +6531,48 @@ final class MessengerStoreTests: XCTestCase {
             await store.sendThreadReply()
         }
         await mediaSendGate.waitUntilEntered()
-        // While `sendMediaFile` is in flight, the durable SQLite thread draft MUST still be intact
-        // (Rust consumes it atomically via `clearDraftIfMatches` inside the outbox commit transaction)!
+        // While `sendMediaFile` is in flight:
+        // (a) Durable SQLite thread draft stays intact until Rust commits outbox.
         XCTAssertEqual(mockClient.storedThreadDrafts["room-a|evt-1"], "Durable thread caption")
+        // (b) Closing & reopening the thread MUST NOT resurrect the in-flight caption from SQLite (#2)!
+        store.toggleInspector(.none)
+        store.openThread(rootMessageId: "evt-1")
+        XCTAssertEqual(store.threadComposerText, "", "Reopening thread mid-send must not resurrect submitted caption")
         mockClient.sendMediaGate = nil
         await mediaSendGate.release()
         await threadMediaTask.value
-        XCTAssertEqual(mockClient.sentMediaRequests.last?.clearDraftIfMatches, "Durable thread caption")
+        XCTAssertEqual(mockClient.sentMediaRequests.last?.clearDraftRev, mockClient.storedThreadDraftRevs["room-a|evt-1"])
+
+        // Finding #3: Stale failed thread media send from before room reset must NOT restore draft!
+        mockClient.storedThreadDrafts["room-a|evt-1"] = "Pre-reset failed caption"
+        store.toggleInspector(.none)
+        store.openThread(rootMessageId: "evt-1")
+        store.stageAttachments(urls: [tempMedia], targetRoomId: "room-a", threadRootId: "evt-1")
+        let preResetGate = AsyncGate()
+        mockClient.sendMediaGate = preResetGate
+        mockClient.sendMediaError = FfiError.Network(message: "pre-reset failure")
+        defer { Task { await preResetGate.release() } }
+        let preResetSendTask = Task {
+            await store.sendThreadReply()
+        }
+        await preResetGate.waitUntilEntered()
+        _ = await store.resetVirtualContributorConversation(roomId: "room-a")
+        store.openThread(rootMessageId: "evt-1")
+        mockClient.sendMediaGate = nil
+        await preResetGate.release()
+        await preResetSendTask.value
+        mockClient.sendMediaError = nil
+        XCTAssertEqual(store.threadComposerText, "", "Stale pre-reset failure must not restore draft into reset room")
+
+        // Finding #5: Sidebar Mark as Read on a SELECTED unread room with a cold/empty timeline
+        // resolves `room.lastMessageId` identically to an inactive room!
+        mockClient.rooms[0].unreadCount = 2
+        mockClient.rooms[0].lastMessageId = "evt-a-cold-latest"
+        mockClient.timelines["room-a"] = []
+        store.selectRoom("room-a")
+        store.refreshCachedRooms()
+        await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
+        XCTAssertTrue(mockClient.markedReadCalls.contains(where: { $0.roomId == "room-a" && $0.eventId == "evt-a-cold-latest" }))
 
         // 4. Forward message (5.7): forwards sent messages and rejects redacted/unsent.
         let fwdOk = await store.forwardMessage(sentMsg, to: "room-b")

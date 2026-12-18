@@ -24,16 +24,22 @@ public struct TimelineView: View {
     @State private var visibleTailMessageId: String?
     @State private var hasCompletedInitialPositioningForRoomId: String?
     @State private var snappedUnreadDividerForRoomId: String?
+    private struct RowFrameMetrics: Equatable {
+        let minY: CGFloat
+        let height: CGFloat
+    }
+
     private struct PaginationAnchor: Equatable {
         let roomId: String
         let messageId: String
+        let initialFirstMessageId: String?
         let capturedMinY: CGFloat
         let anchorUnitY: CGFloat
     }
 
-    private struct VisibleRowMinYPreferenceKey: PreferenceKey {
-        static let defaultValue: [String: CGFloat] = [:]
-        static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
+    private struct VisibleRowFramePreferenceKey: PreferenceKey {
+        static let defaultValue: [String: RowFrameMetrics] = [:]
+        static func reduce(value: inout [String: RowFrameMetrics], nextValue: () -> [String: RowFrameMetrics]) {
             value.merge(nextValue(), uniquingKeysWith: { _, new in new })
         }
     }
@@ -42,7 +48,7 @@ public struct TimelineView: View {
     /// pagination so prepending earlier messages preserves exact offset without jumping — and
     /// cancels the restore if the user scrolls while the fetch is in flight.
     @State private var visibleRowIds: Set<String> = []
-    @State private var visibleRowMinY: [String: CGFloat] = [:]
+    @State private var visibleRowFrames: [String: RowFrameMetrics] = [:]
     @State private var scrollViewportHeight: CGFloat = 0
     @State private var paginationAnchor: PaginationAnchor?
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
@@ -408,9 +414,10 @@ public struct TimelineView: View {
                         .background {
                             if store.historyNextBatch != nil {
                                 GeometryReader { geo in
+                                    let frame = geo.frame(in: .named(Self.timelineScrollSpace))
                                     Color.clear.preference(
-                                        key: VisibleRowMinYPreferenceKey.self,
-                                        value: [row.id: geo.frame(in: .named(Self.timelineScrollSpace)).minY]
+                                        key: VisibleRowFramePreferenceKey.self,
+                                        value: [row.id: RowFrameMetrics(minY: frame.minY, height: frame.height)]
                                     )
                                 }
                             }
@@ -462,14 +469,15 @@ public struct TimelineView: View {
                         }
                 }
             )
-            .onPreferenceChange(VisibleRowMinYPreferenceKey.self) { frames in
-                visibleRowMinY = frames
+            .onPreferenceChange(VisibleRowFramePreferenceKey.self) { frames in
+                visibleRowFrames = frames
                 if let anchor = paginationAnchor,
                    anchor.roomId == room.id,
-                   let currentMinY = frames[anchor.messageId],
-                   abs(currentMinY - anchor.capturedMinY) > 12
+                   store.timeline.first?.id == anchor.initialFirstMessageId,
+                   let currentMetrics = frames[anchor.messageId],
+                   abs(currentMetrics.minY - anchor.capturedMinY) > 12
                 {
-                    // Reader scrolled while the older page was fetching: cancel restore.
+                    // Reader scrolled before the older page prepended: cancel restore.
                     paginationAnchor = nil
                 }
             }
@@ -479,13 +487,13 @@ public struct TimelineView: View {
                 pendingDeleteTarget = nil
                 paginationAnchor = nil
                 visibleRowIds.removeAll()
-                visibleRowMinY.removeAll()
+                visibleRowFrames.removeAll()
             }
             .onChange(of: store.sessionEpoch) { _, _ in
                 pendingDeleteTarget = nil
                 paginationAnchor = nil
                 visibleRowIds.removeAll()
-                visibleRowMinY.removeAll()
+                visibleRowFrames.removeAll()
             }
             .onChange(of: store.timeline.first?.id) { _, newFirstId in
                 guard let anchor = paginationAnchor,
@@ -626,22 +634,23 @@ public struct TimelineView: View {
               !store.isLoadingHistory
         else { return }
         let candidateRow = store.timeline.first { item in
-            visibleRowIds.contains(item.id) && (visibleRowMinY[item.id] ?? -1) >= 0
+            visibleRowIds.contains(item.id) && (visibleRowFrames[item.id]?.minY ?? -1) >= 0
         } ?? store.timeline.first { item in
             visibleRowIds.contains(item.id)
         }
         if let candidateRow {
-            let minY = visibleRowMinY[candidateRow.id] ?? 0
-            let unitY: CGFloat
-            if scrollViewportHeight > 1 {
-                unitY = min(max(minY / scrollViewportHeight, 0.0), 0.9)
-            } else {
-                unitY = 0.0
-            }
+            let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0)
+            // SwiftUI's `scrollTo(id, anchor: UnitPoint(x: 0.5, y: u))` places the row's top at
+            // `u * (viewportHeight - rowHeight)`, so solve for `u` to preserve exact `minY`.
+            let denominator = scrollViewportHeight - metrics.height
+            let unitY: CGFloat = denominator > 1
+                ? min(max(metrics.minY / denominator, 0.0), 1.0)
+                : 0.0
             paginationAnchor = PaginationAnchor(
                 roomId: roomId,
                 messageId: candidateRow.id,
-                capturedMinY: minY,
+                initialFirstMessageId: store.timeline.first?.id,
+                capturedMinY: metrics.minY,
                 anchorUnitY: unitY
             )
         } else {
