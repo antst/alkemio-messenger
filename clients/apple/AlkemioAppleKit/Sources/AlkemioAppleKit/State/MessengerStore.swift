@@ -1807,22 +1807,15 @@ public final class MessengerStore {
 
     /// Returned by `hydrateRoomHistory(paginateOlder: true)` when this request's persisted rows
     /// prepended and survived in the committed timeline snapshot, carrying both the one-shot
-    /// `paginationRestoreGeneration`, the qualifying row IDs, and the newest prepended row ID so
-    /// the view can revalidate survival right before `scrollTo` and restore either a server-row
-    /// anchor or a `.prependBoundary` fallback.
+    /// `paginationRestoreGeneration` and the qualifying row IDs so the view can revalidate
+    /// survival right before `scrollTo` and during pre-settlement height refinement.
     public struct PaginationRestoreToken: Equatable, Sendable {
         public let generation: UInt64
         public let qualifyingRowIds: Set<String>
-        public let newestPrependedRowId: String?
 
-        public init(
-            generation: UInt64,
-            qualifyingRowIds: Set<String>,
-            newestPrependedRowId: String? = nil
-        ) {
+        public init(generation: UInt64, qualifyingRowIds: Set<String>) {
             self.generation = generation
             self.qualifyingRowIds = qualifyingRowIds
-            self.newestPrependedRowId = newestPrependedRowId
         }
     }
 
@@ -1846,8 +1839,6 @@ public final class MessengerStore {
         }
 
         let preFetchGen = paginationPrependGeneration
-        let preFetchIds = Set(timeline.map(\.id))
-        let preFetchPinnedId = pinnedSearchMessage?.id
 
         do {
             let page = try await client.fetchRoomHistory(
@@ -1882,19 +1873,10 @@ public final class MessengerStore {
                 updatedIds.contains(id) && (prependGenerationByItemId[id] ?? 0) > preFetchGen
             })
             guard !qualifyingIds.isEmpty else { return nil }
-            let pinnedId = preFetchPinnedId ?? pinnedSearchMessage?.id
-            let updatedBase = pinnedId == nil ? updated : updated.filter { $0.id != pinnedId }
-            let firstSurvivingIdx = updatedBase.firstIndex { item in
-                preFetchIds.contains(item.id)
-                    || (item.localEchoId.map { preFetchIds.contains($0) } ?? false)
-            }
-            let leadingPrefix = updatedBase.prefix(firstSurvivingIdx ?? updatedBase.count)
-            let newestLeadingPrependedRowId = leadingPrefix.last(where: { qualifyingIds.contains($0.id) })?.id
             paginationRestoreGeneration &+= 1
             return PaginationRestoreToken(
                 generation: paginationRestoreGeneration,
-                qualifyingRowIds: qualifyingIds,
-                newestPrependedRowId: newestLeadingPrependedRowId
+                qualifyingRowIds: qualifyingIds
             )
         } catch {
             guard self.sessionEpoch == capturedEpoch,

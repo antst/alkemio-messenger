@@ -8338,18 +8338,34 @@ final class MessengerStoreTests: XCTestCase {
             ".failed row must NOT be eligible as a pagination anchor"
         )
 
-        // Round 54/55 Finding #2: Clipped `-64pt` tall fallback row (height 1200, viewport 600)
-        // preserves `-64pt` via its own 1pt anchor, `resolveSurvivingAnchorMessageId` follows
-        // confirmed local echoes via `localEchoId`, and `.prependBoundary` targets
-        // `rowBottomAnchorId(newestPrependedRowId)` only if the fallback row disappears.
-        let clippedTallFallback = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+        // Round 56 Finding #1: Clipped `-64pt` tall fallback row (620pt -> 590pt after upload
+        // footer removal in a 600pt viewport) triggers `shouldReResolveAnchorForHeightChange` and
+        // re-resolves to exact `-64.0pt` (instead of landing at `-34pt`).
+        let initialUploadTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
             rowId: "confirmedEcho",
             rowMinY: -64,
-            rowHeight: 1200,
+            rowHeight: 620,
             viewportHeight: 600
         )
-        XCTAssertEqual(clippedTallFallback.scrollTargetId, "confirmedEcho")
-        XCTAssertEqual(clippedTallFallback.expectedMinY, -64.0, accuracy: 0.0001)
+        let isTopTarget = initialUploadTarget.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId("confirmedEcho")
+        XCTAssertFalse(isTopTarget)
+        XCTAssertTrue(
+            DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+                isTopEdgeTarget: isTopTarget,
+                usedRowHeight: 620,
+                measuredRowHeight: 590,
+                usedViewportHeight: 600,
+                currentViewportHeight: 600
+            ),
+            "Removing a 30pt upload footer on a clipped bottom-edge fallback row MUST re-resolve"
+        )
+        let reResolvedUploadTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "confirmedEcho",
+            rowMinY: -64,
+            rowHeight: 590,
+            viewportHeight: 600
+        )
+        XCTAssertEqual(reResolvedUploadTarget.expectedMinY, -64.0, accuracy: 0.0001)
         XCTAssertEqual(
             DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
                 "localEcho",
@@ -8357,21 +8373,32 @@ final class MessengerStoreTests: XCTestCase {
             ),
             "confirmedEcho"
         )
-        let boundaryTarget = DeferredScrollAdjustmentGuard.resolvePrependBoundaryTarget(
-            newestPrependedRowId: "newest-prepended",
-            boundaryMinY: 121,
-            viewportHeight: 601
-        )
-        XCTAssertEqual(
-            boundaryTarget.scrollTargetId,
-            DeferredScrollAdjustmentGuard.rowBottomAnchorId("newest-prepended")
-        )
-        XCTAssertEqual(boundaryTarget.anchorUnitY, 120.0 / 600.0, accuracy: 0.0001)
-        XCTAssertEqual(boundaryTarget.expectedMinY, 120.0, accuracy: 0.0001)
 
-        // Round 54/55 Finding #4: Observed native scroll offset changes ignore both an event-first
-        // prepend (`contentHeight` changed) AND a window/keyboard resize clamp (`viewportHeight`
-        // changed), while detecting VoiceOver/accessibility scroll at stable `(contentHeight, viewportHeight)`.
+        // Round 56 Finding #2: Multi-candidate fallback resolution falls back to the next
+        // surviving visible row at its exact `capturedMinY` when the primary row is canceled,
+        // and returns `nil` (no clamped boundary jump) when all captured rows disappeared.
+        let fallbackCandidates: [(id: String, minY: CGFloat)] = [
+            ("canceled-upload", -64),
+            ("localEcho", 556),
+        ]
+        let survivingMatch = DeferredScrollAdjustmentGuard.resolveFirstSurvivingFallbackCandidate(
+            candidates: fallbackCandidates,
+            messageId: \.id,
+            in: [rowOlder, rowConfirmedEcho]
+        )
+        XCTAssertEqual(survivingMatch?.resolvedId, "confirmedEcho")
+        XCTAssertEqual(survivingMatch?.candidate.minY ?? 0, 556, accuracy: 0.0001)
+        let noSurvivingMatch = DeferredScrollAdjustmentGuard.resolveFirstSurvivingFallbackCandidate(
+            candidates: [(id: "canceled-upload", minY: CGFloat(-64))],
+            messageId: \.id,
+            in: [rowOlder]
+        )
+        XCTAssertNil(noSurvivingMatch, "When sole clipped fallback row is canceled, return nil with no clamped jump")
+
+        // Round 56 Finding #3 & #4: Observed native scroll offset changes ignore same-pass
+        // event-first prepends (`contentHeight` changed) AND resize clamps (`viewportHeight`
+        // changed), while detecting VoiceOver/accessibility scroll after a live append updates
+        // the layout baseline (`contentHeight` synced -> stable `(contentHeight, viewportHeight)`).
         XCTAssertFalse(
             DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
                 isObservingPaginationScroll: false,
@@ -8407,46 +8434,41 @@ final class MessengerStoreTests: XCTestCase {
             ),
             "Viewport resize clamp changes viewportHeight and must NOT false-cancel pagination restore"
         )
+        // After an offset-neutral live append syncs `previousContentHeight` from 1500 -> 1700,
+        // the next VoiceOver scroll at offset 320 -> 480 sees stable `(1700, 600)` and cancels.
         XCTAssertTrue(
             DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
                 isObservingPaginationScroll: true,
                 previousOffsetY: 320,
                 currentOffsetY: 480,
-                previousContentHeight: 1500,
-                currentContentHeight: 1500,
+                previousContentHeight: 1700,
+                currentContentHeight: 1700,
                 previousViewportHeight: 600,
                 currentViewportHeight: 600
             ),
-            "VoiceOver/accessibility scroll after prepend (stable contentHeight & viewportHeight, offset changed) MUST cancel pagination restore"
+            "VoiceOver/accessibility scroll after synced live append MUST cancel pagination restore"
         )
 
-        // Round 55 Finding #3: Interleaved older page `[pending A, pending B] -> [page X, pending A, page Y, pending B]`
-        // must set `PaginationRestoreToken.newestPrependedRowId == "page-X"` (strictly from the
-        // leading prefix before the first surviving row, NEVER `"page-Y"`!).
-        let pendingA = makeRow("pending-A", 200, .localEcho, nil, serverTsObserved: false)
-        let pendingB = makeRow("pending-B", 400, .localEcho, nil, serverTsObserved: false)
-        let pageX = makeRow("page-X", 100, .sent, nil, serverTsObserved: true)
-        let pageY = makeRow("page-Y", 300, .sent, nil, serverTsObserved: true)
-        mockClient.timelines["room-a"] = [pendingA, pendingB]
-        store.selectRoom("room-b")
-        store.selectRoom("room-a")
-        mockClient.historyPages["room-a", default: [:]][nil] = FfiTimelinePage(
-            items: [],
-            nextBatch: "tok-r55-interleaved",
-            persistedMainItemIds: []
+        // Round 56 Finding #4: Pre-prepend `.serverRow` displacement check ignores resize clamps
+        // (e.g. 80pt minY shift paired with 80pt viewportHeight change) and cancels on > 12pt
+        // displacement when viewportHeight is unchanged.
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.shouldCancelServerAnchorForPrePrependDisplacement(
+                capturedMinY: 200,
+                currentMinY: 280,
+                capturedViewportHeight: 600,
+                currentViewportHeight: 680
+            ),
+            "80pt minY move paired with 80pt viewport resize must NOT cancel .serverRow anchor"
         )
-        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: false)
-        mockClient.timelines["room-a"] = [pageX, pendingA, pageY, pendingB]
-        mockClient.historyPages["room-a", default: [:]]["tok-r55-interleaved"] = FfiTimelinePage(
-            items: [pageX, pageY],
-            nextBatch: nil,
-            persistedMainItemIds: ["page-X", "page-Y"]
-        )
-        let interleavedToken = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertEqual(
-            interleavedToken?.newestPrependedRowId,
-            "page-X",
-            "newestPrependedRowId must come strictly from the leading prefix before the first surviving row"
+        XCTAssertTrue(
+            DeferredScrollAdjustmentGuard.shouldCancelServerAnchorForPrePrependDisplacement(
+                capturedMinY: 200,
+                currentMinY: 220,
+                capturedViewportHeight: 600,
+                currentViewportHeight: 600
+            ),
+            "> 12pt minY move at unchanged viewportHeight MUST cancel .serverRow anchor"
         )
 
         // Round 46/47/48: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
@@ -8493,7 +8515,6 @@ final class MessengerStoreTests: XCTestCase {
             "hydrateRoomHistory must increment paginationRestoreGeneration ONCE when THIS request's rows prepended"
         )
         XCTAssertEqual(editsOnlyRestoreToken?.qualifyingRowIds, ["extra-older-r46"])
-        XCTAssertEqual(editsOnlyRestoreToken?.newestPrependedRowId, "extra-older-r46")
         XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEditsOnly + 1)
 
         // Round 46/47 Finding #2: Page with displayable `page.items` but empty `persistedMainItemIds: []`
