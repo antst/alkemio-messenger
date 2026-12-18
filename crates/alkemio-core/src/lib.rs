@@ -27,7 +27,7 @@ use alkemio_graphql::AlkemioGraphqlClient;
 use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
 use alkemio_store::{
     EditRefreshCommitOutcome, FullyReadRecheckCommitOutcome, LocalEditOutcome, LocalStore,
-    PendingEditRefresh, ReconcileCommitOutcome,
+    OutboxDraftClear, PendingEditRefresh, ReconcileCommitOutcome,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
@@ -99,6 +99,10 @@ pub struct EnqueueMediaRequest {
     pub is_voice_note: bool,
     pub reply_to: Option<MessageId>,
     pub thread_root: Option<MessageId>,
+    /// When set, atomically deletes the matching room or thread draft (`WHERE text = ?`) inside
+    /// the same SQLite transaction as the outbox/echo insert, preserving any newer concurrent
+    /// draft edits and leaving forwarding destinations untouched when `None`.
+    pub clear_draft_if_matches: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,10 +205,36 @@ struct TransferCancelGuard {
     map: ActiveTransfers,
     keys: Vec<String>,
     attempt: u64,
+    tx: watch::Sender<bool>,
+}
+
+impl TransferCancelGuard {
+    /// Atomically verifies under `self.map`'s mutex that no cancellation was signalled AND removes
+    /// all keys from `self.map` before releasing the lock. Returns `true` iff this transfer
+    /// cleanly entered the irreversible phase (so any concurrent or subsequent
+    /// `cancel_media_transfer` sees no registration and returns `Ok(false)`), or `false` if a
+    /// cancellation already won the lock and returned `Ok(true)`.
+    fn try_commit_irreversible(&mut self) -> bool {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let was_cancelled = *self.tx.borrow();
+        for key in &self.keys {
+            if let Some(entries) = guard.get_mut(key) {
+                entries.retain(|(att, _)| *att != self.attempt);
+                if entries.is_empty() {
+                    guard.remove(key);
+                }
+            }
+        }
+        self.keys.clear();
+        !was_cancelled
+    }
 }
 
 impl Drop for TransferCancelGuard {
     fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
         if let Ok(mut guard) = self.map.lock() {
             for key in &self.keys {
                 if let Some(entries) = guard.get_mut(key) {
@@ -240,6 +270,7 @@ fn register_media_transfer(
             map: rt.active_transfers.clone(),
             keys,
             attempt,
+            tx,
         },
     )
 }
@@ -2911,9 +2942,18 @@ impl MessengerEngine {
         thread_root: Option<MessageId>,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
-        self.enqueue_text_message_on(&rt, room_id, body, reply_to, thread_root, true)
+        self.enqueue_text_message_on(
+            &rt,
+            room_id,
+            body,
+            reply_to,
+            thread_root,
+            OutboxDraftClear::Scope,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_text_message_on(
         &self,
         rt: &ActiveRuntime,
@@ -2921,7 +2961,8 @@ impl MessengerEngine {
         mut body: MessageBody,
         reply_to: Option<MessageId>,
         thread_root: Option<MessageId>,
-        clear_draft: bool,
+        draft_clear: OutboxDraftClear<'_>,
+        require_unredacted_source: Option<(RoomId, MessageId)>,
     ) -> DomainResult<OutboxItem> {
         if body.html.is_none() {
             body.html = format_message_markdown(&body.plain);
@@ -2970,9 +3011,18 @@ impl MessengerEngine {
             created_at_ms: now,
         };
 
-        rt.store
-            .enqueue_outbox_with_echo(&item, &echo, clear_draft)?;
+        let main_draft_cleared = rt.store.enqueue_outbox_with_echo_options(
+            &item,
+            &echo,
+            draft_clear,
+            require_unredacted_source,
+        )?;
 
+        if main_draft_cleared
+            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+        {
+            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+        }
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
         self.outbox_notify.notify_one();
@@ -2985,13 +3035,14 @@ impl MessengerEngine {
         req: EnqueueMediaRequest,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
-        self.enqueue_media_message_on(&rt, req).await
+        self.enqueue_media_message_on(&rt, req, None).await
     }
 
     async fn enqueue_media_message_on(
         &self,
-        rt: &ActiveRuntime,
+        rt: &Arc<ActiveRuntime>,
         req: EnqueueMediaRequest,
+        require_unredacted_source: Option<(RoomId, MessageId)>,
     ) -> DomainResult<OutboxItem> {
         let now = now_ms();
         let txn_id = Uuid::new_v4();
@@ -3003,82 +3054,105 @@ impl MessengerEngine {
         let store_clone = rt.store.clone();
         let actor_id = rt.actor_id;
         let room_id = req.room_id;
-        let item = tokio::task::spawn_blocking(move || -> DomainResult<OutboxItem> {
-            let _file_lock = store_clone.lock_outbox_media()?;
-            let staged_path = store_clone.stage_outbox_media(txn_id, &req.local_path)?;
+        let clear_draft_if_matches = req.clear_draft_if_matches;
+        let (item, main_draft_cleared) =
+            tokio::task::spawn_blocking(move || -> DomainResult<(OutboxItem, bool)> {
+                let _file_lock = store_clone.lock_outbox_media()?;
+                let staged_path = store_clone.stage_outbox_media(txn_id, &req.local_path)?;
 
-            let placeholder_media = MediaAttachment {
-                mxc_uri: format!("local://{staged_path}"),
-                filename: Some(req.filename.clone()),
-                mime_type: Some(req.mime_type.clone()),
-                size_bytes: None,
-                width: None,
-                height: None,
-                duration_ms: None,
-                thumbnail_mxc_uri: None,
-            };
-            let echo_content = media_content_for_mime(
-                &req.mime_type,
-                req.is_voice_note,
-                req.caption.clone(),
-                placeholder_media,
-            );
+                let placeholder_media = MediaAttachment {
+                    mxc_uri: format!("local://{staged_path}"),
+                    filename: Some(req.filename.clone()),
+                    mime_type: Some(req.mime_type.clone()),
+                    size_bytes: None,
+                    width: None,
+                    height: None,
+                    duration_ms: None,
+                    thumbnail_mxc_uri: None,
+                };
+                let echo_content = media_content_for_mime(
+                    &req.mime_type,
+                    req.is_voice_note,
+                    req.caption.clone(),
+                    placeholder_media,
+                );
 
-            let sender_seed = actor_id.0.to_string();
-            let echo = TimelineItem {
-                id: echo_id,
-                matrix_event_id: format!("${}", echo_id.0),
-                room_id,
-                sender_id: actor_id,
-                sender_name: None,
-                sender_avatar_mxc: None,
-                sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
-                sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
-                timestamp_ms: now,
-                content: echo_content,
-                is_edited: false,
-                reply_to: req.reply_to.map(|target| alkemio_domain::ReplyPreview {
-                    target_message_id: target,
+                let sender_seed = actor_id.0.to_string();
+                let echo = TimelineItem {
+                    id: echo_id,
+                    matrix_event_id: format!("${}", echo_id.0),
+                    room_id,
                     sender_id: actor_id,
                     sender_name: None,
-                    snippet: String::new(),
-                }),
-                thread_root_id: req.thread_root,
-                thread_summary: None,
-                reactions: Vec::new(),
-                send_state: SendState::LocalEcho,
-            };
+                    sender_avatar_mxc: None,
+                    sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
+                    sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
+                    timestamp_ms: now,
+                    content: echo_content,
+                    is_edited: false,
+                    reply_to: req.reply_to.map(|target| alkemio_domain::ReplyPreview {
+                        target_message_id: target,
+                        sender_id: actor_id,
+                        sender_name: None,
+                        snippet: String::new(),
+                    }),
+                    thread_root_id: req.thread_root,
+                    thread_summary: None,
+                    reactions: Vec::new(),
+                    send_state: SendState::LocalEcho,
+                };
 
-            let item = OutboxItem {
-                txn_id,
-                room_id,
-                local_echo_id: echo_id,
-                payload: OutboxPayload::Media {
-                    local_path: staged_path.clone(),
-                    filename: req.filename,
-                    mime_type: req.mime_type,
-                    caption: req.caption,
-                    is_voice_note: req.is_voice_note,
-                    reply_to: req.reply_to,
-                    thread_root: req.thread_root,
-                    uploaded_mxc: None,
-                    uploaded_size: None,
-                },
-                state: OutboxState::Pending,
-                attempts: 0,
-                last_error: None,
-                created_at_ms: now,
-            };
+                let item = OutboxItem {
+                    txn_id,
+                    room_id,
+                    local_echo_id: echo_id,
+                    payload: OutboxPayload::Media {
+                        local_path: staged_path.clone(),
+                        filename: req.filename,
+                        mime_type: req.mime_type,
+                        caption: req.caption,
+                        is_voice_note: req.is_voice_note,
+                        reply_to: req.reply_to,
+                        thread_root: req.thread_root,
+                        uploaded_mxc: None,
+                        uploaded_size: None,
+                    },
+                    state: OutboxState::Pending,
+                    attempts: 0,
+                    last_error: None,
+                    created_at_ms: now,
+                };
 
-            if let Err(err) = store_clone.enqueue_outbox_with_echo(&item, &echo, false) {
-                store_clone.remove_staged_outbox_media(&staged_path);
-                return Err(err);
+                let draft_policy = match clear_draft_if_matches.as_deref() {
+                    Some(expected) => OutboxDraftClear::IfMatches(expected),
+                    None => OutboxDraftClear::None,
+                };
+                match store_clone.enqueue_outbox_with_echo_options(
+                    &item,
+                    &echo,
+                    draft_policy,
+                    require_unredacted_source,
+                ) {
+                    Ok(cleared) => Ok((item, cleared)),
+                    Err(err) => {
+                        store_clone.remove_staged_outbox_media(&staged_path);
+                        Err(err)
+                    }
+                }
+            })
+            .await
+            .map_err(|e| DomainError::Storage(format!("stage media task failed: {e}")))??;
+
+        if main_draft_cleared {
+            let active_guard = self.runtime.read().await;
+            if active_guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, rt))
+                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            {
+                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
             }
-            Ok(item)
-        })
-        .await
-        .map_err(|e| DomainError::Storage(format!("stage media task failed: {e}")))??;
-
+        }
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
         self.outbox_notify.notify_one();
@@ -3095,6 +3169,7 @@ impl MessengerEngine {
         target_room_id: RoomId,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
+        let source_ref = Some((source_room_id, message_id));
         if rt.store.is_event_redacted(source_room_id, message_id)? {
             return Err(DomainError::InvalidConfig(
                 "cannot forward redacted or call events".into(),
@@ -3123,15 +3198,39 @@ impl MessengerEngine {
             MessageContent::Text(mut body) => {
                 body.mentions = Mentions::default();
                 self.ensure_same_runtime(&rt).await?;
-                self.enqueue_text_message_on(&rt, target_room_id, body, None, None, false)
+                self.enqueue_text_message_on(
+                    &rt,
+                    target_room_id,
+                    body,
+                    None,
+                    None,
+                    OutboxDraftClear::None,
+                    source_ref,
+                )
             }
             MessageContent::Image { caption, media } => {
-                self.forward_media_on(&rt, target_room_id, media, caption, "image/png", false)
-                    .await
+                self.forward_media_on(
+                    &rt,
+                    source_ref,
+                    target_room_id,
+                    media,
+                    caption,
+                    "image/png",
+                    false,
+                )
+                .await
             }
             MessageContent::Video { caption, media } => {
-                self.forward_media_on(&rt, target_room_id, media, caption, "video/mp4", false)
-                    .await
+                self.forward_media_on(
+                    &rt,
+                    source_ref,
+                    target_room_id,
+                    media,
+                    caption,
+                    "video/mp4",
+                    false,
+                )
+                .await
             }
             MessageContent::Audio {
                 caption,
@@ -3140,6 +3239,7 @@ impl MessengerEngine {
             } => {
                 self.forward_media_on(
                     &rt,
+                    source_ref,
                     target_room_id,
                     media,
                     caption,
@@ -3151,6 +3251,7 @@ impl MessengerEngine {
             MessageContent::File { caption, media } => {
                 self.forward_media_on(
                     &rt,
+                    source_ref,
                     target_room_id,
                     media,
                     caption,
@@ -3165,9 +3266,11 @@ impl MessengerEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn forward_media_on(
         &self,
         rt: &Arc<ActiveRuntime>,
+        source_ref: Option<(RoomId, MessageId)>,
         target_room_id: RoomId,
         media: MediaAttachment,
         mut caption: Option<MessageBody>,
@@ -3200,7 +3303,9 @@ impl MessengerEngine {
                 is_voice_note,
                 reply_to: None,
                 thread_root: None,
+                clear_draft_if_matches: None,
             },
+            source_ref,
         )
         .await
     }
@@ -3706,6 +3811,13 @@ impl MessengerEngine {
         thread_root: Option<MessageId>,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
+        // Capture the local `marked_unread_rev` BEFORE issuing HTTP so a delayed `mark_read`
+        // acknowledgement can never erase a newer manual "Mark as Unread" toggle.
+        let marked_unread_rev = if thread_root.is_none() {
+            Some(rt.store.room_marked_unread_rev(room_id)?)
+        } else {
+            None
+        };
         rt.matrix
             .mark_read(room_id, event_id, private, thread_root)
             .await?;
@@ -3724,7 +3836,12 @@ impl MessengerEngine {
                 .unwrap_or(event_id);
             if rt
                 .store
-                .set_room_fully_read(room_id, confirmed_id, Some(event_id))?
+                .set_room_fully_read_fenced(
+                    room_id,
+                    confirmed_id,
+                    Some(event_id),
+                    marked_unread_rev,
+                )?
                 .is_some()
             {
                 // Fence room-list broadcast against account replacement (`Arc::ptr_eq`) so a
@@ -7027,18 +7144,16 @@ async fn dispatch_outbox_item(
                     } else {
                         upload_fut.await.map_err(non_retryable)?
                     };
-                    // Final cancel check BEFORE crossing into the irreversible `PUT /send/{txn}`
-                    // phase: if the user pressed Cancel right as the last upload byte completed,
-                    // abort cleanly without sending the Matrix event.
-                    if let Some((ref cancel_rx, _)) = upload_cancel
-                        && *cancel_rx.borrow()
+                    // Atomically verify under `active_transfers`'s mutex that no cancellation won
+                    // the lock AND unregister all keys BEFORE persisting `uploaded_mxc` and
+                    // entering the irreversible `PUT /send/{txn}` phase. This guarantees that
+                    // `cancel_media_transfer` can NEVER return `Ok(true)` while the worker still
+                    // proceeds to `PUT /send`.
+                    if let Some((_, mut cancel_guard)) = upload_cancel.take()
+                        && !cancel_guard.try_commit_irreversible()
                     {
                         return Err(OutboxDispatchFailure::Cancelled);
                     }
-                    // Drop the cancellation registration BEFORE persisting `uploaded_mxc` and
-                    // entering `PUT /send/{txn}` so subsequent `cancel_media_transfer` returns
-                    // `Ok(false)` instead of racing an in-flight Matrix event send.
-                    drop(upload_cancel.take());
                     done_guard.finish(sz, Some(sz));
 
                     let persisted_payload = OutboxPayload::Media {
@@ -8802,5 +8917,45 @@ mod tests {
         room.active_call_memberships
             .retain(|m| m.actor_id != caller_id);
         assert!(!is_incoming_call_active_in_room(&matching_ref_ring, &room));
+    }
+
+    #[test]
+    fn transfer_cancel_guard_commit_is_atomic_against_cancellation() {
+        let map: ActiveTransfers = Arc::new(StdMutex::new(HashMap::new()));
+        let (tx1, _rx1) = watch::channel(false);
+        map.lock()
+            .unwrap()
+            .insert("echo-1".into(), vec![(1, tx1.clone())]);
+        let mut guard1 = TransferCancelGuard {
+            map: map.clone(),
+            keys: vec!["echo-1".into()],
+            attempt: 1,
+            tx: tx1,
+        };
+        // Case A: worker commits irreversible BEFORE cancel -> commit returns true and map is empty
+        // so any subsequent cancel observes no entry and returns false.
+        assert!(guard1.try_commit_irreversible());
+        assert!(map.lock().unwrap().is_empty());
+
+        // Case B: cancel acquires lock FIRST and sets flag -> commit observes cancellation,
+        // removes registration, and returns false so worker aborts before PUT /send.
+        let (tx2, _rx2) = watch::channel(false);
+        map.lock()
+            .unwrap()
+            .insert("echo-2".into(), vec![(2, tx2.clone())]);
+        let mut guard2 = TransferCancelGuard {
+            map: map.clone(),
+            keys: vec!["echo-2".into()],
+            attempt: 2,
+            tx: tx2,
+        };
+        {
+            let m = map.lock().unwrap();
+            for (_, tx) in m.get("echo-2").unwrap() {
+                let _ = tx.send_replace(true);
+            }
+        }
+        assert!(!guard2.try_commit_irreversible());
+        assert!(map.lock().unwrap().is_empty());
     }
 }

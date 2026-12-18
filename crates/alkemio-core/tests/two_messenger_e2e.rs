@@ -1167,6 +1167,7 @@ async fn two_messengers_real_time_end_to_end_chat_lifecycle() {
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
+            clear_draft_if_matches: None,
         })
         .await
         .unwrap();

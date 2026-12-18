@@ -256,6 +256,7 @@ async fn outbox_failure_marks_echo_failed_and_media_retry_reuses_uploaded_mxc() 
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
+            clear_draft_if_matches: None,
         })
         .await
         .unwrap();
@@ -17210,6 +17211,7 @@ async fn media_upload_503_is_never_auto_retried_while_post_upload_send_503_retri
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
+            clear_draft_if_matches: None,
         })
         .await
         .unwrap();
@@ -17245,6 +17247,7 @@ async fn media_upload_503_is_never_auto_retried_while_post_upload_send_503_retri
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
+            clear_draft_if_matches: None,
         })
         .await
         .unwrap();
@@ -18427,6 +18430,7 @@ async fn wp_m3b_media_transfer_progress_and_cancellation() {
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
+            clear_draft_if_matches: None,
         })
         .await
         .unwrap();
@@ -18506,6 +18510,7 @@ async fn wp_m3b_media_transfer_progress_and_cancellation() {
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
+            clear_draft_if_matches: None,
         })
         .await
         .unwrap();
@@ -19012,6 +19017,303 @@ async fn wp_m3b_forward_message_thread_drafts_and_mark_unread() {
             .cached_conversations(&alkemio_domain::ChatFilter::Unread, false)
             .unwrap()
             .is_empty()
+    );
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread_attachment_draft()
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server_name = "alkem.io".to_string();
+    let actor_id = ActorId(Uuid::new_v4());
+    let peer_id = ActorId(Uuid::new_v4());
+    let room_a = RoomId(Uuid::new_v4());
+    let room_b = RoomId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+
+    let src_img_id = Uuid::new_v4();
+    let src_img_mxc = format!("mxc://alkem.io/{src_img_id}");
+    let src_img_path = format!("/_matrix/client/v1/media/download/alkem.io/{src_img_id}");
+    let img_bytes: Arc<Vec<u8>> = Arc::new(b"\x89PNG\r\n\x1a\nmid-download-redact".to_vec());
+
+    let dl_entered = Arc::new(tokio::sync::Notify::new());
+    let dl_release = Arc::new(tokio::sync::Notify::new());
+    let mark_entered = Arc::new(tokio::sync::Notify::new());
+    let mark_release = Arc::new(tokio::sync::Notify::new());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+    let src_img_path_s = src_img_path.clone();
+    let img_bytes_s = img_bytes.clone();
+    let dl_in = dl_entered.clone();
+    let dl_rel = dl_release.clone();
+    let mr_in = mark_entered.clone();
+    let mr_rel = mark_release.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let src_img_path = src_img_path_s.clone();
+            let img_bytes = img_bytes_s.clone();
+            let dl_in = dl_in.clone();
+            let dl_rel = dl_rel.clone();
+            let mr_in = mr_in.clone();
+            let mr_rel = mr_rel.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                if path == src_img_path {
+                    dl_in.notify_one();
+                    dl_rel.notified().await;
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        img_bytes.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(&img_bytes).await;
+                } else if path.contains("/read_markers") {
+                    mr_in.notify_one();
+                    mr_rel.notified().await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.contains("/account_data/m.fully_read") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.starts_with("/_matrix/media/v3/upload") {
+                    let resp_body =
+                        format!(r#"{{"content_uri":"mxc://alkem.io/{}"}}"#, Uuid::new_v4());
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.contains("/send/m.room.message/") {
+                    let resp_body = format!(r#"{{"event_id":"${}"}}"#, Uuid::new_v4());
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id,
+            matrix_user_id: codec.format_user(actor_id),
+            device_id: DeviceId("DEV-R1".into()),
+            access_token: "tok-r1".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        actor_id,
+    );
+    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+    let img_msg_id = MessageId(Uuid::new_v4());
+    let tail_b = MessageId(Uuid::new_v4());
+    for (rid, last_id) in [(room_a, img_msg_id), (room_b, tail_b)] {
+        store
+            .upsert_room(&alkemio_domain::RoomSummary {
+                id: rid,
+                matrix_room_id: codec.format_room(rid),
+                kind: alkemio_domain::RoomKind::Group,
+                title: "Room".into(),
+                topic: None,
+                avatar_mxc: None,
+                avatar_monogram: "R".into(),
+                avatar_color_index: 0,
+                unread_count: 0,
+                highlight_count: 0,
+                last_message_id: Some(last_id),
+                last_message_preview: None,
+                last_message_ts_ms: Some(1_000),
+                typing_actors: vec![],
+                is_pinned: false,
+                is_muted: false,
+                is_archived: false,
+                is_marked_unread: false,
+                draft_text: None,
+                peer_presence: None,
+                fully_read_event_id: None,
+                fully_read_up_to_ts_ms: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
+                direct_peer_id: None,
+                is_virtual_contributor: false,
+                active_call_id: None,
+                active_call_participants: vec![],
+                active_call_memberships: vec![],
+                context: None,
+                capabilities: alkemio_domain::RoomCapabilities::default(),
+            })
+            .unwrap();
+    }
+    store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: img_msg_id,
+            matrix_event_id: codec.format_event(img_msg_id),
+            room_id: room_a,
+            sender_id: peer_id,
+            sender_name: Some("Peer".into()),
+            sender_avatar_mxc: None,
+            sender_avatar_monogram: "P".into(),
+            sender_avatar_color_index: 0,
+            timestamp_ms: 1_000,
+            content: alkemio_domain::MessageContent::Image {
+                caption: Some(MessageBody {
+                    plain: "Secret image".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                }),
+                media: alkemio_domain::MediaAttachment {
+                    mxc_uri: src_img_mxc.clone(),
+                    filename: Some("secret.png".into()),
+                    mime_type: Some("image/png".into()),
+                    size_bytes: Some(img_bytes.len() as u64),
+                    width: None,
+                    height: None,
+                    duration_ms: None,
+                    thumbnail_mxc_uri: None,
+                },
+            },
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
+
+    // Finding #3: Source message is redacted WHILE media forward download is in flight ->
+    // outbox commit MUST reject with InvalidConfig, leave 0 outbox items, and clean up staged file.
+    let eng_fwd = engine.clone();
+    let fwd_task =
+        tokio::spawn(async move { eng_fwd.forward_message(room_a, img_msg_id, room_b).await });
+    dl_entered.notified().await;
+    store.record_redactions(&[(room_a, img_msg_id)]).unwrap();
+    dl_release.notify_one();
+    let fwd_res = fwd_task.await.unwrap();
+    assert!(
+        matches!(fwd_res, Err(alkemio_domain::DomainError::InvalidConfig(_))),
+        "redacted-mid-download forward must fail cleanly, got {fwd_res:?}"
+    );
+    assert!(store.list_outbox_for_room(room_b).unwrap().is_empty());
+    assert!(engine.cached_timeline(room_b, None, 20).unwrap().is_empty());
+
+    // Finding #7: Delayed `mark_read` ack must NOT erase a newer manual `set_room_marked_unread(true)`.
+    let eng_mr = engine.clone();
+    let mr_task = tokio::spawn(async move { eng_mr.mark_read(room_b, tail_b, false, None).await });
+    mark_entered.notified().await;
+    engine.set_room_marked_unread(room_b, true).await.unwrap();
+    mark_release.notify_one();
+    mr_task.await.unwrap().unwrap();
+    assert!(
+        store.get_room(room_b).unwrap().unwrap().is_marked_unread,
+        "delayed mark_read ack must preserve newer manual unread mark"
+    );
+
+    // Finding #6: Thread attachment enqueue with `clear_draft_if_matches` atomically clears the
+    // matching thread draft while preserving a newer different draft.
+    let root_id = MessageId(Uuid::new_v4());
+    let local_bin = dir.path().join("att.png");
+    std::fs::write(&local_bin, &*img_bytes).unwrap();
+    engine
+        .save_thread_draft(room_a, root_id, "submitted thread caption")
+        .unwrap();
+    engine
+        .enqueue_media_message(EnqueueMediaRequest {
+            room_id: room_a,
+            local_path: local_bin.to_string_lossy().into_owned(),
+            filename: "att.png".into(),
+            mime_type: "image/png".into(),
+            caption: Some(MessageBody {
+                plain: "submitted thread caption".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: Some(root_id),
+            clear_draft_if_matches: Some("submitted thread caption".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(engine.get_thread_draft(room_a, root_id).unwrap(), None);
+
+    engine
+        .save_thread_draft(room_a, root_id, "newer thread draft")
+        .unwrap();
+    engine
+        .enqueue_media_message(EnqueueMediaRequest {
+            room_id: room_a,
+            local_path: local_bin.to_string_lossy().into_owned(),
+            filename: "att.png".into(),
+            mime_type: "image/png".into(),
+            caption: Some(MessageBody {
+                plain: "retried old caption".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: Some(root_id),
+            clear_draft_if_matches: Some("retried old caption".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.get_thread_draft(room_a, root_id).unwrap().as_deref(),
+        Some("newer thread draft")
     );
 
     engine.shutdown().await.unwrap();

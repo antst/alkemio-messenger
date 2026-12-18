@@ -935,6 +935,7 @@ pub struct FfiRoomSummary {
     pub avatar_color_index: u8,
     pub unread_count: u32,
     pub highlight_count: u32,
+    pub last_message_id: Option<String>,
     pub last_message_preview: Option<String>,
     pub last_message_ts_ms: Option<i64>,
     pub typing_actor_ids: Vec<String>,
@@ -972,6 +973,7 @@ impl From<RoomSummary> for FfiRoomSummary {
             avatar_color_index: r.avatar_color_index,
             unread_count: r.unread_count,
             highlight_count: r.highlight_count,
+            last_message_id: r.last_message_id.map(|id| id.0.to_string()),
             last_message_preview: r.last_message_preview,
             last_message_ts_ms: r.last_message_ts_ms,
             typing_actor_ids: r
@@ -1160,6 +1162,7 @@ pub struct FfiSendMediaRequest {
     pub thread_root_uuid: Option<String>,
     pub mention_user_ids: Vec<String>,
     pub mention_room: bool,
+    pub clear_draft_if_matches: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1547,6 +1550,7 @@ impl AlkemioClient {
                 is_voice_note: req.is_voice_note,
                 reply_to,
                 thread_root,
+                clear_draft_if_matches: req.clear_draft_if_matches,
             })
             .await?;
         Ok(item.into())
