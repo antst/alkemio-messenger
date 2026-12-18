@@ -324,14 +324,17 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.connectionState = .connecting
         emitSnapshot()
 
-        // Tear down any previous room IMMEDIATELY without blocking on a stalled screen-share
-        // `unpublish` so mic/camera never keep transmitting in the old room.
-        if let oldRoom {
-            if let oldPub {
-                Task {
-                    try? await oldRoom.localParticipant.unpublish(publication: oldPub)
-                }
+        // Single owner for tearing down `oldRoom`: stop local screen-share capture tracks directly
+        // via `track.stop()` (never launching a competing `localParticipant.unpublish` against
+        // `oldRoom` that could remove publications before `oldRoom.disconnect()` sees them), and
+        // let `oldRoom.disconnect()` own room publication teardown.
+        let tracksToStop: [Track] = ([oldPub?.track] + pendingPubs.map(\.publication.track)).compactMap { $0 }
+        for track in tracksToStop {
+            Task {
+                try? await track.stop()
             }
+        }
+        if let oldRoom {
             await oldRoom.disconnect()
         }
         for entry in pendingPubs where entry.room !== oldRoom {
@@ -414,14 +417,16 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.connectionState = .disconnected
         emitSnapshot()
 
-        // Close the LiveKit `Room` IMMEDIATELY without awaiting screen-share `unpublish` so a
-        // stalled screen-share unpublish can NEVER leave mic/camera transmitting in the old room.
-        if let oldRoom {
-            if let oldPub {
-                Task {
-                    try? await oldRoom.localParticipant.unpublish(publication: oldPub)
-                }
+        // Single owner for tearing down `oldRoom`: stop local screen-share capture tracks directly
+        // via `track.stop()` without racing `localParticipant.unpublish` against `oldRoom.disconnect()`,
+        // and close `oldRoom` immediately so mic/camera stop transmitting right away.
+        let tracksToStop: [Track] = ([oldPub?.track] + pendingPubs.map(\.publication.track)).compactMap { $0 }
+        for track in tracksToStop {
+            Task {
+                try? await track.stop()
             }
+        }
+        if let oldRoom {
             await oldRoom.disconnect()
         }
         for entry in pendingPubs where entry.room !== oldRoom {

@@ -5411,6 +5411,51 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNil(store.incomingCall)
         store.selectFilter(.all)
 
+        // Round 9 Finding #2: Revalidate accepted ring AFTER previous-call teardown and BEFORE
+        // `joinCall`. User is in Call A (`room-a`); accepts Ring B (`room-b`); while Call A's
+        // `disconnect()` is suspended, Caller B hangs up -> release teardown -> `joinCall` for
+        // `room-b` MUST NOT be dispatched!
+        await store.startOrJoinCall(roomId: "room-a", isVideo: false)
+        XCTAssertEqual(store.activeCall?.roomId, "room-a")
+        mockClient.rooms[1].activeCallId = "call-b-r9"
+        mockClient.rooms[1].activeCallParticipants = ["actor-peer"]
+        mockClient.rooms[1].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-b-r9", callId: "call-b-r9")
+        ]
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-b",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-b-r9",
+                isVideo: false,
+                eventId: "evt-b-r9",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: "$mem-b-r9"
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.callId, "call-b-r9")
+        let joinedCountBeforeR9 = mockClient.joinedCalls.count
+        let teardownGate = AsyncGate()
+        mockTransport.disconnectGate = teardownGate
+        let acceptTask = Task {
+            await store.acceptIncomingCall(asVideo: false)
+        }
+        await teardownGate.waitUntilEntered()
+        // Caller B hangs up while Call A teardown is still in flight:
+        mockClient.rooms[1].activeCallId = nil
+        mockClient.rooms[1].activeCallParticipants = []
+        mockClient.rooms[1].activeCallMemberships = []
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        mockTransport.disconnectGate = nil
+        await teardownGate.release()
+        await acceptTask.value
+        XCTAssertEqual(mockClient.joinedCalls.count, joinedCountBeforeR9)
+        XCTAssertNil(store.activeCall)
+        XCTAssertFalse(store.showCallStage)
+
         // Round 3 Finding #4: VC reset clears `pinnedSearchMessage`, `searchResults`, and
         // `isLoadingHistory` so a deleted search hit is never reinserted on `refreshCachedTimeline`.
         store.selectRoom("room-a")

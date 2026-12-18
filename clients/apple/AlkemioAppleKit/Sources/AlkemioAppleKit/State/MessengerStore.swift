@@ -2863,10 +2863,16 @@ public final class MessengerStore {
     ///
     /// Stale/superseded join attempts roll back strictly via `leaveCallAttempt(roomUuid:joinToken:)`
     /// and NEVER disconnect a newer join attempt's `callTransport`.
-    public func startOrJoinCall(roomId: String, isVideo: Bool, explicitCallId: String? = nil) async {
+    public func startOrJoinCall(
+        roomId: String,
+        isVideo: Bool,
+        explicitCallId: String? = nil,
+        acceptedRing: IncomingCallRing? = nil
+    ) async {
         guard let client else { return }
         let capturedSession = sessionEpoch
-        let room = rooms.first(where: { $0.id == roomId })
+        let room = allJoinedRoomsById[roomId]
+            ?? rooms.first(where: { $0.id == roomId })
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
         guard room?.isVirtualContributor != true else { return }
 
@@ -2887,6 +2893,28 @@ public final class MessengerStore {
             guard self.sessionEpoch == capturedSession,
                   self.callSessionEpoch == capturedCallEpoch
             else { return }
+        }
+
+        // Revalidate an accepted incoming ring AFTER previous-call teardown and IMMEDIATELY BEFORE
+        // dispatching `joinCall` so a ring that expired or whose caller hung up during teardown
+        // never joins a stale call.
+        if let acceptedRing {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            guard nowMs < acceptedRing.expiresAtMs else {
+                dismissIncomingCall()
+                showCallStage = false
+                showScreenSharePicker = false
+                return
+            }
+            refreshUnfilteredJoinedRooms(client: client)
+            guard let currentRoom = allJoinedRoomsById[acceptedRing.roomId],
+                  Self.matchingActiveCallMembership(for: acceptedRing, in: currentRoom) != nil
+            else {
+                dismissIncomingCall()
+                showCallStage = false
+                showScreenSharePicker = false
+                return
+            }
         }
 
         let hadExistingParticipants = !(room?.activeCallParticipants.isEmpty ?? true)
@@ -3011,7 +3039,12 @@ public final class MessengerStore {
             ? ring.callId
             : (!matched.callId.isEmpty ? matched.callId : room.activeCallId)
         selectRoom(ring.roomId)
-        await startOrJoinCall(roomId: ring.roomId, isVideo: asVideo, explicitCallId: resolvedCallId)
+        await startOrJoinCall(
+            roomId: ring.roomId,
+            isVideo: asVideo,
+            explicitCallId: resolvedCallId,
+            acceptedRing: ring
+        )
     }
 
     public func declineIncomingCall() async {
