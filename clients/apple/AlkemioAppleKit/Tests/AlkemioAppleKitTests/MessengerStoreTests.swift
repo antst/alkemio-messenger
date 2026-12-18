@@ -8529,11 +8529,25 @@ final class MessengerStoreTests: XCTestCase {
         tracker.syncLayoutDimensions(offsetY: 520, contentHeight: 1580, viewportHeight: 500)
         let voAfterResize = tracker.recordObservedOffsetChange(offsetY: 420, contentHeight: 1580, viewportHeight: 500)
         XCTAssertTrue(voAfterResize.isUserScroll)
-        // 4. Programmatic `proxy.scrollTo` suppression: suppressed during call, active after post-commit end.
+        // 4. Programmatic `proxy.scrollTo` suppression: `syncLayoutDimensions` (run-loop observer)
+        // NEVER clears `isAwaitingProgrammaticScroll`, `didObserveOffsetChangeWhileAwaitingProgrammaticScroll`
+        // flips true on offset change, and `completeProgrammaticScroll` clears suppression and
+        // updates `settledOffsetY` so subsequent VoiceOver moves are detected.
         tracker.beginProgrammaticScroll()
+        XCTAssertTrue(tracker.isAwaitingProgrammaticScroll)
+        XCTAssertFalse(tracker.didObserveOffsetChangeWhileAwaitingProgrammaticScroll)
+        tracker.syncLayoutDimensions(offsetY: 520, contentHeight: 1580, viewportHeight: 500)
+        XCTAssertTrue(
+            tracker.isAwaitingProgrammaticScroll,
+            "Run-loop layout dimension sync MUST NOT prematurely clear programmatic scroll suppression"
+        )
         let progScroll = tracker.recordObservedOffsetChange(offsetY: 200, contentHeight: 1580, viewportHeight: 500)
         XCTAssertFalse(progScroll.isUserScroll)
-        tracker.endProgrammaticScroll(offsetY: 200, contentHeight: 1580, viewportHeight: 500)
+        XCTAssertTrue(tracker.didObserveOffsetChangeWhileAwaitingProgrammaticScroll)
+        tracker.completeProgrammaticScroll(offsetY: 200, contentHeight: 1580, viewportHeight: 500)
+        XCTAssertFalse(tracker.isAwaitingProgrammaticScroll)
+        XCTAssertFalse(tracker.didObserveOffsetChangeWhileAwaitingProgrammaticScroll)
+        XCTAssertEqual(tracker.settledOffsetY ?? 0, 200, accuracy: 0.0001)
         let voAfterProg = tracker.recordObservedOffsetChange(offsetY: 320, contentHeight: 1580, viewportHeight: 500)
         XCTAssertTrue(voAfterProg.isUserScroll)
 
@@ -8590,22 +8604,86 @@ final class MessengerStoreTests: XCTestCase {
             "Newer pagination restore generation must invalidate prior PendingHeightRestore"
         )
 
-        // Round 58 Findings #2 & #3: Persistent post-commit flush via `endAllProgrammaticScrolls`
-        // clears nested programmatic scroll suppression and snaps settled dimensions at the end
-        // of the same commit pass before any VoiceOver wakeup arrives.
-        var flushTracker = PaginationScrollOffsetTracker()
-        flushTracker.setObserving(true, offsetY: 100, contentHeight: 1000, viewportHeight: 600)
-        flushTracker.beginProgrammaticScroll()
-        flushTracker.beginProgrammaticScroll()
-        XCTAssertEqual(flushTracker.programmaticScrollSuppressionCount, 2)
-        XCTAssertFalse(
-            flushTracker.recordObservedOffsetChange(offsetY: 300, contentHeight: 1500, viewportHeight: 600).isUserScroll
+        // Round 59 Findings #2 & #3:
+        // 1. `predictedPostScrollMinY` + `didAnchorLandNearPredictedScrollTarget` accurately
+        // distinguish our own `proxy.scrollTo` landing (including a shrunk 620 -> 590pt bottom-edge
+        // row landing at -34.0pt) from a VoiceOver scroll moving the row away to -234.0pt.
+        let shrunkBottomTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "upload-row",
+            rowMinY: -64,
+            rowHeight: 620,
+            viewportHeight: 600
         )
-        flushTracker.endAllProgrammaticScrolls(offsetY: 300, contentHeight: 1500, viewportHeight: 600)
-        XCTAssertEqual(flushTracker.programmaticScrollSuppressionCount, 0)
+        let shrunkBottomKind = DeferredScrollAdjustmentGuard.anchorTargetKind(
+            for: shrunkBottomTarget.scrollTargetId,
+            rowId: "upload-row"
+        )
+        XCTAssertEqual(shrunkBottomKind, .bottomEdge)
+        let predictedShrunkMinY = DeferredScrollAdjustmentGuard.predictedPostScrollMinY(
+            targetKind: shrunkBottomKind,
+            anchorUnitY: shrunkBottomTarget.anchorUnitY,
+            measuredRowHeight: 590,
+            measuredViewportHeight: 600
+        )
+        XCTAssertEqual(predictedShrunkMinY, -34.0, accuracy: 0.0001)
         XCTAssertTrue(
-            flushTracker.recordObservedOffsetChange(offsetY: 420, contentHeight: 1500, viewportHeight: 600).isUserScroll,
-            "VoiceOver move immediately after same-pass post-commit flush MUST count as user scroll"
+            DeferredScrollAdjustmentGuard.didAnchorLandNearPredictedScrollTarget(
+                measuredMinY: -34.0,
+                predictedMinY: predictedShrunkMinY
+            )
+        )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.didAnchorLandNearPredictedScrollTarget(
+                measuredMinY: -234.0,
+                predictedMinY: predictedShrunkMinY
+            ),
+            "VoiceOver scrolling anchor away to -234pt MUST NOT match predicted -34pt landing"
+        )
+        XCTAssertEqual(
+            DeferredScrollAdjustmentGuard.predictedPostScrollMinY(
+                targetKind: .topEdge,
+                anchorUnitY: 120.0 / 599.0,
+                measuredRowHeight: 80,
+                measuredViewportHeight: 600
+            ),
+            121.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            DeferredScrollAdjustmentGuard.predictedPostScrollMinY(
+                targetKind: .directRow,
+                anchorUnitY: 0.5,
+                measuredRowHeight: 800,
+                measuredViewportHeight: 600
+            ),
+            -100.0,
+            accuracy: 0.0001
+        )
+
+        // 2. Stale frame (`measuredPrependGeneration < currentPrependGeneration`) or
+        // `allowFrameEvaluation == false` (timeline-ID callback) MUST be rejected so sync-first
+        // confirmation cannot settle against a stale frame before outbox links `localEchoId`.
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.shouldEvaluatePendingRestoreFrame(
+                allowFrameEvaluation: false,
+                measuredPrependGeneration: 10,
+                currentPrependGeneration: 10
+            )
+        )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.shouldEvaluatePendingRestoreFrame(
+                allowFrameEvaluation: true,
+                measuredPrependGeneration: 9,
+                currentPrependGeneration: 10
+            ),
+            "Stale cached frame from before sync-first prepend-generation bump MUST be rejected"
+        )
+        XCTAssertTrue(
+            DeferredScrollAdjustmentGuard.shouldEvaluatePendingRestoreFrame(
+                allowFrameEvaluation: true,
+                measuredPrependGeneration: 10,
+                currentPrependGeneration: 10
+            )
         )
 
         // Round 46/47/48: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)

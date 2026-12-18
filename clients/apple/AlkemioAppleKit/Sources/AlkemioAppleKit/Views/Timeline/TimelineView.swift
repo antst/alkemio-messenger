@@ -73,7 +73,9 @@ public struct TimelineView: View {
         var messageId: String
         let qualifyingRowIds: Set<String>
         let expectedRestoreGeneration: UInt64
-        let minMeasuredPrependGeneration: UInt64
+        var anchorTargetKind: TimelineScrollAnchorTargetKind
+        var anchorUnitY: CGFloat
+        var lastScrollPrependGeneration: UInt64
         var isTopEdgeTarget: Bool
         let desiredMinY: CGFloat
         var expectedMinY: CGFloat
@@ -607,7 +609,12 @@ public struct TimelineView: View {
                         }
                     }
                 }
-                reconcilePendingHeightRestore(roomId: room.id, frames: frames, proxy: proxy)
+                reconcilePendingHeightRestore(
+                    roomId: room.id,
+                    frames: frames,
+                    proxy: proxy,
+                    allowFrameEvaluation: true
+                )
                 if var anchor = paginationAnchor,
                    anchor.roomId == room.id,
                    anchor.expectedRestoreGeneration == nil
@@ -688,7 +695,8 @@ public struct TimelineView: View {
                     reconcilePendingHeightRestore(
                         roomId: room.id,
                         frames: visibleRowFrames,
-                        proxy: proxy
+                        proxy: proxy,
+                        allowFrameEvaluation: false
                     )
                     syncPaginationScrollObservation()
                 }
@@ -800,14 +808,20 @@ public struct TimelineView: View {
                     viewportHeight: viewportHeight
                 )
                 if currentRowHeight > 0 {
-                    let isTopEdgeTarget = target.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(resolvedAnchor.id)
+                    let targetKind = DeferredScrollAdjustmentGuard.anchorTargetKind(
+                        for: target.scrollTargetId,
+                        rowId: resolvedAnchor.id
+                    )
+                    let isTopEdgeTarget = targetKind == .topEdge
                     pendingHeightRestore = PendingHeightRestore(
                         requestId: anchor.requestId,
                         roomId: room.id,
                         messageId: resolvedAnchor.id,
                         qualifyingRowIds: anchor.expectedQualifyingRowIds,
                         expectedRestoreGeneration: store.paginationRestoreGeneration,
-                        minMeasuredPrependGeneration: store.paginationPrependGeneration,
+                        anchorTargetKind: targetKind,
+                        anchorUnitY: target.anchorUnitY,
+                        lastScrollPrependGeneration: store.paginationPrependGeneration,
                         isTopEdgeTarget: isTopEdgeTarget,
                         desiredMinY: resolvedAnchor.desiredMinY,
                         expectedMinY: target.expectedMinY,
@@ -965,7 +979,8 @@ public struct TimelineView: View {
     private func reconcilePendingHeightRestore(
         roomId: String,
         frames: [String: RowFrameMetrics],
-        proxy: ScrollViewProxy
+        proxy: ScrollViewProxy,
+        allowFrameEvaluation: Bool
     ) {
         guard var restore = pendingHeightRestore else { return }
         let activeMessageId = DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
@@ -991,6 +1006,7 @@ public struct TimelineView: View {
             && store.timeline.contains(where: { restore.qualifyingRowIds.contains($0.id) })
         guard isValid, let activeMessageId else {
             pendingHeightRestore = nil
+            nativeScrollViewRef.completeProgrammaticScroll()
             return
         }
         if DeferredScrollAdjustmentGuard.shouldReIssuePendingRestoreForConfirmationHandoff(
@@ -1011,9 +1027,15 @@ public struct TimelineView: View {
                 rowHeight: effectiveHeight,
                 viewportHeight: effectiveViewportHeight
             )
+            let reTargetKind = DeferredScrollAdjustmentGuard.anchorTargetKind(
+                for: reTarget.scrollTargetId,
+                rowId: activeMessageId
+            )
             restore.messageId = activeMessageId
-            restore.isTopEdgeTarget =
-                reTarget.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(activeMessageId)
+            restore.anchorTargetKind = reTargetKind
+            restore.anchorUnitY = reTarget.anchorUnitY
+            restore.lastScrollPrependGeneration = store.paginationPrependGeneration
+            restore.isTopEdgeTarget = reTargetKind == .topEdge
             restore.expectedMinY = reTarget.expectedMinY
             restore.usedRowHeight = effectiveHeight
             restore.usedViewportHeight = effectiveViewportHeight
@@ -1030,51 +1052,97 @@ public struct TimelineView: View {
             }
             return
         }
-        guard let measured = frames[activeMessageId],
-              measured.prependGeneration >= restore.minMeasuredPrependGeneration,
-              measured.height > 0
-        else { return }
-        if DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-            isTopEdgeTarget: restore.isTopEdgeTarget,
-            usedRowHeight: restore.usedRowHeight,
-            measuredRowHeight: measured.height,
-            usedViewportHeight: restore.usedViewportHeight,
-            currentViewportHeight: measured.viewportHeight
-        ) {
-            let reTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-                rowId: activeMessageId,
-                rowMinY: restore.desiredMinY,
-                rowHeight: measured.height,
-                viewportHeight: measured.viewportHeight
-            )
-            restore.isTopEdgeTarget =
-                reTarget.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(activeMessageId)
-            restore.expectedMinY = reTarget.expectedMinY
-            restore.usedRowHeight = measured.height
-            restore.usedViewportHeight = measured.viewportHeight
-            pendingHeightRestore = restore
-            nativeScrollViewRef.performProgrammaticScroll {
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    proxy.scrollTo(
-                        reTarget.scrollTargetId,
-                        anchor: UnitPoint(x: 0.5, y: reTarget.anchorUnitY)
-                    )
-                }
-            }
-        } else {
+        guard allowFrameEvaluation else { return }
+        let currentPrependGen = store.paginationPrependGeneration
+        if let measured = frames[activeMessageId],
+           DeferredScrollAdjustmentGuard.shouldEvaluatePendingRestoreFrame(
+               allowFrameEvaluation: allowFrameEvaluation,
+               measuredPrependGeneration: measured.prependGeneration,
+               currentPrependGeneration: currentPrependGen
+           ),
+           measured.height > 0
+        {
             let clamp = nativeScrollViewRef.scrollClampState
-            if DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+            let predictedMinY = DeferredScrollAdjustmentGuard.predictedPostScrollMinY(
+                targetKind: restore.anchorTargetKind,
+                anchorUnitY: restore.anchorUnitY,
+                measuredRowHeight: measured.height,
+                measuredViewportHeight: measured.viewportHeight
+            )
+            let landedNearTarget = DeferredScrollAdjustmentGuard.didAnchorLandNearPredictedScrollTarget(
                 measuredMinY: measured.minY,
-                expectedMinY: restore.expectedMinY,
+                predictedMinY: predictedMinY,
                 isAtTopScrollClamp: clamp.isAtTop,
                 isAtBottomScrollClamp: clamp.isAtBottom
-            ) {
-                // Restore has settled at the achievable offset (or hit scroll clamp)
-                // with matching dimensions: disarm so later scrolls/resizes are safe.
+            )
+            if landedNearTarget {
+                // Case A: `proxy.scrollTo` landed near the predicted post-scroll position (or clamp).
+                // Clear programmatic-scroll suppression and lock the settled baseline.
+                nativeScrollViewRef.completeProgrammaticScroll()
+                if DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+                    isTopEdgeTarget: restore.isTopEdgeTarget,
+                    usedRowHeight: restore.usedRowHeight,
+                    measuredRowHeight: measured.height,
+                    usedViewportHeight: restore.usedViewportHeight,
+                    currentViewportHeight: measured.viewportHeight
+                ) {
+                    let reTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+                        rowId: activeMessageId,
+                        rowMinY: restore.desiredMinY,
+                        rowHeight: measured.height,
+                        viewportHeight: measured.viewportHeight
+                    )
+                    let reTargetKind = DeferredScrollAdjustmentGuard.anchorTargetKind(
+                        for: reTarget.scrollTargetId,
+                        rowId: activeMessageId
+                    )
+                    restore.anchorTargetKind = reTargetKind
+                    restore.anchorUnitY = reTarget.anchorUnitY
+                    restore.lastScrollPrependGeneration = currentPrependGen
+                    restore.isTopEdgeTarget = reTargetKind == .topEdge
+                    restore.expectedMinY = reTarget.expectedMinY
+                    restore.usedRowHeight = measured.height
+                    restore.usedViewportHeight = measured.viewportHeight
+                    pendingHeightRestore = restore
+                    nativeScrollViewRef.performProgrammaticScroll {
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            proxy.scrollTo(
+                                reTarget.scrollTargetId,
+                                anchor: UnitPoint(x: 0.5, y: reTarget.anchorUnitY)
+                            )
+                        }
+                    }
+                } else if DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+                    measuredMinY: measured.minY,
+                    expectedMinY: restore.expectedMinY,
+                    isAtTopScrollClamp: clamp.isAtTop,
+                    isAtBottomScrollClamp: clamp.isAtBottom
+                ) {
+                    // Restore has settled at the achievable offset (or hit scroll clamp)
+                    // with matching dimensions: disarm so later scrolls/resizes are safe.
+                    pendingHeightRestore = nil
+                }
+            } else if nativeScrollViewRef.didObserveOffsetChangeWhileAwaitingProgrammaticScroll,
+                      currentPrependGen == restore.lastScrollPrependGeneration
+            {
+                // Case B: scrollView moved during the programmatic-scroll window, yet the anchor
+                // is > 12pt away from its predicted target (and not clamped) -> reader/VoiceOver
+                // scrolled away; disarm without issuing another `proxy.scrollTo`.
+                nativeScrollViewRef.completeProgrammaticScroll()
                 pendingHeightRestore = nil
             }
+            // Case C: `didObserveOffsetChangeWhileAwaitingProgrammaticScroll == false` and anchor
+            // hasn't moved to `predictedMinY` yet -> pre-`scrollTo` frame; wait for post-`scrollTo`.
+        } else if nativeScrollViewRef.didObserveOffsetChangeWhileAwaitingProgrammaticScroll,
+                  currentPrependGen == restore.lastScrollPrependGeneration,
+                  frames.values.contains(where: { $0.prependGeneration == currentPrependGen })
+        {
+            // Case B (off-screen): scrollView moved and fresh frames arrived, yet `activeMessageId`
+            // is no longer visible -> reader/VoiceOver scrolled away; disarm cleanly.
+            nativeScrollViewRef.completeProgrammaticScroll()
+            pendingHeightRestore = nil
         }
     }
 
@@ -2611,6 +2679,12 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
 }
 #endif
 
+public enum TimelineScrollAnchorTargetKind: Equatable, Sendable {
+    case topEdge
+    case bottomEdge
+    case directRow
+}
+
 /// Single-call SwiftUI `ScrollViewProxy.scrollTo` target resolved by the 1pt Edge-Anchor Theorem.
 /// Always produces `anchorUnitY ∈ [0, 1]` and restores exact pixel `rowMinY` for every row height
 /// (short, tall, viewport-height, or giant) and every scroll offset (including partially clipped
@@ -2694,6 +2768,72 @@ public enum DeferredScrollAdjustmentGuard {
         viewportHeight: CGFloat
     ) -> Bool {
         height > 0 && viewportHeight > 0 && (minY + height) > 0 && minY < viewportHeight
+    }
+
+    public static func anchorTargetKind(
+        for scrollTargetId: String,
+        rowId: String
+    ) -> TimelineScrollAnchorTargetKind {
+        if scrollTargetId == rowTopAnchorId(rowId) {
+            return .topEdge
+        }
+        if scrollTargetId == rowBottomAnchorId(rowId) {
+            return .bottomEdge
+        }
+        return .directRow
+    }
+
+    /// Predicts the post-`scrollTo` `minY` of the anchor row given its actual post-layout
+    /// `measuredRowHeight` and `measuredViewportHeight` (e.g. for a bottom-edge anchor whose row
+    /// shrunk `620 -> 590pt`, predicts `-34.0pt` matching SwiftUI's actual landing position).
+    public static func predictedPostScrollMinY(
+        targetKind: TimelineScrollAnchorTargetKind,
+        anchorUnitY: CGFloat,
+        measuredRowHeight: CGFloat,
+        measuredViewportHeight: CGFloat
+    ) -> CGFloat {
+        let span = max(1, measuredViewportHeight - 1)
+        switch targetKind {
+        case .topEdge:
+            return anchorUnitY * span + 1
+        case .bottomEdge:
+            return anchorUnitY * span - measuredRowHeight
+        case .directRow:
+            return anchorUnitY * (measuredViewportHeight - measuredRowHeight)
+        }
+    }
+
+    /// Returns `true` iff the anchor row landed within `tolerance` of `predictedMinY` (or hit the
+    /// native scroll clamp in the direction of `predictedMinY`).
+    public static func didAnchorLandNearPredictedScrollTarget(
+        measuredMinY: CGFloat,
+        predictedMinY: CGFloat,
+        isAtTopScrollClamp: Bool = false,
+        isAtBottomScrollClamp: Bool = false,
+        tolerance: CGFloat = 12.0
+    ) -> Bool {
+        if abs(measuredMinY - predictedMinY) <= tolerance {
+            return true
+        }
+        if measuredMinY > predictedMinY + tolerance && isAtBottomScrollClamp {
+            return true
+        }
+        if measuredMinY < predictedMinY - tolerance && isAtTopScrollClamp {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` iff `reconcilePendingHeightRestore` may evaluate a measured row frame for
+    /// height refinement or settlement: requires `allowFrameEvaluation == true` (never from cached
+    /// `visibleRowFrames` inside `.onChange(of: timeline)`) AND exact match to
+    /// `currentPrependGeneration` so a stale frame from before a sync-first bump cannot settle it.
+    public static func shouldEvaluatePendingRestoreFrame(
+        allowFrameEvaluation: Bool,
+        measuredPrependGeneration: UInt64,
+        currentPrependGeneration: UInt64
+    ) -> Bool {
+        allowFrameEvaluation && measuredPrependGeneration == currentPrependGeneration
     }
 
     /// Returns `true` iff `PendingHeightRestore` remains valid for the current pagination restore
@@ -2865,11 +3005,14 @@ public enum DeferredScrollAdjustmentGuard {
 /// Pure, platform-shared state machine that classifies native scroll-offset callbacks during
 /// pagination observation. Keeps pre-pass `(contentHeight, viewportHeight)` intact across
 /// multi-callback layout passes (e.g. prepend `100 -> 220 -> 240 pt` or resize clamp) until the
-/// post-commit runloop sync adopts the settled dimensions, and suppresses our own programmatic
-/// `proxy.scrollTo` calls without suppressing real wheel/trackpad/pan/keyboard events.
+/// post-commit runloop sync adopts the settled dimensions, and holds programmatic `proxy.scrollTo`
+/// suppression strictly until `completeProgrammaticScroll(...)` confirms landing (never cleared
+/// prematurely by a run-loop phase callback).
 public struct PaginationScrollOffsetTracker: Equatable, Sendable {
     public private(set) var isObserving: Bool = false
-    public private(set) var programmaticScrollSuppressionCount: Int = 0
+    public private(set) var isAwaitingProgrammaticScroll: Bool = false
+    public private(set) var didObserveOffsetChangeWhileAwaitingProgrammaticScroll: Bool = false
+    public private(set) var settledOffsetY: CGFloat?
     public private(set) var lastObservedOffsetY: CGFloat?
     public private(set) var lastObservedContentHeight: CGFloat?
     public private(set) var lastObservedViewportHeight: CGFloat?
@@ -2884,10 +3027,14 @@ public struct PaginationScrollOffsetTracker: Equatable, Sendable {
     ) {
         isObserving = observing
         if observing {
+            settledOffsetY = offsetY
             lastObservedOffsetY = offsetY
             lastObservedContentHeight = contentHeight
             lastObservedViewportHeight = viewportHeight
         } else {
+            isAwaitingProgrammaticScroll = false
+            didObserveOffsetChangeWhileAwaitingProgrammaticScroll = false
+            settledOffsetY = nil
             lastObservedOffsetY = nil
             lastObservedContentHeight = nil
             lastObservedViewportHeight = nil
@@ -2895,28 +3042,19 @@ public struct PaginationScrollOffsetTracker: Equatable, Sendable {
     }
 
     public mutating func beginProgrammaticScroll() {
-        programmaticScrollSuppressionCount += 1
+        isAwaitingProgrammaticScroll = true
+        didObserveOffsetChangeWhileAwaitingProgrammaticScroll = false
     }
 
-    public mutating func endProgrammaticScroll(
+    public mutating func completeProgrammaticScroll(
         offsetY: CGFloat?,
         contentHeight: CGFloat?,
         viewportHeight: CGFloat?
     ) {
-        programmaticScrollSuppressionCount = max(0, programmaticScrollSuppressionCount - 1)
-        guard programmaticScrollSuppressionCount == 0, isObserving else { return }
-        lastObservedOffsetY = offsetY
-        lastObservedContentHeight = contentHeight
-        lastObservedViewportHeight = viewportHeight
-    }
-
-    public mutating func endAllProgrammaticScrolls(
-        offsetY: CGFloat?,
-        contentHeight: CGFloat?,
-        viewportHeight: CGFloat?
-    ) {
-        programmaticScrollSuppressionCount = 0
+        isAwaitingProgrammaticScroll = false
+        didObserveOffsetChangeWhileAwaitingProgrammaticScroll = false
         guard isObserving else { return }
+        settledOffsetY = offsetY
         lastObservedOffsetY = offsetY
         lastObservedContentHeight = contentHeight
         lastObservedViewportHeight = viewportHeight
@@ -2927,8 +3065,9 @@ public struct PaginationScrollOffsetTracker: Equatable, Sendable {
         contentHeight: CGFloat?,
         viewportHeight: CGFloat?
     ) {
-        guard isObserving, programmaticScrollSuppressionCount == 0 else { return }
+        guard isObserving, !isAwaitingProgrammaticScroll else { return }
         if let offsetY {
+            settledOffsetY = offsetY
             lastObservedOffsetY = offsetY
         }
         lastObservedContentHeight = contentHeight
@@ -2940,25 +3079,31 @@ public struct PaginationScrollOffsetTracker: Equatable, Sendable {
         contentHeight: CGFloat,
         viewportHeight: CGFloat
     ) -> (isUserScroll: Bool, needsLayoutDimensionSync: Bool) {
-        guard isObserving, programmaticScrollSuppressionCount == 0 else {
-            if isObserving {
-                lastObservedOffsetY = offsetY
+        guard isObserving else {
+            return (false, false)
+        }
+        if isAwaitingProgrammaticScroll {
+            if let prevY = lastObservedOffsetY, abs(offsetY - prevY) > 1.0 {
+                didObserveOffsetChangeWhileAwaitingProgrammaticScroll = true
             }
+            lastObservedOffsetY = offsetY
             return (false, false)
         }
         guard let prevY = lastObservedOffsetY,
               let prevH = lastObservedContentHeight,
               let prevVH = lastObservedViewportHeight
         else {
+            settledOffsetY = offsetY
             lastObservedOffsetY = offsetY
             lastObservedContentHeight = contentHeight
             lastObservedViewportHeight = viewportHeight
             return (false, false)
         }
         if abs(contentHeight - prevH) > 0.5 || abs(viewportHeight - prevVH) > 0.5 {
-            // Do NOT overwrite `lastObservedContentHeight` or `lastObservedViewportHeight`
-            // synchronously: subsequent layout-driven offset callbacks in the same pass must
-            // still see the pre-pass dimensions until post-commit `syncLayoutDimensions` runs.
+            // Do NOT overwrite `settledOffsetY`, `lastObservedContentHeight`, or
+            // `lastObservedViewportHeight` synchronously: subsequent layout-driven offset
+            // callbacks in the same pass must still see pre-pass dimensions until post-commit
+            // `syncLayoutDimensions` runs.
             lastObservedOffsetY = offsetY
             return (false, true)
         }
@@ -2995,25 +3140,27 @@ private final class TimelineNativeScrollViewRef {
         }
     }
 
+    var didObserveOffsetChangeWhileAwaitingProgrammaticScroll: Bool {
+        offsetTracker.didObserveOffsetChangeWhileAwaitingProgrammaticScroll
+    }
+
     /// Brackets our own pagination `proxy.scrollTo` calls so only the observed-offset heuristic
     /// ignores our own programmatic scroll (wheel/trackpad/pan/keyboard/accessibility events are
-    /// never suppressed). The pre-registered persistent `CFRunLoopObserver` (installed when
-    /// `scrollView` attaches, `order: CFIndex.max`) flushes suppression and snaps the settled
-    /// baseline immediately after `CA::Transaction::commit()` in the very same `.beforeWaiting`
-    /// pass (and across `.beforeTimers`/`.beforeSources`/`.afterWaiting`), before any VoiceOver
-    /// Mach port or next-turn input can be dispatched.
+    /// never suppressed). Suppression stays active until `completeProgrammaticScroll()` confirms
+    /// landing in `reconcilePendingHeightRestore` (never cleared prematurely by a run-loop phase).
     func performProgrammaticScroll(_ body: () -> Void) {
         offsetTracker.beginProgrammaticScroll()
         body()
-        if postCommitObserver == nil {
-            let metrics = currentScrollMetrics()
-            needsLayoutDimensionSync = false
-            offsetTracker.endAllProgrammaticScrolls(
-                offsetY: metrics?.offsetY,
-                contentHeight: metrics?.contentHeight,
-                viewportHeight: metrics?.viewportHeight
-            )
-        }
+    }
+
+    func completeProgrammaticScroll() {
+        needsLayoutDimensionSync = false
+        let metrics = currentScrollMetrics()
+        offsetTracker.completeProgrammaticScroll(
+            offsetY: metrics?.offsetY,
+            contentHeight: metrics?.contentHeight,
+            viewportHeight: metrics?.viewportHeight
+        )
     }
 
     private func installPostCommitObserver() {
@@ -3029,26 +3176,17 @@ private final class TimelineNativeScrollViewRef {
             CFIndex.max
         ) { [weak self] _, _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                guard self.needsLayoutDimensionSync || self.offsetTracker.programmaticScrollSuppressionCount > 0 else {
+                guard let self, self.needsLayoutDimensionSync else { return }
+                self.needsLayoutDimensionSync = false
+                guard self.offsetTracker.isObserving, !self.offsetTracker.isAwaitingProgrammaticScroll else {
                     return
                 }
                 let metrics = self.currentScrollMetrics()
-                if self.offsetTracker.programmaticScrollSuppressionCount > 0 {
-                    self.needsLayoutDimensionSync = false
-                    self.offsetTracker.endAllProgrammaticScrolls(
-                        offsetY: metrics?.offsetY,
-                        contentHeight: metrics?.contentHeight,
-                        viewportHeight: metrics?.viewportHeight
-                    )
-                } else if self.needsLayoutDimensionSync {
-                    self.needsLayoutDimensionSync = false
-                    self.offsetTracker.syncLayoutDimensions(
-                        offsetY: metrics?.offsetY,
-                        contentHeight: metrics?.contentHeight,
-                        viewportHeight: metrics?.viewportHeight
-                    )
-                }
+                self.offsetTracker.syncLayoutDimensions(
+                    offsetY: metrics?.offsetY,
+                    contentHeight: metrics?.contentHeight,
+                    viewportHeight: metrics?.viewportHeight
+                )
             }
         }
         if let observer {
@@ -3284,6 +3422,35 @@ private final class TimelineNativeScrollViewRef {
         )
     }
 
+    private static func isAccessibilityElement(_ element: Any, inside scrollView: UIScrollView) -> Bool {
+        if let view = element as? UIView {
+            return view.isDescendant(of: scrollView)
+        }
+        if let accElement = element as? UIAccessibilityElement {
+            var container = accElement.accessibilityContainer
+            while let current = container {
+                if let view = current as? UIView {
+                    return view.isDescendant(of: scrollView)
+                }
+                if let parentElement = current as? UIAccessibilityElement {
+                    container = parentElement.accessibilityContainer
+                } else {
+                    break
+                }
+            }
+        }
+        if let nsObj = element as? NSObject {
+            let frame = nsObj.accessibilityFrame
+            guard !frame.isEmpty else { return false }
+            let scrollViewScreenFrame = UIAccessibility.convertToScreenCoordinates(
+                scrollView.bounds,
+                in: scrollView
+            )
+            return frame.intersects(scrollViewScreenFrame)
+        }
+        return false
+    }
+
     weak var scrollView: UIScrollView? {
         didSet {
             guard oldValue !== scrollView else { return }
@@ -3332,15 +3499,24 @@ private final class TimelineNativeScrollViewRef {
                     self?.scheduleLayoutDimensionSync()
                 }
             }
-            // Direct VoiceOver focus-change observer (never gated by programmatic scroll
-            // suppression or layout-dimension sync flags).
+            // Scoped VoiceOver focus-change observer: only cancels when focus belongs to THIS
+            // timeline scroll view AND the timeline actually scrolled away from `settledOffsetY`
+            // (focusing the composer/toolbar or moving focus between already-visible rows never
+            // cancels pagination).
             accessibilityFocusObserver = NotificationCenter.default.addObserver(
                 forName: UIAccessibility.elementFocusedNotification,
                 object: nil,
                 queue: nil
-            ) { [weak self] _ in
+            ) { [weak self] notification in
                 MainActor.assumeIsolated {
-                    guard let self, self.isObservingPaginationScroll else { return }
+                    guard let self,
+                          self.isObservingPaginationScroll,
+                          let sv = self.scrollView,
+                          let focused = notification.userInfo?[UIAccessibility.focusedElementUserInfoKey],
+                          Self.isAccessibilityElement(focused, inside: sv),
+                          let settledY = self.offsetTracker.settledOffsetY,
+                          abs(sv.contentOffset.y - settledY) > 1.0
+                    else { return }
                     self.userScrollGeneration &+= 1
                 }
             }
