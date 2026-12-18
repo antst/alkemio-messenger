@@ -1163,6 +1163,7 @@ pub struct FfiSendMediaRequest {
     pub mention_user_ids: Vec<String>,
     pub mention_room: bool,
     pub clear_draft_rev: Option<u64>,
+    pub expected_membership_gen: Option<i64>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1414,6 +1415,11 @@ impl AlkemioClient {
         Ok(self.engine.load_hierarchy_scope(id)?.into())
     }
 
+    pub fn room_membership_gen(&self, room_uuid: String) -> Result<Option<i64>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        Ok(self.engine.room_membership_gen(room_id)?)
+    }
+
     pub fn save_draft(
         &self,
         room_uuid: String,
@@ -1551,6 +1557,7 @@ impl AlkemioClient {
                 reply_to,
                 thread_root,
                 clear_draft_rev: req.clear_draft_rev,
+                expected_membership_gen: req.expected_membership_gen,
             })
             .await?;
         Ok(item.into())
@@ -1748,6 +1755,11 @@ impl AlkemioClient {
             .set_room_marked_unread(room_id, marked_unread)
             .await?;
         Ok(())
+    }
+
+    pub async fn mark_room_as_read(&self, room_uuid: String) -> Result<bool, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        Ok(self.engine.mark_room_as_read(room_id).await?)
     }
 
     pub async fn fetch_url_preview(&self, url: String) -> Result<Option<FfiUrlPreview>, FfiError> {

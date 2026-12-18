@@ -363,6 +363,16 @@ pub struct RoomReconcileCommit<'a> {
     pub cleared_targets: &'a [(MessageId, i64)],
 }
 
+/// Result of resolving the latest `.sent` read-receipt target locally for `mark_room_as_read`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptTargetLookup {
+    /// Authoritative local `.sent` target resolved without needing a server `/messages` lookup.
+    Resolved(MessageId),
+    /// Server tail lookup (`/messages?dir=b&limit=1`) is needed (carrying any local `.sent`
+    /// fallback `(id, own_timestamp_ms)` so the caller can compare by real event timestamp).
+    NeedsServerTail(Option<(MessageId, i64)>),
+}
+
 /// Controls which draft row (if any) is cleared atomically inside an outbox enqueue transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxDraftClear {
@@ -2985,6 +2995,117 @@ impl LocalStore {
         )
         .optional()
         .map_err(sql_err)
+    }
+
+    /// Fenced variant of [`Self::set_room_marked_unread`]: mutates `is_marked_unread` ONLY if
+    /// `(membership_gen, marked_unread_rev)` still equals `expected_fence` inside the SQLite
+    /// transaction. Used by `mark_room_as_read`'s empty-room fallback so a concurrent room reset
+    /// or newer manual "Mark as Unread" toggle can never be overwritten.
+    pub fn set_room_marked_unread_fenced(
+        &self,
+        room_id: RoomId,
+        marked_unread: bool,
+        expected_fence: (i64, i64),
+    ) -> DomainResult<Option<RoomSummary>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some((raw, current_gen, current_rev)) = tx
+            .query_row(
+                "SELECT summary_json, membership_gen, marked_unread_rev FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        if current_gen != expected_fence.0 || current_rev != expected_fence.1 {
+            return Ok(None);
+        }
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        if room.is_marked_unread == marked_unread {
+            return Ok(None);
+        }
+        room.is_marked_unread = marked_unread;
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE rooms SET is_marked_unread = ?1, marked_unread_rev = marked_unread_rev + 1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![marked_unread as i64, updated_json, now_ms(), room_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(room))
+    }
+
+    /// Resolves the latest `.sent` receipt target for `room_id` using each event's OWN verified
+    /// timestamp (`messages` / `room_event_timestamps`), NEVER comparing `room.last_message_id`
+    /// against an unrelated SDK activity `room.last_message_ts_ms`. Requests a 1-page server
+    /// `/messages` lookup whenever `last_message_id`'s own timestamp is unknown locally, when the
+    /// cache is empty, or when `unread_count > 0` and `last_message_ts_ms` indicates newer server
+    /// activity beyond the local cache.
+    pub fn resolve_latest_sent_receipt_target(
+        &self,
+        room_id: RoomId,
+    ) -> DomainResult<ReceiptTargetLookup> {
+        let conn = self.lock()?;
+        let room_key = room_id.0.to_string();
+        let cached: Option<(MessageId, i64)> = conn
+            .query_row(
+                "SELECT id, timestamp_ms FROM messages WHERE room_id = ?1 AND send_state = 'sent' ORDER BY timestamp_ms DESC, rowid DESC LIMIT 1",
+                params![room_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .and_then(|(id_str, ts)| Uuid::parse_str(&id_str).ok().map(|u| (MessageId(u), ts)));
+
+        let room: Option<RoomSummary> = conn
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .map(|raw| serde_json::from_str(&raw).map_err(ser_err))
+            .transpose()?;
+
+        let Some(room) = room else {
+            return Ok(ReceiptTargetLookup::NeedsServerTail(cached));
+        };
+
+        let mut best = cached;
+        if let Some(last_id) = room.last_message_id {
+            if let Some(last_own_ts) = message_timestamp_on(&conn, &room_key, last_id)? {
+                if best.is_none_or(|(_, best_ts)| last_own_ts > best_ts) {
+                    best = Some((last_id, last_own_ts));
+                }
+            } else {
+                // `last_message_id`'s own timestamp is unknown locally -> fetch server tail to
+                // compare by real event timestamps without conflating with `last_message_ts_ms`.
+                return Ok(ReceiptTargetLookup::NeedsServerTail(best));
+            }
+        }
+
+        if room.unread_count > 0
+            && let Some(summary_ts) = room.last_message_ts_ms
+            && best.is_none_or(|(_, best_ts)| summary_ts > best_ts)
+        {
+            return Ok(ReceiptTargetLookup::NeedsServerTail(best));
+        }
+
+        match best {
+            Some((id, _)) => Ok(ReceiptTargetLookup::Resolved(id)),
+            None => Ok(ReceiptTargetLookup::NeedsServerTail(None)),
+        }
     }
 
     /// Updates local per-room "Mark as Unread" state atomically across both `is_marked_unread`

@@ -27,7 +27,7 @@ use alkemio_graphql::AlkemioGraphqlClient;
 use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
 use alkemio_store::{
     EditRefreshCommitOutcome, FullyReadRecheckCommitOutcome, LocalEditOutcome, LocalStore,
-    OutboxDraftClear, PendingEditRefresh, ReconcileCommitOutcome,
+    OutboxDraftClear, PendingEditRefresh, ReceiptTargetLookup, ReconcileCommitOutcome,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
@@ -104,6 +104,10 @@ pub struct EnqueueMediaRequest {
     /// preserving any newer concurrent draft edit (even with identical text) and leaving
     /// forwarding destinations untouched when `None`.
     pub clear_draft_rev: Option<u64>,
+    /// Optional caller-captured `rooms.membership_gen` (from [`MessengerEngine::room_membership_gen`])
+    /// to fence an entire multi-file batch against a room reset/departure between files. When
+    /// `None`, `enqueue_media_message` captures the room's current generation at admission.
+    pub expected_membership_gen: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2883,6 +2887,10 @@ impl MessengerEngine {
         self.require_store()?.load_hierarchy_scope(scope_id)
     }
 
+    pub fn room_membership_gen(&self, room_id: RoomId) -> DomainResult<Option<i64>> {
+        self.require_store()?.room_membership_gen(room_id)
+    }
+
     pub fn get_draft(&self, room_id: RoomId) -> DomainResult<Option<Draft>> {
         self.require_store()?.get_draft(room_id)
     }
@@ -3042,13 +3050,15 @@ impl MessengerEngine {
         req: EnqueueMediaRequest,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
-        // Capture `membership_gen` BEFORE entering `spawn_blocking` file staging, rejecting
-        // sends to absent/departed rooms immediately so a stale UI cannot enqueue into a left
-        // room (even if rejoined mid-staging) and a room reset mid-staging aborts at commit.
-        let target_gen = rt
-            .store
-            .room_membership_gen(req.room_id)?
-            .ok_or_else(|| DomainError::NotFound(format!("room {} not found", req.room_id.0)))?;
+        // Use caller-supplied batch `expected_membership_gen` when present (fencing multi-file
+        // batches across files), otherwise capture `membership_gen` BEFORE entering
+        // `spawn_blocking` staging, rejecting absent/departed rooms immediately.
+        let target_gen = match req.expected_membership_gen {
+            Some(g) => g,
+            None => rt.store.room_membership_gen(req.room_id)?.ok_or_else(|| {
+                DomainError::NotFound(format!("room {} not found", req.room_id.0))
+            })?,
+        };
         #[cfg(test)]
         {
             let hook = self.before_media_stage_blocking.lock().unwrap().take();
@@ -3348,6 +3358,7 @@ impl MessengerEngine {
                 reply_to: None,
                 thread_root: None,
                 clear_draft_rev: None,
+                expected_membership_gen: None,
             },
             source_ref,
             target_gen_fence,
@@ -3946,6 +3957,82 @@ impl MessengerEngine {
             }
         }
         Ok(())
+    }
+
+    /// Authoritative "Mark Room as Read" operation fenced on `(membership_gen, marked_unread_rev)`
+    /// captured BEFORE any network call:
+    /// 1. Resolves the latest `.sent` event using each event's OWN verified timestamp (never
+    ///    conflating `room.last_message_id` with unrelated SDK activity `room.last_message_ts_ms`,
+    ///    and fetching 1 page `/messages` when local timestamps are incomplete or cache is cold).
+    /// 2. If a `.sent` target exists, posts Matrix read receipt + `m.fully_read` and commits via
+    ///    `set_room_fully_read_fenced(..., Some(fence))`.
+    /// 3. If the room is genuinely empty (no local or server `.sent` events), clears
+    ///    `is_marked_unread` via SQLite-fenced `set_room_marked_unread_fenced(..., fence)`.
+    /// 4. Broadcasts `CoreEvent::RoomsUpdated` (fenced on `Arc::ptr_eq`) and returns `Ok(true)`
+    ///    ONLY when the refreshed room row is confirmed `unread_count == 0 && !is_marked_unread`.
+    pub async fn mark_room_as_read(&self, room_id: RoomId) -> DomainResult<bool> {
+        let rt = self.require_runtime().await?;
+        let Some(fence) = rt.store.room_marked_unread_fence(room_id)? else {
+            return Ok(false);
+        };
+
+        let target_event = match rt.store.resolve_latest_sent_receipt_target(room_id)? {
+            ReceiptTargetLookup::Resolved(id) => Some(id),
+            ReceiptTargetLookup::NeedsServerTail(local_fallback) => {
+                // Fetch a small page (20, not 1) so trailing reactions, edits, or state events
+                // cannot mask the newest `.sent` message at the room tail.
+                let page = rt.matrix.fetch_messages(room_id, None, 20).await?;
+                let server_latest = page
+                    .items
+                    .into_iter()
+                    .filter(|item| item.send_state == SendState::Sent)
+                    .max_by_key(|item| item.timestamp_ms)
+                    .map(|item| (item.id, item.timestamp_ms));
+                match (server_latest, local_fallback) {
+                    (Some((sid, sts)), Some((lid, lts))) => {
+                        Some(if sts >= lts { sid } else { lid })
+                    }
+                    (Some((sid, _)), None) => Some(sid),
+                    (None, Some((lid, _))) => Some(lid),
+                    (None, None) => None,
+                }
+            }
+        };
+
+        let updated = if let Some(event_id) = target_event {
+            rt.matrix.mark_read(room_id, event_id, false, None).await?;
+            let confirmed_id = rt
+                .matrix
+                .fetch_fully_read(room_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(event_id);
+            rt.store.set_room_fully_read_fenced(
+                room_id,
+                confirmed_id,
+                Some(event_id),
+                Some(Some(fence)),
+            )?
+        } else {
+            rt.store
+                .set_room_marked_unread_fenced(room_id, false, fence)?
+        };
+
+        if updated.is_some() {
+            let active_guard = self.runtime.read().await;
+            if active_guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            {
+                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+            }
+        }
+
+        // Confirm against the current room state (only returning `true` when this call's fenced
+        // write was accepted AND the room is now both `unread_count == 0` and `!is_marked_unread`).
+        Ok(updated.is_some_and(|r| r.unread_count == 0 && !r.is_marked_unread))
     }
 
     /// Fetches (or returns cached) SSRF-safe OpenGraph / HTML metadata preview (plus pinned local
@@ -9098,6 +9185,7 @@ mod tests {
                     reply_to: None,
                     thread_root: None,
                     clear_draft_rev: None,
+                    expected_membership_gen: None,
                 })
                 .await
         });
