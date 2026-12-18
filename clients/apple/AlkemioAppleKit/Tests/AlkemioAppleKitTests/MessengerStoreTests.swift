@@ -130,7 +130,6 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var markedReadCalls: [(roomId: String, eventId: String, threadRootId: String?)] = []
     var markReadError: Error?
     var markReadGate: AsyncGate?
-    var markReadFinishedGate: AsyncGate?
     var markReadGatesByEventId: [String: AsyncGate] = [:]
     var preserveUnreadOnMarkReadForOlderTail: Bool = false
     var mutedCalls: [(roomId: String, muted: Bool)] = []
@@ -503,9 +502,6 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
                     rooms[idx].isMarkedUnread = false
                 }
             }
-        }
-        if let markReadFinishedGate {
-            await markReadFinishedGate.enterAndWait()
         }
     }
     func redactMessage(roomUuid: String, targetUuid: String, reason: String?) async throws -> String {
@@ -9744,16 +9740,16 @@ final class MessengerStoreTests: XCTestCase {
             "Both post-rejoin and released pre-leave mock calls should now be recorded"
         )
 
-        // Round 74 Finding #3: Opening a room with `unreadCount == 0` and trailing `fullyReadEventId`
-        // (`selectRoom`) routes through `markCurrentRoomReadIfNeeded`, so a concurrent initial-positioning
-        // `onReachedBottom` for the same tail event deduplicates to a SINGLE `client.markRead` call!
-        mockClient.rooms.removeAll { $0.id == "room-open-dedupe" }
+        // Round 76 Finding #1 & #3: Opening a room (`selectRoom`) and completing `hydrateRoomHistory`
+        // (even with trailing `fullyReadEventId` and a new message arriving during hydration) MUST send
+        // ZERO automatic `markRead` calls until a viewport bottom observation arrives!
+        mockClient.rooms.removeAll { $0.id == "room-open-no-eager-read" }
         mockClient.rooms.append(
             FfiRoomSummary(
-                id: "room-open-dedupe",
-                matrixRoomId: "!room-open-dedupe:alkem.io",
+                id: "room-open-no-eager-read",
+                matrixRoomId: "!room-open-no-eager-read:alkem.io",
                 kind: .group,
-                title: "Open Dedupe Room",
+                title: "Open No Eager Read Room",
                 topic: nil,
                 avatarMxc: nil,
                 unreadCount: 0,
@@ -9767,11 +9763,11 @@ final class MessengerStoreTests: XCTestCase {
                 draftText: nil
             )
         )
-        mockClient.timelines["room-open-dedupe"] = [
+        mockClient.timelines["room-open-no-eager-read"] = [
             FfiTimelineItem(
                 id: "evt-open-tail",
                 matrixEventId: "$evt-open-tail",
-                roomId: "room-open-dedupe",
+                roomId: "room-open-no-eager-read",
                 senderId: "peer-1",
                 senderName: "Peer",
                 timestampMs: 6_000,
@@ -9793,67 +9789,22 @@ final class MessengerStoreTests: XCTestCase {
         ]
         store.refreshCachedRooms()
         mockClient.markedReadCalls.removeAll()
-        let openDedupeGate = AsyncGate()
-        let openFinishedGate = AsyncGate()
-        mockClient.markReadGatesByEventId["evt-open-tail"] = openDedupeGate
-        mockClient.markReadFinishedGate = openFinishedGate
+        let openHydrateGate = AsyncGate()
+        mockClient.fetchHistoryGate = openHydrateGate
 
-        store.selectRoom("room-open-dedupe")
-        await openDedupeGate.waitUntilEntered()
+        store.selectRoom("room-open-no-eager-read")
+        await openHydrateGate.waitUntilEntered()
 
-        // Fire concurrent initial-positioning bottom receipt for the same tail event:
-        let openEpoch = store.manualUnreadEpoch(for: "room-open-dedupe")
-        await store.markCurrentRoomReadIfNeeded(
-            target: .pinned(
-                eventId: "evt-open-tail",
-                allowEmptyUnreadClear: false,
-                expectedManualUnreadEpoch: openEpoch
-            )
-        )
-
-        await openDedupeGate.release()
-        await openFinishedGate.waitUntilEntered()
-        mockClient.markReadFinishedGate = nil
-        await openFinishedGate.release()
-
-        XCTAssertEqual(
-            mockClient.markedReadCalls.filter { $0.eventId == "evt-open-tail" }.count,
-            1,
-            "selectRoom trailing-marker receipt and concurrent initial-positioning onReachedBottom must deduplicate to 1 markRead call"
-        )
-
-        // Round 75 Finding #2: If the user clicks `Mark as Unread` while `selectRoom`'s history
-        // hydration is pending, `selectRoom`'s automatic receipt MUST use `initialManualUnreadEpoch`
-        // captured at entry and abort cleanly instead of erasing the newer manual unread mark!
-        mockClient.rooms.removeAll { $0.id == "room-open-manual-unread" }
-        mockClient.rooms.append(
-            FfiRoomSummary(
-                id: "room-open-manual-unread",
-                matrixRoomId: "!room-open-manual-unread:alkem.io",
-                kind: .group,
-                title: "Open Manual Unread Room",
-                topic: nil,
-                avatarMxc: nil,
-                unreadCount: 0,
-                highlightCount: 0,
-                lastMessageId: "evt-open-mu",
-                lastMessagePreview: "Hydrated message",
-                lastMessageTsMs: 7_000,
-                isPinned: false,
-                isMuted: false,
-                isArchived: false,
-                draftText: nil
-            )
-        )
-        mockClient.timelines["room-open-manual-unread"] = [
+        // Simulate a newly arriving message while hydration is pending (user may have scrolled up):
+        mockClient.timelines["room-open-no-eager-read"]?.append(
             FfiTimelineItem(
-                id: "evt-open-mu",
-                matrixEventId: "$evt-open-mu",
-                roomId: "room-open-manual-unread",
+                id: "evt-open-new",
+                matrixEventId: "$evt-open-new",
+                roomId: "room-open-no-eager-read",
                 senderId: "peer-1",
                 senderName: "Peer",
                 timestampMs: 7_000,
-                bodyPlain: "Hydrated message",
+                bodyPlain: "New message during hydration",
                 bodyHtml: nil,
                 richBlocks: [],
                 mediaMxcUri: nil,
@@ -9868,35 +9819,30 @@ final class MessengerStoreTests: XCTestCase {
                 reactions: [],
                 sendState: .sent
             )
-        ]
-        store.refreshCachedRooms()
-        mockClient.markedReadCalls.removeAll()
-        let openHydrateGate = AsyncGate()
-        mockClient.fetchHistoryGate = openHydrateGate
-
-        store.selectRoom("room-open-manual-unread")
-        await openHydrateGate.waitUntilEntered()
-
-        // User marks the room unread while hydration is still in flight:
-        await store.setMarkedUnread(roomId: "room-open-manual-unread", markedUnread: true)
-        XCTAssertTrue(store.selectedRoom?.isMarkedUnread == true)
+        )
 
         mockClient.fetchHistoryGate = nil
         await openHydrateGate.release()
         while store.isLoadingHistory {
             await Task.yield()
         }
-        // Let the post-hydration check in selectRoom's Task run to completion
         await Task.yield()
 
         XCTAssertTrue(
             mockClient.markedReadCalls.isEmpty,
-            "selectRoom automatic receipt must abort when Mark as Unread happened during history hydration"
+            "selectRoom hydration must send ZERO automatic markRead calls without a viewport bottom observation"
         )
-        XCTAssertTrue(
-            store.selectedRoom?.isMarkedUnread == true,
-            "Newer Mark as Unread must survive selectRoom hydration completion"
+
+        // Once the viewport explicitly observes bottom at evt-open-new, markRead dispatches cleanly once:
+        let openEpoch = store.manualUnreadEpoch(for: "room-open-no-eager-read")
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(
+                eventId: "evt-open-new",
+                allowEmptyUnreadClear: false,
+                expectedManualUnreadEpoch: openEpoch
+            )
         )
+        XCTAssertEqual(mockClient.markedReadCalls.map(\.eventId), ["evt-open-new"])
 
         await store.signOut()
     }

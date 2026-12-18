@@ -1586,7 +1586,6 @@ public final class MessengerStore {
         let initialUnreadCount = initialRoom?.unreadCount ?? 0
         let initialFullyReadEventId = initialRoom?.fullyReadEventId
         let initialFullyReadUpToTsMs = initialRoom?.fullyReadUpToTsMs
-        let initialManualUnreadEpoch = manualUnreadEpoch(for: roomId)
         pendingUnreadOpenState = (
             unreadCount: initialUnreadCount,
             fullyReadEventId: initialFullyReadEventId,
@@ -1641,24 +1640,10 @@ public final class MessengerStore {
                 )
             }
 
-            // Telegram behavior: when opening a room WITH unread messages, do NOT eagerly call
-            // `markRead` while unread items sit below the divider; wait until the user reaches the
-            // bottom or taps the floating scroll-to-bottom button.
-            let openedWithUnread = (self.pendingUnreadOpenState?.unreadCount ?? 0) > 0
-            if !openedWithUnread,
-               let newest = self.timeline.last,
-               newest.roomId == roomId,
-               newest.sendState == .sent,
-               newest.id != initialFullyReadEventId
-            {
-                await self.markCurrentRoomReadIfNeeded(
-                    target: .pinned(
-                        eventId: newest.id,
-                        allowEmptyUnreadClear: false,
-                        expectedManualUnreadEpoch: initialManualUnreadEpoch
-                    )
-                )
-            }
+            // Viewport-verified automatic read receipts are owned exclusively by
+            // `NativeTimelineListView` (`onReachedBottom` -> `markCurrentRoomReadIfNeeded`) so
+            // finishing `hydrateRoomHistory` can never mark an unseen message read if the user
+            // scrolled up while history loaded.
         }
     }
 
