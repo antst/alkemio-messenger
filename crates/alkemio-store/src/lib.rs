@@ -5655,6 +5655,11 @@ impl LocalStore {
     ) -> DomainResult<Option<PathBuf>> {
         let key = media_cache_key(mxc_uri, variant);
         let conn = self.lock()?;
+        if self.is_retired() {
+            return Err(DomainError::Unavailable(
+                "local store retired by sign-out or shutdown".into(),
+            ));
+        }
         let row: Option<String> = conn
             .query_row(
                 "SELECT file_path FROM media_cache WHERE cache_key = ?1",
@@ -5669,16 +5674,28 @@ impl LocalStore {
         };
         let path = PathBuf::from(&path_str);
         if !path.exists() {
-            conn.execute("DELETE FROM media_cache WHERE cache_key = ?1", params![key])
-                .map_err(sql_err)?;
+            match conn.execute(
+                "DELETE FROM media_cache WHERE cache_key = ?1 AND file_path = ?2",
+                params![key, path_str],
+            ) {
+                Ok(_) => {}
+                Err(err) if is_disk_full_or_readonly_sql_err(&err) && !self.is_retired() => {}
+                Err(err) => return Err(sql_err(err)),
+            }
             return Ok(None);
         }
 
-        conn.execute(
-            "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1",
-            params![key, now_ms()],
-        )
-        .map_err(sql_err)?;
+        match conn.execute(
+            "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1 AND file_path = ?3",
+            params![key, now_ms(), path_str],
+        ) {
+            Ok(_) => {}
+            Err(err) if is_disk_full_or_readonly_sql_err(&err) && !self.is_retired() => {
+                // Full/read-only disk prevented the best-effort LRU touch, but the cached blob
+                // is intact on disk: still return it so playback and forwarding keep working.
+            }
+            Err(err) => return Err(sql_err(err)),
+        }
 
         Ok(Some(path))
     }
@@ -13084,6 +13101,7 @@ mod tests {
                 let conn = replacement_store.lock().unwrap();
                 conn.execute_batch("PRAGMA query_only = ON;").unwrap();
             }
+            let get_ro_res = replacement_store.get_cached_media(&dup_mxc, MediaVariant::Original);
             let dup_ro_res = replacement_store.put_cached_media(
                 &dup_mxc,
                 MediaVariant::Original,
@@ -13098,6 +13116,11 @@ mod tests {
                 fs::Permissions::from_mode(orig_mode),
             )
             .unwrap();
+            assert_eq!(
+                get_ro_res.unwrap(),
+                Some(first_path.clone()),
+                "get_cached_media must still return an intact cached file when SQLite cannot write"
+            );
             assert_eq!(
                 dup_ro_res.unwrap(),
                 first_path,
