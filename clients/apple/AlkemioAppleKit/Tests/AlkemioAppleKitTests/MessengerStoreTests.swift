@@ -7675,6 +7675,65 @@ final class MessengerStoreTests: XCTestCase {
             "Older-history prepend must advance paginationPrependGeneration"
         )
 
+        // Round 20 Finding #4: If Rust's `TimelineUpdated` event triggers `refreshCachedTimeline`
+        // BEFORE `fetchRoomHistory` returns (and the cache window has room for the older rows),
+        // `paginationPrependGeneration` MUST still advance exactly once (never missed or doubled)!
+        let genBeforeEventFirst = store.paginationPrependGeneration
+        let olderItem2 = FfiTimelineItem(
+            id: "msg-00-oldest",
+            matrixEventId: "$msg-00-oldest",
+            roomId: "room-a",
+            senderId: "@alice:alkem.io",
+            senderName: "Alice",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 100,
+            bodyPlain: "Even older message delivered via TimelineUpdated first",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        store.historyNextBatch = "tok-older-r20"
+        mockClient.historyPages["room-a"] = [
+            "tok-older-r20": FfiTimelinePage(items: [olderItem2], nextBatch: nil)
+        ]
+        let histGate = AsyncGate()
+        mockClient.fetchHistoryGate = histGate
+        defer { Task { await histGate.release() } }
+        let histTask = Task { await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true) }
+        await histGate.waitUntilEntered()
+        // Simulate Rust persisting both `msg-0-older` (from page 1) and `olderItem2` (from page 2)
+        // into SQLite and emitting `TimelineUpdated` before `fetchRoomHistory` returns:
+        mockClient.timelines["room-a"] = [olderItem2] + store.timeline
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            genBeforeEventFirst + 1,
+            "TimelineUpdated prepending older rows during in-flight pagination must advance generation"
+        )
+        await histGate.release()
+        await histTask.value
+        mockClient.fetchHistoryGate = nil
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            genBeforeEventFirst + 1,
+            "Returning from fetchRoomHistory after TimelineUpdated already prepended must not double-increment"
+        )
+
         XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
             measuredPrependGeneration: genBeforeRefresh,
             expectedPrependGeneration: genBeforeRefresh + 1

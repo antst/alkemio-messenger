@@ -214,9 +214,14 @@ public final class MessengerStore {
     public var timeline: [FfiTimelineItem] = []
     public var historyNextBatch: String?
     public var isLoadingHistory: Bool = false
-    /// Monotonic generation incremented ONLY when `hydrateRoomHistory(roomId:paginateOlder: true)`
-    /// prepends older messages into `timeline`, so live timeline refreshes shifting the bounded
-    /// window forward can never falsely consume a pending pagination anchor.
+    /// True only while an older-history pagination (`hydrateRoomHistory(paginateOlder: true)`) is
+    /// in flight for the selected room, so a `TimelineUpdated` event emitted by Rust before
+    /// `fetchRoomHistory` returns still signals `paginationPrependGeneration`.
+    private var isPaginatingOlderHistory: Bool = false
+    /// Monotonic generation incremented ONLY when older messages are prepended ahead of the
+    /// current `timeline.first` during older-history pagination (whether delivered first via
+    /// `TimelineUpdated` -> `refreshCachedTimeline` or via `hydrateRoomHistory`), so live forward
+    /// shifts of the bounded cache window can never falsely consume a pending pagination anchor.
     public private(set) var paginationPrependGeneration: UInt64 = 0
     public var scrollToMessageId: String?
     /// Event ID before which the Telegram-style `"Unread Messages"` divider is rendered when
@@ -1065,6 +1070,8 @@ public final class MessengerStore {
         timeline = []
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
+        isLoadingHistory = false
+        isPaginatingOlderHistory = false
         scrollToMessageId = nil
         unreadDividerBeforeEventId = nil
         pendingUnreadOpenState = nil
@@ -1474,6 +1481,7 @@ public final class MessengerStore {
         scrollToMessageId = nil
         pinnedSearchMessage = nil
         isLoadingHistory = false
+        isPaginatingOlderHistory = false
         let cachedMembers = cachedMembersByRoom[roomId] ?? []
         roomMembers = cachedMembers
         roomMembersByActorId = Dictionary(
@@ -1664,9 +1672,25 @@ public final class MessengerStore {
                 beforeTsMs: nil,
                 limit: timelineWindowLimit
             )
-            timeline = applyPinnedSearchMessage(client: client, roomId: roomId, window: loaded)
+            let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: loaded)
+            commitTimelineUpdate(updated, allowPrependSignal: isPaginatingOlderHistory)
         } catch {
             errorBanner = describeError(error)
+        }
+    }
+
+    /// Commits a timeline snapshot and advances `paginationPrependGeneration` iff `allowPrependSignal`
+    /// is true and the previous first item moved to `index > 0` (meaning older items were prepended
+    /// ahead of it, rather than a live forward shift trimming the oldest row).
+    private func commitTimelineUpdate(_ updated: [FfiTimelineItem], allowPrependSignal: Bool) {
+        let previousFirstId = timeline.first?.id
+        timeline = updated
+        if allowPrependSignal,
+           let previousFirstId,
+           let newIndex = updated.firstIndex(where: { $0.id == previousFirstId }),
+           newIndex > 0
+        {
+            paginationPrependGeneration &+= 1
         }
     }
 
@@ -1701,12 +1725,18 @@ public final class MessengerStore {
         let token = paginateOlder ? historyNextBatch : nil
         if paginateOlder && token == nil { return }
         isLoadingHistory = true
+        if paginateOlder {
+            isPaginatingOlderHistory = true
+        }
         defer {
             if self.sessionEpoch == capturedEpoch
                 && self.roomSelectionEpoch == capturedSelection
                 && self.selectedRoomId == roomId
             {
                 self.isLoadingHistory = false
+                if paginateOlder {
+                    self.isPaginatingOlderHistory = false
+                }
             }
         }
 
@@ -1721,8 +1751,6 @@ public final class MessengerStore {
                   self.selectedRoomId == roomId
             else { return }
             historyNextBatch = page.nextBatch
-            let previousFirstId = timeline.first?.id
-            let previousCount = timeline.count
             if paginateOlder {
                 let growth = max(Self.historyPageSize, UInt32(page.items.count))
                 timelineWindowLimit = timelineWindowLimit &+ growth
@@ -1735,12 +1763,7 @@ public final class MessengerStore {
             let mainPageItems = page.items.filter { $0.threadRootId == nil }
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
-            timeline = updated
-            if paginateOlder,
-               updated.first?.id != previousFirstId || updated.count > previousCount
-            {
-                paginationPrependGeneration &+= 1
-            }
+            commitTimelineUpdate(updated, allowPrependSignal: paginateOlder)
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
@@ -4332,6 +4355,7 @@ public final class MessengerStore {
             if selectedRoomId == roomId {
                 roomSelectionEpoch &+= 1
                 isLoadingHistory = false
+                isPaginatingOlderHistory = false
                 scrollToMessageId = nil
                 timeline = []
                 historyNextBatch = nil
