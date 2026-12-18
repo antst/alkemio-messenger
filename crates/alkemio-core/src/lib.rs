@@ -2786,6 +2786,18 @@ impl MessengerEngine {
         abort_workers: bool,
         deadline: Option<tokio::time::Instant>,
     ) -> JoinHandle<()> {
+        // Commit terminal shutdown fences and lock-free SQLite retirement SYNCHRONOUSLY before
+        // spawning teardown so even if the caller's deadline expires before the spawned task
+        // runs, the engine and active store are ALREADY retired (Finding #3).
+        self.shut_down.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send_replace(true);
+        self.auth_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(guard) = self.active_store.try_read()
+            && let Some(store) = guard.as_ref()
+        {
+            store.retire_lock_free();
+        }
+
         let shut_down = self.shut_down.clone();
         let shutdown_tx = self.shutdown_tx.clone();
         let pending_auth = self.pending_auth.clone();
@@ -4233,11 +4245,14 @@ impl MessengerEngine {
         // `room_reset_state -> store` lock order, NEVER holding `self.runtime.read()` across
         // SQLite so graceful shutdown's `runtime.write()` never stalls behind SQLite):
         // 1. No `begin_room_reset(room_id)` can register between the reset-fence check and SQLite
-        //    commit/broadcast.
+        //    commit.
         // 2. Sign-out, account switch, graceful shutdown, and `force_shutdown()` all invoke
-        //    lock-free `store.retire_lock_free()`, enforced atomically inside SQLite `COMMIT` via
-        //    `sqlite3_commit_hook` (no blocking mutexes on shutdown or subscriber wakers).
-        let updated = {
+        //    lock-free `store.retire_lock_free()` (ADR-0008 SQLite `commit_hook` boundary).
+        // 3. Broadcast `CoreEvent::RoomsUpdated` under `self.runtime.read()` (ZERO SQLite held
+        //    under `runtime.read()`) so account switch / sign-out (`runtime.write()`) can NEVER
+        //    be raced by a displaced account's snapshot, while `force_shutdown()` never blocks on
+        //    `runtime.write()` or subscriber wakers.
+        let (updated, cached_for_broadcast) = {
             if self.shut_down.load(Ordering::Acquire)
                 || rt.store.is_retired()
                 || *rt_cancel.borrow()
@@ -4268,18 +4283,30 @@ impl MessengerEngine {
                     rt.store
                         .set_room_marked_unread_fenced(room_id, false, fence)?
                 };
-            if updated.is_some()
-                && !self.shut_down.load(Ordering::Acquire)
-                && !rt.store.is_retired()
-                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            let cached = if updated.is_some()
                 && !self.shut_down.load(Ordering::Acquire)
                 && !rt.store.is_retired()
             {
+                rt.store.list_conversations(&ChatFilter::All, false).ok()
+            } else {
+                None
+            };
+            drop(reset_map);
+            (updated, cached)
+        };
+
+        if let Some(cached) = cached_for_broadcast {
+            let active_guard = self.runtime.read().await;
+            if active_guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+                && !self.shut_down.load(Ordering::Acquire)
+                && !rt.store.is_retired()
+                && rt.is_room_reset_unchanged(room_id, captured_reset_seq)
+            {
                 let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
             }
-            drop(reset_map);
-            updated
-        };
+        }
 
         // Confirm against the current room state (only returning `true` when this call's fenced
         // write was accepted AND the room is now both `unread_count == 0` and `!is_marked_unread`).
@@ -9853,8 +9880,9 @@ mod tests {
         release.wait();
         sender_thread.join().unwrap();
 
-        // Finding #2: Graceful `shutdown_with_timeout(deadline)` MUST return within its deadline
-        // even if `runtime.write()` is held (simulating a stalled task during teardown)!
+        // Finding #2 & #3: Graceful `shutdown_with_timeout(deadline)` MUST return within its
+        // deadline even if `runtime.write()` is held AND MUST have already synchronously set
+        // `shut_down = true` and retired the active store BEFORE returning `Ok(())`!
         let dir2 = tempfile::tempdir().unwrap();
         let cfg2 = EngineConfig::new(
             base.clone(),
@@ -9867,6 +9895,28 @@ mod tests {
             MessengerEngine::new(cfg2, Arc::new(alkemio_auth::InMemorySecureStore::default()))
                 .unwrap(),
         );
+        let actor_sd = ActorId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        engine2
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor_sd,
+                matrix_user_id: codec.format_user(actor_sd),
+                device_id: DeviceId("DEV-SD".into()),
+                access_token: "tok-sd".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+        let active_store_before_sd = engine2
+            .active_store
+            .read()
+            .unwrap()
+            .clone()
+            .expect("active store present before shutdown");
         let held_rt_read = engine2.runtime.read().await;
         let started = tokio::time::Instant::now();
         engine2
@@ -9876,6 +9926,14 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "graceful shutdown_with_timeout must return within deadline even when runtime lock is held"
+        );
+        assert!(
+            engine2.shut_down.load(Ordering::Acquire),
+            "shutdown_with_timeout must set shut_down synchronously before returning"
+        );
+        assert!(
+            active_store_before_sd.is_retired(),
+            "shutdown_with_timeout must retire the active LocalStore synchronously before returning"
         );
         drop(held_rt_read);
     }

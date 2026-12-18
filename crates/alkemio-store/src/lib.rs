@@ -674,11 +674,12 @@ impl LocalStore {
 
         let retired = Arc::new(AtomicBool::new(false));
         let retired_for_hook = retired.clone();
-        // Install SQLite's native `sqlite3_commit_hook` so once `retire_lock_free()` runs on
-        // sign-out, account switch, or shutdown, ANY uncommitted SQLite transaction attempting
-        // `COMMIT` — even one that paused after passing application checks and before `COMMIT`
-        // with no statement running — is atomically converted by SQLite into `ROLLBACK`
-        // (`SQLITE_CONSTRAINT_COMMITHOOK`) without blocking shutdown!
+        // Install SQLite's native `sqlite3_commit_hook` (ADR-0008 SQLite retirement boundary):
+        // once `retire_lock_free()` sets `retired = true` on sign-out, account switch, or
+        // shutdown, any uncommitted transaction reaching `sqlite3_commit_hook` is atomically
+        // converted by SQLite into `ROLLBACK` (`SQLITE_CONSTRAINT_COMMITHOOK`), while a
+        // transaction that already passed `commit_hook` into SQLite's OS WAL write completes
+        // its irrevocable commit boundary without blocking `force_shutdown()`.
         conn.commit_hook(Some(move || retired_for_hook.load(Ordering::Acquire)));
         let interrupt_handle = conn.get_interrupt_handle();
         Ok(Self {
@@ -5643,6 +5644,20 @@ impl LocalStore {
 
         // Serialize file publication with metadata + LRU eviction to prevent write/unlink races.
         let conn = self.lock()?;
+        if self.is_retired() {
+            return Err(DomainError::Unavailable(
+                "local store retired by sign-out or shutdown".into(),
+            ));
+        }
+        let already_indexed: bool = conn
+            .query_row(
+                "SELECT 1 FROM media_cache WHERE cache_key = ?1",
+                params![key],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(false);
         fs::write(&tmp_path, bytes)
             .map_err(|e| DomainError::Storage(format!("write cached media temp file: {e}")))?;
         if let Err(e) = fs::rename(&tmp_path, &path) {
@@ -5652,7 +5667,7 @@ impl LocalStore {
             )));
         }
 
-        conn.execute(
+        if let Err(err) = conn.execute(
             r#"
             INSERT INTO media_cache (cache_key, mxc_uri, variant, file_path, size_bytes, last_accessed_ms)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -5669,8 +5684,12 @@ impl LocalStore {
                 bytes.len() as i64,
                 now_ms(),
             ],
-        )
-        .map_err(sql_err)?;
+        ) {
+            if !already_indexed {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(sql_err(err));
+        }
 
         self.evict_media_lru(&conn, Some(&key))?;
         Ok(path)
@@ -12725,5 +12744,31 @@ mod tests {
         let after = reopened.get_room(room_id).unwrap().unwrap();
         assert_eq!(after.unread_count, 5);
         assert!(after.is_marked_unread);
+
+        // Finding #4 (Round 15): If SQLite rejects the `media_cache` index write AFTER
+        // `put_cached_media` renames the temp file into `media_dir` (e.g. retirement commit hook
+        // or DB error), `put_cached_media` MUST remove the newly published file so it is never
+        // orphaned outside the LRU media cache budget!
+        let orphan_mxc = format!("mxc://alkem.io/{}", Uuid::new_v4());
+        let expected_path = reopened
+            .media_dir
+            .join(media_cache_key(&orphan_mxc, MediaVariant::Original));
+        {
+            let conn = reopened.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_media_cache_insert
+                 BEFORE INSERT ON media_cache
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated retirement between rename and index');
+                 END;",
+            )
+            .unwrap();
+        }
+        let pub_err = reopened.put_cached_media(&orphan_mxc, MediaVariant::Original, b"payload");
+        assert!(pub_err.is_err());
+        assert!(
+            !expected_path.exists(),
+            "failed media_cache index write must remove newly renamed file outside LRU budget"
+        );
     }
 }
