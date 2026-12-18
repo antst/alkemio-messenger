@@ -435,8 +435,8 @@ public struct TimelineView: View {
                         .id(row.id)
                         .background {
                             if store.historyNextBatch != nil
-                                || paginationAnchor?.messageId == row.id
-                                || pendingPixelCorrection?.anchorMessageId == row.id
+                                || paginationAnchor != nil
+                                || pendingPixelCorrection != nil
                             {
                                 GeometryReader { geo in
                                     let frame = geo.frame(in: .named(Self.timelineScrollSpace))
@@ -465,6 +465,18 @@ public struct TimelineView: View {
                         }
                         .onDisappear {
                             visibleRowIds.remove(row.id)
+                            if let anchor = paginationAnchor,
+                               anchor.roomId == room.id,
+                               anchor.messageId == row.id,
+                               store.timeline.first?.id == anchor.initialFirstMessageId
+                            {
+                                // Anchor row left the viewport before the prepend arrived (e.g.
+                                // scrollbar drag): cancel restore. Do NOT cancel if `timeline.first`
+                                // already changed, because the prepend itself can push the anchor
+                                // out of `LazyVStack`'s rendered range.
+                                paginationAnchor = nil
+                                viewportIntentGeneration &+= 1
+                            }
                             if visibleTailRoomId == room.id && visibleTailMessageId == row.id {
                                 visibleTailRoomId = nil
                                 visibleTailMessageId = nil
@@ -591,10 +603,12 @@ public struct TimelineView: View {
                       store.timeline.contains(where: { $0.id == anchor.messageId })
                 else { return }
                 paginationAnchor = nil
-                // Only restore scroll position if the reader is still viewing the anchor row AND
-                // did not scroll (even slightly via wheel/trackpad) or jump while the fetch ran.
-                guard visibleRowIds.contains(anchor.messageId),
-                      DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
+                // Only restore scroll position if the reader did not scroll (wheel/trackpad/drag)
+                // or jump while the fetch ran. (Pre-prepend disappearance already cancelled
+                // `paginationAnchor` in `.onDisappear`; do not require `visibleRowIds` here
+                // because the prepend itself may have pushed the anchor out of `LazyVStack`'s
+                // rendered range before `onChange` runs.)
+                guard DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
                           startViewportIntentGeneration: anchor.startViewportIntentGeneration,
                           currentViewportIntentGeneration: viewportIntentGeneration,
                           startUserScrollGeneration: anchor.startUserScrollGeneration,
