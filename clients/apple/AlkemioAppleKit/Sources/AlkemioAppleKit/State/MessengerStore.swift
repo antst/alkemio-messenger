@@ -401,6 +401,7 @@ public final class MessengerStore {
     /// including A -> B -> A, and on VC conversation reset) so older history/member fetches and
     /// view-local pagination anchors are invalidated immediately.
     public private(set) var roomSelectionEpoch: UInt64 = 0
+    public private(set) var manualUnreadEpoch: UInt64 = 0
     /// Monotonically increasing search request counter so room-scoped or rapid searches never
     /// publish stale results across rooms or queries.
     private var searchRequestEpoch: UInt64 = 0
@@ -1361,9 +1362,15 @@ public final class MessengerStore {
                 filter: .all,
                 includeArchived: true
             )) ?? allNonArchivedRooms
-            let previousJoinedIds = Set(allJoinedRoomsById.keys)
+            let previousJoinedById = allJoinedRoomsById
+            let previousJoinedIds = Set(previousJoinedById.keys)
             let nextJoinedById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
             allJoinedRoomsById = nextJoinedById
+            if nextJoinedById.values.contains(where: { room in
+                room.isMarkedUnread && previousJoinedById[room.id]?.isMarkedUnread != true
+            }) {
+                manualUnreadEpoch &+= 1
+            }
             for departedId in previousJoinedIds where nextJoinedById[departedId] == nil {
                 evictThreadDrafts(forRoomId: departedId)
             }
@@ -1645,7 +1652,11 @@ public final class MessengerStore {
     /// while ensuring a late ack for an older event never resurrects an already-cleared divider.
     public enum ReadReceiptTarget: Equatable, Sendable {
         case latestSent
-        case pinned(eventId: String?)
+        case pinned(
+            eventId: String?,
+            allowEmptyUnreadClear: Bool = false,
+            expectedManualUnreadEpoch: UInt64? = nil
+        )
     }
 
     public func markCurrentRoomReadIfNeeded(force: Bool = false, target: ReadReceiptTarget = .latestSent) async {
@@ -1657,13 +1668,15 @@ public final class MessengerStore {
         case .latestSent:
             newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })
             allowEmptyRoomUnreadClear = true
-        case .pinned(let eventId):
+        case .pinned(let eventId, let allowEmptyClear, let expectedManualEpoch):
             if let eventId {
                 newest = timeline.first(where: { $0.roomId == roomId && $0.id == eventId && $0.sendState == .sent })
                 allowEmptyRoomUnreadClear = false
             } else {
                 newest = nil
-                allowEmptyRoomUnreadClear = true
+                allowEmptyRoomUnreadClear = allowEmptyClear
+                    && expectedManualEpoch != nil
+                    && self.manualUnreadEpoch == expectedManualEpoch
             }
         }
         guard let newest else {
@@ -3632,6 +3645,7 @@ public final class MessengerStore {
             if markedUnread {
                 try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: true)
                 guard sessionEpoch == capturedEpoch else { return }
+                manualUnreadEpoch &+= 1
                 refreshCachedRooms(reconcileActiveRoomReadState: false)
                 return
             }

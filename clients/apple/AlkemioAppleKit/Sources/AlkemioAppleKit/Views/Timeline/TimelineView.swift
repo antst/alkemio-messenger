@@ -316,6 +316,8 @@ public struct TimelineView: View {
             sessionEpoch: store.sessionEpoch,
             rows: rows,
             unreadCount: room.unreadCount,
+            isMarkedUnread: room.isMarkedUnread,
+            manualUnreadEpoch: store.manualUnreadEpoch,
             historyNextBatch: store.historyNextBatch,
             isLoadingHistory: store.isLoadingHistory,
             unreadDividerBeforeEventId: store.unreadDividerBeforeEventId,
@@ -343,7 +345,7 @@ public struct TimelineView: View {
                 isViewportAtBottom = atBottom
                 positionedRoomId = isPositioned ? reportedRoomId : nil
             },
-            onReachedBottom: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch, reportedNewestSentEventId in
+            onReachedBottom: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch, reportedNewestSentEventId, reportedWasMarkedUnread, reportedManualUnreadEpoch in
                 guard store.selectedRoomId == reportedRoomId,
                       store.roomSelectionEpoch == reportedSelectionEpoch,
                       store.sessionEpoch == reportedSessionEpoch
@@ -353,7 +355,13 @@ public struct TimelineView: View {
                           store.roomSelectionEpoch == reportedSelectionEpoch,
                           store.sessionEpoch == reportedSessionEpoch
                     else { return }
-                    await store.markCurrentRoomReadIfNeeded(target: .pinned(eventId: reportedNewestSentEventId))
+                    await store.markCurrentRoomReadIfNeeded(
+                        target: .pinned(
+                            eventId: reportedNewestSentEventId,
+                            allowEmptyUnreadClear: reportedWasMarkedUnread,
+                            expectedManualUnreadEpoch: reportedManualUnreadEpoch
+                        )
+                    )
                 }
             },
             rowContent: { row in

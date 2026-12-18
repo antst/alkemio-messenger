@@ -9007,6 +9007,118 @@ final class MessengerStoreTests: XCTestCase {
             )
         )
 
+        // Round 66 Finding #1: Tail-follow retargets when message B arrives during message A's
+        // bottom-follow animation, while an in-flight search jump is never disturbed.
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldFollowTailOnUpdate(
+                didPrepend: false,
+                wasAtBottom: false,
+                programmaticAnimationCount: 1,
+                isAnimatingTailFollow: true
+            ),
+            "Message B arriving mid-tail-follow must retarget tail-follow animation"
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldFollowTailOnUpdate(
+                didPrepend: false,
+                wasAtBottom: true,
+                programmaticAnimationCount: 1,
+                isAnimatingTailFollow: false
+            ),
+            "In-flight search jump must not be clobbered by tail-follow"
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldFollowTailOnUpdate(
+                didPrepend: true,
+                wasAtBottom: true,
+                programmaticAnimationCount: 1,
+                isAnimatingTailFollow: true
+            )
+        )
+
+        // Round 66 Finding #2: Single-row measurement width (585pt) must not mask full-table
+        // lastTableLayoutWidth (600pt) when a legacy scrollbar narrows the clip view.
+        let lastTableLayoutWidth: CGFloat = 600
+        let postLayoutWidth: CGFloat = 585
+        XCTAssertTrue(
+            TimelineViewportPlanner.needsWidthRemeasurement(
+                measuredWidth: lastTableLayoutWidth,
+                currentWidth: postLayoutWidth,
+                entryCount: 12
+            )
+        )
+
+        // Round 66 Finding #3: Delayed `.pinned(eventId: nil)` MUST NOT erase a newer manual
+        // `Mark as Unread` on an empty/local-only room.
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-empty",
+                matrixRoomId: "!room-empty:alkem.io",
+                kind: .group,
+                title: "Empty Room",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+        mockClient.timelines["room-empty"] = []
+        store.refreshCachedRooms()
+        store.selectRoom("room-empty")
+        await Task.yield()
+
+        let epochBeforeManualUnread = store.manualUnreadEpoch
+        await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+        let epochAfterManualUnread = store.manualUnreadEpoch
+        XCTAssertGreaterThan(epochAfterManualUnread, epochBeforeManualUnread)
+        XCTAssertTrue(store.selectedRoom?.isMarkedUnread == true)
+
+        // (a) Delayed observation captured before Mark as Unread (wasMarkedUnread == false) -> no-op
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(
+                eventId: nil,
+                allowEmptyUnreadClear: false,
+                expectedManualUnreadEpoch: epochBeforeManualUnread
+            )
+        )
+        XCTAssertTrue(
+            store.selectedRoom?.isMarkedUnread == true,
+            "Delayed empty-room bottom observation from before Mark as Unread must not clear it"
+        )
+
+        // (b) Delayed observation with stale manualUnreadEpoch -> no-op
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(
+                eventId: nil,
+                allowEmptyUnreadClear: true,
+                expectedManualUnreadEpoch: epochBeforeManualUnread
+            )
+        )
+        XCTAssertTrue(
+            store.selectedRoom?.isMarkedUnread == true,
+            "Delayed empty-room bottom observation with stale manualUnreadEpoch must not clear newer Mark as Unread"
+        )
+
+        // (c) Current observation matching manualUnreadEpoch clears manual unread cleanly
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(
+                eventId: nil,
+                allowEmptyUnreadClear: true,
+                expectedManualUnreadEpoch: epochAfterManualUnread
+            )
+        )
+        XCTAssertFalse(
+            store.selectedRoom?.isMarkedUnread == true,
+            "Fresh empty-room bottom observation with matching manualUnreadEpoch should clear manual unread"
+        )
+
         await store.signOut()
     }
 }
