@@ -286,7 +286,6 @@ public final class CallTrackMuteSerializer {
     private final class TargetRunner {
         var desiredMuted: Bool?
         var drainTask: Task<Void, Never>?
-        var stepSequence: UInt64 = 0
         var lastStepError: Error?
         var isEligible: ((any CallTrackMuteTarget) -> Bool)?
     }
@@ -348,7 +347,6 @@ public final class CallTrackMuteSerializer {
                         }
                         runner.lastStepError = nil
                         if target.isMuted != wantMuted {
-                            runner.stepSequence &+= 1
                             do {
                                 if wantMuted {
                                     try await target.mute()
@@ -374,37 +372,23 @@ public final class CallTrackMuteSerializer {
             pairs.append((target: target, runner: runner, task: task))
         }
 
-        var targetErrors: [(target: any CallTrackMuteTarget, runner: TargetRunner, failedSeq: UInt64, error: Error)] = []
         for pair in pairs {
             await pair.task.value
-            if self.generation == callerGen,
-               pair.runner.desiredMuted == desiredMuted,
-               let err = pair.runner.lastStepError
-            {
-                targetErrors.append((
-                    target: pair.target,
-                    runner: pair.runner,
-                    failedSeq: pair.runner.stepSequence,
-                    error: err
-                ))
+            if self.generation == callerGen, let followUpTask = pair.runner.drainTask {
+                await followUpTask.value
             }
         }
         guard self.generation == callerGen else { return }
-        if let liveError = targetErrors.first(where: { entry in
-            guard entry.runner.desiredMuted == desiredMuted,
-                  entry.runner.stepSequence == entry.failedSeq,
-                  entry.runner.lastStepError != nil,
-                  entry.target.isMuted != desiredMuted
-            else { return false }
-            if let check = entry.runner.isEligible, !check(entry.target) {
-                return false
+        for pair in pairs {
+            guard pair.runner.desiredMuted == desiredMuted,
+                  pair.target.isMuted != desiredMuted,
+                  pair.runner.isEligible?(pair.target) ?? true,
+                  isEligible?(pair.target) ?? true,
+                  let latestError = pair.runner.lastStepError
+            else {
+                continue
             }
-            if let isEligible, !isEligible(entry.target) {
-                return false
-            }
-            return true
-        })?.error {
-            throw liveError
+            throw latestError
         }
     }
 }

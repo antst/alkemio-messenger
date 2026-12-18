@@ -66,6 +66,13 @@ private actor AsyncGate {
         }
     }
 
+    func waitUntilReleased() async {
+        if released { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            gateWaiters.append(cont)
+        }
+    }
+
     func isReleased() -> Bool {
         released
     }
@@ -5975,15 +5982,23 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertFalse(multiReconcileThrew, "Retired target's failure must not fail reconcile when live sibling succeeds")
         XCTAssertTrue(liveSiblingPub.isMuted)
 
-        // Round 26 Finding #1: If `retryPubA.mute()` fails once while `retryPubB.mute()` is held on
-        // an `AsyncGate`, and a concurrent retry `reconcile(targets: [retryPubA], desiredMuted: true)`
-        // succeeds (`retryPubA.isMuted == true`) before `retryPubB` releases and succeeds, the original
-        // batch MUST NOT throw the stale superseded error!
+        // Round 26 & 27 Finding #1/#2: Deterministic gated retry regression tests:
+        // (a) `retryPubA.mute()` fails once while `retryPubB.mute()` is held on `retryGateB` ->
+        //     concurrent retry succeeds (`retryPubA.isMuted == true`) -> release `retryGateB` ->
+        //     original batch returns WITHOUT throwing and both are muted!
         let retryPubA = MockMutablePublication()
         let retryPubB = MockMutablePublication()
         let retryGateA = AsyncGate()
+        let retryGateAFinished = AsyncGate()
         let retryGateB = AsyncGate()
+        defer {
+            Task {
+                await retryGateA.release()
+                await retryGateB.release()
+            }
+        }
         retryPubA.muteGate = retryGateA
+        retryPubA.muteFinishedGate = retryGateAFinished
         retryPubA.muteErrorAfterGate = FfiError.Network(message: "transient first mute error")
         retryPubB.muteGate = retryGateB
         var batchThrewAfterRetry = false
@@ -5996,23 +6011,61 @@ final class MessengerStoreTests: XCTestCase {
         }
         await retryGateA.waitUntilEntered()
         await retryGateB.waitUntilEntered()
-        // Release `retryPubA` so its first attempt fails while `retryPubB` stays gated:
         retryPubA.muteGate = nil
         await retryGateA.release()
-        for _ in 0..<20 {
-            await Task.yield()
-        }
-        // Clear the transient error and retry `retryPubA` concurrently while `retryPubB` is still gated:
+        await retryGateAFinished.waitUntilReleased()
+        retryPubA.muteFinishedGate = nil
         retryPubA.muteErrorAfterGate = nil
         try await muteSerializer.reconcile(targets: [retryPubA], desiredMuted: true)
         XCTAssertTrue(retryPubA.isMuted)
-        // Now release `retryPubB` (succeeds): original batch MUST complete without throwing!
         retryPubB.muteGate = nil
         await retryGateB.release()
         await batchTask.value
         XCTAssertFalse(batchThrewAfterRetry, "Superseded transient error must not fail batch after retry succeeded")
         XCTAssertTrue(retryPubA.isMuted)
         XCTAssertTrue(retryPubB.isMuted)
+
+        // (b) `failRetryPubA.mute()` fails once while `failRetryPubB.mute()` is held on `failRetryGateB` ->
+        //     concurrent retry ALSO fails (`failRetryPubA.isMuted == false`) -> release `failRetryGateB` ->
+        //     original batch MUST throw the latest retry error!
+        let failRetryPubA = MockMutablePublication()
+        let failRetryPubB = MockMutablePublication()
+        let failRetryGateA = AsyncGate()
+        let failRetryGateAFinished = AsyncGate()
+        let failRetryGateB = AsyncGate()
+        defer {
+            Task {
+                await failRetryGateA.release()
+                await failRetryGateB.release()
+            }
+        }
+        failRetryPubA.muteGate = failRetryGateA
+        failRetryPubA.muteFinishedGate = failRetryGateAFinished
+        failRetryPubA.muteErrorAfterGate = FfiError.Network(message: "first mute error")
+        failRetryPubB.muteGate = failRetryGateB
+        var failedRetryBatchError: String?
+        let failBatchTask = Task {
+            do {
+                try await muteSerializer.reconcile(targets: [failRetryPubA, failRetryPubB], desiredMuted: true)
+            } catch {
+                failedRetryBatchError = "\(error)"
+            }
+        }
+        await failRetryGateA.waitUntilEntered()
+        await failRetryGateB.waitUntilEntered()
+        failRetryPubA.muteGate = nil
+        await failRetryGateA.release()
+        await failRetryGateAFinished.waitUntilReleased()
+        failRetryPubA.muteFinishedGate = nil
+        failRetryPubA.muteErrorAfterGate = nil
+        failRetryPubA.nextMuteError = FfiError.Network(message: "second retry mute error")
+        _ = try? await muteSerializer.reconcile(targets: [failRetryPubA], desiredMuted: true)
+        XCTAssertFalse(failRetryPubA.isMuted)
+        failRetryPubB.muteGate = nil
+        await failRetryGateB.release()
+        await failBatchTask.value
+        XCTAssertEqual(failedRetryBatchError, "\(FfiError.Network(message: "second retry mute error"))")
+        XCTAssertTrue(failRetryPubB.isMuted)
 
         // Round 16 & 17 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in
         // flight preserves `enableMic == true` AND passes `enableVideo == false` to `connect(...)`!
@@ -6068,15 +6121,27 @@ final class MessengerStoreTests: XCTestCase {
 private final class MockMutablePublication: CallTrackMuteTarget {
     var isMuted: Bool = false
     var muteGate: AsyncGate?
+    var muteFinishedGate: AsyncGate?
     var muteErrorAfterGate: Error?
+    var nextMuteError: Error?
     var unmuteGate: AsyncGate?
 
     func mute() async throws {
         // Mirror LiveKit 2.21.0: stop track (async suspension) BEFORE flipping `isMuted = true`.
+        let finishedGate = muteFinishedGate
+        defer {
+            if let finishedGate {
+                Task { await finishedGate.release() }
+            }
+        }
         if let gate = muteGate {
             let err = muteErrorAfterGate
             await gate.enterAndWait()
             if let err { throw err }
+        }
+        if let err = nextMuteError {
+            nextMuteError = nil
+            throw err
         }
         isMuted = true
     }
