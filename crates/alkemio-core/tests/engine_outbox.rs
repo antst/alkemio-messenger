@@ -242,6 +242,51 @@ async fn outbox_failure_marks_echo_failed_and_media_retry_reuses_uploaded_mxc() 
         .unwrap();
 
     let room_id = RoomId(Uuid::new_v4());
+    {
+        let acct_dir = alkemio_core::account_storage_dir(
+            tmp.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor1,
+        );
+        let acct_store = alkemio_store::LocalStore::open(&acct_dir, 1024 * 1024).unwrap();
+        acct_store
+            .upsert_room(&alkemio_domain::RoomSummary {
+                id: room_id,
+                matrix_room_id: codec.format_room(room_id),
+                kind: alkemio_domain::RoomKind::Direct,
+                title: "Upload Room".into(),
+                topic: None,
+                avatar_mxc: None,
+                avatar_monogram: "UR".into(),
+                avatar_color_index: 0,
+                unread_count: 0,
+                highlight_count: 0,
+                last_message_id: None,
+                last_message_preview: None,
+                last_message_ts_ms: None,
+                typing_actors: vec![],
+                is_pinned: false,
+                is_muted: false,
+                is_archived: false,
+                is_marked_unread: false,
+                draft_text: None,
+                peer_presence: None,
+                fully_read_event_id: None,
+                fully_read_up_to_ts_ms: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
+                direct_peer_id: None,
+                is_virtual_contributor: false,
+                active_call_id: None,
+                active_call_participants: vec![],
+                active_call_memberships: vec![],
+                context: None,
+                capabilities: alkemio_domain::RoomCapabilities::default(),
+            })
+            .unwrap();
+    }
     let receipt = engine
         .enqueue_media_message(EnqueueMediaRequest {
             room_id,
@@ -17200,6 +17245,54 @@ async fn media_upload_503_is_never_auto_retried_while_post_upload_send_503_retri
         .await
         .unwrap();
 
+    // Seed `room_id` in `rooms` so `enqueue_media_message`'s membership-generation check admits it.
+    {
+        let server_name = format!("127.0.0.1:{port}");
+        let acct_dir = alkemio_core::account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            &server_name,
+            actor,
+        );
+        let acct_store = alkemio_store::LocalStore::open(&acct_dir, 1024 * 1024).unwrap();
+        acct_store
+            .upsert_room(&alkemio_domain::RoomSummary {
+                id: room_id,
+                matrix_room_id: format!("!{}:{server_name}", room_id.0),
+                kind: alkemio_domain::RoomKind::Direct,
+                title: "Media Retry Room".into(),
+                topic: None,
+                avatar_mxc: None,
+                avatar_monogram: "MR".into(),
+                avatar_color_index: 0,
+                unread_count: 0,
+                highlight_count: 0,
+                last_message_id: None,
+                last_message_preview: None,
+                last_message_ts_ms: None,
+                typing_actors: vec![],
+                is_pinned: false,
+                is_muted: false,
+                is_archived: false,
+                is_marked_unread: false,
+                draft_text: None,
+                peer_presence: None,
+                fully_read_event_id: None,
+                fully_read_up_to_ts_ms: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
+                direct_peer_id: None,
+                is_virtual_contributor: false,
+                active_call_id: None,
+                active_call_participants: vec![],
+                active_call_memberships: vec![],
+                context: None,
+                capabilities: alkemio_domain::RoomCapabilities::default(),
+            })
+            .unwrap();
+    }
+
     // 1. Non-idempotent POST /upload returning 503 MUST fail immediately after 1 attempt.
     let first = engine
         .enqueue_media_message(alkemio_core::EnqueueMediaRequest {
@@ -19507,41 +19600,33 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
     assert!(store.list_outbox_for_room(room_b).unwrap().is_empty());
     assert!(engine.cached_timeline(room_b, None, 20).unwrap().is_empty());
 
-    // Round 4 #5: Regular `enqueue_media_message` paused during staging when the target room is
-    // reset (bumping `membership_gen`) MUST fail at commit and leave 0 outbox/timeline rows.
-    let hold_stage_lock = store.lock_outbox_media().unwrap();
-    let eng_media_reset = engine.clone();
-    let local_bin_reset = local_bin.to_string_lossy().into_owned();
-    let media_reset_task = tokio::spawn(async move {
-        eng_media_reset
-            .enqueue_media_message(EnqueueMediaRequest {
-                room_id: room_b,
-                local_path: local_bin_reset,
-                filename: "pre-reset-regular.png".into(),
-                mime_type: "image/png".into(),
-                caption: None,
-                is_voice_note: false,
-                reply_to: None,
-                thread_root: None,
-                clear_draft_rev: None,
-            })
-            .await
-    });
-    // Wait briefly so `enqueue_media_message` captures `room_b`'s pre-reset `membership_gen` and
-    // enters `spawn_blocking` waiting on `lock_outbox_media()`.
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-    store.reset_room_conversation_cache(room_b, None).unwrap();
-    drop(hold_stage_lock);
-    let media_reset_res = media_reset_task.await.unwrap();
+    // Round 4 #5 + Round 5 #3:
+    // (a) Absent/departed room is rejected immediately at admission with `NotFound` (never skips
+    //     membership fencing or inserts an echo/outbox row).
+    let departed_room = RoomId(Uuid::new_v4());
+    let absent_res = engine
+        .enqueue_media_message(EnqueueMediaRequest {
+            room_id: departed_room,
+            local_path: local_bin.to_string_lossy().into_owned(),
+            filename: "departed.png".into(),
+            mime_type: "image/png".into(),
+            caption: None,
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: None,
+            clear_draft_rev: None,
+        })
+        .await;
     assert!(
-        matches!(
-            media_reset_res,
-            Err(alkemio_domain::DomainError::InvalidConfig(_))
-        ),
-        "regular media enqueue outliving a room reset must fail with InvalidConfig, got {media_reset_res:?}"
+        matches!(absent_res, Err(alkemio_domain::DomainError::NotFound(_))),
+        "media enqueue to an absent/departed room must fail with NotFound, got {absent_res:?}"
     );
-    assert!(store.list_outbox_for_room(room_b).unwrap().is_empty());
-    assert!(engine.cached_timeline(room_b, None, 20).unwrap().is_empty());
+    assert!(
+        store
+            .list_outbox_for_room(departed_room)
+            .unwrap()
+            .is_empty()
+    );
 
     engine.shutdown().await.unwrap();
     srv.abort();

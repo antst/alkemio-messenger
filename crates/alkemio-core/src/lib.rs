@@ -1255,6 +1255,8 @@ pub struct MessengerEngine {
     _dir_lock: EngineDirLock,
     #[cfg(test)]
     before_shutdown_lifecycle_lock: TestBarrier,
+    #[cfg(test)]
+    before_media_stage_blocking: TestBarrier,
 }
 
 type ReactionToggleLocks = Arc<StdMutex<HashMap<(RoomId, MessageId), std::sync::Weak<Mutex<()>>>>>;
@@ -1390,6 +1392,8 @@ impl MessengerEngine {
             _dir_lock: dir_lock,
             #[cfg(test)]
             before_shutdown_lifecycle_lock: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            before_media_stage_blocking: Arc::new(StdMutex::new(None)),
         })
     }
 
@@ -3038,11 +3042,22 @@ impl MessengerEngine {
         req: EnqueueMediaRequest,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
-        // Capture `membership_gen` BEFORE entering `spawn_blocking` file staging so a room reset
-        // or departure that happens while bytes are being staged cannot be followed by a stale
-        // echo/outbox commit.
-        let target_gen = rt.store.room_membership_gen(req.room_id)?;
-        self.enqueue_media_message_on(&rt, req, None, target_gen)
+        // Capture `membership_gen` BEFORE entering `spawn_blocking` file staging, rejecting
+        // sends to absent/departed rooms immediately so a stale UI cannot enqueue into a left
+        // room (even if rejoined mid-staging) and a room reset mid-staging aborts at commit.
+        let target_gen = rt
+            .store
+            .room_membership_gen(req.room_id)?
+            .ok_or_else(|| DomainError::NotFound(format!("room {} not found", req.room_id.0)))?;
+        #[cfg(test)]
+        {
+            let hook = self.before_media_stage_blocking.lock().unwrap().take();
+            if let Some((arrived, resume)) = hook {
+                let _ = arrived.send(());
+                let _ = resume.await;
+            }
+        }
+        self.enqueue_media_message_on(&rt, req, None, Some(target_gen))
             .await
     }
 
@@ -8988,5 +9003,143 @@ mod tests {
         }
         assert!(!guard2.try_commit_irreversible());
         assert!(map.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn enqueue_media_message_fences_room_reset_after_capturing_membership_gen() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Url::parse("http://127.0.0.1:9/").unwrap();
+        let cfg = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine = Arc::new(
+            MessengerEngine::new(cfg, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        let actor_id = ActorId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id,
+                matrix_user_id: codec.format_user(actor_id),
+                device_id: DeviceId("dev-stage-fence".into()),
+                access_token: "tok-stage".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(i64::MAX / 2),
+            })
+            .await
+            .unwrap();
+
+        let room_id = RoomId(Uuid::new_v4());
+        let store = engine.require_store().unwrap();
+        store
+            .upsert_room(&RoomSummary {
+                id: room_id,
+                matrix_room_id: codec.format_room(room_id),
+                kind: RoomKind::Direct,
+                title: "Stage Room".into(),
+                topic: None,
+                avatar_mxc: None,
+                avatar_monogram: "SR".into(),
+                avatar_color_index: 0,
+                unread_count: 0,
+                highlight_count: 0,
+                last_message_id: None,
+                last_message_preview: None,
+                last_message_ts_ms: None,
+                typing_actors: vec![],
+                is_pinned: false,
+                is_muted: false,
+                is_archived: false,
+                is_marked_unread: false,
+                draft_text: None,
+                peer_presence: None,
+                fully_read_event_id: None,
+                fully_read_up_to_ts_ms: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
+                direct_peer_id: None,
+                is_virtual_contributor: false,
+                active_call_id: None,
+                active_call_participants: vec![],
+                active_call_memberships: vec![],
+                context: None,
+                capabilities: alkemio_domain::RoomCapabilities::default(),
+            })
+            .unwrap();
+
+        let src_file = dir.path().join("photo.png");
+        std::fs::write(&src_file, b"\x89PNG\r\n\x1a\npayload").unwrap();
+
+        // Pause `enqueue_media_message` deterministically AFTER it captured `target_gen` and
+        // BEFORE `spawn_blocking` stages + commits.
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        *engine.before_media_stage_blocking.lock().unwrap() = Some((arrived_tx, resume_rx));
+
+        let eng_send = engine.clone();
+        let src_path = src_file.to_string_lossy().into_owned();
+        let send_task = tokio::spawn(async move {
+            eng_send
+                .enqueue_media_message(EnqueueMediaRequest {
+                    room_id,
+                    local_path: src_path,
+                    filename: "photo.png".into(),
+                    mime_type: "image/png".into(),
+                    caption: None,
+                    is_voice_note: false,
+                    reply_to: None,
+                    thread_root: None,
+                    clear_draft_rev: None,
+                })
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), arrived_rx)
+            .await
+            .expect("enqueue_media_message should reach post-capture barrier")
+            .unwrap();
+        // Reset room while staging is paused -> bumps `membership_gen`.
+        store.reset_room_conversation_cache(room_id, None).unwrap();
+        let _ = resume_tx.send(());
+
+        let res = send_task.await.unwrap();
+        assert!(
+            matches!(res, Err(DomainError::InvalidConfig(_))),
+            "regular media enqueue outliving a room reset must fail cleanly, got {res:?}"
+        );
+        assert!(store.list_outbox_for_room(room_id).unwrap().is_empty());
+        assert!(
+            engine
+                .cached_timeline(room_id, None, 20)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Verify staged file was cleaned up on commit rejection.
+        let staged_dir = account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            "alkem.io",
+            actor_id,
+        )
+        .join("outbox-media");
+        if staged_dir.exists() {
+            assert_eq!(
+                std::fs::read_dir(&staged_dir).unwrap().count(),
+                0,
+                "rejected media enqueue must delete staged file"
+            );
+        }
+
+        engine.shutdown().await.unwrap();
     }
 }
