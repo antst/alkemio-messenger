@@ -1252,12 +1252,14 @@ pub struct MessengerEngine {
     auth_seq: Arc<AtomicU64>,
     /// Set atomically once terminal `shutdown()` / `force_shutdown()` commits.
     shut_down: Arc<AtomicBool>,
-    /// Leaf synchronous commit gate (`false` = open, `true` = closed by shutdown /
-    /// `force_shutdown`). Held ONLY across SQLite `tx.commit()` + in-memory `CoreEvent`
-    /// broadcast (never across `store.lock()` contention, Keychain, network, or `.await`), so
-    /// once `force_shutdown()` closes it and returns, no in-flight `mark_room_as_read` can commit
-    /// or broadcast afterward.
-    commit_gate: Arc<StdMutex<bool>>,
+    /// Lock-free ADR-0008-style SQLite commit gate (`AtomicUsize`). Never blocks
+    /// `force_shutdown()` ("Quit Anyway") or graceful shutdown deadlines even during a stalled
+    /// SQLite WAL checkpoint, while rejecting uncommitted read commits once closed.
+    read_commit_gate: Arc<alkemio_store::SqliteCommitGate>,
+    /// Pure in-memory leaf lock (`false` = open, `true` = closed) wrapping ONLY the ~100ns
+    /// `broadcast::Sender::send()` (zero SQLite, zero disk I/O, zero network, zero `.await`) so
+    /// no `RoomsUpdated` event can ever be broadcast after `force_shutdown()` returns.
+    event_gate: Arc<StdMutex<bool>>,
     /// Broadcast signal set to `true` on terminal shutdown / `force_shutdown()` so in-flight
     /// background lookups (e.g. `actor_avatar_mxc`) abort immediately without holding engine refs.
     shutdown_tx: Arc<watch::Sender<bool>>,
@@ -1446,7 +1448,8 @@ impl MessengerEngine {
             pending_auth: Arc::new(RwLock::new(None)),
             auth_seq: Arc::new(AtomicU64::new(0)),
             shut_down: Arc::new(AtomicBool::new(false)),
-            commit_gate: Arc::new(StdMutex::new(false)),
+            read_commit_gate: Arc::new(alkemio_store::SqliteCommitGate::new()),
+            event_gate: Arc::new(StdMutex::new(false)),
             shutdown_tx: Arc::new(watch::channel(false).0),
             closing_login_waiters: Arc::new(AtomicUsize::new(0)),
             active_login_exchanges: Arc::new(watch::channel(0).0),
@@ -2765,11 +2768,19 @@ impl MessengerEngine {
     /// detached worker-abort teardown, and returns immediately without joining any locks.
     pub async fn force_shutdown(&self) {
         self.shut_down.store(true, Ordering::Release);
+        self.read_commit_gate.close_lock_free();
         let _ = self.shutdown_tx.send_replace(true);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
+        // Pure in-memory 100ns gate (never held across SQLite/disk/network I/O).
         {
-            let mut closed = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let mut closed = self.event_gate.lock().unwrap_or_else(|e| e.into_inner());
             *closed = true;
+        }
+        // Interrupt any active SQLite statement/checkpoint without taking `store.lock()`.
+        if let Ok(guard) = self.active_store.try_read()
+            && let Some(store) = guard.as_ref()
+        {
+            store.interrupt();
         }
         self.tokens.force_shutdown().await;
         drop(self.spawn_terminal_teardown(None, true, None));
@@ -2782,7 +2793,8 @@ impl MessengerEngine {
         deadline: Option<tokio::time::Instant>,
     ) -> JoinHandle<()> {
         let shut_down = self.shut_down.clone();
-        let commit_gate = self.commit_gate.clone();
+        let read_commit_gate = self.read_commit_gate.clone();
+        let event_gate = self.event_gate.clone();
         let shutdown_tx = self.shutdown_tx.clone();
         let pending_auth = self.pending_auth.clone();
         let auth_seq = self.auth_seq.clone();
@@ -2796,11 +2808,18 @@ impl MessengerEngine {
         tokio::spawn(async move {
             let _lifecycle = lifecycle_guard;
             shut_down.store(true, Ordering::Release);
+            read_commit_gate.close_lock_free();
             let _ = shutdown_tx.send_replace(true);
             auth_seq.fetch_add(1, Ordering::AcqRel);
             {
-                let mut closed = commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+                let mut closed = event_gate.lock().unwrap_or_else(|e| e.into_inner());
                 *closed = true;
+            }
+            if abort_workers
+                && let Ok(guard) = active_store.try_read()
+                && let Some(store) = guard.as_ref()
+            {
+                store.interrupt();
             }
             if abort_workers {
                 // Forced shutdown ("Quit Anyway") MUST NOT block on `pending_auth.write()`,
@@ -4222,18 +4241,19 @@ impl MessengerEngine {
             }
         }
 
-        // Hold `self.runtime.read()` AND `rt.room_reset_state.lock()` across the SQLite commit +
-        // leaf `self.commit_gate` (strict `runtime -> room_reset_state -> store -> commit_gate`
-        // lock order, zero `.await` inside) so:
+        // Hold `self.runtime.read()` AND `rt.room_reset_state.lock()` across the single-room
+        // SQLite commit (strict `runtime -> room_reset_state -> store` lock order, zero `.await`
+        // inside) so:
         // 1. No `begin_room_reset(room_id)` can register between the reset-fence check and SQLite
         //    commit/broadcast.
         // 2. Concurrent sign-out / account switch / shutdown cannot retire `rt` mid-commit.
-        // 3. `self.commit_gate` serializes ONLY `tx.commit()` + in-memory `RoomsUpdated` send
-        //    against `force_shutdown()` / `shutdown()` so once shutdown returns, neither commit
-        //    nor broadcast can ever happen afterward.
+        // 3. `self.read_commit_gate` (lock-free ADR-0008 CAS) aborts uncommitted writes on
+        //    shutdown without EVER blocking `force_shutdown()` on SQLite/WAL checkpoints, and
+        //    pure-RAM `self.event_gate` prevents any `RoomsUpdated` broadcast after shutdown.
         let updated = {
             let active_guard = self.runtime.read().await;
             if self.shut_down.load(Ordering::Acquire)
+                || self.read_commit_gate.is_closed()
                 || *rt_cancel.borrow()
                 || *engine_cancel.borrow()
                 || !active_guard
@@ -4252,31 +4272,35 @@ impl MessengerEngine {
             {
                 return Ok(false);
             }
-            let events = &self.events;
             let updated =
                 if let Some((event_id, confirmed_id, verified_timestamps)) = commit_payload {
-                    rt.store.set_room_fully_read_fenced_with_timestamps_gated(
-                        room_id,
-                        confirmed_id,
-                        Some(event_id),
-                        &verified_timestamps,
-                        Some(Some(fence)),
-                        Some(self.commit_gate.as_ref()),
-                        |cached| {
-                            let _ = events.send(CoreEvent::RoomsUpdated(cached));
-                        },
-                    )?
+                    rt.store
+                        .set_room_fully_read_fenced_with_timestamps_abortable(
+                            room_id,
+                            confirmed_id,
+                            Some(event_id),
+                            &verified_timestamps,
+                            Some(Some(fence)),
+                            Some(self.read_commit_gate.as_ref()),
+                        )?
                 } else {
-                    rt.store.set_room_marked_unread_fenced_gated(
+                    rt.store.set_room_marked_unread_fenced_abortable(
                         room_id,
                         false,
                         fence,
-                        Some(self.commit_gate.as_ref()),
-                        |cached| {
-                            let _ = events.send(CoreEvent::RoomsUpdated(cached));
-                        },
+                        Some(self.read_commit_gate.as_ref()),
                     )?
                 };
+            if updated.is_some()
+                && !self.shut_down.load(Ordering::Acquire)
+                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            {
+                let ev_guard = self.event_gate.lock().unwrap_or_else(|e| e.into_inner());
+                if *ev_guard || self.shut_down.load(Ordering::Acquire) {
+                    return Err(cancelled_err());
+                }
+                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+            }
             drop(reset_map);
             updated
         };
@@ -9759,8 +9783,17 @@ mod tests {
             .expect("mark_room_as_read should reach pre-commit barrier")
             .unwrap();
 
-        // Exercise non-blocking `force_shutdown()` (returns immediately without waiting for locks).
-        engine.force_shutdown().await;
+        // Exercise non-blocking `force_shutdown()` EVEN WHILE a `SqliteCommitLease` is held
+        // (simulating a stalled SQLite WAL checkpoint): per ADR-0008, `force_shutdown()` MUST
+        // return immediately without waiting on SQLite!
+        let _simulated_stalled_wal_commit = engine
+            .read_commit_gate
+            .try_enter_commit()
+            .expect("commit gate should be open before shutdown");
+        tokio::time::timeout(Duration::from_millis(500), engine.force_shutdown())
+            .await
+            .expect("force_shutdown must never block on an active SQLite commit/WAL checkpoint");
+        drop(_simulated_stalled_wal_commit);
         let _ = resume_tx.send(());
 
         let ret_res = ret_task.await.unwrap();
