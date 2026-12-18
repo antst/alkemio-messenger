@@ -35,13 +35,14 @@ public struct TimelineView: View {
     private struct PaginationAnchor: Equatable {
         let roomId: String
         let messageId: String
-        let startPrependGeneration: UInt64
+        var startPrependGeneration: UInt64
         let capturedMinY: CGFloat
         let anchorUnitY: CGFloat
         let needsPixelOffsetCorrection: Bool
-        let prePrependContentHeight: CGFloat?
+        var prePrependContentHeight: CGFloat?
         let startViewportIntentGeneration: UInt64
         let startUserScrollGeneration: UInt64
+        var appliedIntermediatePrepend: Bool = false
     }
 
     private struct VisibleRowFramePreferenceKey: PreferenceKey {
@@ -438,6 +439,7 @@ public struct TimelineView: View {
                             if store.historyNextBatch != nil
                                 || paginationAnchor != nil
                                 || pendingPixelCorrection != nil
+                                || !isViewportAtBottom(roomId: room.id, lastRowId: lastRowId)
                             {
                                 GeometryReader { geo in
                                     let frame = geo.frame(in: .named(Self.timelineScrollSpace))
@@ -520,6 +522,7 @@ public struct TimelineView: View {
                 applyPendingPixelCorrectionIfReady(roomId: room.id, frames: frames)
                 if let anchor = paginationAnchor,
                    anchor.roomId == room.id,
+                   !anchor.appliedIntermediatePrepend,
                    store.paginationPrependGeneration == anchor.startPrependGeneration,
                    let currentMetrics = frames[anchor.messageId],
                    abs(currentMetrics.minY - anchor.capturedMinY) > 12
@@ -550,18 +553,35 @@ public struct TimelineView: View {
                 nativeScrollViewRef.scrollView = nil
             }
             .onChange(of: store.paginationPrependGeneration) { _, newPrependGen in
-                guard let anchor = paginationAnchor,
-                      anchor.roomId == room.id,
-                      newPrependGen != anchor.startPrependGeneration,
-                      store.scrollToMessageId == nil,
+                guard store.scrollToMessageId == nil else {
+                    paginationAnchor = nil
+                    return
+                }
+                var resolvedAnchor: PaginationAnchor?
+                if let existing = paginationAnchor,
+                   existing.roomId == room.id,
+                   newPrependGen != existing.startPrependGeneration
+                {
+                    resolvedAnchor = existing
+                } else if paginationAnchor == nil,
+                          !isViewportAtBottom(roomId: room.id, lastRowId: store.timeline.last?.id),
+                          !nativeScrollViewRef.isUserActivelyScrolling
+                {
+                    // Late older-row prepend (e.g. a live refresh after a failed `cachedTimeline`
+                    // read exposing persisted older rows): synthesize a restore anchor from the
+                    // pre-prepend visible frames so the reader's viewport never jumps.
+                    resolvedAnchor = captureVisiblePaginationAnchor(roomId: room.id)
+                }
+                guard var anchor = resolvedAnchor,
                       store.timeline.contains(where: { $0.id == anchor.messageId })
-                else { return }
-                paginationAnchor = nil
+                else {
+                    if !store.isLoadingHistory {
+                        paginationAnchor = nil
+                    }
+                    return
+                }
                 // Only restore scroll position if the reader did not scroll (wheel/trackpad/drag)
-                // or jump while the fetch ran. (Pre-prepend disappearance already cancelled
-                // `paginationAnchor` in `.onDisappear`; do not require `visibleRowIds` here
-                // because the prepend itself may have pushed the anchor out of `LazyVStack`'s
-                // rendered range before `onChange` runs.)
+                // or jump while the fetch ran.
                 guard DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
                           startViewportIntentGeneration: anchor.startViewportIntentGeneration,
                           currentViewportIntentGeneration: viewportIntentGeneration,
@@ -569,7 +589,20 @@ public struct TimelineView: View {
                           currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
                           isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                       )
-                else { return }
+                else {
+                    paginationAnchor = nil
+                    return
+                }
+                if store.isLoadingHistory {
+                    // Intermediate event-first prepend while `hydrateRoomHistory` is still in
+                    // flight: keep `paginationAnchor` armed for the expanded-window commit!
+                    anchor.startPrependGeneration = newPrependGen
+                    anchor.prePrependContentHeight = nativeScrollViewRef.currentContentHeight
+                    anchor.appliedIntermediatePrepend = true
+                    paginationAnchor = anchor
+                } else {
+                    paginationAnchor = nil
+                }
                 if anchor.needsPixelOffsetCorrection {
                     // Do NOT issue `proxy.scrollTo(.top)` for a viewport-height row: an async
                     // SwiftUI `scrollTo(.top)` would race `.defaultScrollAnchor(.bottom)` and
@@ -720,17 +753,19 @@ public struct TimelineView: View {
         }
     }
 
-    private func triggerOlderHistoryPagination(roomId: String) {
-        guard store.selectedRoomId == roomId,
-              store.historyNextBatch != nil,
-              !store.isLoadingHistory
-        else { return }
-        // Prefer a visible row that fits inside the viewport (`0 <= minY <= viewportHeight - height`)
-        // so its exact `UnitPoint` anchor falls naturally inside `0...1`. If every visible row is
-        // taller than the viewport (or starts off-screen), fall back to the topmost visible row and
-        // preserve its exact unclamped `minY / (viewportHeight - height)` so a tall row starting
-        // inside the viewport (`minY > 0`, `denom < 0`, `u < 0`) is not clamped to `0` (top jump).
-        let naturalFitRow = store.timeline.first { item in
+    private func captureVisiblePaginationAnchor(roomId: String) -> PaginationAnchor? {
+        // Prefer a visible `.sent` row that fits naturally inside the viewport so a leading
+        // local-echo confirmation cannot invalidate the anchor ID.
+        let sentNaturalFitRow = store.timeline.first { item in
+            guard item.sendState == .sent,
+                  visibleRowIds.contains(item.id),
+                  let metrics = visibleRowFrames[item.id]
+            else { return false }
+            let denom = scrollViewportHeight - metrics.height
+            guard denom > 0.5 else { return false }
+            return metrics.minY >= 0 && metrics.minY <= denom
+        }
+        let anyNaturalFitRow = sentNaturalFitRow ?? store.timeline.first { item in
             guard visibleRowIds.contains(item.id),
                   let metrics = visibleRowFrames[item.id]
             else { return false }
@@ -738,45 +773,54 @@ public struct TimelineView: View {
             guard denom > 0.5 else { return false }
             return metrics.minY >= 0 && metrics.minY <= denom
         }
-        let candidateRow = naturalFitRow
+        let candidateRow = anyNaturalFitRow
+            ?? store.timeline.first { item in
+                item.sendState == .sent
+                    && visibleRowIds.contains(item.id)
+                    && (visibleRowFrames[item.id]?.minY ?? -1) >= 0
+            }
             ?? store.timeline.first { item in
                 visibleRowIds.contains(item.id) && (visibleRowFrames[item.id]?.minY ?? -1) >= 0
             }
             ?? store.timeline.first { item in
                 visibleRowIds.contains(item.id)
             }
-        if let candidateRow {
-            let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0, prependGeneration: store.paginationPrependGeneration)
-            // SwiftUI's `scrollTo(id, anchor: UnitPoint(x: 0.5, y: u))` places the row's top at
-            // `u * (viewportHeight - rowHeight)` (including when `rowHeight > viewportHeight` or
-            // `minY` is outside `[0, denominator]`), so keep `u` unclamped whenever `abs(denom) > 0.5`.
-            let denominator = scrollViewportHeight - metrics.height
-            let hasZeroDenominator = abs(denominator) <= 0.5
-            let unitY: CGFloat = hasZeroDenominator
-                ? 0.0
-                : (metrics.minY / denominator)
-            paginationAnchor = PaginationAnchor(
-                roomId: roomId,
-                messageId: candidateRow.id,
-                startPrependGeneration: store.paginationPrependGeneration,
-                capturedMinY: metrics.minY,
-                anchorUnitY: unitY,
-                needsPixelOffsetCorrection: hasZeroDenominator && abs(metrics.minY) > 0.5,
-                prePrependContentHeight: nativeScrollViewRef.currentContentHeight,
-                startViewportIntentGeneration: viewportIntentGeneration,
-                startUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
-            )
-        } else {
-            paginationAnchor = nil
-        }
+        guard let candidateRow else { return nil }
+        let metrics = visibleRowFrames[candidateRow.id]
+            ?? RowFrameMetrics(minY: 0, height: 0, prependGeneration: store.paginationPrependGeneration)
+        // SwiftUI's `scrollTo(id, anchor: UnitPoint(x: 0.5, y: u))` places the row's top at
+        // `u * (viewportHeight - rowHeight)` (including when `rowHeight > viewportHeight` or
+        // `minY` is outside `[0, denominator]`), so keep `u` unclamped whenever `abs(denom) > 0.5`.
+        let denominator = scrollViewportHeight - metrics.height
+        let hasZeroDenominator = abs(denominator) <= 0.5
+        let unitY: CGFloat = hasZeroDenominator
+            ? 0.0
+            : (metrics.minY / denominator)
+        return PaginationAnchor(
+            roomId: roomId,
+            messageId: candidateRow.id,
+            startPrependGeneration: store.paginationPrependGeneration,
+            capturedMinY: metrics.minY,
+            anchorUnitY: unitY,
+            needsPixelOffsetCorrection: hasZeroDenominator && abs(metrics.minY) > 0.5,
+            prePrependContentHeight: nativeScrollViewRef.currentContentHeight,
+            startViewportIntentGeneration: viewportIntentGeneration,
+            startUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
+        )
+    }
+
+    private func triggerOlderHistoryPagination(roomId: String) {
+        guard store.selectedRoomId == roomId,
+              store.historyNextBatch != nil,
+              !store.isLoadingHistory
+        else { return }
+        paginationAnchor = captureVisiblePaginationAnchor(roomId: roomId)
         Task {
             await store.hydrateRoomHistory(
                 roomId: roomId,
                 paginateOlder: true
             )
-            if paginationAnchor?.roomId == roomId,
-               paginationAnchor?.startPrependGeneration == store.paginationPrependGeneration
-            {
+            if paginationAnchor?.roomId == roomId {
                 paginationAnchor = nil
             }
         }

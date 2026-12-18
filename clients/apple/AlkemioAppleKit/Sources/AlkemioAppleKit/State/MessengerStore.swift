@@ -214,21 +214,9 @@ public final class MessengerStore {
     public var timeline: [FfiTimelineItem] = []
     public var historyNextBatch: String?
     public var isLoadingHistory: Bool = false
-    private struct TimelinePaginationFloor {
-        let firstId: String
-        let survivingIds: Set<String>
-        let minTimestampMs: Int64
-    }
-
-    /// Durable floor captured when older-history pagination begins (preserved across retries and
-    /// cache-read errors until an expanded pagination read succeeds, room changes, or search jump),
-    /// so live `refreshCachedTimeline` calls render new messages, edits, and redactions immediately
-    /// without ever exposing partial older rows written to SQLite ahead of the floor — even if a
-    /// leading local echo is replaced by a confirmed server event ID.
-    private var timelineFloor: TimelinePaginationFloor?
-    /// Monotonic generation incremented ONLY when `hydrateRoomHistory(roomId:paginateOlder: true)`
-    /// commits a full expanded older page ahead of `timeline.first`, so partial event-driven
-    /// refreshes or live forward shifts can never consume a pending pagination anchor early.
+    /// Monotonic generation incremented whenever older rows are prepended ahead of the current
+    /// visible timeline (detected via surviving-item index delta in `commitTimelineUpdate`), so
+    /// live forward trims and 1-for-1 local-echo swaps never trigger spurious scroll restores.
     public private(set) var paginationPrependGeneration: UInt64 = 0
     public var scrollToMessageId: String?
     /// Event ID before which the Telegram-style `"Unread Messages"` divider is rendered when
@@ -1128,7 +1116,6 @@ public final class MessengerStore {
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
         isLoadingHistory = false
-        timelineFloor = nil
         scrollToMessageId = nil
         unreadDividerBeforeEventId = nil
         pendingUnreadOpenState = nil
@@ -1538,7 +1525,6 @@ public final class MessengerStore {
         scrollToMessageId = nil
         pinnedSearchMessage = nil
         isLoadingHistory = false
-        timelineFloor = nil
         let cachedMembers = cachedMembersByRoom[roomId] ?? []
         roomMembers = cachedMembers
         roomMembersByActorId = Dictionary(
@@ -1712,8 +1698,7 @@ public final class MessengerStore {
             selectRoom(hit.roomId)
         }
         pinnedSearchMessage = hit.message
-        timelineFloor = nil
-        refreshCachedTimeline(for: hit.roomId, bypassPaginationDeferral: true)
+        refreshCachedTimeline(for: hit.roomId)
         scrollToMessageId = hit.message.id
     }
 
@@ -1722,10 +1707,7 @@ public final class MessengerStore {
         pinnedSearchMessage = nil
     }
 
-    public func refreshCachedTimeline(
-        for roomId: String,
-        bypassPaginationDeferral: Bool = false
-    ) {
+    public func refreshCachedTimeline(for roomId: String) {
         guard let client, selectedRoomId == roomId else { return }
         do {
             let loaded = try client.cachedTimeline(
@@ -1734,40 +1716,36 @@ public final class MessengerStore {
                 limit: timelineWindowLimit
             )
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: loaded)
-            var visible = updated
-            if !bypassPaginationDeferral, let floor = timelineFloor {
-                // Keep live sync updates, edits, and redactions visible immediately even if
-                // `/messages` stalls or a previous `cachedTimeline` threw, while hiding partial
-                // older rows written to SQLite ahead of the floor (even when a leading local echo
-                // is replaced by a confirmed server event ID).
-                if let idx = updated.firstIndex(where: { $0.id == floor.firstId }) {
-                    if idx > 0 {
-                        visible = Array(updated[idx...])
-                    }
-                } else if let idx = updated.firstIndex(where: { floor.survivingIds.contains($0.id) }) {
-                    if idx > 0 {
-                        visible = Array(updated[idx...])
-                    }
-                } else {
-                    visible = updated.filter { $0.timestampMs >= floor.minTimestampMs }
-                }
-            }
-            commitTimelineUpdate(visible, allowPrependSignal: false)
+            commitTimelineUpdate(updated)
         } catch {
             errorBanner = describeError(error)
         }
     }
 
-    /// Commits a timeline snapshot and advances `paginationPrependGeneration` iff `allowPrependSignal`
-    /// is true and the previous first item moved to `index > 0` (meaning older items were prepended
-    /// ahead of it, rather than a live forward shift trimming the oldest row).
-    private func commitTimelineUpdate(_ updated: [FfiTimelineItem], allowPrependSignal: Bool) {
-        let previousFirstId = timeline.first?.id
+    /// Commits a timeline snapshot and advances `paginationPrependGeneration` iff older rows were
+    /// prepended ahead of the visible timeline (detected via surviving-item index delta `newIdx > oldIdx`,
+    /// plus the 1-row local-echo replacement case), while ignoring live appends, forward trims,
+    /// and 1-for-1 local-echo confirmations.
+    private func commitTimelineUpdate(_ updated: [FfiTimelineItem]) {
+        let oldTimeline = timeline
         timeline = updated
-        if allowPrependSignal,
-           let previousFirstId,
-           let newIndex = updated.firstIndex(where: { $0.id == previousFirstId }),
-           newIndex > 0
+        guard !oldTimeline.isEmpty else { return }
+        var updatedIndexById: [String: Int] = Dictionary(minimumCapacity: updated.count)
+        for (idx, item) in updated.enumerated() {
+            updatedIndexById[item.id] = idx
+        }
+        for (oldIdx, oldItem) in oldTimeline.enumerated() {
+            if let newIdx = updatedIndexById[oldItem.id] {
+                if newIdx > oldIdx {
+                    paginationPrependGeneration &+= 1
+                }
+                return
+            }
+        }
+        if updated.count > oldTimeline.count,
+           let oldFirst = oldTimeline.first,
+           let newFirst = updated.first,
+           newFirst.timestampMs <= oldFirst.timestampMs
         {
             paginationPrependGeneration &+= 1
         }
@@ -1804,13 +1782,6 @@ public final class MessengerStore {
         let token = paginateOlder ? historyNextBatch : nil
         if paginateOlder && token == nil { return }
         isLoadingHistory = true
-        if paginateOlder, timelineFloor == nil, let first = timeline.first {
-            timelineFloor = TimelinePaginationFloor(
-                firstId: first.id,
-                survivingIds: Set(timeline.map(\.id)),
-                minTimestampMs: timeline.map(\.timestampMs).min() ?? first.timestampMs
-            )
-        }
         defer {
             if self.sessionEpoch == capturedEpoch
                 && self.roomSelectionEpoch == capturedSelection
@@ -1838,18 +1809,14 @@ public final class MessengerStore {
                 beforeTsMs: nil,
                 limit: nextLimit
             )
-            // Commit cursor, window limit, floor release, and timeline ONLY after `cachedTimeline`
-            // succeeds so a cache-read error preserves both `historyNextBatch` and `timelineFloor`
-            // until a subsequent retry commits the full expanded page.
+            // Commit cursor, window limit, and timeline ONLY after `cachedTimeline` succeeds so a
+            // cache-read error never advances `historyNextBatch`.
             historyNextBatch = page.nextBatch
             timelineWindowLimit = nextLimit
-            if paginateOlder {
-                timelineFloor = nil
-            }
             let mainPageItems = page.items.filter { $0.threadRootId == nil }
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
-            commitTimelineUpdate(updated, allowPrependSignal: paginateOlder)
+            commitTimelineUpdate(updated)
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
@@ -4441,7 +4408,6 @@ public final class MessengerStore {
             if selectedRoomId == roomId {
                 roomSelectionEpoch &+= 1
                 isLoadingHistory = false
-                timelineFloor = nil
                 scrollToMessageId = nil
                 timeline = []
                 historyNextBatch = nil
@@ -5211,16 +5177,30 @@ public final class MessengerStore {
         refreshCachedRooms()
         do {
             try await client.startSync()
-        } catch {
+        } catch let syncError {
             guard authTransitionEpoch == expectedTransitionEpoch,
                   sessionEpoch == expectedSessionEpoch
             else { return }
             // Never show `.signedOut` while Rust still holds an active authenticated runtime or
-            // running outbox: retire the client cleanly before transitioning UI state.
-            try? await retireCurrentClient()
+            // running outbox: retire the client cleanly first. If `retireCurrentClient()` throws
+            // while `self.client != nil`, Rust's reversible `shutdown()` aborted before terminal
+            // teardown so the authenticated session, outbox, and `eventSubscription` remain live.
+            do {
+                try await retireCurrentClient()
+            } catch let retireError {
+                guard authTransitionEpoch == expectedTransitionEpoch else { return }
+                if self.client != nil {
+                    let msg = describeError(syncError)
+                    syncStatus = .disconnected
+                    sessionState = .signedIn
+                    errorBanner = "\(msg) (\(describeError(retireError)))"
+                    publishDockBadgeIfChanged()
+                    return
+                }
+            }
             guard authTransitionEpoch == expectedTransitionEpoch else { return }
             sessionState = .signedOut
-            errorBanner = describeError(error)
+            errorBanner = describeError(syncError)
             return
         }
         if authTransitionEpoch == expectedTransitionEpoch, sessionEpoch == expectedSessionEpoch {

@@ -7766,13 +7766,13 @@ final class MessengerStoreTests: XCTestCase {
             reactions: [],
             sendState: .sent
         )
+        // Round 24 Findings #1 & #2: Replacing a leading local echo (`50 ms`) with a confirmed
+        // server event while older rows (including same-ms `50 ms` rows) appear in SQLite MUST:
+        // (a) keep the confirmed sent message visible (never hidden by floor slicing), AND
+        // (b) advance `paginationPrependGeneration` via surviving-item index delta!
         mockClient.timelines["room-a"] = [olderItem2] + store.timeline + [concurrentLiveMsg]
         store.refreshCachedTimeline(for: "room-a")
-        XCTAssertEqual(
-            store.timeline.first?.id,
-            "msg-0-older",
-            "Partial older rows ahead of pagination floor must stay hidden until fetchRoomHistory returns"
-        )
+        XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
         XCTAssertEqual(
             store.timeline.last?.id,
             "msg-3-live-during-pagination",
@@ -7780,8 +7780,8 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertEqual(
             store.paginationPrependGeneration,
-            genBeforeEventFirst,
-            "Floor-sliced live refresh must not consume scroll anchor before full expanded page arrives"
+            genBeforeEventFirst + 1,
+            "Event-first prepend ahead of surviving rows must immediately advance paginationPrependGeneration"
         )
         await histGate.release()
         await histTask.value
@@ -7791,11 +7791,11 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(
             store.paginationPrependGeneration,
             genBeforeEventFirst + 1,
-            "Returning from fetchRoomHistory must commit full expanded page and advance generation once"
+            "Returning from fetchRoomHistory with no additional older rows must not double-increment"
         )
 
-        // Round 23 Finding #2: Leading local echo replaced by a confirmed server event ID
-        // mid-pagination while older rows are already in SQLite MUST NOT leak those older rows!
+        // Confirming a leading local echo (`50 ms`) while an older same-ms (`50 ms`) row is in
+        // SQLite keeps the confirmed sent message visible AND advances `paginationPrependGeneration`:
         let echoFloorItem = FfiTimelineItem(
             id: "local-echo-floor",
             matrixEventId: "local-echo-floor",
@@ -7850,17 +7850,17 @@ final class MessengerStoreTests: XCTestCase {
             reactions: [],
             sendState: .sent
         )
-        let olderRowBeforeEcho = FfiTimelineItem(
-            id: "msg-000-before-echo",
-            matrixEventId: "$msg-000-before-echo",
+        let olderSameMsRow = FfiTimelineItem(
+            id: "msg-000-same-ms",
+            matrixEventId: "$msg-000-same-ms",
             roomId: "room-a",
             senderId: "@alice:alkem.io",
             senderName: "Alice",
             senderAvatarMxc: nil,
             senderAvatarMonogram: "A",
             senderAvatarColorIndex: 0,
-            timestampMs: 10,
-            bodyPlain: "Older row persisted during pagination",
+            timestampMs: 50,
+            bodyPlain: "Older row sharing exact floor millisecond",
             bodyHtml: nil,
             richBlocks: [],
             mentionedUserIds: [],
@@ -7880,28 +7880,35 @@ final class MessengerStoreTests: XCTestCase {
         mockClient.timelines["room-a"] = [echoFloorItem] + store.timeline
         store.refreshCachedTimeline(for: "room-a")
         XCTAssertEqual(store.timeline.first?.id, "local-echo-floor")
+        let genBeforeEchoSwap = store.paginationPrependGeneration
 
-        store.historyNextBatch = "tok-older-r23-echo"
+        store.historyNextBatch = "tok-older-r24-echo"
         mockClient.historyPages["room-a"] = [
-            "tok-older-r23-echo": FfiTimelinePage(items: [olderRowBeforeEcho], nextBatch: "tok-after-r23-echo")
+            "tok-older-r24-echo": FfiTimelinePage(items: [olderSameMsRow], nextBatch: "tok-after-r24-echo")
         ]
         let echoHistGate = AsyncGate()
         mockClient.fetchHistoryGate = echoHistGate
         defer { Task { await echoHistGate.release() } }
         let echoHistTask = Task { await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true) }
         await echoHistGate.waitUntilEntered()
-        // Outbox confirmation replaces `local-echo-floor` with `server-confirmed-floor` while
-        // `olderRowBeforeEcho` is already in SQLite:
-        mockClient.timelines["room-a"] = [olderRowBeforeEcho, confirmedFloorItem] + store.timeline.dropFirst()
+        // Outbox confirmation swaps `local-echo-floor` -> `server-confirmed-floor` (50 ms) while
+        // `olderSameMsRow` (50 ms) is persisted in SQLite:
+        mockClient.timelines["room-a"] = [olderSameMsRow, confirmedFloorItem] + store.timeline.dropFirst()
         store.refreshCachedTimeline(for: "room-a")
-        XCTAssertFalse(
-            store.timeline.contains(where: { $0.id == "msg-000-before-echo" }),
-            "Replacing a leading local echo mid-pagination must NOT expose older SQLite rows early"
+        XCTAssertTrue(
+            store.timeline.contains(where: { $0.id == "server-confirmed-floor" }),
+            "Confirmed sent message must remain visible (never hidden by floor slicing)"
         )
-        // Round 23 Finding #3: Now simulate `cachedTimeline()` throwing after `fetchRoomHistory`
-        // returned a non-empty persisted older page: BOTH `historyNextBatch` AND `timelineFloor`
-        // must survive so a subsequent live `refreshCachedTimeline` STILL hides `olderRowBeforeEcho`
-        // until a retry succeeds!
+        XCTAssertTrue(
+            store.timeline.contains(where: { $0.id == "msg-000-same-ms" }),
+            "Same-ms older row persisted in SQLite is exposed cleanly"
+        )
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            genBeforeEchoSwap + 1,
+            "Prepending older row alongside local-echo confirmation must advance paginationPrependGeneration"
+        )
+        // Simulate `cachedTimeline()` throwing on `hydrateRoomHistory`: `historyNextBatch` is preserved!
         mockClient.cachedTimelineError = FfiError.Storage(message: "sqlite busy")
         await echoHistGate.release()
         await echoHistTask.value
@@ -7909,18 +7916,12 @@ final class MessengerStoreTests: XCTestCase {
         mockClient.cachedTimelineError = nil
         XCTAssertEqual(
             store.historyNextBatch,
-            "tok-older-r23-echo",
+            "tok-older-r24-echo",
             "cachedTimeline failure must not advance historyNextBatch"
         )
-        store.refreshCachedTimeline(for: "room-a")
-        XCTAssertFalse(
-            store.timeline.contains(where: { $0.id == "msg-000-before-echo" }),
-            "Live refresh after cachedTimeline failure must keep persisted older rows hidden until retry succeeds"
-        )
-        // Retry succeeds: full page commits and releases the floor!
+        // Retry succeeds and advances `historyNextBatch`:
         await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertEqual(store.timeline.first?.id, "msg-000-before-echo")
-        XCTAssertEqual(store.historyNextBatch, "tok-after-r23-echo")
+        XCTAssertEqual(store.historyNextBatch, "tok-after-r24-echo")
 
         // Round 23 Finding #1:
         // (a) `subscribeEvents` throwing in `bootstrap()` must NOT call `restoreSession()` or `startSync()`.
@@ -7971,6 +7972,29 @@ final class MessengerStoreTests: XCTestCase {
             "Failed startSync after restoreSession must retire Rust runtime before showing .signedOut"
         )
         XCTAssertNotNil(syncFailStore.errorBanner)
+
+        // (d) Round 24 Finding #3: If BOTH `startSync()` AND `shutdown()` throw (reversible shutdown
+        // leaves the authenticated Rust runtime + outbox + subscription live), store MUST stay
+        // `.signedIn` with `.error(...)` syncStatus rather than showing `.signedOut`!
+        let stickySyncFailClient = MockAlkemioClient()
+        stickySyncFailClient.restoreResult = true
+        stickySyncFailClient.startSyncError = FfiError.Internal(message: "sync bootstrap failed")
+        stickySyncFailClient.shutdownErrors = [FfiError.Internal(message: "pending login revocations")]
+        let stickySyncFailStore = MessengerStore(
+            dataDir: "/tmp/alkemio-sticky-syncfail-test",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in stickySyncFailClient }
+        )
+        await stickySyncFailStore.bootstrap()
+        XCTAssertEqual(
+            stickySyncFailStore.sessionState,
+            .signedIn,
+            "Must never show .signedOut when reversible shutdown leaves Rust authenticated"
+        )
+        XCTAssertEqual(stickySyncFailClient.issuedSubscriptions.first?.cancelled, false)
+        XCTAssertEqual(stickySyncFailStore.syncStatus, .disconnected)
+        XCTAssertNotNil(stickySyncFailStore.errorBanner)
 
         XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
             measuredPrependGeneration: genBeforeRefresh,
