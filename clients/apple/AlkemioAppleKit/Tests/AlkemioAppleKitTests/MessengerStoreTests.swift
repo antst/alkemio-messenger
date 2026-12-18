@@ -7379,6 +7379,48 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(unmeasuredTarget.scrollTargetId, "msg-unmeasured")
         XCTAssertEqual(unmeasuredTarget.anchorUnitY, 0)
 
+        // Round 33 Finding #1: Same-frame height change on a height-sensitive anchor triggers
+        // pure `proxy.scrollTo` re-resolution, while unchanged height does NOT re-scroll.
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            usedRowHeight: 600,
+            measuredRowHeight: 632,
+            usedViewportHeight: 600,
+            currentViewportHeight: 600
+        ))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            usedRowHeight: 600,
+            measuredRowHeight: 600,
+            usedViewportHeight: 600,
+            currentViewportHeight: 800
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            usedRowHeight: 600,
+            measuredRowHeight: 600,
+            usedViewportHeight: 600,
+            currentViewportHeight: 600
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            usedRowHeight: 0,
+            measuredRowHeight: 600,
+            usedViewportHeight: 600,
+            currentViewportHeight: 600
+        ))
+
+        // Round 33 Finding #2: Unmeasured anchor (`capturedRowHeight == 0`) adopts its first real
+        // measured frame instead of cancelling against synthetic `minY = 0`.
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
+            capturedRowHeight: 0,
+            measuredRowHeight: 600
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
+            capturedRowHeight: 600,
+            measuredRowHeight: 632
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
+            capturedRowHeight: 0,
+            measuredRowHeight: 0
+        ))
+
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
         // and a subsequent retry clears SQLite + composer cleanly once storage recovers!
