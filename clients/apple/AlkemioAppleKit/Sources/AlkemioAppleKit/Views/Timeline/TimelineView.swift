@@ -1,4 +1,5 @@
 import AlkemioFFI
+import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
@@ -29,6 +30,7 @@ public struct TimelineView: View {
     private struct RowFrameMetrics: Equatable {
         let minY: CGFloat
         let height: CGFloat
+        let alignmentToken: Int
     }
 
     private struct PaginationAnchor: Equatable {
@@ -42,21 +44,10 @@ public struct TimelineView: View {
         let startUserScrollGeneration: UInt64
     }
 
-    private struct VisibleRowFrameSnapshot: Equatable {
-        let alignmentToken: Int
-        let frames: [String: RowFrameMetrics]
-    }
-
     private struct VisibleRowFramePreferenceKey: PreferenceKey {
-        static let defaultValue = VisibleRowFrameSnapshot(alignmentToken: 0, frames: [:])
-        static func reduce(value: inout VisibleRowFrameSnapshot, nextValue: () -> VisibleRowFrameSnapshot) {
-            let next = nextValue()
-            var merged = value.frames
-            merged.merge(next.frames, uniquingKeysWith: { _, latest in latest })
-            value = VisibleRowFrameSnapshot(
-                alignmentToken: max(value.alignmentToken, next.alignmentToken),
-                frames: merged
-            )
+        static let defaultValue: [String: RowFrameMetrics] = [:]
+        static func reduce(value: inout [String: RowFrameMetrics], nextValue: () -> [String: RowFrameMetrics]) {
+            value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
         }
     }
 
@@ -455,10 +446,13 @@ public struct TimelineView: View {
                                     let frame = geo.frame(in: .named(Self.timelineScrollSpace))
                                     Color.clear.preference(
                                         key: VisibleRowFramePreferenceKey.self,
-                                        value: VisibleRowFrameSnapshot(
-                                            alignmentToken: paginationAlignmentToken,
-                                            frames: [row.id: RowFrameMetrics(minY: frame.minY, height: frame.height)]
-                                        )
+                                        value: [
+                                            row.id: RowFrameMetrics(
+                                                minY: frame.minY,
+                                                height: frame.height,
+                                                alignmentToken: paginationAlignmentToken
+                                            )
+                                        ]
                                     )
                                 }
                             }
@@ -511,21 +505,20 @@ public struct TimelineView: View {
                         }
                 }
             )
-            .onPreferenceChange(VisibleRowFramePreferenceKey.self) { snapshot in
-                let frames = snapshot.frames
+            .onPreferenceChange(VisibleRowFramePreferenceKey.self) { frames in
                 visibleRowFrames = frames
                 if let pending = pendingPixelCorrection {
                     if pending.roomId != room.id || store.timeline.first?.id != pending.expectedTimelineFirstId {
                         pendingPixelCorrection = nil
                     } else if let measured = frames[pending.anchorMessageId],
                               DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
-                                  measuredAlignmentToken: snapshot.alignmentToken,
+                                  measuredAlignmentToken: measured.alignmentToken,
                                   requiredAlignmentToken: pending.requiredAlignmentToken,
                                   currentAnchorMinY: measured.minY
                               )
                     {
-                        // Confirmed post-prepend, post-`scrollTo(.top)` layout measurement tagged
-                        // with `requiredAlignmentToken`: apply exact residual pixel delta once.
+                        // Confirmed post-prepend, post-`scrollTo(.top)` per-row layout measurement
+                        // tagged with `requiredAlignmentToken`: apply exact residual pixel delta once.
                         pendingPixelCorrection = nil
                         if store.scrollToMessageId == nil,
                            pending.guardToken.shouldApply(
@@ -594,15 +587,11 @@ public struct TimelineView: View {
                           isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                       )
                 else { return }
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    proxy.scrollTo(anchor.messageId, anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY))
-                }
                 if anchor.needsPixelOffsetCorrection {
-                    // Bump `paginationAlignmentToken` on the next MainActor turn AFTER SwiftUI's
-                    // `scrollTo(.top)` layout pass so any pre-alignment preference update emitted
-                    // by the prepend itself carries an older token and is guaranteed ignored.
+                    // Wrap `proxy.scrollTo(.top)` in a `CATransaction` and bump
+                    // `paginationAlignmentToken` on the next main runloop turn AFTER CoreAnimation
+                    // commits the layout/render transaction so the anchor row's own per-row
+                    // `RowFrameMetrics.alignmentToken` only matches post-alignment geometry.
                     let nextToken = paginationAlignmentToken + 1
                     pendingPixelCorrection = PendingPixelCorrection(
                         roomId: room.id,
@@ -618,11 +607,26 @@ public struct TimelineView: View {
                             expectedUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
                         )
                     )
-                    Task { @MainActor in
-                        await Task.yield()
-                        if pendingPixelCorrection?.requiredAlignmentToken == nextToken {
-                            paginationAlignmentToken = nextToken
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    CATransaction.setCompletionBlock {
+                        DispatchQueue.main.async {
+                            if pendingPixelCorrection?.requiredAlignmentToken == nextToken {
+                                paginationAlignmentToken = nextToken
+                            }
                         }
+                    }
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        proxy.scrollTo(anchor.messageId, anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY))
+                    }
+                    CATransaction.commit()
+                } else {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        proxy.scrollTo(anchor.messageId, anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY))
                     }
                 }
             }
@@ -774,7 +778,7 @@ public struct TimelineView: View {
                 visibleRowIds.contains(item.id)
             }
         if let candidateRow {
-            let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0)
+            let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0, alignmentToken: 0)
             // SwiftUI's `scrollTo(id, anchor: UnitPoint(x: 0.5, y: u))` places the row's top at
             // `u * (viewportHeight - rowHeight)` (including when `rowHeight > viewportHeight` or
             // `minY` is outside `[0, denominator]`), so keep `u` unclamped whenever `abs(denom) > 0.5`.

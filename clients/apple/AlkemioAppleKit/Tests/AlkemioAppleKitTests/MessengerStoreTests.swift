@@ -7502,6 +7502,38 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 1)
         XCTAssertEqual(store.stagedAttachments(roomId: "room-a")[0].filename, fileC.lastPathComponent)
 
+        // Round 15 Finding #4: Failure restores caption -> user puts composer into Reply mode
+        // (`beginReply(to:)`) -> retrying the failed attachment MUST pass `clearDraftRev == nil`,
+        // persist a fresh SQLite draft_rev for the reply draft, and keep the draft intact!
+        for att in store.stagedAttachments(roomId: "room-a") {
+            store.removeStagedAttachment(id: att.id)
+        }
+        mockClient.sentMediaRequests.removeAll()
+        let fileReplyDraft = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r15-reply-\(UUID().uuidString).txt")
+        try Data("reply-draft".utf8).write(to: fileReplyDraft)
+        defer { try? FileManager.default.removeItem(at: fileReplyDraft) }
+
+        store.onComposerTextChanged("Draft turned into reply")
+        store.stagePastedAttachments([PastedAttachment(url: fileReplyDraft, isTemporary: true)], targetRoomId: "room-a")
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        await store.submitComposerMessage()
+        mockClient.sendMediaError = nil
+        let preReplyDraftRev = try XCTUnwrap(mockClient.savedDraftRevs["room-a"])
+        XCTAssertEqual(store.composerText, "Draft turned into reply")
+
+        // User puts the restored draft into Reply mode:
+        store.beginReply(to: msg1)
+        let postReplyDraftRev = try XCTUnwrap(mockClient.savedDraftRevs["room-a"])
+        XCTAssertGreaterThan(postReplyDraftRev, preReplyDraftRev, "beginReply must persist a fresh SQLite draft_rev")
+
+        // Retry old failed attachment: MUST NOT clear the user's reply-mode draft!
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertNil(mockClient.sentMediaRequests[0].clearDraftRev, "Retry after beginReply must not pass stale clearDraftRev")
+        XCTAssertEqual(store.composerText, "Draft turned into reply")
+        XCTAssertEqual(mockClient.savedDrafts["room-a"], "Draft turned into reply")
+
         // Round 14 Finding #4 & #5: `hasSettledAtTopAlignment` rejects pre-alignment tokens AND
         // negative clipped rows (`-20`), and `shouldBeginPaginationRestore` cancels even the initial
         // `scrollTo` if the user scrolled via wheel/trackpad/iOS pan during the pagination fetch.
