@@ -7476,19 +7476,46 @@ final class MessengerStoreTests: XCTestCase {
             isAtBottomScrollClamp: false
         ), "Unclamped displaced frame must stay armed until settled")
 
-        // Round 39 Finding #1: Never synthesize a replacement anchor for a canceled active
-        // request or a recently-exited canceled request's prepend generation.
+        // Round 39/40 Finding #1 & #2: Never synthesize a replacement anchor for a canceled
+        // active request, a recently-exited canceled request's prepend generation (even if a
+        // newer request B is now active!), or a generation not strictly newer than B's start.
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
             hasActiveRequestInRoom: true,
             activeRequestAwaitingInitialAnchor: true,
             activeRequestWasCanceled: false,
+            activeRequestStartPrependGeneration: 4,
             canceledMaxGenerationInRoom: nil,
             newPrependGeneration: 5
         ))
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
             hasActiveRequestInRoom: true,
             activeRequestAwaitingInitialAnchor: true,
+            activeRequestWasCanceled: false,
+            activeRequestStartPrependGeneration: 5,
+            canceledMaxGenerationInRoom: 5,
+            newPrependGeneration: 5
+        ), "Prior canceled generation must be rejected even while request B is active and awaiting initial anchor")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
+            hasActiveRequestInRoom: true,
+            activeRequestAwaitingInitialAnchor: true,
+            activeRequestWasCanceled: false,
+            activeRequestStartPrependGeneration: 5,
+            canceledMaxGenerationInRoom: nil,
+            newPrependGeneration: 5
+        ), "Delayed generation equal to request B's startPrependGeneration must not drive B's restore")
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
+            hasActiveRequestInRoom: true,
+            activeRequestAwaitingInitialAnchor: true,
+            activeRequestWasCanceled: false,
+            activeRequestStartPrependGeneration: 5,
+            canceledMaxGenerationInRoom: 5,
+            newPrependGeneration: 6
+        ), "Request B's own next generation (startGen + 1) may synthesize cleanly")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
+            hasActiveRequestInRoom: true,
+            activeRequestAwaitingInitialAnchor: true,
             activeRequestWasCanceled: true,
+            activeRequestStartPrependGeneration: 4,
             canceledMaxGenerationInRoom: nil,
             newPrependGeneration: 5
         ), "Canceled active request must never synthesize a replacement anchor")
@@ -7496,6 +7523,7 @@ final class MessengerStoreTests: XCTestCase {
             hasActiveRequestInRoom: true,
             activeRequestAwaitingInitialAnchor: false,
             activeRequestWasCanceled: false,
+            activeRequestStartPrependGeneration: 4,
             canceledMaxGenerationInRoom: nil,
             newPrependGeneration: 5
         ), "Active request whose anchor was already captured/cleared must never revive a replacement")
@@ -7503,6 +7531,7 @@ final class MessengerStoreTests: XCTestCase {
             hasActiveRequestInRoom: false,
             activeRequestAwaitingInitialAnchor: false,
             activeRequestWasCanceled: false,
+            activeRequestStartPrependGeneration: nil,
             canceledMaxGenerationInRoom: 5,
             newPrependGeneration: 5
         ), "Recently-exited canceled request generation must not synthesize a replacement anchor")
@@ -7510,6 +7539,7 @@ final class MessengerStoreTests: XCTestCase {
             hasActiveRequestInRoom: false,
             activeRequestAwaitingInitialAnchor: false,
             activeRequestWasCanceled: false,
+            activeRequestStartPrependGeneration: nil,
             canceledMaxGenerationInRoom: 5,
             newPrependGeneration: 6
         ), "Later non-canceled background prepend generation may synthesize cleanly")
@@ -8083,9 +8113,15 @@ final class MessengerStoreTests: XCTestCase {
             "tok-older-r24-echo",
             "cachedTimeline failure must not advance historyNextBatch"
         )
-        // Retry succeeds and advances `historyNextBatch`:
+        XCTAssertEqual(
+            store.lastPaginationFailedAfterPersistingRoomId,
+            "room-a",
+            "Round 40 Finding #1: cachedTimeline throw after non-empty fetchRoomHistory must flag lastPaginationFailedAfterPersistingRoomId"
+        )
+        // Retry succeeds and advances `historyNextBatch` while clearing the persisted-failure marker:
         await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
         XCTAssertEqual(store.historyNextBatch, "tok-after-r24-echo")
+        XCTAssertNil(store.lastPaginationFailedAfterPersistingRoomId)
 
         // Round 25 Finding #3: `[echo, A, B] -> [older, A, B, confirmed]` keeps `A` at index 1
         // (`newIdx == oldIdx`), yet the prefix ahead of `A` changed (`[echo] -> [older]`), so

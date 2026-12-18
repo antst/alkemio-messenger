@@ -218,6 +218,9 @@ public final class MessengerStore {
     /// visible timeline (detected via surviving-item index delta in `commitTimelineUpdate`), so
     /// live forward trims and 1-for-1 local-echo swaps never trigger spurious scroll restores.
     public private(set) var paginationPrependGeneration: UInt64 = 0
+    /// Set when `hydrateRoomHistory(paginateOlder: true)` persisted a non-empty older page into
+    /// SQLite but `cachedTimeline` subsequently threw before advancing `paginationPrependGeneration`.
+    public private(set) var lastPaginationFailedAfterPersistingRoomId: String?
     public var scrollToMessageId: String?
     /// Event ID before which the Telegram-style `"Unread Messages"` divider is rendered when
     /// opening a room with unread messages. Cleared once the user reaches the bottom / marks read.
@@ -1116,6 +1119,7 @@ public final class MessengerStore {
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
         isLoadingHistory = false
+        lastPaginationFailedAfterPersistingRoomId = nil
         scrollToMessageId = nil
         unreadDividerBeforeEventId = nil
         pendingUnreadOpenState = nil
@@ -1522,6 +1526,7 @@ public final class MessengerStore {
         composerMode = .normal
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
+        lastPaginationFailedAfterPersistingRoomId = nil
         scrollToMessageId = nil
         pinnedSearchMessage = nil
         isLoadingHistory = false
@@ -1784,6 +1789,9 @@ public final class MessengerStore {
 
         let token = paginateOlder ? historyNextBatch : nil
         if paginateOlder && token == nil { return }
+        if paginateOlder {
+            lastPaginationFailedAfterPersistingRoomId = nil
+        }
         isLoadingHistory = true
         defer {
             if self.sessionEpoch == capturedEpoch
@@ -1794,6 +1802,7 @@ public final class MessengerStore {
             }
         }
 
+        var fetchedNonEmptyOlderPage = false
         do {
             let page = try await client.fetchRoomHistory(
                 roomUuid: roomId,
@@ -1804,6 +1813,9 @@ public final class MessengerStore {
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
             else { return }
+            if paginateOlder && !page.items.isEmpty {
+                fetchedNonEmptyOlderPage = true
+            }
             let nextLimit: UInt32 = paginateOlder
                 ? (timelineWindowLimit &+ max(Self.historyPageSize, UInt32(page.items.count)))
                 : timelineWindowLimit
@@ -1825,6 +1837,9 @@ public final class MessengerStore {
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
             else { return }
+            if fetchedNonEmptyOlderPage {
+                lastPaginationFailedAfterPersistingRoomId = roomId
+            }
             errorBanner = describeError(error)
         }
     }
@@ -4414,6 +4429,7 @@ public final class MessengerStore {
                 scrollToMessageId = nil
                 timeline = []
                 historyNextBatch = nil
+                lastPaginationFailedAfterPersistingRoomId = nil
                 unreadDividerBeforeEventId = nil
                 pendingUnreadOpenState = nil
                 refreshCachedTimeline(for: roomId)

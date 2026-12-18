@@ -727,6 +727,7 @@ public struct TimelineView: View {
                         hasActiveRequestInRoom: activeInRoom != nil,
                         activeRequestAwaitingInitialAnchor: activeInRoom?.awaitingInitialAnchor ?? false,
                         activeRequestWasCanceled: activeInRoom?.wasCanceled ?? false,
+                        activeRequestStartPrependGeneration: activeInRoom?.startPrependGeneration,
                         canceledMaxGenerationInRoom: canceledMax,
                         newPrependGeneration: newPrependGen
                     ) {
@@ -1022,7 +1023,6 @@ public struct TimelineView: View {
         let startGen = store.paginationPrependGeneration
         let startIntentGen = viewportIntentGeneration
         let startScrollGen = nativeScrollViewRef.userScrollGeneration
-        canceledPaginationForRoom = nil
         pendingHeightRestore = nil
         let initialAnchor = captureVisiblePaginationAnchor(
             roomId: roomId,
@@ -1052,11 +1052,22 @@ public struct TimelineView: View {
                             currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
                             isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                         )
-                    if !stillAllowed, store.paginationPrependGeneration > req.startPrependGeneration {
-                        canceledPaginationForRoom = (
-                            roomId: roomId,
-                            maxGeneration: store.paginationPrependGeneration
-                        )
+                    if !stillAllowed {
+                        var nextCanceledMax: UInt64?
+                        if store.paginationPrependGeneration > req.startPrependGeneration {
+                            nextCanceledMax = store.paginationPrependGeneration
+                        } else if store.lastPaginationFailedAfterPersistingRoomId == roomId {
+                            nextCanceledMax = req.startPrependGeneration &+ 1
+                        }
+                        if let nextCanceledMax {
+                            let existingMax = canceledPaginationForRoom?.roomId == roomId
+                                ? (canceledPaginationForRoom?.maxGeneration ?? 0)
+                                : 0
+                            canceledPaginationForRoom = (
+                                roomId: roomId,
+                                maxGeneration: max(existingMax, nextCanceledMax)
+                            )
+                        }
                     }
                     activePaginationRequest = nil
                 }
@@ -2560,21 +2571,25 @@ public enum DeferredScrollAdjustmentGuard {
     }
 
     /// Returns `true` iff `.onChange(of: paginationPrependGeneration)` may synthesize a fallback
-    /// anchor when `paginationAnchor == nil`. Never synthesizes for a canceled active request, an
-    /// active request whose initial anchor was already captured/canceled, or a generation produced
-    /// by a recently-exited canceled request.
+    /// anchor when `paginationAnchor == nil`. Never synthesizes for any generation covered by a
+    /// prior canceled pagination (`newPrependGeneration <= canceledMaxGenerationInRoom`), even if
+    /// a newer request B is now active, nor for a generation not strictly newer than B's start.
     public static func shouldSynthesizePaginationAnchor(
         hasActiveRequestInRoom: Bool,
         activeRequestAwaitingInitialAnchor: Bool,
         activeRequestWasCanceled: Bool,
+        activeRequestStartPrependGeneration: UInt64?,
         canceledMaxGenerationInRoom: UInt64?,
         newPrependGeneration: UInt64
     ) -> Bool {
-        if hasActiveRequestInRoom {
-            return activeRequestAwaitingInitialAnchor && !activeRequestWasCanceled
-        }
         if let canceledMax = canceledMaxGenerationInRoom, newPrependGeneration <= canceledMax {
             return false
+        }
+        if hasActiveRequestInRoom {
+            let startGen = activeRequestStartPrependGeneration ?? 0
+            return activeRequestAwaitingInitialAnchor
+                && !activeRequestWasCanceled
+                && newPrependGeneration > startGen
         }
         return true
     }
