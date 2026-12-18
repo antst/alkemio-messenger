@@ -8288,6 +8288,31 @@ final class MessengerStoreTests: XCTestCase {
             ["older"]
         )
 
+        // Round 51 Finding #1: `resolveSurvivingAnchorMessageId` follows a pending local echo
+        // anchor to its confirmed server ID via `localEchoId`, returns direct IDs unchanged, and
+        // returns `nil` when genuinely absent.
+        XCTAssertEqual(
+            DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
+                "localEcho",
+                in: [rowOlder, rowConfirmedEcho]
+            ),
+            "confirmedEcho",
+            "Confirmed local-echo anchor must resolve to confirmed server row ID"
+        )
+        XCTAssertEqual(
+            DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
+                "older",
+                in: [rowOlder, rowConfirmedEcho]
+            ),
+            "older"
+        )
+        XCTAssertNil(
+            DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
+                "missing-id",
+                in: [rowOlder, rowConfirmedEcho]
+            )
+        )
+
         // Round 46/47/48: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
         // where `TimelineUpdated` publishes `extraOlderId` at gen N, and then a later unrelated
         // refresh advances `paginationPrependGeneration` to N+1 before `hydrateRoomHistory` completes,
