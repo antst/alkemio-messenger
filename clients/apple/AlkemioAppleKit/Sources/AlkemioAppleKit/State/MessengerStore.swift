@@ -240,6 +240,8 @@ public final class MessengerStore {
     private let clientFactory: ClientFactory
     private let callTransport: any CallTransport
     private var callSessionEpoch: UInt64 = 0
+    private var micToggleEpoch: UInt64 = 0
+    private var cameraToggleEpoch: UInt64 = 0
     private var incomingCallExpiryTask: Task<Void, Never>?
 
     private var client: AlkemioClientProtocol?
@@ -3113,19 +3115,47 @@ public final class MessengerStore {
 
     public func toggleCallMic() async {
         guard activeCall != nil else { return }
+        let targetEnabled = !isCallMicEnabled
+        let previousEnabled = isCallMicEnabled
+        micToggleEpoch &+= 1
+        let capturedToggleEpoch = micToggleEpoch
+        let capturedCallEpoch = callSessionEpoch
+        // Reflect desired state optimistically BEFORE awaiting transport so tapping again while a
+        // publish stalls immediately invokes `setMicrophone(enabled: false)` to cancel & stop capture.
+        isCallMicEnabled = targetEnabled
         do {
-            try await callTransport.setMicrophone(enabled: !isCallMicEnabled)
+            try await callTransport.setMicrophone(enabled: targetEnabled)
         } catch {
-            errorBanner = "Microphone error: \(describeError(error))"
+            if self.micToggleEpoch == capturedToggleEpoch,
+               self.callSessionEpoch == capturedCallEpoch,
+               self.activeCall != nil
+            {
+                isCallMicEnabled = previousEnabled
+                errorBanner = "Microphone error: \(describeError(error))"
+            }
         }
     }
 
     public func toggleCallCamera() async {
         guard activeCall != nil else { return }
+        let targetEnabled = !isCallCameraEnabled
+        let previousEnabled = isCallCameraEnabled
+        cameraToggleEpoch &+= 1
+        let capturedToggleEpoch = cameraToggleEpoch
+        let capturedCallEpoch = callSessionEpoch
+        // Reflect desired state optimistically BEFORE awaiting transport so tapping again while a
+        // publish stalls immediately invokes `setCamera(enabled: false)` to cancel & stop capture.
+        isCallCameraEnabled = targetEnabled
         do {
-            try await callTransport.setCamera(enabled: !isCallCameraEnabled)
+            try await callTransport.setCamera(enabled: targetEnabled)
         } catch {
-            errorBanner = "Camera error: \(describeError(error))"
+            if self.cameraToggleEpoch == capturedToggleEpoch,
+               self.callSessionEpoch == capturedCallEpoch,
+               self.activeCall != nil
+            {
+                isCallCameraEnabled = previousEnabled
+                errorBanner = "Camera error: \(describeError(error))"
+            }
         }
     }
 

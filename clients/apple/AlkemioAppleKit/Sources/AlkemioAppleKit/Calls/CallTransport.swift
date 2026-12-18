@@ -289,6 +289,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     private var room: Room?
     private var transportGeneration: UInt64 = 0
     private var screenShareEpoch: UInt64 = 0
+    private var micEpoch: UInt64 = 0
+    private var cameraEpoch: UInt64 = 0
     private var isScreenShareDesired: Bool = false
     private var connectionState: CallConnectionState = .disconnected
     private var isMicEnabled: Bool = false
@@ -303,13 +305,20 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     /// `publish(...)` completes so `disconnect()` / retirement can stop capture IMMEDIATELY
     /// without waiting for stalled publish signaling.
     private var pendingLocalTracks: [ObjectIdentifier: Track] = [:]
+    /// Per-source in-flight track handles & cancellable publish tasks so switching screen sources,
+    /// stopping screen share, or disabling mic/camera cancels stalled publishes and stops capture
+    /// immediately without waiting behind a stuck publish.
+    private var pendingScreenShareTrack: Track?
+    private var activeScreenSharePublishTask: Task<LocalTrackPublication, Error>?
+    private var pendingMicTrack: Track?
+    private var activeMicPublishTask: Task<LocalTrackPublication, Error>?
+    private var inFlightMicEnableTask: (epoch: UInt64, task: Task<LocalTrackPublication?, Error>)?
+    private var pendingCameraTrack: Track?
+    private var activeCameraPublishTask: Task<LocalTrackPublication, Error>?
+    private var inFlightCameraEnableTask: (epoch: UInt64, task: Task<LocalTrackPublication?, Error>)?
     /// Tracked cancellable `publish(...)` tasks so `disconnect()` / retirement cancels queued
     /// publishes immediately.
     private var activePublishTasks: [UUID: Task<LocalTrackPublication, Error>] = [:]
-    /// Per-source serial tails preventing concurrent mic or camera transitions from publishing
-    /// duplicate tracks for the same source in the same room.
-    private var micTransitionTask: Task<Void, Never>?
-    private var cameraTransitionTask: Task<Void, Never>?
 
     public override init() {
         super.init()
@@ -320,11 +329,16 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         // disconnect or superseded failed connect can NEVER clear our replacement room/state.
         transportGeneration &+= 1
         screenShareEpoch &+= 1
+        micEpoch &+= 1
+        cameraEpoch &+= 1
         let gen = transportGeneration
 
         let oldRoom = self.room
         let oldPub = self.activeScreenSharePublication
         let pendingPubs = self.pendingStopScreenSharePublications
+        cancelPendingScreenSharePublish()
+        cancelPendingMicActivation()
+        cancelPendingCameraActivation()
         let inFlightTracks = Array(self.pendingLocalTracks.values)
         let publishTasks = Array(self.activePublishTasks.values)
         self.room = nil
@@ -333,8 +347,6 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.pendingStopScreenSharePublications = []
         self.pendingLocalTracks.removeAll()
         self.activePublishTasks.removeAll()
-        self.micTransitionTask = nil
-        self.cameraTransitionTask = nil
         self.isScreenShareDesired = false
         self.isMicEnabled = false
         self.isCameraEnabled = false
@@ -382,15 +394,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             }
             connectionState = .connected
             do {
-                let micPub: LocalTrackPublication? = try await runSerializedMic { [self] () async throws -> LocalTrackPublication? in
-                    guard self.transportGeneration == gen, self.room === newRoom else { return nil }
-                    return try await self.enableMicrophoneTrack(in: newRoom, gen: gen)
-                }
+                try await setMicrophone(enabled: true)
                 guard self.transportGeneration == gen, self.room === newRoom else {
-                    await Self.stopRetiredRoomCaptures(room: newRoom, extraPublication: micPub)
+                    await Self.stopRetiredRoomCaptures(room: newRoom)
                     return
                 }
-                isMicEnabled = true
             } catch {
                 guard self.transportGeneration == gen, self.room === newRoom else {
                     await Self.stopRetiredRoomCaptures(room: newRoom)
@@ -400,15 +408,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             }
             if enableVideo {
                 do {
-                    let camPub: LocalTrackPublication? = try await runSerializedCamera { [self] () async throws -> LocalTrackPublication? in
-                        guard self.transportGeneration == gen, self.room === newRoom else { return nil }
-                        return try await self.enableCameraTrack(in: newRoom, gen: gen)
-                    }
+                    try await setCamera(enabled: true)
                     guard self.transportGeneration == gen, self.room === newRoom else {
-                        await Self.stopRetiredRoomCaptures(room: newRoom, extraPublication: camPub)
+                        await Self.stopRetiredRoomCaptures(room: newRoom)
                         return
                     }
-                    isCameraEnabled = true
                 } catch {
                     guard self.transportGeneration == gen, self.room === newRoom else {
                         await Self.stopRetiredRoomCaptures(room: newRoom)
@@ -435,9 +439,14 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     public func disconnect() async {
         transportGeneration &+= 1
         screenShareEpoch &+= 1
+        micEpoch &+= 1
+        cameraEpoch &+= 1
         let oldRoom = self.room
         let oldPub = self.activeScreenSharePublication
         let pendingPubs = self.pendingStopScreenSharePublications
+        cancelPendingScreenSharePublish()
+        cancelPendingMicActivation()
+        cancelPendingCameraActivation()
         let inFlightTracks = Array(self.pendingLocalTracks.values)
         let publishTasks = Array(self.activePublishTasks.values)
         self.room = nil
@@ -446,8 +455,6 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.pendingStopScreenSharePublications = []
         self.pendingLocalTracks.removeAll()
         self.activePublishTasks.removeAll()
-        self.micTransitionTask = nil
-        self.cameraTransitionTask = nil
         self.isScreenShareDesired = false
         self.isMicEnabled = false
         self.isCameraEnabled = false
@@ -529,56 +536,63 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         await room.disconnect()
     }
 
-    private func runSerializedMic<T>(_ body: @escaping @MainActor () async throws -> T) async throws -> T {
-        let previous = micTransitionTask
-        var outcome: Result<T, Error>?
-        let task = Task { @MainActor in
-            await previous?.value
-            do {
-                outcome = .success(try await body())
-            } catch {
-                outcome = .failure(error)
+    private func cancelPendingScreenSharePublish() {
+        activeScreenSharePublishTask?.cancel()
+        activeScreenSharePublishTask = nil
+        if let track = pendingScreenShareTrack {
+            pendingScreenShareTrack = nil
+            pendingLocalTracks.removeValue(forKey: ObjectIdentifier(track))
+            Task {
+                try? await track.stop()
             }
-        }
-        micTransitionTask = task
-        await task.value
-        switch outcome! {
-        case .success(let value): return value
-        case .failure(let error): throw error
         }
     }
 
-    private func runSerializedCamera<T>(_ body: @escaping @MainActor () async throws -> T) async throws -> T {
-        let previous = cameraTransitionTask
-        var outcome: Result<T, Error>?
-        let task = Task { @MainActor in
-            await previous?.value
-            do {
-                outcome = .success(try await body())
-            } catch {
-                outcome = .failure(error)
+    private func cancelPendingMicActivation() {
+        activeMicPublishTask?.cancel()
+        activeMicPublishTask = nil
+        inFlightMicEnableTask?.task.cancel()
+        inFlightMicEnableTask = nil
+        if let track = pendingMicTrack {
+            pendingMicTrack = nil
+            pendingLocalTracks.removeValue(forKey: ObjectIdentifier(track))
+            Task {
+                try? await track.stop()
             }
-        }
-        cameraTransitionTask = task
-        await task.value
-        switch outcome! {
-        case .success(let value): return value
-        case .failure(let error): throw error
         }
     }
 
-    /// Starts capture explicitly BEFORE `publish(...)` so `disconnect()`'s `track.stop()` is NEVER
-    /// a no-op on an unstarted track, and wraps `publish(...)` in a cancellable tracked task.
+    private func cancelPendingCameraActivation() {
+        activeCameraPublishTask?.cancel()
+        activeCameraPublishTask = nil
+        inFlightCameraEnableTask?.task.cancel()
+        inFlightCameraEnableTask = nil
+        if let track = pendingCameraTrack {
+            pendingCameraTrack = nil
+            pendingLocalTracks.removeValue(forKey: ObjectIdentifier(track))
+            Task {
+                try? await track.stop()
+            }
+        }
+    }
+
+    /// Starts capture explicitly BEFORE `publish(...)` so `disconnect()` / disable's `track.stop()`
+    /// is NEVER a no-op on an unstarted track, and wraps `publish(...)` in a cancellable tracked task.
     private func publishTrackedAudio(
         track: LocalAudioTrack,
         in room: Room,
-        gen: UInt64
+        gen: UInt64,
+        myMicEpoch: UInt64
     ) async throws -> LocalTrackPublication? {
         let trackId = ObjectIdentifier(track)
         pendingLocalTracks[trackId] = track
-        defer { pendingLocalTracks.removeValue(forKey: trackId) }
+        pendingMicTrack = track
+        defer {
+            pendingLocalTracks.removeValue(forKey: trackId)
+            if pendingMicTrack === track { pendingMicTrack = nil }
+        }
 
-        guard self.transportGeneration == gen, self.room === room else {
+        guard self.transportGeneration == gen, self.room === room, self.micEpoch == myMicEpoch else {
             try? await track.stop()
             return nil
         }
@@ -588,7 +602,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             try? await track.stop()
             throw error
         }
-        guard self.transportGeneration == gen, self.room === room else {
+        guard self.transportGeneration == gen, self.room === room, self.micEpoch == myMicEpoch else {
             try? await track.stop()
             return nil
         }
@@ -598,12 +612,21 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             try await room.localParticipant.publish(audioTrack: track)
         }
         activePublishTasks[taskId] = publishTask
-        defer { activePublishTasks.removeValue(forKey: taskId) }
+        activeMicPublishTask = publishTask
+        defer {
+            activePublishTasks.removeValue(forKey: taskId)
+            if activeMicPublishTask == publishTask { activeMicPublishTask = nil }
+        }
 
         do {
             let pub = try await publishTask.value
             if self.transportGeneration != gen || self.room !== room {
                 await Self.stopRetiredRoomCaptures(room: room, extraPublication: pub, extraTrack: track)
+                return nil
+            }
+            if self.micEpoch != myMicEpoch {
+                try? await track.stop()
+                try? await pub.mute()
                 return nil
             }
             return pub
@@ -613,22 +636,41 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         }
     }
 
-    /// Starts capture explicitly BEFORE `publish(...)` so `disconnect()`'s `track.stop()` is NEVER
-    /// a no-op on an unstarted track, and wraps `publish(...)` in a cancellable tracked task.
+    /// Starts capture explicitly BEFORE `publish(...)` so `disconnect()` / disable / screen switch's
+    /// `track.stop()` is NEVER a no-op on an unstarted track, and wraps `publish(...)` in a
+    /// cancellable tracked task.
     private func publishTrackedVideo(
         track: LocalVideoTrack,
         in room: Room,
         gen: UInt64,
+        myCameraEpoch: UInt64? = nil,
         screenShareEpoch expectedShareEpoch: UInt64? = nil
     ) async throws -> LocalTrackPublication? {
         let trackId = ObjectIdentifier(track)
         pendingLocalTracks[trackId] = track
-        defer { pendingLocalTracks.removeValue(forKey: trackId) }
+        if expectedShareEpoch != nil {
+            pendingScreenShareTrack = track
+        } else if myCameraEpoch != nil {
+            pendingCameraTrack = track
+        }
+        defer {
+            pendingLocalTracks.removeValue(forKey: trackId)
+            if expectedShareEpoch != nil, pendingScreenShareTrack === track {
+                pendingScreenShareTrack = nil
+            }
+            if myCameraEpoch != nil, pendingCameraTrack === track {
+                pendingCameraTrack = nil
+            }
+        }
 
-        guard self.transportGeneration == gen,
-              self.room === room,
-              expectedShareEpoch == nil || self.screenShareEpoch == expectedShareEpoch
-        else {
+        let isStillValid = {
+            self.transportGeneration == gen
+                && self.room === room
+                && (expectedShareEpoch == nil || self.screenShareEpoch == expectedShareEpoch)
+                && (myCameraEpoch == nil || self.cameraEpoch == myCameraEpoch)
+        }
+
+        guard isStillValid() else {
             try? await track.stop()
             return nil
         }
@@ -638,10 +680,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             try? await track.stop()
             throw error
         }
-        guard self.transportGeneration == gen,
-              self.room === room,
-              expectedShareEpoch == nil || self.screenShareEpoch == expectedShareEpoch
-        else {
+        guard isStillValid() else {
             try? await track.stop()
             return nil
         }
@@ -651,12 +690,30 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             try await room.localParticipant.publish(videoTrack: track)
         }
         activePublishTasks[taskId] = publishTask
-        defer { activePublishTasks.removeValue(forKey: taskId) }
+        if expectedShareEpoch != nil {
+            activeScreenSharePublishTask = publishTask
+        } else if myCameraEpoch != nil {
+            activeCameraPublishTask = publishTask
+        }
+        defer {
+            activePublishTasks.removeValue(forKey: taskId)
+            if expectedShareEpoch != nil, activeScreenSharePublishTask == publishTask {
+                activeScreenSharePublishTask = nil
+            }
+            if myCameraEpoch != nil, activeCameraPublishTask == publishTask {
+                activeCameraPublishTask = nil
+            }
+        }
 
         do {
             let pub = try await publishTask.value
             if self.transportGeneration != gen || self.room !== room {
                 await Self.stopRetiredRoomCaptures(room: room, extraPublication: pub, extraTrack: track)
+                return nil
+            }
+            if let myCameraEpoch, self.cameraEpoch != myCameraEpoch {
+                try? await track.stop()
+                try? await pub.mute()
                 return nil
             }
             return pub
@@ -667,82 +724,142 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     /// Creates & publishes (or unmutes) the local microphone track while retaining a direct
-    /// handle in `pendingLocalTracks` before `start()` / `publish(...)` so retirement stops
-    /// capture immediately even if publish signaling stalls.
-    private func enableMicrophoneTrack(in room: Room, gen: UInt64) async throws -> LocalTrackPublication? {
+    /// handle in `pendingLocalTracks` + `pendingMicTrack` before `start()` / `publish(...)` so
+    /// disable or retirement stops capture immediately even if publish signaling stalls.
+    private func enableMicrophoneTrack(
+        in room: Room,
+        gen: UInt64,
+        myMicEpoch: UInt64
+    ) async throws -> LocalTrackPublication? {
         if let existing = room.localParticipant.localAudioTracks.first(where: { $0.source == .microphone }) {
             let trackId = existing.track.map { ObjectIdentifier($0) }
             if let track = existing.track, let trackId {
                 pendingLocalTracks[trackId] = track
+                pendingMicTrack = track
             }
             defer {
                 if let trackId { pendingLocalTracks.removeValue(forKey: trackId) }
+                if let track = existing.track, pendingMicTrack === track { pendingMicTrack = nil }
             }
             try await existing.unmute()
             if self.transportGeneration != gen || self.room !== room {
                 await Self.stopRetiredRoomCaptures(room: room, extraPublication: existing, extraTrack: existing.track)
+                return nil
+            }
+            if self.micEpoch != myMicEpoch {
+                try? await existing.track?.stop()
+                try? await existing.mute()
                 return nil
             }
             return existing
         }
         let track = await LocalAudioTrack.createTrack()
-        return try await publishTrackedAudio(track: track, in: room, gen: gen)
+        return try await publishTrackedAudio(track: track, in: room, gen: gen, myMicEpoch: myMicEpoch)
     }
 
     /// Creates & publishes (or unmutes) the local camera track while retaining a direct handle in
-    /// `pendingLocalTracks` before `start()` / `publish(...)` so retirement stops capture
-    /// immediately even if publish signaling stalls.
-    private func enableCameraTrack(in room: Room, gen: UInt64) async throws -> LocalTrackPublication? {
+    /// `pendingLocalTracks` + `pendingCameraTrack` before `start()` / `publish(...)` so disable or
+    /// retirement stops capture immediately even if publish signaling stalls.
+    private func enableCameraTrack(
+        in room: Room,
+        gen: UInt64,
+        myCameraEpoch: UInt64
+    ) async throws -> LocalTrackPublication? {
         if let existing = room.localParticipant.localVideoTracks.first(where: { $0.source == .camera }) {
             let trackId = existing.track.map { ObjectIdentifier($0) }
             if let track = existing.track, let trackId {
                 pendingLocalTracks[trackId] = track
+                pendingCameraTrack = track
             }
             defer {
                 if let trackId { pendingLocalTracks.removeValue(forKey: trackId) }
+                if let track = existing.track, pendingCameraTrack === track { pendingCameraTrack = nil }
             }
             try await existing.unmute()
             if self.transportGeneration != gen || self.room !== room {
                 await Self.stopRetiredRoomCaptures(room: room, extraPublication: existing, extraTrack: existing.track)
                 return nil
             }
+            if self.cameraEpoch != myCameraEpoch {
+                try? await existing.track?.stop()
+                try? await existing.mute()
+                return nil
+            }
             return existing
         }
         let track = await LocalVideoTrack.createCameraTrack()
-        return try await publishTrackedVideo(track: track, in: room, gen: gen)
+        return try await publishTrackedVideo(track: track, in: room, gen: gen, myCameraEpoch: myCameraEpoch)
     }
 
     public func setMicrophone(enabled: Bool) async throws {
         guard let room else { return }
         let gen = transportGeneration
-        try await runSerializedMic { [self] in
-            guard self.transportGeneration == gen, self.room === room else { return }
-            do {
-                let pub: LocalTrackPublication?
-                if enabled {
-                    pub = try await self.enableMicrophoneTrack(in: room, gen: gen)
-                } else {
-                    let micPubs = room.localParticipant.localAudioTracks.filter { $0.source == .microphone }
-                    for micPub in micPubs {
-                        try await micPub.mute()
-                    }
-                    pub = micPubs.first
+        if !enabled {
+            // Immediately advance epoch, cancel any stalled enable publish, stop any pending mic
+            // capture track, and mute all existing microphone publications without waiting behind
+            // a stuck enable task!
+            micEpoch &+= 1
+            let myMicEpoch = micEpoch
+            cancelPendingMicActivation()
+            isMicEnabled = false
+            emitSnapshot()
+            let micPubs = room.localParticipant.localAudioTracks.filter { $0.source == .microphone }
+            for micPub in micPubs {
+                try await micPub.mute()
+            }
+            if self.transportGeneration == gen, self.room === room, self.micEpoch == myMicEpoch {
+                isMicEnabled = false
+                emitSnapshot()
+            }
+            return
+        }
+
+        // Coalesce onto an already in-flight enable for the current `micEpoch` so rapid enables
+        // never publish duplicate microphone tracks.
+        if let inFlight = inFlightMicEnableTask, inFlight.epoch == micEpoch {
+            _ = try await inFlight.task.value
+            return
+        }
+
+        micEpoch &+= 1
+        let myMicEpoch = micEpoch
+        isMicEnabled = true
+        emitSnapshot()
+
+        let task = Task<LocalTrackPublication?, Error> { @MainActor [weak self] in
+            guard let self else { return nil }
+            return try await self.enableMicrophoneTrack(in: room, gen: gen, myMicEpoch: myMicEpoch)
+        }
+        inFlightMicEnableTask = (epoch: myMicEpoch, task: task)
+        defer {
+            if inFlightMicEnableTask?.epoch == myMicEpoch {
+                inFlightMicEnableTask = nil
+            }
+        }
+
+        do {
+            let pub = try await task.value
+            guard self.transportGeneration == gen, self.room === room else {
+                await Self.stopRetiredRoomCaptures(room: room, extraPublication: pub)
+                return
+            }
+            guard self.micEpoch == myMicEpoch else {
+                if let pub {
+                    try? await pub.track?.stop()
+                    try? await pub.mute()
                 }
-                guard self.transportGeneration == gen, self.room === room else {
-                    if enabled {
-                        await Self.stopRetiredRoomCaptures(room: room, extraPublication: pub)
-                    }
-                    return
-                }
-                self.isMicEnabled = enabled
-                self.emitSnapshot()
-            } catch {
-                if self.transportGeneration != gen || self.room !== room {
-                    if enabled {
-                        await Self.stopRetiredRoomCaptures(room: room)
-                    }
-                    return
-                }
+                return
+            }
+            isMicEnabled = true
+            emitSnapshot()
+        } catch {
+            if self.transportGeneration != gen || self.room !== room {
+                await Self.stopRetiredRoomCaptures(room: room)
+                return
+            }
+            if self.micEpoch == myMicEpoch {
+                isMicEnabled = false
+                emitSnapshot()
                 throw error
             }
         }
@@ -751,34 +868,72 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     public func setCamera(enabled: Bool) async throws {
         guard let room else { return }
         let gen = transportGeneration
-        try await runSerializedCamera { [self] in
-            guard self.transportGeneration == gen, self.room === room else { return }
-            do {
-                let pub: LocalTrackPublication?
-                if enabled {
-                    pub = try await self.enableCameraTrack(in: room, gen: gen)
-                } else {
-                    let camPubs = room.localParticipant.localVideoTracks.filter { $0.source == .camera }
-                    for camPub in camPubs {
-                        try await camPub.mute()
-                    }
-                    pub = camPubs.first
+        if !enabled {
+            // Immediately advance epoch, cancel any stalled enable publish, stop any pending
+            // camera capture track, and mute all existing camera publications without waiting
+            // behind a stuck enable task!
+            cameraEpoch &+= 1
+            let myCameraEpoch = cameraEpoch
+            cancelPendingCameraActivation()
+            isCameraEnabled = false
+            emitSnapshot()
+            let camPubs = room.localParticipant.localVideoTracks.filter { $0.source == .camera }
+            for camPub in camPubs {
+                try await camPub.mute()
+            }
+            if self.transportGeneration == gen, self.room === room, self.cameraEpoch == myCameraEpoch {
+                isCameraEnabled = false
+                emitSnapshot()
+            }
+            return
+        }
+
+        // Coalesce onto an already in-flight enable for the current `cameraEpoch` so rapid enables
+        // never publish duplicate camera tracks.
+        if let inFlight = inFlightCameraEnableTask, inFlight.epoch == cameraEpoch {
+            _ = try await inFlight.task.value
+            return
+        }
+
+        cameraEpoch &+= 1
+        let myCameraEpoch = cameraEpoch
+        isCameraEnabled = true
+        emitSnapshot()
+
+        let task = Task<LocalTrackPublication?, Error> { @MainActor [weak self] in
+            guard let self else { return nil }
+            return try await self.enableCameraTrack(in: room, gen: gen, myCameraEpoch: myCameraEpoch)
+        }
+        inFlightCameraEnableTask = (epoch: myCameraEpoch, task: task)
+        defer {
+            if inFlightCameraEnableTask?.epoch == myCameraEpoch {
+                inFlightCameraEnableTask = nil
+            }
+        }
+
+        do {
+            let pub = try await task.value
+            guard self.transportGeneration == gen, self.room === room else {
+                await Self.stopRetiredRoomCaptures(room: room, extraPublication: pub)
+                return
+            }
+            guard self.cameraEpoch == myCameraEpoch else {
+                if let pub {
+                    try? await pub.track?.stop()
+                    try? await pub.mute()
                 }
-                guard self.transportGeneration == gen, self.room === room else {
-                    if enabled {
-                        await Self.stopRetiredRoomCaptures(room: room, extraPublication: pub)
-                    }
-                    return
-                }
-                self.isCameraEnabled = enabled
-                self.emitSnapshot()
-            } catch {
-                if self.transportGeneration != gen || self.room !== room {
-                    if enabled {
-                        await Self.stopRetiredRoomCaptures(room: room)
-                    }
-                    return
-                }
+                return
+            }
+            isCameraEnabled = true
+            emitSnapshot()
+        } catch {
+            if self.transportGeneration != gen || self.room !== room {
+                await Self.stopRetiredRoomCaptures(room: room)
+                return
+            }
+            if self.cameraEpoch == myCameraEpoch {
+                isCameraEnabled = false
+                emitSnapshot()
                 throw error
             }
         }
@@ -793,6 +948,9 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         screenShareEpoch &+= 1
         isScreenShareDesired = true
         let shareEpoch = screenShareEpoch
+        // Immediately cancel any superseded screen-share publish task and stop its pending track
+        // before starting the new source so a stalled source A never keeps capturing.
+        cancelPendingScreenSharePublish()
 
         let lkOptions = ScreenShareCaptureOptions(
             dimensions: .h1080_169,
@@ -939,6 +1097,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         screenShareEpoch &+= 1
         isScreenShareDesired = false
         let stopEpoch = screenShareEpoch
+        cancelPendingScreenSharePublish()
         let targetGen = transportGeneration
         let targetRoom = self.room
         let targetActive = self.activeScreenSharePublication

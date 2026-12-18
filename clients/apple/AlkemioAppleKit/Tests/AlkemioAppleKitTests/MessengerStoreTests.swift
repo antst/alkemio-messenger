@@ -5751,6 +5751,34 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertFalse(store.isSearching)
         XCTAssertNil(store.searchResults)
 
+        // Round 14 Finding #2: Optimistic mic toggle + non-blocking disable while enable is
+        // stalled on `setMicrophone(enabled: true)`.
+        await store.startOrJoinCall(roomId: "room-a", isVideo: false)
+        XCTAssertTrue(store.isCallMicEnabled)
+        await store.toggleCallMic()
+        XCTAssertFalse(store.isCallMicEnabled)
+        mockTransport.setMicrophoneCalls.removeAll()
+        let micEnableGate = AsyncGate()
+        mockTransport.setMicrophoneEnableGate = micEnableGate
+        let enableMicTask = Task {
+            await store.toggleCallMic()
+        }
+        await micEnableGate.waitUntilEntered()
+        // UI flips to ON immediately before publish completes:
+        XCTAssertTrue(store.isCallMicEnabled)
+        XCTAssertEqual(mockTransport.setMicrophoneCalls, [true])
+        // Tapping toggle again immediately invokes `setMicrophone(enabled: false)` without
+        // waiting for the stalled enable:
+        await store.toggleCallMic()
+        XCTAssertFalse(store.isCallMicEnabled)
+        XCTAssertEqual(mockTransport.setMicrophoneCalls, [true, false])
+        // Releasing the stalled enable MUST NOT flip `isCallMicEnabled` back to `true`:
+        mockTransport.setMicrophoneEnableGate = nil
+        await micEnableGate.release()
+        await enableMicTask.value
+        XCTAssertFalse(store.isCallMicEnabled)
+        await store.leaveActiveCall()
+
         await store.signOut()
     }
 }
@@ -5766,6 +5794,9 @@ private final class MockCallTransport: CallTransport {
     var stopScreenShareError: Error?
     var disconnectGate: AsyncGate?
     var disconnectCount: Int = 0
+    var setMicrophoneEnableGate: AsyncGate?
+    var setMicrophoneCalls: [Bool] = []
+    private var micEpoch: UInt64 = 0
 
     func connect(url: String, token: String, enableVideo: Bool) async throws {
         connectionState = .connected
@@ -5787,6 +5818,13 @@ private final class MockCallTransport: CallTransport {
     }
 
     func setMicrophone(enabled: Bool) async throws {
+        setMicrophoneCalls.append(enabled)
+        micEpoch &+= 1
+        let myEpoch = micEpoch
+        if enabled, let gate = setMicrophoneEnableGate {
+            await gate.enterAndWait()
+        }
+        guard micEpoch == myEpoch else { return }
         isMicEnabled = enabled
         emit()
     }
