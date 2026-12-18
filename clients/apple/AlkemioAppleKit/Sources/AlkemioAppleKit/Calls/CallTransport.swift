@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import LiveKit
 #if os(macOS)
@@ -475,6 +476,9 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     private let retiringTracks = NSHashTable<AnyObject>(options: [.weakMemory, .objectPointerPersonality])
     private let micMuteSerializer = CallTrackMuteSerializer()
     private let cameraMuteSerializer = CallTrackMuteSerializer()
+    /// Observes `localParticipant.objectWillChange` so serializers wake immediately when LiveKit
+    /// mutates `trackPublications` (e.g. removing a publication before awaiting native track stop).
+    private var localParticipantStateCancellable: AnyCancellable?
     private var connectionState: CallConnectionState = .disconnected
     private var isMicEnabled: Bool = false
     private var isCameraEnabled: Bool = false
@@ -528,6 +532,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         cameraMuteSerializer.reset()
         let inFlightTracks = Array(self.pendingLocalTracks.values)
         let publishTasks = Array(self.activePublishTasks.values)
+        self.localParticipantStateCancellable?.cancel()
+        self.localParticipantStateCancellable = nil
         self.room = nil
         self.isRoomConnected = false
         self.activeScreenSharePublication = nil
@@ -579,6 +585,13 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
 
         let newRoom = Room(delegate: self)
         self.room = newRoom
+        self.localParticipantStateCancellable = newRoom.localParticipant.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.room === newRoom else { return }
+                self.micMuteSerializer.notifyStateChanged()
+                self.cameraMuteSerializer.notifyStateChanged()
+            }
+        }
 
         do {
             try await newRoom.connect(url: url, token: token)
@@ -637,6 +650,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 return
             }
             connectionState = .failed(error.localizedDescription)
+            self.localParticipantStateCancellable?.cancel()
+            self.localParticipantStateCancellable = nil
             self.room = nil
             emitSnapshot()
             throw error
@@ -658,6 +673,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         cameraMuteSerializer.reset()
         let inFlightTracks = Array(self.pendingLocalTracks.values)
         let publishTasks = Array(self.activePublishTasks.values)
+        self.localParticipantStateCancellable?.cancel()
+        self.localParticipantStateCancellable = nil
         self.room = nil
         self.isRoomConnected = false
         self.activeScreenSharePublication = nil

@@ -6078,12 +6078,13 @@ final class MessengerStoreTests: XCTestCase {
         let fpGateA1Finished = AsyncGate()
         let fpRetryGateA = AsyncGate()
         let fpGateB = AsyncGate()
-        let fpReenteredWaitAfterB = AsyncGate()
+        let fpDecisionGate = AsyncGate()
         defer {
             Task {
                 await fpGateA1.release()
                 await fpRetryGateA.release()
                 await fpGateB.release()
+                await fpDecisionGate.release()
             }
         }
         fpPubA.muteGate = fpGateA1
@@ -6093,20 +6094,23 @@ final class MessengerStoreTests: XCTestCase {
         var fpBatchCompleted = false
         var fpBatchError: String?
         let fpBatchTask = Task {
+            defer {
+                fpBatchCompleted = true
+                Task { await fpDecisionGate.release() }
+            }
             do {
                 try await muteSerializer.reconcile(
                     targets: [fpPubA, fpPubB],
                     desiredMuted: true,
                     onBeforeWait: {
                         if fpPubB.isMuted {
-                            Task { await fpReenteredWaitAfterB.release() }
+                            Task { await fpDecisionGate.release() }
                         }
                     }
                 )
             } catch {
                 fpBatchError = "\(error)"
             }
-            fpBatchCompleted = true
         }
         await fpGateA1.waitUntilEntered()
         await fpGateB.waitUntilEntered()
@@ -6121,11 +6125,12 @@ final class MessengerStoreTests: XCTestCase {
             _ = try? await muteSerializer.reconcile(targets: [fpPubA], desiredMuted: true)
         }
         await fpRetryGateA.waitUntilEntered()
-        // Release `fpPubB` and wait until `fpBatchTask`'s own per-call `onBeforeWait` fires AFTER
-        // `fpPubB.isMuted == true` (proving `fpBatchTask` processed B's completion and re-entered wait):
+        // Release `fpPubB` and wait until `fpBatchTask` either re-enters `onBeforeWait` after
+        // `fpPubB.isMuted == true` OR exits early (in which case `fpBatchCompleted == true` fails
+        // the assertion immediately instead of hanging):
         fpPubB.muteGate = nil
         await fpGateB.release()
-        await fpReenteredWaitAfterB.waitUntilReleased()
+        await fpDecisionGate.waitUntilReleased()
         XCTAssertTrue(fpPubB.isMuted)
         XCTAssertFalse(fpBatchCompleted, "Original batch must wait for in-flight retry on fpPubA before returning")
         // Now release `fpRetryGateA` (failing): original batch finishes and throws the retry error!
