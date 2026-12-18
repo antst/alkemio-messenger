@@ -7476,6 +7476,44 @@ final class MessengerStoreTests: XCTestCase {
             isAtBottomScrollClamp: false
         ), "Unclamped displaced frame must stay armed until settled")
 
+        // Round 39 Finding #1: Never synthesize a replacement anchor for a canceled active
+        // request or a recently-exited canceled request's prepend generation.
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
+            hasActiveRequestInRoom: true,
+            activeRequestAwaitingInitialAnchor: true,
+            activeRequestWasCanceled: false,
+            canceledMaxGenerationInRoom: nil,
+            newPrependGeneration: 5
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
+            hasActiveRequestInRoom: true,
+            activeRequestAwaitingInitialAnchor: true,
+            activeRequestWasCanceled: true,
+            canceledMaxGenerationInRoom: nil,
+            newPrependGeneration: 5
+        ), "Canceled active request must never synthesize a replacement anchor")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
+            hasActiveRequestInRoom: true,
+            activeRequestAwaitingInitialAnchor: false,
+            activeRequestWasCanceled: false,
+            canceledMaxGenerationInRoom: nil,
+            newPrependGeneration: 5
+        ), "Active request whose anchor was already captured/cleared must never revive a replacement")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
+            hasActiveRequestInRoom: false,
+            activeRequestAwaitingInitialAnchor: false,
+            activeRequestWasCanceled: false,
+            canceledMaxGenerationInRoom: 5,
+            newPrependGeneration: 5
+        ), "Recently-exited canceled request generation must not synthesize a replacement anchor")
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
+            hasActiveRequestInRoom: false,
+            activeRequestAwaitingInitialAnchor: false,
+            activeRequestWasCanceled: false,
+            canceledMaxGenerationInRoom: 5,
+            newPrependGeneration: 6
+        ), "Later non-canceled background prepend generation may synthesize cleanly")
+
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
         // and a subsequent retry clears SQLite + composer cleanly once storage recovers!
