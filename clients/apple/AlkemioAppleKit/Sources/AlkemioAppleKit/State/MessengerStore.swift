@@ -1723,34 +1723,74 @@ public final class MessengerStore {
         }
     }
 
-    /// Commits a timeline snapshot and advances `paginationPrependGeneration` iff any brand-new
-    /// row appeared ahead of a surviving row from `oldTimeline` (single-pass O(N)), plus the
-    /// 1-row local-echo replacement fallback, while ignoring bottom appends, forward trims,
-    /// bottom echo confirmations, and in-place edits/redactions.
+    /// Computes the set of brand-new item IDs prepended/inserted ahead of any surviving row from
+    /// `oldTimeline` (ignoring `pinnedId` if set). Eliminates false positives from mid-timeline
+    /// local-echo confirmations (`[A, localEcho, B] -> [A, confirmedEcho, B]`) and 1-for-1 leading
+    /// local-echo swaps (`[localEcho, A, B] -> [confirmedEcho, A, B]`), while preserving pinned
+    /// insertions (`[pinned, A, B] -> [pinned, older, A, B]`), multi-row replacements
+    /// (`[echo, A, B] -> [older, A, B, confirmed]`), and 1-row echo swaps.
+    public static func prependedPrefixIds(
+        from oldTimeline: [FfiTimelineItem],
+        to updated: [FfiTimelineItem],
+        pinnedId: String? = nil
+    ) -> Set<String> {
+        let oldBase = pinnedId == nil ? oldTimeline : oldTimeline.filter { $0.id != pinnedId }
+        let newBase = pinnedId == nil ? updated : updated.filter { $0.id != pinnedId }
+        guard !oldBase.isEmpty, !newBase.isEmpty else { return [] }
+        var oldIndexById: [String: Int] = Dictionary(minimumCapacity: oldBase.count)
+        for (idx, item) in oldBase.enumerated() {
+            oldIndexById[item.id] = idx
+        }
+        var prepended: Set<String> = []
+        var sawSurviving = false
+        var prevNewSurvivingIdx = -1
+        var prevOldSurvivingIdx = -1
+        for (newIdx, item) in newBase.enumerated() {
+            guard let oldIdx = oldIndexById[item.id] else { continue }
+            sawSurviving = true
+            let newGapStart = prevNewSurvivingIdx + 1
+            if newGapStart < newIdx {
+                let newGapCount = newIdx - newGapStart
+                let oldGapStart = prevOldSurvivingIdx + 1
+                let isPureEchoSwap: Bool = {
+                    guard oldGapStart <= oldIdx else { return false }
+                    let oldGapCount = oldIdx - oldGapStart
+                    return newGapCount <= oldGapCount
+                        && newBase.count <= oldBase.count
+                        && oldBase[oldGapStart..<oldIdx].allSatisfy { $0.sendState != .sent }
+                }()
+                if !isPureEchoSwap {
+                    for gapIdx in newGapStart..<newIdx {
+                        prepended.insert(newBase[gapIdx].id)
+                    }
+                }
+            }
+            prevNewSurvivingIdx = newIdx
+            prevOldSurvivingIdx = max(prevOldSurvivingIdx, oldIdx)
+        }
+        if sawSurviving {
+            return prepended
+        }
+        if newBase.count > oldBase.count,
+           let oldFirst = oldBase.first,
+           let newFirst = newBase.first,
+           newFirst.timestampMs <= oldFirst.timestampMs
+        {
+            return Set(newBase.map(\.id))
+        }
+        return []
+    }
+
+    /// Commits a timeline snapshot and advances `paginationPrependGeneration` iff
+    /// `prependedPrefixIds(from:to:pinnedId:)` is non-empty.
     private func commitTimelineUpdate(_ updated: [FfiTimelineItem]) {
         let oldTimeline = timeline
         timeline = updated
-        guard !oldTimeline.isEmpty else { return }
-        let oldIdSet = Set(oldTimeline.map(\.id))
-        var sawBrandNewItem = false
-        var sawSurvivingItem = false
-        for item in updated {
-            if !oldIdSet.contains(item.id) {
-                sawBrandNewItem = true
-            } else {
-                sawSurvivingItem = true
-                if sawBrandNewItem {
-                    paginationPrependGeneration &+= 1
-                    return
-                }
-            }
-        }
-        if !sawSurvivingItem,
-           updated.count > oldTimeline.count,
-           let oldFirst = oldTimeline.first,
-           let newFirst = updated.first,
-           newFirst.timestampMs <= oldFirst.timestampMs
-        {
+        if !Self.prependedPrefixIds(
+            from: oldTimeline,
+            to: updated,
+            pinnedId: pinnedSearchMessage?.id
+        ).isEmpty {
             paginationPrependGeneration &+= 1
         }
     }
@@ -1796,6 +1836,10 @@ public final class MessengerStore {
             }
         }
 
+        let preFetchGen = paginationPrependGeneration
+        let preFetchTimeline = timeline
+        let preFetchPinnedId = pinnedSearchMessage?.id
+
         do {
             let page = try await client.fetchRoomHistory(
                 roomUuid: roomId,
@@ -1821,8 +1865,17 @@ public final class MessengerStore {
             let mainPageItems = page.items.filter { $0.threadRootId == nil }
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
+            let prevGen = paginationPrependGeneration
             commitTimelineUpdate(updated)
-            return true
+            let localPrepend = paginationPrependGeneration != prevGen
+            let netPrependedIds = Self.prependedPrefixIds(
+                from: preFetchTimeline,
+                to: updated,
+                pinnedId: preFetchPinnedId ?? pinnedSearchMessage?.id
+            )
+            let eventFirstPagePrepend = paginationPrependGeneration > preFetchGen
+                && mainPageItems.contains { netPrependedIds.contains($0.id) }
+            return localPrepend || eventFirstPagePrepend
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,

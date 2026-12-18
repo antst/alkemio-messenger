@@ -8127,11 +8127,12 @@ final class MessengerStoreTests: XCTestCase {
             "tok-older-r24-echo",
             "cachedTimeline failure must not advance historyNextBatch"
         )
-        // Retry succeeds and commits `historyNextBatch` (returns `true`):
+        // Retry succeeds (returns `false` because `olderSameMsRow` was already in `timeline`
+        // before this retry started, so this retry produced no new prepend):
         let retryCommitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertTrue(retryCommitResult)
+        XCTAssertFalse(retryCommitResult)
         XCTAssertEqual(store.historyNextBatch, "tok-after-r24-echo")
-        // Brand-new older page that commits also returns `true`:
+        // Brand-new older page that commits and prepends returns `true`:
         let brandNewOlderRow = FfiTimelineItem(
             id: "msg-0000-r43-older",
             matrixEventId: "$msg-0000-r43-older",
@@ -8164,16 +8165,133 @@ final class MessengerStoreTests: XCTestCase {
             nextBatch: "tok-after-r43-older"
         )
         let brandNewCommitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertTrue(brandNewCommitResult, "Committed older page must return true")
-        // Empty committed page returns `true`, then subsequent call with `historyNextBatch == nil` returns `false`:
+        XCTAssertTrue(brandNewCommitResult, "Committed older page that prepends must return true")
+        // Empty older page (`page.items = []`) returns `false` even if an unrelated prepend
+        // occurred while awaiting, and subsequent call with `historyNextBatch == nil` returns `false`:
+        let emptyGate = AsyncGate()
+        mockClient.fetchHistoryGate = emptyGate
         mockClient.historyPages["room-a", default: [:]]["tok-after-r43-older"] = FfiTimelinePage(
             items: [],
             nextBatch: nil
         )
-        let emptyCommitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertTrue(emptyCommitResult)
+        let emptyPageTask = Task {
+            await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        }
+        await emptyGate.waitUntilEntered()
+        let unrelatedOlder = FfiTimelineItem(
+            id: "msg-0000-r45-unrelated",
+            matrixEventId: "$msg-0000-r45-unrelated",
+            roomId: "room-a",
+            senderId: "@alice:alkem.io",
+            senderName: "Alice",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 5,
+            bodyPlain: "Unrelated live prepend",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.timelines["room-a"] = [unrelatedOlder] + store.timeline
+        store.refreshCachedTimeline(for: "room-a")
+        await emptyGate.release()
+        let emptyCommitResult = await emptyPageTask.value
+        mockClient.fetchHistoryGate = nil
+        XCTAssertFalse(
+            emptyCommitResult,
+            "Empty older page must return false even when an unrelated prepend occurred mid-flight"
+        )
         let noMorePagesResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
         XCTAssertFalse(noMorePagesResult)
+
+        // Round 45 Finding #1: `prependedPrefixIds` ignores mid-timeline local-echo confirmation
+        // (`[A, localEcho, B] -> [A, confirmedEcho, B]`) and 1-for-1 top echo swap
+        // (`[localEcho, A, B] -> [confirmedEcho, A, B]`), while detecting pinned-search prepends,
+        // multi-row replacements, and 1-row echo swaps.
+        let makeRow: (String, Int64, FfiSendState) -> FfiTimelineItem = { id, ts, state in
+            FfiTimelineItem(
+                id: id,
+                matrixEventId: "$\(id)",
+                roomId: "room-a",
+                senderId: "@me:alkem.io",
+                senderName: "Me",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "M",
+                senderAvatarColorIndex: 0,
+                timestampMs: ts,
+                bodyPlain: id,
+                bodyHtml: nil,
+                richBlocks: [],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: state
+            )
+        }
+        let rowA = makeRow("A", 100, .sent)
+        let rowB = makeRow("B", 300, .sent)
+        let rowLocalEcho = makeRow("localEcho", 200, .localEcho)
+        let rowConfirmedEcho = makeRow("confirmedEcho", 200, .sent)
+        let rowOlder = makeRow("older", 50, .sent)
+        let rowPinned = makeRow("pinned", 10, .sent)
+        XCTAssertTrue(
+            MessengerStore.prependedPrefixIds(
+                from: [rowA, rowLocalEcho, rowB],
+                to: [rowA, rowConfirmedEcho, rowB]
+            ).isEmpty,
+            "Mid-timeline local-echo confirmation must NOT count as a prepend"
+        )
+        XCTAssertTrue(
+            MessengerStore.prependedPrefixIds(
+                from: [rowLocalEcho, rowA, rowB],
+                to: [rowConfirmedEcho, rowA, rowB]
+            ).isEmpty,
+            "1-for-1 leading local-echo confirmation swap must NOT count as a prepend"
+        )
+        XCTAssertEqual(
+            MessengerStore.prependedPrefixIds(
+                from: [rowPinned, rowA, rowB],
+                to: [rowPinned, rowOlder, rowA, rowB],
+                pinnedId: "pinned"
+            ),
+            ["older"]
+        )
+        XCTAssertEqual(
+            MessengerStore.prependedPrefixIds(
+                from: [rowLocalEcho, rowA, rowB],
+                to: [rowOlder, rowA, rowB, rowConfirmedEcho]
+            ),
+            ["older"]
+        )
+        XCTAssertEqual(
+            MessengerStore.prependedPrefixIds(
+                from: [rowLocalEcho],
+                to: [rowOlder, rowConfirmedEcho]
+            ),
+            ["older", "confirmedEcho"]
+        )
 
         // Round 25 Finding #3: `[echo, A, B] -> [older, A, B, confirmed]` keeps `A` at index 1
         // (`newIdx == oldIdx`), yet the prefix ahead of `A` changed (`[echo] -> [older]`), so
