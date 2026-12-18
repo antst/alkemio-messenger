@@ -5834,6 +5834,37 @@ final class MessengerStoreTests: XCTestCase {
         await muteTask2.value
         XCTAssertTrue(mockPub.isMuted)
 
+        // Round 18 Finding #1: `reset()` while an old runner is suspended MUST NOT allow the old
+        // runner's `defer` to clear a replacement runner's handle.
+        let oldPub = MockMutablePublication()
+        let oldResetGate = AsyncGate()
+        oldPub.muteGate = oldResetGate
+        let oldRunnerTask = Task {
+            try? await muteSerializer.reconcile(targets: [oldPub], desiredMuted: true)
+        }
+        await oldResetGate.waitUntilEntered()
+        muteSerializer.reset()
+        let newPub = MockMutablePublication()
+        let newResetGate = AsyncGate()
+        newPub.muteGate = newResetGate
+        let newRunnerTask = Task {
+            try? await muteSerializer.reconcile(targets: [newPub], desiredMuted: true)
+        }
+        await newResetGate.waitUntilEntered()
+        // Release old runner first; its `defer` must NOT clear `newRunnerTask`'s handle!
+        oldPub.muteGate = nil
+        await oldResetGate.release()
+        await oldRunnerTask.value
+        // Queue ON on `newPub` while `newRunnerTask` is still held — must reconcile cleanly!
+        let newUnmuteTask = Task {
+            try? await muteSerializer.reconcile(targets: [newPub], desiredMuted: false)
+        }
+        newPub.muteGate = nil
+        await newResetGate.release()
+        await newRunnerTask.value
+        await newUnmuteTask.value
+        XCTAssertFalse(newPub.isMuted)
+
         // Round 16 & 17 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in
         // flight preserves `enableMic == true` AND passes `enableVideo == false` to `connect(...)`!
         let joinCameraGate = AsyncGate()

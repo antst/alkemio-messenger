@@ -306,9 +306,14 @@ public final class CallTrackMuteSerializer {
         }
         let callerGen = generation
         if drainTask == nil {
+            let myGen = generation
             let task = Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.drainTask = nil }
+                defer {
+                    if self.generation == myGen {
+                        self.drainTask = nil
+                    }
+                }
                 while let wantMuted = self.desiredMuted, !self.latestTargets.isEmpty {
                     let stepGen = self.generation
                     let targetsSnapshot = self.latestTargets
@@ -906,7 +911,15 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 // unmuted this exact publication — do NOT mute/stop it while `isMicDesired` is true.
                 if !self.isMicDesired {
                     try? await existing.track?.stop()
-                    try? await micMuteSerializer.reconcile(targets: [existing], desiredMuted: true)
+                    // Recheck generation/room/desired state AFTER awaiting `track.stop()` so we
+                    // never submit a stale mute to a new room's serializer or override a newer ON.
+                    if self.transportGeneration == gen, self.room === room {
+                        if !self.isMicDesired {
+                            try? await micMuteSerializer.reconcile(targets: [existing], desiredMuted: true)
+                        }
+                    } else {
+                        try? await existing.mute()
+                    }
                 }
                 return nil
             }
@@ -944,7 +957,15 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 // unmuted this exact publication — do NOT mute/stop it while `isCameraDesired` is true.
                 if !self.isCameraDesired {
                     try? await existing.track?.stop()
-                    try? await cameraMuteSerializer.reconcile(targets: [existing], desiredMuted: true)
+                    // Recheck generation/room/desired state AFTER awaiting `track.stop()` so we
+                    // never submit a stale mute to a new room's serializer or override a newer ON.
+                    if self.transportGeneration == gen, self.room === room {
+                        if !self.isCameraDesired {
+                            try? await cameraMuteSerializer.reconcile(targets: [existing], desiredMuted: true)
+                        }
+                    } else {
+                        try? await existing.mute()
+                    }
                 }
                 return nil
             }
@@ -1548,6 +1569,8 @@ extension LiveKitCallTransport: RoomDelegate {
     nonisolated public func room(_ room: Room, didUpdateConnectionState connectionState: ConnectionState, from oldConnectionState: ConnectionState) {
         Task { @MainActor [weak self] in
             guard let self, self.room === room else { return }
+            let gen = self.transportGeneration
+            self.isRoomConnected = (connectionState == .connected)
             switch connectionState {
             case .disconnected:
                 self.connectionState = .disconnected
@@ -1555,6 +1578,24 @@ extension LiveKitCallTransport: RoomDelegate {
                 self.connectionState = .connecting
             case .connected:
                 self.connectionState = .connected
+                // Reapply desired mic/camera state after a reconnect (e.g. if user toggled ON
+                // while `.reconnecting` when `isRoomConnected` was false).
+                if oldConnectionState == .reconnecting {
+                    let micPubs = room.localParticipant.localAudioTracks.filter { $0.source == .microphone }
+                    if self.isMicDesired, (micPubs.isEmpty || micPubs.allSatisfy(\.isMuted)) {
+                        Task { @MainActor [weak self] in
+                            guard let self, self.transportGeneration == gen, self.room === room, self.isMicDesired else { return }
+                            try? await self.setMicrophone(enabled: true)
+                        }
+                    }
+                    let camPubs = room.localParticipant.localVideoTracks.filter { $0.source == .camera }
+                    if self.isCameraDesired, (camPubs.isEmpty || camPubs.allSatisfy(\.isMuted)) {
+                        Task { @MainActor [weak self] in
+                            guard let self, self.transportGeneration == gen, self.room === room, self.isCameraDesired else { return }
+                            try? await self.setCamera(enabled: true)
+                        }
+                    }
+                }
             case .reconnecting, .disconnecting:
                 self.connectionState = .reconnecting
             }
