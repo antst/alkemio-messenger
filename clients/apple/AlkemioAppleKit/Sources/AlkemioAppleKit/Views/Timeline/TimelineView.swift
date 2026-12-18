@@ -57,8 +57,7 @@ public struct TimelineView: View {
         let anchorMessageId: String
         var expectedPrependGeneration: UInt64
         let desiredMinY: CGFloat
-        var didBringAnchorIntoView: Bool = false
-        var scrollToBaselineOffsetY: CGFloat? = nil
+        var didBringAnchorIntoViewForGen: UInt64? = nil
         let guardToken: DeferredScrollAdjustmentGuard
     }
 
@@ -69,6 +68,7 @@ public struct TimelineView: View {
     @State private var visibleRowFrames: [String: RowFrameMetrics] = [:]
     @State private var scrollViewportHeight: CGFloat = 0
     @State private var activePaginationRequestId: UUID?
+    @State private var lastAppliedPrependGeneration: UInt64 = 0
     @State private var paginationAnchor: PaginationAnchor?
     @State private var pendingPixelCorrection: PendingPixelCorrection?
     @State private var nativeScrollViewRef = TimelineNativeScrollViewRef()
@@ -541,6 +541,7 @@ public struct TimelineView: View {
             .onChange(of: store.selectedRoomId) { _, _ in
                 pendingDeleteTarget = nil
                 activePaginationRequestId = nil
+                lastAppliedPrependGeneration = 0
                 paginationAnchor = nil
                 pendingPixelCorrection = nil
                 viewportIntentGeneration &+= 1
@@ -551,6 +552,7 @@ public struct TimelineView: View {
             .onChange(of: store.sessionEpoch) { _, _ in
                 pendingDeleteTarget = nil
                 activePaginationRequestId = nil
+                lastAppliedPrependGeneration = 0
                 paginationAnchor = nil
                 pendingPixelCorrection = nil
                 viewportIntentGeneration &+= 1
@@ -564,6 +566,7 @@ public struct TimelineView: View {
                     pendingPixelCorrection = nil
                     return
                 }
+                guard newPrependGen != lastAppliedPrependGeneration else { return }
                 // Preserve an already-armed `PendingPixelCorrection` across a subsequent
                 // generation bump (e.g. an in-place echo confirmation) so the reader's original
                 // anchor & `desiredMinY` are never discarded before the snap lands.
@@ -901,20 +904,31 @@ public struct TimelineView: View {
                       expectedPrependGeneration: requiredGen
                   ),
                   DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
-                      didBringAnchorIntoView: pending.didBringAnchorIntoView,
+                      didBringAnchorIntoView: pending.didBringAnchorIntoViewForGen != nil,
                       currentAnchorMinY: measured.minY,
-                      baselineOffsetY: pending.scrollToBaselineOffsetY,
-                      currentOffsetY: nativeScrollViewRef.currentOffsetY
+                      isAtTopScrollClamp: nativeScrollViewRef.scrollClampState.isAtTop,
+                      isAtBottomScrollClamp: nativeScrollViewRef.scrollClampState.isAtBottom
                   )
         {
             // Confirmed post-prepend layout measurement for the anchor row (and settled off-screen
-            // fallback scroll if one was issued): apply exact residual pixel delta once.
+            // fallback scroll if one was issued): apply exact residual pixel delta once and record
+            // `lastAppliedPrependGeneration` + sync `paginationAnchor` so `.onChange` cannot double-apply.
             pendingPixelCorrection = nil
+            lastAppliedPrependGeneration = requiredGen
+            if var existingAnchor = paginationAnchor, existingAnchor.roomId == roomId {
+                if store.isLoadingHistory {
+                    existingAnchor.startPrependGeneration = max(existingAnchor.startPrependGeneration, requiredGen)
+                    existingAnchor.appliedIntermediatePrepend = true
+                    paginationAnchor = existingAnchor
+                } else {
+                    paginationAnchor = nil
+                }
+            }
             nativeScrollViewRef.adjustVerticalOffset(
                 forDesiredMinY: pending.desiredMinY,
                 currentAnchorMinY: measured.minY
             )
-        } else if !pending.didBringAnchorIntoView,
+        } else if pending.didBringAnchorIntoViewForGen != requiredGen,
                   frames[pending.anchorMessageId] == nil,
                   !visibleRowIds.contains(pending.anchorMessageId),
                   frames.values.contains(where: {
@@ -924,12 +938,11 @@ public struct TimelineView: View {
                       )
                   })
         {
-            // Anchor is truly absent from both `frames` and `visibleRowIds` after the prepend:
-            // bring it back into `LazyVStack`'s rendered range once via non-animated
-            // `scrollTo(.top)` (immune to concurrent tail growth), recording the baseline offset
-            // so we wait for the scroll to settle before snapping to exact `desiredMinY`.
-            pending.didBringAnchorIntoView = true
-            pending.scrollToBaselineOffsetY = nativeScrollViewRef.currentOffsetY
+            // Anchor is truly absent from both `frames` and `visibleRowIds` after `requiredGen`:
+            // bring it back into `LazyVStack`'s rendered range once for this generation via
+            // non-animated `scrollTo(.top)` (immune to concurrent tail growth), then wait for
+            // geometric `.top` / clamp settlement before snapping to exact `desiredMinY`.
+            pending.didBringAnchorIntoViewForGen = requiredGen
             pendingPixelCorrection = pending
             var tx = Transaction()
             tx.disablesAnimations = true
@@ -2382,18 +2395,22 @@ public struct DeferredScrollAdjustmentGuard {
     }
 
     /// Returns `true` when either no off-screen fallback `scrollTo(.top)` was issued, OR the
-    /// issued fallback scroll has settled (anchor reached top edge or native scroll offset moved).
+    /// issued fallback scroll has geometrically settled at `.top` (`abs(minY) <= 4`) or at the
+    /// scroll view's top/bottom clamp (immune to unrelated offset shifts).
     public static func hasFallbackScrollSettled(
         didBringAnchorIntoView: Bool,
         currentAnchorMinY: CGFloat,
-        baselineOffsetY: CGFloat?,
-        currentOffsetY: CGFloat?
+        isAtTopScrollClamp: Bool,
+        isAtBottomScrollClamp: Bool
     ) -> Bool {
         guard didBringAnchorIntoView else { return true }
         if abs(currentAnchorMinY) <= 4.0 {
             return true
         }
-        if let baseline = baselineOffsetY, let current = currentOffsetY, abs(current - baseline) > 0.5 {
+        if currentAnchorMinY > 4.0 && isAtBottomScrollClamp {
+            return true
+        }
+        if currentAnchorMinY < -4.0 && isAtTopScrollClamp {
             return true
         }
         return false
@@ -2412,8 +2429,18 @@ private final class TimelineNativeScrollViewRef {
     private var wheelEventMonitor: Any?
     private var isLiveScrolling: Bool = false
 
-    var currentOffsetY: CGFloat? {
-        scrollView?.contentView.bounds.origin.y
+    var scrollClampState: (isAtTop: Bool, isAtBottom: Bool) {
+        guard let scrollView, let docView = scrollView.documentView else {
+            return (false, false)
+        }
+        let clipView = scrollView.contentView
+        let maxY = max(0, docView.bounds.height - clipView.bounds.height)
+        let y = clipView.bounds.origin.y
+        if docView.isFlipped {
+            return (isAtTop: y <= 1.0, isAtBottom: y >= maxY - 1.0)
+        } else {
+            return (isAtTop: y >= maxY - 1.0, isAtBottom: y <= 1.0)
+        }
     }
 
     weak var scrollView: NSScrollView? {
@@ -2527,8 +2554,15 @@ private final class TimelineNativeScrollViewRef {
         return obs
     }()
 
-    var currentOffsetY: CGFloat? {
-        scrollView?.contentOffset.y
+    var scrollClampState: (isAtTop: Bool, isAtBottom: Bool) {
+        guard let scrollView else { return (false, false) }
+        let minY = -scrollView.adjustedContentInset.top
+        let maxY = max(
+            minY,
+            scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+        )
+        let y = scrollView.contentOffset.y
+        return (isAtTop: y <= minY + 1.0, isAtBottom: y >= maxY - 1.0)
     }
 
     weak var scrollView: UIScrollView? {

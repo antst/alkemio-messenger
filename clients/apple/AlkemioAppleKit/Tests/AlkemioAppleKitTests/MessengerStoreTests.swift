@@ -8236,32 +8236,45 @@ final class MessengerStoreTests: XCTestCase {
             measuredPrependGeneration: genBeforeRefresh + 1,
             expectedPrependGeneration: genBeforeRefresh + 1
         ))
-        // Round 28 Finding #2: `hasFallbackScrollSettled` passes immediately when no fallback
-        // `scrollTo(.top)` was issued, rejects an unsettled fallback frame (anchor still off-top
-        // and native offset unchanged), and accepts once anchor lands near 0 or offset moves.
+        // Round 29 Finding #3: `hasFallbackScrollSettled` passes immediately when no fallback
+        // `scrollTo(.top)` was issued, rejects an unsettled frame (`minY = +150` while not at
+        // bottom clamp — immune to unrelated offset shifts), and accepts `.top` (`abs <= 4`) or
+        // the relevant scroll clamp.
         XCTAssertTrue(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
             didBringAnchorIntoView: false,
             currentAnchorMinY: 180.0,
-            baselineOffsetY: nil,
-            currentOffsetY: nil
+            isAtTopScrollClamp: false,
+            isAtBottomScrollClamp: false
         ))
         XCTAssertFalse(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
             didBringAnchorIntoView: true,
-            currentAnchorMinY: 180.0,
-            baselineOffsetY: 0.0,
-            currentOffsetY: 0.0
+            currentAnchorMinY: 150.0,
+            isAtTopScrollClamp: false,
+            isAtBottomScrollClamp: false
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
+            didBringAnchorIntoView: true,
+            currentAnchorMinY: -40.0,
+            isAtTopScrollClamp: false,
+            isAtBottomScrollClamp: true
         ))
         XCTAssertTrue(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
             didBringAnchorIntoView: true,
             currentAnchorMinY: 0.0,
-            baselineOffsetY: 0.0,
-            currentOffsetY: 0.0
+            isAtTopScrollClamp: false,
+            isAtBottomScrollClamp: false
         ))
         XCTAssertTrue(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
             didBringAnchorIntoView: true,
-            currentAnchorMinY: 12.0,
-            baselineOffsetY: 0.0,
-            currentOffsetY: 240.0
+            currentAnchorMinY: 150.0,
+            isAtTopScrollClamp: false,
+            isAtBottomScrollClamp: true
+        ))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
+            didBringAnchorIntoView: true,
+            currentAnchorMinY: -40.0,
+            isAtTopScrollClamp: true,
+            isAtBottomScrollClamp: false
         ))
 
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
