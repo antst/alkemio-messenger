@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::{ActorId, MessageId, RoomId};
 
@@ -131,11 +130,6 @@ pub struct TimelineItem {
     /// to their local echo by exact identity rather than position/count heuristics.
     #[serde(default)]
     pub local_echo_id: Option<MessageId>,
-    /// Matrix `unsigned.transaction_id` echoed by the homeserver for this device's own sent event,
-    /// used by `LocalStore` to resolve `local_echo_id` immediately on sync/reconciliation writes
-    /// before `complete_outbox_with_confirmed` runs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transaction_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

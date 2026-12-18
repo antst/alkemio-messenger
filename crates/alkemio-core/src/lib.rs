@@ -3846,7 +3846,6 @@ impl MessengerEngine {
             reactions: Vec::new(),
             send_state: SendState::LocalEcho,
             local_echo_id: None,
-            transaction_id: None,
         };
 
         let item = OutboxItem {
@@ -3982,7 +3981,6 @@ impl MessengerEngine {
                     reactions: Vec::new(),
                     send_state: SendState::LocalEcho,
                     local_echo_id: None,
-                    transaction_id: None,
                 };
 
                 let item = OutboxItem {
@@ -8231,7 +8229,6 @@ async fn drain_outbox_once(
                         reactions: Vec::new(),
                         send_state: SendState::Sent,
                         local_echo_id: Some(item.local_echo_id),
-                        transaction_id: Some(item.txn_id),
                     };
                     let completed = match rt.store.complete_outbox_with_confirmed(
                         item.txn_id,
@@ -9526,7 +9523,6 @@ mod tests {
             reactions: Vec::new(),
             send_state: SendState::LocalEcho,
             local_echo_id: None,
-            transaction_id: None,
         };
         let item = OutboxItem {
             txn_id: active_txn,
@@ -10081,7 +10077,6 @@ mod tests {
                     reactions: vec![],
                     send_state: SendState::Sent,
                     local_echo_id: None,
-                    transaction_id: None,
                 }
             })
             .collect();
@@ -10745,7 +10740,6 @@ mod tests {
                 reactions: vec![],
                 send_state: SendState::Sent,
                 local_echo_id: None,
-                transaction_id: None,
             })
             .unwrap();
 
@@ -11024,7 +11018,6 @@ mod tests {
                     reactions: vec![],
                     send_state: SendState::Sent,
                     local_echo_id: None,
-                    transaction_id: None,
                 })
                 .unwrap();
         };

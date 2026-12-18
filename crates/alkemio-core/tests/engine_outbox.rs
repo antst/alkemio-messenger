@@ -1337,7 +1337,6 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             }],
             send_state: SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     acct_store
@@ -1368,7 +1367,6 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             }],
             send_state: SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     acct_store
@@ -1394,7 +1392,6 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     // Only `rxn_ev` is pre-marked in `room_dirty_targets`; `other_rxn_ev` arrives ONLY inside
@@ -10621,7 +10618,6 @@ async fn redaction_tombstones_govern_upsert_room_history_apis_and_timeline_event
             reactions: Vec::new(),
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
 
@@ -10882,7 +10878,6 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             reactions: Vec::new(),
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     acct_store
@@ -10908,7 +10903,6 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             reactions: Vec::new(),
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
 
@@ -11182,7 +11176,6 @@ async fn toggle_reaction_works_against_server_go_key_count_aggregates_and_cross_
             }],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
 
@@ -11586,7 +11579,6 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             }],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     acct_store.mark_rooms_dirty(&[room_id]).unwrap();
@@ -11637,7 +11629,6 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             }],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     let tl_after_stale = engine.cached_timeline(room_id, None, 10).unwrap();
@@ -12548,7 +12539,6 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     acct_store
@@ -12717,7 +12707,6 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
                 local_echo_id: None,
-                transaction_id: None,
             },
             alkemio_domain::TimelineItem {
                 id: read_event_id,
@@ -12741,7 +12730,6 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
                 local_echo_id: None,
-                transaction_id: None,
             },
         ])
         .unwrap();
@@ -13237,7 +13225,6 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
                 local_echo_id: None,
-                transaction_id: None,
             },
             alkemio_domain::TimelineItem {
                 id: ev_c,
@@ -13261,7 +13248,6 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
                 local_echo_id: None,
-                transaction_id: None,
             },
         ])
         .unwrap();
@@ -14440,7 +14426,6 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
         reactions: Vec::new(),
         send_state: alkemio_domain::SendState::Sent,
         local_echo_id: None,
-        transaction_id: None,
     };
     let _ = acct_store
         .upsert_messages_batch_fenced(
@@ -14685,7 +14670,6 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
         reactions: Vec::new(),
         send_state: alkemio_domain::SendState::Sent,
         local_echo_id: None,
-        transaction_id: None,
     };
     let _ = acct_store
         .upsert_messages_batch_fenced(
@@ -17081,7 +17065,6 @@ async fn edit_message_updates_cache_and_list_message_reactions_hydrates_profiles
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
 
@@ -17935,7 +17918,6 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
 
@@ -18999,7 +18981,6 @@ async fn wp_m3b_forward_message_thread_drafts_and_mark_unread() {
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         }
     };
     for msg in [
@@ -19374,7 +19355,6 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
 
@@ -19574,7 +19554,6 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     // 6a. Destination room (`room_b`) reset mid-download:
@@ -19632,7 +19611,6 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     let eng_fwd_reset = engine.clone();
@@ -19885,7 +19863,6 @@ async fn wp_m3b_round6_batch_gen_fence_and_authoritative_mark_room_as_read() {
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
                 local_echo_id: None,
-                transaction_id: None,
             })
             .unwrap();
     }
@@ -20317,7 +20294,6 @@ async fn wp_m3b_round7_mark_room_as_read_clock_skew_pagination_cold_cache_and_re
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
     let txn_clock = Uuid::new_v4();
@@ -20362,7 +20338,6 @@ async fn wp_m3b_round7_mark_room_as_read_clock_skew_pagination_cold_cache_and_re
         reactions: vec![],
         send_state: alkemio_domain::SendState::LocalEcho,
         local_echo_id: None,
-        transaction_id: None,
     };
     store
         .enqueue_outbox_with_echo(&outbox_clock, &echo_item, false)
@@ -21075,7 +21050,6 @@ async fn wp_m3b_round9_mark_room_as_read_reset_before_post_and_cancel_during_rea
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         })
         .unwrap();
 

@@ -6719,33 +6719,19 @@ fn upsert_message_with_edit_and_source_on(
         } else {
             None
         };
-    if effective_item.local_echo_id.is_none() && effective_item.send_state == SendState::Sent {
-        if let Some(txn_id) = effective_item.transaction_id {
-            let matched_echo: Option<String> = conn
-                .query_row(
-                    "SELECT local_echo_id FROM outbox WHERE room_id = ?1 AND txn_id = ?2",
-                    params![room_key, txn_id.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sql_err)?;
-            if let Some(echo_uuid) = matched_echo.and_then(|s| Uuid::parse_str(&s).ok()) {
-                effective_item.local_echo_id = Some(MessageId(echo_uuid));
-            }
-        }
-        if effective_item.local_echo_id.is_none()
-            && let Some(existing_json) = conn
-                .query_row(
-                    "SELECT item_json FROM messages WHERE id = ?1",
-                    params![event_key],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(sql_err)?
-            && let Ok(existing_item) = serde_json::from_str::<TimelineItem>(&existing_json)
-        {
-            effective_item.local_echo_id = existing_item.local_echo_id;
-        }
+    if effective_item.local_echo_id.is_none()
+        && effective_item.send_state == SendState::Sent
+        && let Some(existing_json) = conn
+            .query_row(
+                "SELECT item_json FROM messages WHERE id = ?1",
+                params![event_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        && let Ok(existing_item) = serde_json::from_str::<TimelineItem>(&existing_json)
+    {
+        effective_item.local_echo_id = existing_item.local_echo_id;
     }
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
     let observed_flag =
@@ -8246,7 +8232,6 @@ mod tests {
             reactions: vec![],
             send_state: SendState::LocalEcho,
             local_echo_id: None,
-            transaction_id: None,
         }
     }
 
@@ -8434,18 +8419,9 @@ mod tests {
         server_first.matrix_event_id = format!("${}", server_id2.0);
         server_first.send_state = SendState::Sent;
         server_first.local_echo_id = None;
-        server_first.transaction_id = Some(txn_id2);
         store
             .upsert_messages_batch(&[server_first.clone()])
             .unwrap();
-        // BEFORE `complete_outbox_with_confirmed` runs, the sync-first snapshot MUST ALREADY
-        // carry `local_echo_id == Some(echo_id2)` resolved via `unsigned.transaction_id`!
-        let tl_before_complete = store.list_timeline(room_id, None, 10).unwrap();
-        let synced_before_complete = tl_before_complete
-            .iter()
-            .find(|it| it.id == server_id2)
-            .unwrap();
-        assert_eq!(synced_before_complete.local_echo_id, Some(echo_id2));
         assert!(
             store
                 .complete_outbox_with_confirmed(txn_id2, claim_sync_first, echo_id2, &server_first)
@@ -8717,7 +8693,6 @@ mod tests {
                     reactions: vec![],
                     send_state: SendState::Sent,
                     local_echo_id: None,
-                    transaction_id: None,
                 },
                 None,
                 reservation,
@@ -8768,7 +8743,6 @@ mod tests {
                         reactions: vec![],
                         send_state: SendState::Sent,
                         local_echo_id: None,
-                        transaction_id: None,
                     },
                     None,
                     res1,
@@ -9097,7 +9071,6 @@ mod tests {
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         };
         let (_, resolved) = store.upsert_messages_batch(&[redacted_item]).unwrap();
         assert!(resolved);
@@ -9204,7 +9177,6 @@ mod tests {
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         };
         let (_, rcpt_resolved) = store.upsert_messages_batch(&[redacted_rcpt_item]).unwrap();
         assert!(rcpt_resolved);
@@ -9301,7 +9273,6 @@ mod tests {
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
-            transaction_id: None,
         };
         let visible_d = TimelineItem {
             timestamp_ms: 4000,
