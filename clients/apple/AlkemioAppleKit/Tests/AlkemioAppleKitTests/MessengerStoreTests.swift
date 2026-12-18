@@ -8471,6 +8471,99 @@ final class MessengerStoreTests: XCTestCase {
             "> 12pt minY move at unchanged viewportHeight MUST cancel .serverRow anchor"
         )
 
+        // Round 57 Finding #1: Confirmation handoff during `PendingHeightRestore` triggers
+        // unconditional re-issue even when row height is unchanged and the confirmed row is
+        // off-screen (`frames[activeMessageId] == nil`).
+        XCTAssertTrue(
+            DeferredScrollAdjustmentGuard.shouldReIssuePendingRestoreForConfirmationHandoff(
+                previousMessageId: "localEcho",
+                activeMessageId: "confirmedEcho"
+            )
+        )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.shouldReIssuePendingRestoreForConfirmationHandoff(
+                previousMessageId: "confirmedEcho",
+                activeMessageId: "confirmedEcho"
+            )
+        )
+        let handoffTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "confirmedEcho",
+            rowMinY: 120,
+            rowHeight: 80,
+            viewportHeight: 600
+        )
+        XCTAssertEqual(
+            handoffTarget.scrollTargetId,
+            DeferredScrollAdjustmentGuard.rowTopAnchorId("confirmedEcho")
+        )
+        XCTAssertEqual(handoffTarget.expectedMinY, 120.0, accuracy: 0.0001)
+
+        // Round 57 Finding #2 & #3: `PaginationScrollOffsetTracker` handles multi-callback
+        // prepends, offset-neutral live appends, multi-callback viewport resize clamps, and
+        // programmatic `proxy.scrollTo` suppression cleanly across macOS and iOS.
+        var tracker = PaginationScrollOffsetTracker()
+        tracker.setObserving(true, offsetY: 100, contentHeight: 1000, viewportHeight: 600)
+        // 1. Multi-callback prepend: 1000 -> 1500 pt, 100 -> 220 -> 240 pt -> BOTH false, then
+        // post-commit sync -> VoiceOver 240 -> 340 pt -> true.
+        let prependStep1 = tracker.recordObservedOffsetChange(offsetY: 220, contentHeight: 1500, viewportHeight: 600)
+        XCTAssertFalse(prependStep1.isUserScroll)
+        XCTAssertTrue(prependStep1.needsLayoutDimensionSync)
+        let prependStep2 = tracker.recordObservedOffsetChange(offsetY: 240, contentHeight: 1500, viewportHeight: 600)
+        XCTAssertFalse(prependStep2.isUserScroll, "Second offset callback in same prepend pass must NOT false-cancel")
+        XCTAssertTrue(prependStep2.needsLayoutDimensionSync)
+        tracker.syncLayoutDimensions(offsetY: 240, contentHeight: 1500, viewportHeight: 600)
+        let voAfterPrepend = tracker.recordObservedOffsetChange(offsetY: 340, contentHeight: 1500, viewportHeight: 600)
+        XCTAssertTrue(voAfterPrepend.isUserScroll, "VoiceOver scroll after post-commit sync MUST cancel")
+        // 2. Offset-neutral live append: 1500 -> 1580 pt -> post-commit sync -> VoiceOver 340 -> 440 -> true.
+        tracker.syncLayoutDimensions(offsetY: 340, contentHeight: 1580, viewportHeight: 600)
+        let voAfterAppend = tracker.recordObservedOffsetChange(offsetY: 440, contentHeight: 1580, viewportHeight: 600)
+        XCTAssertTrue(voAfterAppend.isUserScroll)
+        // 3. Multi-callback viewport resize clamp: 600 -> 500 pt, 440 -> 490 -> 520 pt -> BOTH false,
+        // then post-commit sync -> VoiceOver 520 -> 420 -> true.
+        let resizeStep1 = tracker.recordObservedOffsetChange(offsetY: 490, contentHeight: 1580, viewportHeight: 500)
+        XCTAssertFalse(resizeStep1.isUserScroll)
+        XCTAssertTrue(resizeStep1.needsLayoutDimensionSync)
+        let resizeStep2 = tracker.recordObservedOffsetChange(offsetY: 520, contentHeight: 1580, viewportHeight: 500)
+        XCTAssertFalse(resizeStep2.isUserScroll)
+        XCTAssertTrue(resizeStep2.needsLayoutDimensionSync)
+        tracker.syncLayoutDimensions(offsetY: 520, contentHeight: 1580, viewportHeight: 500)
+        let voAfterResize = tracker.recordObservedOffsetChange(offsetY: 420, contentHeight: 1580, viewportHeight: 500)
+        XCTAssertTrue(voAfterResize.isUserScroll)
+        // 4. Programmatic `proxy.scrollTo` suppression: suppressed during call, active after post-commit end.
+        tracker.beginProgrammaticScroll()
+        let progScroll = tracker.recordObservedOffsetChange(offsetY: 200, contentHeight: 1580, viewportHeight: 500)
+        XCTAssertFalse(progScroll.isUserScroll)
+        tracker.endProgrammaticScroll(offsetY: 200, contentHeight: 1580, viewportHeight: 500)
+        let voAfterProg = tracker.recordObservedOffsetChange(offsetY: 320, contentHeight: 1580, viewportHeight: 500)
+        XCTAssertTrue(voAfterProg.isUserScroll)
+
+        // Round 57 Finding #4: `isFrameIntersectingViewport` rejects off-screen rows retained by
+        // `LazyVStack` above or below the viewport and accepts clipped rows overlapping the viewport.
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.isFrameIntersectingViewport(
+                minY: -200,
+                height: 80,
+                viewportHeight: 600
+            ),
+            "Row completely above viewport must be rejected"
+        )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.isFrameIntersectingViewport(
+                minY: 600,
+                height: 80,
+                viewportHeight: 600
+            ),
+            "Row completely below viewport must be rejected"
+        )
+        XCTAssertTrue(
+            DeferredScrollAdjustmentGuard.isFrameIntersectingViewport(
+                minY: -64,
+                height: 620,
+                viewportHeight: 600
+            ),
+            "Clipped row overlapping viewport must be accepted"
+        )
+
         // Round 46/47/48: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
         // where `TimelineUpdated` publishes `extraOlderId` at gen N, and then a later unrelated
         // refresh advances `paginationPrependGeneration` to N+1 before `hydrateRoomHistory` completes,
