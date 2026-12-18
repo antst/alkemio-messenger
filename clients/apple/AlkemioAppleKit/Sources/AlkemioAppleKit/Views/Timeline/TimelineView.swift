@@ -641,9 +641,10 @@ public struct TimelineView: View {
         if let candidateRow {
             let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0)
             // SwiftUI's `scrollTo(id, anchor: UnitPoint(x: 0.5, y: u))` places the row's top at
-            // `u * (viewportHeight - rowHeight)`, so solve for `u` to preserve exact `minY`.
+            // `u * (viewportHeight - rowHeight)` (including when `rowHeight > viewportHeight` and
+            // both `minY` and `denominator` are negative), so solve for `u` whenever `abs(denom) > 0.5`.
             let denominator = scrollViewportHeight - metrics.height
-            let unitY: CGFloat = denominator > 1
+            let unitY: CGFloat = abs(denominator) > 0.5
                 ? min(max(metrics.minY / denominator, 0.0), 1.0)
                 : 0.0
             paginationAnchor = PaginationAnchor(

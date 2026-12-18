@@ -321,9 +321,9 @@ public final class MessengerStore {
     /// Per-(room, threadRoot) revision counter incremented on every draft write/clear so a
     /// failed in-flight thread send never overwrites a newer draft typed afterward.
     private var threadDraftRevisions: [String: UInt64] = [:]
-    /// Thread scopes (`roomId|rootId`) currently awaiting an in-flight media send so reopening
-    /// the thread does not fall back to SQLite and resurrect the caption currently being sent.
-    private var inFlightThreadAttachmentScopes: Set<String> = []
+    /// Per-thread-scope (`roomId|rootId`) count of in-flight media sends so overlapping sends
+    /// never clear the suppression early and reopening the thread never resurrects the caption.
+    private var inFlightThreadAttachmentCounts: [String: Int] = [:]
     /// Monotonic per-room lifetime counter (incremented on leave/depart/reset, NEVER removed)
     /// so stale failed sends from a prior membership can never overwrite drafts after rejoin/reset.
     private var roomLifetimeGenByRoomId: [String: UInt64] = [:]
@@ -1036,7 +1036,7 @@ public final class MessengerStore {
         pendingThreadDraftSaves.removeAll()
         threadDrafts.removeAll()
         threadDraftRevisions.removeAll()
-        inFlightThreadAttachmentScopes.removeAll()
+        inFlightThreadAttachmentCounts.removeAll()
         roomLifetimeGenByRoomId.removeAll()
         roomDraftRevisions.removeAll()
         roomMembers = []
@@ -1255,7 +1255,12 @@ public final class MessengerStore {
                 filter: .all,
                 includeArchived: true
             )) ?? allNonArchivedRooms
-            allJoinedRoomsById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
+            let previousJoinedIds = Set(allJoinedRoomsById.keys)
+            let nextJoinedById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
+            allJoinedRoomsById = nextJoinedById
+            for departedId in previousJoinedIds where nextJoinedById[departedId] == nil {
+                evictThreadDrafts(forRoomId: departedId)
+            }
             processRoomNotificationsAndBadge(for: allNonArchivedRooms)
             if reconcileActiveRoomReadState {
                 reconcileActiveRoomReadStateFromRoomsSnapshot()
@@ -1310,7 +1315,9 @@ public final class MessengerStore {
         if latestUnreadCount == 0 {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
-            onRoomMarkedRead?(roomId)
+            if !(room?.isMarkedUnread ?? false) {
+                onRoomMarkedRead?(roomId)
+            }
             return
         }
 
@@ -2029,6 +2036,7 @@ public final class MessengerStore {
                 postClearRetryRev = roomDraftRevisions[roomId] ?? 0
                 notifyTyping(roomId: roomId, typing: false)
             }
+            let capturedRetryRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
             var remaining = failedBatch
             for att in failedBatch {
                 let ok = await sendAttachment(
@@ -2049,7 +2057,9 @@ public final class MessengerStore {
                     remaining.removeFirst()
                     cleanupTempAttachmentIfNeeded(att)
                 } else {
-                    if self.sessionEpoch == capturedEpoch {
+                    if self.sessionEpoch == capturedEpoch,
+                       (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRetryRoomGen
+                    {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         var merged = remaining
                         if let newer = stagedAttachmentsByRoom[scopeKey] {
@@ -2443,8 +2453,8 @@ public final class MessengerStore {
         for key in Array(threadDrafts.keys) where key.hasPrefix(prefix) {
             threadDrafts.removeValue(forKey: key)
         }
-        for key in Array(inFlightThreadAttachmentScopes) where key.hasPrefix(prefix) {
-            inFlightThreadAttachmentScopes.remove(key)
+        for key in Array(inFlightThreadAttachmentCounts.keys) where key.hasPrefix(prefix) {
+            inFlightThreadAttachmentCounts.removeValue(forKey: key)
         }
         if selectedRoomId == roomId, case .thread = inspectorMode {
             threadComposerText = ""
@@ -2490,7 +2500,7 @@ public final class MessengerStore {
         if let cached = threadDrafts[key] {
             return cached
         }
-        if inFlightThreadAttachmentScopes.contains(key) {
+        if (inFlightThreadAttachmentCounts[key] ?? 0) > 0 {
             return ""
         }
         if let stored = try? client?.getThreadDraft(roomUuid: roomId, threadRootUuid: rootId),
@@ -2625,6 +2635,7 @@ public final class MessengerStore {
                 saveThreadDraft(roomId: roomId, rootId: rootId, text: "")
                 postClearRetryRev = threadDraftRevisions[draftKey] ?? 0
             }
+            let capturedRetryRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
             var remaining = failedBatch
             for att in failedBatch {
                 let ok = await sendAttachment(
@@ -2645,7 +2656,9 @@ public final class MessengerStore {
                     remaining.removeFirst()
                     cleanupTempAttachmentIfNeeded(att)
                 } else {
-                    if self.sessionEpoch == capturedEpoch {
+                    if self.sessionEpoch == capturedEpoch,
+                       (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRetryRoomGen
+                    {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         var merged = remaining
                         if let newer = stagedAttachmentsByRoom[scopeKey] {
@@ -2708,8 +2721,16 @@ public final class MessengerStore {
         let capturedRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
 
         if !staged.isEmpty {
-            inFlightThreadAttachmentScopes.insert(draftKey)
-            defer { inFlightThreadAttachmentScopes.remove(draftKey) }
+            inFlightThreadAttachmentCounts[draftKey, default: 0] += 1
+            defer {
+                if let current = inFlightThreadAttachmentCounts[draftKey] {
+                    if current <= 1 {
+                        inFlightThreadAttachmentCounts.removeValue(forKey: draftKey)
+                    } else {
+                        inFlightThreadAttachmentCounts[draftKey] = current - 1
+                    }
+                }
+            }
             var remaining = staged
             for (index, att) in staged.enumerated() {
                 let caption = (index == 0 && !text.isEmpty) ? text : nil
@@ -2943,16 +2964,12 @@ public final class MessengerStore {
                 ?? allNonArchivedRooms.first(where: { $0.id == roomId })
                 ?? rooms.first(where: { $0.id == roomId })
 
-            // Resolve a receipt target identically for BOTH selected and inactive rooms
-            // (active timeline -> `room.lastMessageId` -> cached `.sent` -> 1-page history fetch).
-            // Whenever a receipt target exists, let Rust's fenced `markRead` own clearing
-            // `is_marked_unread` so a newer manual unread mark is never bypassed.
-            var targetEventId: String?
-            if roomId == selectedRoomId {
+            // Resolve the authoritative receipt target identically for BOTH selected and inactive
+            // rooms: prefer server-confirmed `room.lastMessageId` first (never stale `timeline.last`),
+            // falling back to active timeline -> cached `.sent` -> 1-page history fetch.
+            var targetEventId = targetRoom?.lastMessageId
+            if targetEventId == nil, roomId == selectedRoomId {
                 targetEventId = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
-            }
-            if targetEventId == nil {
-                targetEventId = targetRoom?.lastMessageId
             }
             if targetEventId == nil,
                let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 25)

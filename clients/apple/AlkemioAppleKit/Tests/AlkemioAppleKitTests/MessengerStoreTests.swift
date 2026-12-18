@@ -6564,15 +6564,27 @@ final class MessengerStoreTests: XCTestCase {
         mockClient.sendMediaError = nil
         XCTAssertEqual(store.threadComposerText, "", "Stale pre-reset failure must not restore draft into reset room")
 
-        // Finding #5: Sidebar Mark as Read on a SELECTED unread room with a cold/empty timeline
-        // resolves `room.lastMessageId` identically to an inactive room!
+        // Finding #5 & #6: Sidebar Mark as Read on a SELECTED unread room prefers authoritative
+        // `room.lastMessageId` over a stale `timeline.last` (and works identically on a cold timeline)!
         mockClient.rooms[0].unreadCount = 2
-        mockClient.rooms[0].lastMessageId = "evt-a-cold-latest"
-        mockClient.timelines["room-a"] = []
+        mockClient.rooms[0].lastMessageId = "evt-a-server-latest"
+        mockClient.timelines["room-a"] = [sentMsg] // stale older item `evt-1`
         store.selectRoom("room-a")
         store.refreshCachedRooms()
         await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
-        XCTAssertTrue(mockClient.markedReadCalls.contains(where: { $0.roomId == "room-a" && $0.eventId == "evt-a-cold-latest" }))
+        XCTAssertTrue(mockClient.markedReadCalls.contains(where: { $0.roomId == "room-a" && $0.eventId == "evt-a-server-latest" }))
+
+        // Finding #7: When `unreadCount == 0` but `isMarkedUnread == true` (e.g. preserved newer
+        // manual unread mark), `reconcileReadStateAfterMarkRead` MUST NOT invoke `onRoomMarkedRead`!
+        clearedNotifRooms.removeAll()
+        mockClient.rooms[0].unreadCount = 0
+        mockClient.rooms[0].isMarkedUnread = true
+        mockClient.preserveUnreadOnMarkReadForOlderTail = true
+        mockClient.rooms[0].lastMessageId = "evt-a-preserved"
+        store.refreshCachedRooms()
+        await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
+        XCTAssertTrue(clearedNotifRooms.isEmpty, "Preserved manual isMarkedUnread must not dismiss notifications")
+        mockClient.preserveUnreadOnMarkReadForOlderTail = false
 
         // 4. Forward message (5.7): forwards sent messages and rejects redacted/unsent.
         let fwdOk = await store.forwardMessage(sentMsg, to: "room-b")
