@@ -104,6 +104,37 @@ public struct StagedAttachment: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Active media upload/download progress snapshot emitted by Rust `FfiCoreEvent.mediaTransferProgress`.
+public struct MediaTransferProgress: Equatable, Sendable {
+    public let transferId: String
+    public let roomId: String?
+    public let mxcUri: String?
+    public let isUpload: Bool
+    public let bytesTransferred: UInt64
+    public let totalBytes: UInt64?
+
+    public var fractionCompleted: Double? {
+        guard let totalBytes, totalBytes > 0 else { return nil }
+        return min(max(Double(bytesTransferred) / Double(totalBytes), 0.0), 1.0)
+    }
+
+    public init(
+        transferId: String,
+        roomId: String?,
+        mxcUri: String?,
+        isUpload: Bool,
+        bytesTransferred: UInt64,
+        totalBytes: UInt64?
+    ) {
+        self.transferId = transferId
+        self.roomId = roomId
+        self.mxcUri = mxcUri
+        self.isUpload = isUpload
+        self.bytesTransferred = bytesTransferred
+        self.totalBytes = totalBytes
+    }
+}
+
 /// Notification payload emitted when a new unread message arrives in an unmuted room.
 public struct IncomingMessageNotification: Equatable, Sendable {
     public let accountId: String
@@ -190,6 +221,8 @@ public final class MessengerStore {
     public var composerMode: ComposerMode = .normal
     public var stagedAttachmentsByRoom: [String: [StagedAttachment]] = [:]
     public var lightboxMedia: LightboxMediaItem?
+    public var forwardMessageTarget: FfiTimelineItem?
+    public var activeMediaTransfers: [String: MediaTransferProgress] = [:]
 
     public var searchQuery: String = ""
     public var searchResults: FfiSearchResults?
@@ -257,6 +290,9 @@ public final class MessengerStore {
     private var profileCompletionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private let retireTimeoutMs: UInt64
     private var draftSaveTask: Task<Void, Never>?
+    private var threadDraftSaveTask: Task<Void, Never>?
+    private var pendingThreadDraftSave: (roomId: String, rootId: String, text: String)?
+    private var downloadTransferIdByCacheKey: [String: String] = [:]
     private var typingResetTask: Task<Void, Never>?
     private var highlightClearTask: Task<Void, Never>?
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
@@ -480,7 +516,8 @@ public final class MessengerStore {
         guard isSignedIn else { return 0 }
         return rooms.reduce(into: UInt32(0)) { total, room in
             guard !room.isMuted else { return }
-            total = total.addingReportingOverflow(room.unreadCount).partialValue
+            let effectiveUnread: UInt32 = room.unreadCount > 0 ? room.unreadCount : (room.isMarkedUnread ? 1 : 0)
+            total = total.addingReportingOverflow(effectiveUnread).partialValue
         }
     }
 
@@ -975,6 +1012,9 @@ public final class MessengerStore {
         pinnedSearchMessage = nil
         threadItems = []
         threadComposerText = ""
+        threadDraftSaveTask?.cancel()
+        threadDraftSaveTask = nil
+        pendingThreadDraftSave = nil
         threadDrafts.removeAll()
         threadDraftRevisions.removeAll()
         roomDraftRevisions.removeAll()
@@ -987,6 +1027,9 @@ public final class MessengerStore {
         composerMode = .normal
         clearAllStagedAttachments()
         lightboxMedia = nil
+        forwardMessageTarget = nil
+        activeMediaTransfers.removeAll()
+        downloadTransferIdByCacheKey.removeAll()
         searchResults = nil
         isSearching = false
         activeCallRoomIds = []
@@ -1133,6 +1176,27 @@ public final class MessengerStore {
                 if matchesTarget && shouldDismissForDecliner {
                     dismissIncomingCall()
                 }
+            }
+        case .mediaTransferProgress(
+            let transferId,
+            let roomId,
+            let mxcUri,
+            let isUpload,
+            let bytesTransferred,
+            let totalBytes,
+            let done
+        ):
+            if done {
+                activeMediaTransfers.removeValue(forKey: transferId)
+            } else {
+                activeMediaTransfers[transferId] = MediaTransferProgress(
+                    transferId: transferId,
+                    roomId: roomId,
+                    mxcUri: mxcUri,
+                    isUpload: isUpload,
+                    bytesTransferred: bytesTransferred,
+                    totalBytes: totalBytes
+                )
             }
         case .error(let message):
             errorBanner = message
@@ -1317,8 +1381,9 @@ public final class MessengerStore {
         guard selectedRoomId != roomId else { return }
         flushPendingDraftNow()
         if let prevRoomId = selectedRoomId, case .thread(let prevRoot) = inspectorMode {
-            saveThreadDraft(roomId: prevRoomId, rootId: prevRoot, text: threadComposerText)
+            saveThreadDraft(roomId: prevRoomId, rootId: prevRoot, text: threadComposerText, immediate: true)
         }
+        flushPendingThreadDraftNow()
         roomSelectionEpoch &+= 1
         searchRequestEpoch &+= 1
         highlightClearTask?.cancel()
@@ -1438,15 +1503,21 @@ public final class MessengerStore {
     /// OR if a newer unread message arrives while `markRead` for an older tail is in flight,
     /// while ensuring a late ack for an older event never resurrects an already-cleared divider.
     public func markCurrentRoomReadIfNeeded(force: Bool = false) async {
-        guard let roomId = selectedRoomId,
-              let newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })
-        else { return }
+        guard let roomId = selectedRoomId else { return }
+        let isMarkedUnread = selectedRoom?.isMarkedUnread ?? false
+        guard let newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent }) else {
+            if isMarkedUnread, let client {
+                try? await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
+                refreshCachedRooms(reconcileActiveRoomReadState: false)
+            }
+            return
+        }
 
         let currentUnread = selectedRoom?.unreadCount ?? 0
         let hasUnreadDivider = unreadDividerBeforeEventId != nil
         let hasPendingUnread = (pendingUnreadOpenState?.unreadCount ?? 0) > 0
         let behindFullyRead = selectedRoom?.fullyReadEventId != newest.id
-        guard force || currentUnread > 0 || hasUnreadDivider || hasPendingUnread || behindFullyRead else {
+        guard force || currentUnread > 0 || isMarkedUnread || hasUnreadDivider || hasPendingUnread || behindFullyRead else {
             return
         }
 
@@ -2284,7 +2355,7 @@ public final class MessengerStore {
         "\(roomId)|\(rootId)"
     }
 
-    private func saveThreadDraft(roomId: String, rootId: String, text: String) {
+    private func saveThreadDraft(roomId: String, rootId: String, text: String, immediate: Bool = false) {
         let key = threadDraftKey(roomId: roomId, rootId: rootId)
         let current = threadDrafts[key] ?? ""
         guard current != text else { return }
@@ -2294,6 +2365,56 @@ public final class MessengerStore {
             threadDrafts[key] = text
         }
         threadDraftRevisions[key, default: 0] &+= 1
+        persistThreadDraft(roomId: roomId, rootId: rootId, text: text, immediate: immediate)
+    }
+
+    private func persistThreadDraft(roomId: String, rootId: String, text: String, immediate: Bool) {
+        threadDraftSaveTask?.cancel()
+        threadDraftSaveTask = nil
+        if immediate {
+            pendingThreadDraftSave = nil
+            writeThreadDraftToStore(roomId: roomId, rootId: rootId, text: text)
+            return
+        }
+        pendingThreadDraftSave = (roomId: roomId, rootId: rootId, text: text)
+        let capturedEpoch = sessionEpoch
+        threadDraftSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled, self.sessionEpoch == capturedEpoch else { return }
+            self.flushPendingThreadDraftNow()
+        }
+    }
+
+    private func flushPendingThreadDraftNow() {
+        threadDraftSaveTask?.cancel()
+        threadDraftSaveTask = nil
+        guard let pending = pendingThreadDraftSave else { return }
+        pendingThreadDraftSave = nil
+        writeThreadDraftToStore(roomId: pending.roomId, rootId: pending.rootId, text: pending.text)
+    }
+
+    private func writeThreadDraftToStore(roomId: String, rootId: String, text: String) {
+        guard let client else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try? client.clearThreadDraft(roomUuid: roomId, threadRootUuid: rootId)
+        } else {
+            try? client.saveThreadDraft(roomUuid: roomId, threadRootUuid: rootId, text: text)
+        }
+    }
+
+    private func loadThreadDraft(roomId: String, rootId: String) -> String {
+        let key = threadDraftKey(roomId: roomId, rootId: rootId)
+        if let cached = threadDrafts[key] {
+            return cached
+        }
+        if let stored = try? client?.getThreadDraft(roomUuid: roomId, threadRootUuid: rootId),
+           !stored.isEmpty
+        {
+            threadDrafts[key] = stored
+            return stored
+        }
+        return ""
     }
 
     public func onThreadComposerTextChanged(_ text: String, edit: TextEditRange? = nil) {
@@ -2321,10 +2442,11 @@ public final class MessengerStore {
     public func openThread(rootMessageId: String) {
         guard let roomId = selectedRoomId else { return }
         if case .thread(let prevRoot) = inspectorMode, prevRoot != rootMessageId {
-            saveThreadDraft(roomId: roomId, rootId: prevRoot, text: threadComposerText)
+            saveThreadDraft(roomId: roomId, rootId: prevRoot, text: threadComposerText, immediate: true)
         }
+        flushPendingThreadDraftNow()
         inspectorMode = .thread(rootMessageId: rootMessageId)
-        threadComposerText = threadDrafts[threadDraftKey(roomId: roomId, rootId: rootMessageId)] ?? ""
+        threadComposerText = loadThreadDraft(roomId: roomId, rootId: rootMessageId)
         refreshCachedThread(roomId: roomId, rootId: rootMessageId)
         Task {
             await hydrateThreadReplies(roomId: roomId, rootId: rootMessageId)
@@ -2333,15 +2455,16 @@ public final class MessengerStore {
 
     public func toggleInspector(_ mode: InspectorMode) {
         if let roomId = selectedRoomId, case .thread(let prevRoot) = inspectorMode {
-            saveThreadDraft(roomId: roomId, rootId: prevRoot, text: threadComposerText)
+            saveThreadDraft(roomId: roomId, rootId: prevRoot, text: threadComposerText, immediate: true)
         }
+        flushPendingThreadDraftNow()
         if inspectorMode == mode {
             inspectorMode = .none
             threadComposerText = ""
         } else {
             inspectorMode = mode
             if case .thread(let rootId) = mode, let roomId = selectedRoomId {
-                threadComposerText = threadDrafts[threadDraftKey(roomId: roomId, rootId: rootId)] ?? ""
+                threadComposerText = loadThreadDraft(roomId: roomId, rootId: rootId)
             } else {
                 threadComposerText = ""
             }
@@ -2693,6 +2816,101 @@ public final class MessengerStore {
         } catch {
             errorBanner = describeError(error)
         }
+    }
+
+    /// Explicitly marks or clears a chat's local unread flag (`6.5`), keeping it persisted in
+    /// Rust SQLite across restarts and reflected in the Unread filter and Dock badge.
+    public func setMarkedUnread(roomId: String, markedUnread: Bool) async {
+        guard let client else { return }
+        let capturedEpoch = sessionEpoch
+        do {
+            try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: markedUnread)
+            guard sessionEpoch == capturedEpoch else { return }
+            if !markedUnread {
+                let targetRoom = allJoinedRoomsById[roomId]
+                    ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+                    ?? rooms.first(where: { $0.id == roomId })
+                if let targetRoom, targetRoom.unreadCount > 0 {
+                    if roomId == selectedRoomId {
+                        await markCurrentRoomReadIfNeeded(force: true)
+                    } else if let items = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 1),
+                              let newestSent = items.last(where: { $0.sendState == .sent })
+                    {
+                        _ = await markLatestRead(roomId: roomId, eventId: newestSent.id, threadRootId: nil)
+                    }
+                }
+                onRoomMarkedRead?(roomId)
+            }
+            refreshCachedRooms(reconcileActiveRoomReadState: false)
+        } catch {
+            if sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    /// Forwards a sent, non-redacted message (text or media) to `targetRoomId` via Rust outbox.
+    @discardableResult
+    public func forwardMessage(_ item: FfiTimelineItem, to targetRoomId: String) async -> Bool {
+        guard let client, !item.isRedacted, item.sendState == .sent else { return false }
+        let capturedEpoch = sessionEpoch
+        do {
+            _ = try await client.forwardMessage(
+                sourceRoomUuid: item.roomId,
+                messageUuid: item.id,
+                targetRoomUuid: targetRoomId
+            )
+            guard sessionEpoch == capturedEpoch else { return false }
+            refreshCachedRooms(reconcileActiveRoomReadState: false)
+            if targetRoomId == selectedRoomId {
+                refreshCachedTimeline(for: targetRoomId)
+            }
+            return true
+        } catch {
+            if sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
+            return false
+        }
+    }
+
+    /// Cancels an active media upload or download transfer by `transferId`.
+    @discardableResult
+    public func cancelMediaTransfer(transferId: String) async -> Bool {
+        guard let client else { return false }
+        let capturedEpoch = sessionEpoch
+        do {
+            let cancelled = try await client.cancelMediaTransfer(transferId: transferId)
+            if sessionEpoch == capturedEpoch, cancelled {
+                activeMediaTransfers.removeValue(forKey: transferId)
+            }
+            return cancelled
+        } catch {
+            return false
+        }
+    }
+
+    /// Returns active download progress (if any) for `(mxcUri, thumbWidth, thumbHeight)`.
+    public func activeDownloadProgress(
+        mxcUri: String,
+        thumbWidth: UInt32? = nil,
+        thumbHeight: UInt32? = nil
+    ) -> MediaTransferProgress? {
+        let cacheKey = "\(mxcUri)|\(thumbWidth ?? 0)x\(thumbHeight ?? 0)"
+        guard let transferId = downloadTransferIdByCacheKey[cacheKey] else { return nil }
+        return activeMediaTransfers[transferId]
+    }
+
+    /// Cancels an active media download for `(mxcUri, thumbWidth, thumbHeight)` if one is in flight.
+    @discardableResult
+    public func cancelMediaDownload(
+        mxcUri: String,
+        thumbWidth: UInt32? = nil,
+        thumbHeight: UInt32? = nil
+    ) async -> Bool {
+        let cacheKey = "\(mxcUri)|\(thumbWidth ?? 0)x\(thumbHeight ?? 0)"
+        guard let transferId = downloadTransferIdByCacheKey[cacheKey] else { return false }
+        return await cancelMediaTransfer(transferId: transferId)
     }
 
     /// Resolves a human-readable sender display name for an actor ID using the message's own
@@ -3648,17 +3866,31 @@ public final class MessengerStore {
             return await inflight.value
         }
         let capturedEpoch = sessionEpoch
+        let transferId = (thumbWidth == nil && thumbHeight == nil)
+            ? "dl-\(UUID().uuidString)"
+            : nil
         guard let task = startMediaFetchTask(
             mxcUri: mxcUri,
             thumbWidth: thumbWidth,
-            thumbHeight: thumbHeight
+            thumbHeight: thumbHeight,
+            transferId: transferId,
+            roomUuid: selectedRoomId
         ) else {
             return nil
         }
         inflightMediaTasks[cacheKey] = task
+        if let transferId {
+            downloadTransferIdByCacheKey[cacheKey] = transferId
+        }
         let resolved = await task.value
         if self.sessionEpoch == capturedEpoch {
             inflightMediaTasks.removeValue(forKey: cacheKey)
+            if let transferId {
+                if downloadTransferIdByCacheKey[cacheKey] == transferId {
+                    downloadTransferIdByCacheKey.removeValue(forKey: cacheKey)
+                }
+                activeMediaTransfers.removeValue(forKey: transferId)
+            }
             if let resolved {
                 cachedMediaPaths[cacheKey] = resolved
             }
@@ -3682,7 +3914,9 @@ public final class MessengerStore {
     private func startMediaFetchTask(
         mxcUri: String,
         thumbWidth: UInt32?,
-        thumbHeight: UInt32?
+        thumbHeight: UInt32?,
+        transferId: String?,
+        roomUuid: String?
     ) -> Task<URL?, Never>? {
         guard let fetchedClient = client else { return nil }
         let box = ClientBox(fetchedClient)
@@ -3690,11 +3924,22 @@ public final class MessengerStore {
         return Task<URL?, Never> { @MainActor [weak self] in
             let resolved: URL?
             do {
-                let path = try await box.client!.fetchMediaPath(
-                    mxcUri: mxcUri,
-                    thumbWidth: thumbWidth,
-                    thumbHeight: thumbHeight
-                )
+                let path: String
+                if let transferId {
+                    path = try await box.client!.fetchMediaPathTracked(
+                        mxcUri: mxcUri,
+                        thumbWidth: thumbWidth,
+                        thumbHeight: thumbHeight,
+                        transferId: transferId,
+                        roomUuid: roomUuid
+                    )
+                } else {
+                    path = try await box.client!.fetchMediaPath(
+                        mxcUri: mxcUri,
+                        thumbWidth: thumbWidth,
+                        thumbHeight: thumbHeight
+                    )
+                }
                 resolved = URL(fileURLWithPath: path)
             } catch {
                 resolved = nil

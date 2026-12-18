@@ -175,7 +175,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
             if !includeArchived && room.isArchived { return false }
             switch filter {
             case .all: return true
-            case .unread: return room.unreadCount > 0
+            case .unread: return room.unreadCount > 0 || room.isMarkedUnread
             case .direct: return room.kind == .direct
             case .groups: return room.kind == .group
             case .customFolder: return true
@@ -241,6 +241,11 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         sentMentions.append((mentionUserIds, mentionRoom))
         return "edit-evt-1"
     }
+    var storedThreadDrafts: [String: String] = [:]
+    var markedUnreadCalls: [(String, Bool)] = []
+    var forwardedMessages: [(sourceRoom: String, messageId: String, targetRoom: String)] = []
+    var cancelledTransferIds: [String] = []
+    var trackedFetchTransferIds: [String] = []
     func fetchMediaPath(mxcUri: String, thumbWidth: UInt32?, thumbHeight: UInt32?) async throws -> String {
         fetchMediaCount += 1
         if let mediaFetchGate {
@@ -250,6 +255,39 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
             try? await Task.sleep(nanoseconds: fetchMediaDelayNs)
         }
         return mediaFilePathToReturn
+    }
+    func fetchMediaPathTracked(
+        mxcUri: String,
+        thumbWidth: UInt32?,
+        thumbHeight: UInt32?,
+        transferId: String,
+        roomUuid: String?
+    ) async throws -> String {
+        trackedFetchTransferIds.append(transferId)
+        return try await fetchMediaPath(mxcUri: mxcUri, thumbWidth: thumbWidth, thumbHeight: thumbHeight)
+    }
+    func cancelMediaTransfer(transferId: String) async throws -> Bool {
+        cancelledTransferIds.append(transferId)
+        return true
+    }
+    func getThreadDraft(roomUuid: String, threadRootUuid: String) throws -> String? {
+        storedThreadDrafts["\(roomUuid)|\(threadRootUuid)"]
+    }
+    func saveThreadDraft(roomUuid: String, threadRootUuid: String, text: String) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = "\(roomUuid)|\(threadRootUuid)"
+        if trimmed.isEmpty {
+            storedThreadDrafts.removeValue(forKey: key)
+        } else {
+            storedThreadDrafts[key] = text
+        }
+    }
+    func clearThreadDraft(roomUuid: String, threadRootUuid: String) throws {
+        storedThreadDrafts.removeValue(forKey: "\(roomUuid)|\(threadRootUuid)")
+    }
+    func forwardMessage(sourceRoomUuid: String, messageUuid: String, targetRoomUuid: String) async throws -> FfiOutboxReceipt {
+        forwardedMessages.append((sourceRoomUuid, messageUuid, targetRoomUuid))
+        return FfiOutboxReceipt(txnId: "fwd-txn-\(forwardedMessages.count)", localEchoId: "fwd-echo-\(forwardedMessages.count)")
     }
     func fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt32) async throws -> FfiTimelinePage {
         if let roomPages = historyPages[roomUuid], let page = roomPages[fromToken] {
@@ -534,6 +572,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         mutedCalls.append((roomUuid, muted))
         if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
             rooms[idx].isMuted = muted
+        }
+    }
+    func setRoomMarkedUnread(roomUuid: String, markedUnread: Bool) async throws {
+        markedUnreadCalls.append((roomUuid, markedUnread))
+        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+            rooms[idx].isMarkedUnread = markedUnread
         }
     }
     func setRoomName(roomUuid: String, name: String) async throws {
@@ -3625,6 +3669,7 @@ final class MessengerStoreTests: XCTestCase {
             isPinned: false,
             isMuted: false,
             isArchived: false,
+            isMarkedUnread: false,
             draftText: nil,
             fullyReadEventId: nil,
             fullyReadUpToTsMs: nil,
@@ -4906,6 +4951,7 @@ final class MessengerStoreTests: XCTestCase {
                 isPinned: false,
                 isMuted: false,
                 isArchived: false,
+                isMarkedUnread: false,
                 draftText: nil,
                 fullyReadEventId: nil,
                 fullyReadUpToTsMs: nil,
@@ -5019,6 +5065,7 @@ final class MessengerStoreTests: XCTestCase {
                 isPinned: false,
                 isMuted: false,
                 isArchived: false,
+                isMarkedUnread: false,
                 draftText: nil,
                 fullyReadEventId: nil,
                 fullyReadUpToTsMs: nil,
@@ -6236,6 +6283,206 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testWPM3bThreadDraftsMarkUnreadForwardMediaProgressAndUrlLinks() async {
+        let mockClient = MockAlkemioClient()
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: "room-a",
+                matrixRoomId: "!a:alkem.io",
+                kind: .direct,
+                title: "Alice",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: "Hello",
+                lastMessageTsMs: 1_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+            FfiRoomSummary(
+                id: "room-b",
+                matrixRoomId: "!b:alkem.io",
+                kind: .group,
+                title: "Engineering",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: "Standup",
+                lastMessageTsMs: 2_000,
+                isPinned: false,
+                isMuted: true,
+                isArchived: false,
+                draftText: nil
+            ),
+        ]
+        let sentMsg = FfiTimelineItem(
+            id: "evt-1",
+            matrixEventId: "$evt1",
+            roomId: "room-a",
+            senderId: "actor-alice",
+            senderName: "Alice",
+            timestampMs: 1_000,
+            bodyPlain: "Check https://alkem.io and https://docs.alkem.io",
+            bodyHtml: nil,
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Check "),
+                    .link(label: "Alkemio", url: "https://alkem.io"),
+                    .text(text: " and "),
+                    .link(label: "Docs", url: "https://docs.alkem.io"),
+                    .spoiler(text: "https://secret.example.com"),
+                    .code(code: "https://code.example.com"),
+                ]),
+                .codeBlock(language: "bash", code: "curl https://block.example.com"),
+            ],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let redactedMsg = FfiTimelineItem(
+            id: "evt-redacted",
+            matrixEventId: "$evtR",
+            roomId: "room-a",
+            senderId: "actor-alice",
+            senderName: "Alice",
+            timestampMs: 1_100,
+            bodyPlain: "https://redacted.example.com",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: true,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.timelines["room-a"] = [sentMsg, redactedMsg]
+
+        mockClient.restoreResult = true
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemorySecureStore(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.bootstrap()
+        store.selectRoom("room-a")
+
+        // 1. URL extraction (3.3): extracts both public links and excludes spoiler/code/redacted links.
+        XCTAssertEqual(sentMsg.extractedHttpURLs, ["https://alkem.io", "https://docs.alkem.io"])
+        XCTAssertTrue(redactedMsg.extractedHttpURLs.isEmpty)
+
+        // 2. Persistent per-thread drafts (1.4): saved to Rust SQLite and reloaded on fresh store.
+        store.openThread(rootMessageId: "evt-1")
+        store.onThreadComposerTextChanged("Persisted thread thought")
+        store.toggleInspector(.none) // flushes immediately to Rust SQLite
+        XCTAssertEqual(mockClient.storedThreadDrafts["room-a|evt-1"], "Persisted thread thought")
+
+        let restartedStore = MessengerStore(
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemorySecureStore(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await restartedStore.bootstrap()
+        restartedStore.selectRoom("room-a")
+        restartedStore.openThread(rootMessageId: "evt-1")
+        XCTAssertEqual(restartedStore.threadComposerText, "Persisted thread thought")
+        await restartedStore.signOut()
+        mockClient.restoreResult = true
+
+        // 3. Mark chat as unread (6.5): included in Unread filter & Dock badge (unmuted only).
+        XCTAssertEqual(store.totalUnmutedUnreadCount, 0)
+        await store.setMarkedUnread(roomId: "room-a", markedUnread: true)
+        await store.setMarkedUnread(roomId: "room-b", markedUnread: true) // muted
+        XCTAssertEqual(store.totalUnmutedUnreadCount, 1)
+        XCTAssertEqual(store.dockBadgeLabel, "1")
+        store.selectFilter(.unread)
+        XCTAssertEqual(Set(store.rooms.map(\.id)), Set(["room-a", "room-b"]))
+        await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
+        XCTAssertEqual(store.totalUnmutedUnreadCount, 0)
+        XCTAssertNil(store.dockBadgeLabel)
+        store.selectFilter(.all)
+
+        // 4. Forward message (5.7): forwards sent messages and rejects redacted/unsent.
+        let fwdOk = await store.forwardMessage(sentMsg, to: "room-b")
+        XCTAssertTrue(fwdOk)
+        XCTAssertEqual(mockClient.forwardedMessages.count, 1)
+        XCTAssertEqual(mockClient.forwardedMessages.first?.sourceRoom, "room-a")
+        XCTAssertEqual(mockClient.forwardedMessages.first?.messageId, "evt-1")
+        XCTAssertEqual(mockClient.forwardedMessages.first?.targetRoom, "room-b")
+        let fwdRedacted = await store.forwardMessage(redactedMsg, to: "room-b")
+        XCTAssertFalse(fwdRedacted)
+        XCTAssertEqual(mockClient.forwardedMessages.count, 1)
+
+        // 5. Media transfer progress & cancellation (2.5): upload progress + tracked download cancel.
+        store.handleCoreEvent(
+            .mediaTransferProgress(
+                transferId: "echo-up-1",
+                roomId: "room-a",
+                mxcUri: nil,
+                isUpload: true,
+                bytesTransferred: 500,
+                totalBytes: 1_000,
+                done: false
+            )
+        )
+        XCTAssertEqual(store.activeMediaTransfers["echo-up-1"]?.fractionCompleted, 0.5)
+        let cancelUp = await store.cancelMediaTransfer(transferId: "echo-up-1")
+        XCTAssertTrue(cancelUp)
+        XCTAssertNil(store.activeMediaTransfers["echo-up-1"])
+        XCTAssertEqual(mockClient.cancelledTransferIds, ["echo-up-1"])
+
+        let dlGate = AsyncGate()
+        mockClient.mediaFetchGate = dlGate
+        defer { Task { await dlGate.release() } }
+        let dlTask = Task {
+            await store.resolveMediaURL(mxcUri: "mxc://alkem.io/video1", thumbWidth: nil, thumbHeight: nil)
+        }
+        await dlGate.waitUntilEntered()
+        XCTAssertEqual(mockClient.trackedFetchTransferIds.count, 1)
+        let dlTransferId = mockClient.trackedFetchTransferIds[0]
+        store.handleCoreEvent(
+            .mediaTransferProgress(
+                transferId: dlTransferId,
+                roomId: "room-a",
+                mxcUri: "mxc://alkem.io/video1",
+                isUpload: false,
+                bytesTransferred: 250,
+                totalBytes: 1_000,
+                done: false
+            )
+        )
+        XCTAssertEqual(
+            store.activeDownloadProgress(mxcUri: "mxc://alkem.io/video1", thumbWidth: nil, thumbHeight: nil)?.fractionCompleted,
+            0.25
+        )
+        let cancelDl = await store.cancelMediaDownload(mxcUri: "mxc://alkem.io/video1", thumbWidth: nil, thumbHeight: nil)
+        XCTAssertTrue(cancelDl)
+        XCTAssertTrue(mockClient.cancelledTransferIds.contains(dlTransferId))
+        mockClient.mediaFetchGate = nil
+        await dlGate.release()
+        _ = await dlTask.value
+        XCTAssertNil(store.activeDownloadProgress(mxcUri: "mxc://alkem.io/video1", thumbWidth: nil, thumbHeight: nil))
+
+        await store.signOut()
+    }
 }
 
 @MainActor
@@ -6405,6 +6652,7 @@ private extension FfiRoomSummary {
             isPinned: isPinned,
             isMuted: isMuted,
             isArchived: isArchived,
+            isMarkedUnread: false,
             draftText: draftText,
             fullyReadEventId: nil,
             fullyReadUpToTsMs: nil,
@@ -6461,6 +6709,7 @@ private extension FfiRoomSummary {
             isPinned: isPinned,
             isMuted: isMuted,
             isArchived: isArchived,
+            isMarkedUnread: false,
             draftText: draftText,
             fullyReadEventId: fullyReadEventId,
             fullyReadUpToTsMs: fullyReadUpToTsMs,

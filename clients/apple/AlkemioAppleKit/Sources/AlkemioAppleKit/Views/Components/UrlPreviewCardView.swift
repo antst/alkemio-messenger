@@ -1,54 +1,73 @@
 import AlkemioFFI
 import Foundation
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 public extension FfiTimelineItem {
-    /// Returns the first safe `http://` or `https://` URL eligible for link-preview unfurling,
+    /// Returns all unique safe `http://` / `https://` URLs present in the message body,
     /// strictly excluding redacted messages, code blocks, inline code, and `.spoiler` spans.
-    var firstPreviewableURL: String? {
-        guard !isRedacted else { return nil }
+    var extractedHttpURLs: [String] {
+        guard !isRedacted else { return [] }
+        var seen = Set<String>()
+        var urls: [String] = []
+        func appendUnique(_ raw: String) {
+            if Self.isSafeHttpURL(raw), seen.insert(raw).inserted {
+                urls.append(raw)
+            }
+        }
         if !richBlocks.isEmpty {
             for block in richBlocks {
                 switch block {
                 case .paragraph(let spans), .quote(let spans):
-                    if let url = Self.firstPreviewableURL(in: spans) {
-                        return url
+                    for url in Self.extractPreviewableURLs(in: spans) {
+                        appendUnique(url)
                     }
                 case .bulletList(let items), .orderedList(_, let items):
                     for itemSpans in items {
-                        if let url = Self.firstPreviewableURL(in: itemSpans) {
-                            return url
+                        for url in Self.extractPreviewableURLs(in: itemSpans) {
+                            appendUnique(url)
                         }
                     }
                 case .codeBlock:
                     continue
                 }
             }
-            return nil
+            return urls
         }
-        // Fallback only when `richBlocks` is empty and no spoiler markup is present.
-        guard !bodyPlain.contains("||") else { return nil }
-        return Self.extractFirstHttpURL(from: bodyPlain)
+        guard !bodyPlain.contains("||") else { return [] }
+        for url in Self.extractAllHttpURLs(from: bodyPlain) {
+            appendUnique(url)
+        }
+        return urls
     }
 
-    private static func firstPreviewableURL(in spans: [FfiInlineSpan]) -> String? {
+    /// Returns the first safe `http://` or `https://` URL eligible for link-preview unfurling,
+    /// strictly excluding redacted messages, code blocks, inline code, and `.spoiler` spans.
+    var firstPreviewableURL: String? {
+        extractedHttpURLs.first
+    }
+
+    private static func extractPreviewableURLs(in spans: [FfiInlineSpan]) -> [String] {
+        var found: [String] = []
         for span in spans {
             switch span {
             case .spoiler, .code:
-                // CRITICAL: Never unfurl URLs hidden inside spoilers or inline code.
+                // CRITICAL: Never unfurl or expose URLs hidden inside spoilers or inline code.
                 continue
             case .link(_, let urlString):
                 if isSafeHttpURL(urlString) {
-                    return urlString
+                    found.append(urlString)
                 }
             case .text(let text), .bold(let text), .italic(let text),
                  .underline(let text), .strikethrough(let text):
-                if let url = extractFirstHttpURL(from: text) {
-                    return url
-                }
+                found.append(contentsOf: extractAllHttpURLs(from: text))
             }
         }
-        return nil
+        return found
     }
 
     private static func isSafeHttpURL(_ raw: String) -> Bool {
@@ -63,22 +82,23 @@ public extension FfiTimelineItem {
         return true
     }
 
-    private static func extractFirstHttpURL(from text: String) -> String? {
-        guard text.contains("http://") || text.contains("https://") else { return nil }
+    private static func extractAllHttpURLs(from text: String) -> [String] {
+        guard text.contains("http://") || text.contains("https://") else { return [] }
         let pattern = #"https?://[^\s<>()\[\]\"']+"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let nsText = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        var result: [String] = []
         for match in matches {
             var candidate = nsText.substring(with: match.range)
             while let last = candidate.last, ".,;:!?".contains(last) {
                 candidate.removeLast()
             }
             if isSafeHttpURL(candidate) {
-                return candidate
+                result.append(candidate)
             }
         }
-        return nil
+        return result
     }
 }
 
@@ -167,6 +187,20 @@ public struct UrlPreviewCardView: View {
                 }
                 .buttonStyle(.plain)
                 .help(url)
+                .contextMenu {
+                    Button {
+                        if let target = Self.openTargetURL(messageURL: url) {
+                            openURL(target)
+                        }
+                    } label: {
+                        Label("Open in Browser", systemImage: "safari")
+                    }
+                    Button {
+                        copyURLToClipboard(url)
+                    } label: {
+                        Label("Copy Link", systemImage: "link")
+                    }
+                }
             }
         }
         .task(id: url) {
@@ -196,5 +230,14 @@ public struct UrlPreviewCardView: View {
     private func previewLocalImagePath(_ preview: FfiUrlPreview) -> String? {
         guard let path = preview.imageLocalPath, !path.isEmpty else { return nil }
         return path
+    }
+
+    private func copyURLToClipboard(_ rawURL: String) {
+        #if canImport(AppKit)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(rawURL, forType: .string)
+        #elseif canImport(UIKit)
+        UIPasteboard.general.string = rawURL
+        #endif
     }
 }

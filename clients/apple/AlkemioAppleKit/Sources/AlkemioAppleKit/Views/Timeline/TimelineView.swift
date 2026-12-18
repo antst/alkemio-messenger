@@ -24,6 +24,9 @@ public struct TimelineView: View {
     @State private var visibleTailMessageId: String?
     @State private var hasCompletedInitialPositioningForRoomId: String?
     @State private var snappedUnreadDividerForRoomId: String?
+    /// Captures the topmost visible message ID right before older-history pagination so prepending
+    /// earlier messages restores the reader's exact viewport anchor without any scroll jump.
+    @State private var paginationAnchor: (roomId: String, messageId: String)?
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
     @State private var pendingResetTarget: (roomId: String, sessionEpoch: UInt64)?
 
@@ -107,6 +110,18 @@ public struct TimelineView: View {
                     targetRoomId: target.roomId,
                     expectedSessionEpoch: target.sessionEpoch
                 )
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { store.forwardMessageTarget != nil },
+                    set: { if !$0 { store.forwardMessageTarget = nil } }
+                )
+            ) {
+                if let target = store.forwardMessageTarget {
+                    ForwardMessageSheet(item: target, store: store) {
+                        store.forwardMessageTarget = nil
+                    }
+                }
             }
         } else {
             emptyState
@@ -321,12 +336,7 @@ public struct TimelineView: View {
                         HStack {
                             Spacer()
                             Button {
-                                Task {
-                                    await store.hydrateRoomHistory(
-                                        roomId: room.id,
-                                        paginateOlder: true
-                                    )
-                                }
+                                triggerOlderHistoryPagination(roomId: room.id)
                             } label: {
                                 if store.isLoadingHistory {
                                     ProgressView().controlSize(.small)
@@ -340,6 +350,13 @@ public struct TimelineView: View {
                             Spacer()
                         }
                         .padding(.vertical, 8)
+                        .onAppear {
+                            if hasCompletedInitialPositioningForRoomId == room.id,
+                               !store.isLoadingHistory
+                            {
+                                triggerOlderHistoryPagination(roomId: room.id)
+                            }
+                        }
                     }
 
                     let lastRowId = rows.last?.id
@@ -408,9 +425,24 @@ public struct TimelineView: View {
             .id(room.id)
             .onChange(of: store.selectedRoomId) { _, _ in
                 pendingDeleteTarget = nil
+                paginationAnchor = nil
             }
             .onChange(of: store.sessionEpoch) { _, _ in
                 pendingDeleteTarget = nil
+                paginationAnchor = nil
+            }
+            .onChange(of: store.timeline.first?.id) { _, newFirstId in
+                guard let anchor = paginationAnchor,
+                      anchor.roomId == room.id,
+                      newFirstId != anchor.messageId,
+                      store.timeline.contains(where: { $0.id == anchor.messageId })
+                else { return }
+                paginationAnchor = nil
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    proxy.scrollTo(anchor.messageId, anchor: .top)
+                }
             }
             .onDisappear {
                 pendingDeleteTarget = nil
@@ -523,6 +555,27 @@ public struct TimelineView: View {
                 {
                     Task { await store.markCurrentRoomReadIfNeeded() }
                 }
+            }
+        }
+    }
+
+    private func triggerOlderHistoryPagination(roomId: String) {
+        guard store.selectedRoomId == roomId,
+              store.historyNextBatch != nil,
+              !store.isLoadingHistory
+        else { return }
+        if let firstId = store.timeline.first?.id {
+            paginationAnchor = (roomId: roomId, messageId: firstId)
+        }
+        Task {
+            await store.hydrateRoomHistory(
+                roomId: roomId,
+                paginateOlder: true
+            )
+            if paginationAnchor?.roomId == roomId,
+               store.timeline.first?.id == paginationAnchor?.messageId
+            {
+                paginationAnchor = nil
             }
         }
     }
@@ -1088,6 +1141,35 @@ struct MessageRowView: View {
                     }
                 }
 
+                if item.sendState == .localEcho, let upload = store.activeMediaTransfers[item.id] {
+                    HStack(spacing: 8) {
+                        if let fraction = upload.fractionCompleted {
+                            ProgressView(value: fraction)
+                                .progressViewStyle(.linear)
+                                .frame(width: 96)
+                            Text("\(Int((fraction * 100).rounded()))%")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Uploading…")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button {
+                            Task { await store.cancelMediaTransfer(transferId: upload.transferId) }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Cancel upload")
+                    }
+                    .padding(.vertical, 2)
+                }
+
                 if item.sendState == .failed {
                     HStack(spacing: 8) {
                         Text("Failed to send")
@@ -1265,8 +1347,10 @@ struct MessageRowView: View {
                 MacMessageContextMenuOverlay(
                     quickEmojis: quickEmojis,
                     canEdit: isOutgoing,
+                    canForward: !item.isRedacted && item.sendState == .sent,
                     hasReactions: !item.reactions.isEmpty,
                     bodyPlain: item.bodyPlain,
+                    httpLinks: item.extractedHttpURLs,
                     onReact: { emoji in
                         RecentEmojiStore.shared.record(emoji)
                         Task { await store.toggleReaction(on: item, emoji: emoji) }
@@ -1275,6 +1359,7 @@ struct MessageRowView: View {
                     onWhoReacted: { openReactionSenders() },
                     onReply: { store.beginReply(to: item) },
                     onQuoteReply: { snippet in store.beginQuotedReply(to: item, quote: snippet) },
+                    onForward: { store.forwardMessageTarget = item },
                     onOpenThread: { store.openThread(rootMessageId: item.id) },
                     onEdit: { store.beginEdit(item: item) },
                     onDelete: onRequestDelete
@@ -1284,6 +1369,37 @@ struct MessageRowView: View {
         #else
         .contextMenu {
             if !item.isRedacted {
+                if !item.bodyPlain.isEmpty {
+                    Button("Copy Message") {
+                        UIPasteboard.general.string = item.bodyPlain
+                    }
+                }
+                let links = item.extractedHttpURLs
+                if links.count == 1, let onlyLink = links.first {
+                    Button("Open Link in Browser") {
+                        if let url = UrlPreviewCardView.openTargetURL(messageURL: onlyLink) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    Button("Copy Link") {
+                        UIPasteboard.general.string = onlyLink
+                    }
+                } else if links.count > 1 {
+                    Menu("Links") {
+                        ForEach(links, id: \.self) { rawLink in
+                            Menu(rawLink) {
+                                Button("Open in Browser") {
+                                    if let url = UrlPreviewCardView.openTargetURL(messageURL: rawLink) {
+                                        UIApplication.shared.open(url)
+                                    }
+                                }
+                                Button("Copy Link") {
+                                    UIPasteboard.general.string = rawLink
+                                }
+                            }
+                        }
+                    }
+                }
                 Menu("React") {
                     ForEach(quickEmojis, id: \.self) { emoji in
                         Button(emoji) {
@@ -1298,6 +1414,11 @@ struct MessageRowView: View {
                 }
                 Button("Reply") {
                     store.beginReply(to: item)
+                }
+                if item.sendState == .sent {
+                    Button("Forward…") {
+                        store.forwardMessageTarget = item
+                    }
                 }
                 Button("Open Thread") {
                     store.openThread(rootMessageId: item.id)
@@ -1355,6 +1476,19 @@ struct MessageRowView: View {
             }
             .buttonStyle(.plain)
             .help("Reply")
+
+            if item.sendState == .sent {
+                Button {
+                    store.forwardMessageTarget = item
+                } label: {
+                    Image(systemName: "arrowshape.turn.up.right")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("Forward…")
+            }
 
             Button {
                 store.openThread(rootMessageId: item.id)
@@ -1450,7 +1584,7 @@ struct MessageRowView: View {
     @ViewBuilder
     private var mediaAttachmentView: some View {
         if let mxcUri = item.mediaMxcUri {
-            let mime = item.mediaMimeType ?? ""
+            let mime = (item.mediaMimeType ?? "").lowercased()
             if mime.hasPrefix("image/") {
                 Button {
                     store.lightboxMedia = LightboxMediaItem(
@@ -1462,13 +1596,28 @@ struct MessageRowView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Click to view full size")
+            } else if mime.hasPrefix("video/") {
+                InlineVideoPlayerView(
+                    mxcUri: mxcUri,
+                    filename: item.mediaFilename,
+                    mimeType: item.mediaMimeType,
+                    store: store
+                )
+            } else if item.isVoiceNote || mime.hasPrefix("audio/") {
+                InlineAudioPlayerView(
+                    mxcUri: mxcUri,
+                    filename: item.mediaFilename,
+                    mimeType: item.mediaMimeType,
+                    isVoiceNote: item.isVoiceNote,
+                    store: store
+                )
             } else {
                 HStack(spacing: 8) {
-                    Image(systemName: item.isVoiceNote ? "waveform" : "doc.fill")
+                    Image(systemName: "doc.fill")
                         .font(.title3)
                         .foregroundStyle(Color.accentColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(item.mediaFilename ?? (item.isVoiceNote ? "Voice Note" : "Attachment"))
+                        Text(item.mediaFilename ?? "Attachment")
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
                         if !mime.isEmpty {
@@ -1525,13 +1674,16 @@ struct MessageRowView: View {
 private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     let quickEmojis: [String]
     let canEdit: Bool
+    let canForward: Bool
     let hasReactions: Bool
     let bodyPlain: String
+    let httpLinks: [String]
     let onReact: (String) -> Void
     let onMoreEmojis: () -> Void
     let onWhoReacted: () -> Void
     let onReply: () -> Void
     let onQuoteReply: (String) -> Void
+    let onForward: () -> Void
     let onOpenThread: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
@@ -1550,13 +1702,16 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     final class RightClickCatcherView: NSView {
         private var quickEmojis: [String] = []
         private var canEdit: Bool = false
+        private var canForward: Bool = false
         private var hasReactions: Bool = false
         private var bodyPlain: String = ""
+        private var httpLinks: [String] = []
         private var onReact: ((String) -> Void)?
         private var onMoreEmojis: (() -> Void)?
         private var onWhoReacted: (() -> Void)?
         private var onReply: (() -> Void)?
         private var onQuoteReply: ((String) -> Void)?
+        private var onForward: (() -> Void)?
         private var onOpenThread: (() -> Void)?
         private var onEdit: (() -> Void)?
         private var onDelete: (() -> Void)?
@@ -1564,13 +1719,16 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         func configure(from parent: MacMessageContextMenuOverlay) {
             quickEmojis = parent.quickEmojis
             canEdit = parent.canEdit
+            canForward = parent.canForward
             hasReactions = parent.hasReactions
             bodyPlain = parent.bodyPlain
+            httpLinks = parent.httpLinks
             onReact = parent.onReact
             onMoreEmojis = parent.onMoreEmojis
             onWhoReacted = parent.onWhoReacted
             onReply = parent.onReply
             onQuoteReply = parent.onQuoteReply
+            onForward = parent.onForward
             onOpenThread = parent.onOpenThread
             onEdit = parent.onEdit
             onDelete = parent.onDelete
@@ -1624,6 +1782,59 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
                 )
                 copyMsg.target = self
                 menu.addItem(copyMsg)
+            }
+
+            if httpLinks.count == 1, let link = httpLinks.first {
+                let openLink = NSMenuItem(
+                    title: "Open Link in Browser",
+                    action: #selector(openLinkInBrowser(_:)),
+                    keyEquivalent: ""
+                )
+                openLink.target = self
+                openLink.representedObject = link
+                menu.addItem(openLink)
+
+                let copyLink = NSMenuItem(
+                    title: "Copy Link",
+                    action: #selector(copyLinkURL(_:)),
+                    keyEquivalent: ""
+                )
+                copyLink.target = self
+                copyLink.representedObject = link
+                menu.addItem(copyLink)
+            } else if httpLinks.count > 1 {
+                let linksSub = NSMenu(title: "Links")
+                for link in httpLinks {
+                    let perLinkSub = NSMenu(title: link)
+                    let openItem = NSMenuItem(
+                        title: "Open in Browser",
+                        action: #selector(openLinkInBrowser(_:)),
+                        keyEquivalent: ""
+                    )
+                    openItem.target = self
+                    openItem.representedObject = link
+                    perLinkSub.addItem(openItem)
+
+                    let copyItem = NSMenuItem(
+                        title: "Copy Link",
+                        action: #selector(copyLinkURL(_:)),
+                        keyEquivalent: ""
+                    )
+                    copyItem.target = self
+                    copyItem.representedObject = link
+                    perLinkSub.addItem(copyItem)
+
+                    let label = link.count > 48 ? String(link.prefix(45)) + "…" : link
+                    let entry = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+                    entry.submenu = perLinkSub
+                    linksSub.addItem(entry)
+                }
+                let linksRoot = NSMenuItem(title: "Links", action: nil, keyEquivalent: "")
+                linksRoot.submenu = linksSub
+                menu.addItem(linksRoot)
+            }
+
+            if !bodyPlain.isEmpty || !httpLinks.isEmpty {
                 menu.addItem(.separator())
             }
 
@@ -1665,6 +1876,12 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             replyItem.target = self
             menu.addItem(replyItem)
 
+            if canForward {
+                let forwardItem = NSMenuItem(title: "Forward…", action: #selector(triggerForward(_:)), keyEquivalent: "")
+                forwardItem.target = self
+                menu.addItem(forwardItem)
+            }
+
             let threadItem = NSMenuItem(title: "Open Thread", action: #selector(triggerOpenThread(_:)), keyEquivalent: "")
             threadItem.target = self
             menu.addItem(threadItem)
@@ -1695,6 +1912,19 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             NSPasteboard.general.setString(bodyPlain, forType: .string)
         }
 
+        @objc private func openLinkInBrowser(_ sender: NSMenuItem) {
+            guard let raw = sender.representedObject as? String,
+                  let url = UrlPreviewCardView.openTargetURL(messageURL: raw)
+            else { return }
+            NSWorkspace.shared.open(url)
+        }
+
+        @objc private func copyLinkURL(_ sender: NSMenuItem) {
+            guard let raw = sender.representedObject as? String else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(raw, forType: .string)
+        }
+
         @objc private func reactWithEmoji(_ sender: NSMenuItem) {
             guard let emoji = sender.representedObject as? String else { return }
             onReact?(emoji)
@@ -1708,6 +1938,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         @objc private func openMoreEmojis(_ sender: Any?) { onMoreEmojis?() }
         @objc private func triggerWhoReacted(_ sender: Any?) { onWhoReacted?() }
         @objc private func triggerReply(_ sender: Any?) { onReply?() }
+        @objc private func triggerForward(_ sender: Any?) { onForward?() }
         @objc private func triggerOpenThread(_ sender: Any?) { onOpenThread?() }
         @objc private func triggerEdit(_ sender: Any?) { onEdit?() }
         @objc private func triggerDelete(_ sender: Any?) { onDelete?() }

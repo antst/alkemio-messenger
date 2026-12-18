@@ -135,11 +135,38 @@ public struct MediaLightboxView: View {
                     }
                 } else {
                     VStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.large)
-                        Text("Loading original image…")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.75))
+                        let progress = store.activeDownloadProgress(
+                            mxcUri: media.mxcUri,
+                            thumbWidth: nil,
+                            thumbHeight: nil
+                        )
+                        if let fraction = progress?.fractionCompleted {
+                            ProgressView(value: fraction)
+                                .progressViewStyle(.linear)
+                                .frame(width: 200)
+                                .tint(.white)
+                            Text("Downloading original image… \(Int((fraction * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.8))
+                        } else {
+                            ProgressView()
+                                .controlSize(.large)
+                            Text("Loading original image…")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                        Button("Cancel") {
+                            Task {
+                                await store.cancelMediaDownload(
+                                    mxcUri: media.mxcUri,
+                                    thumbWidth: nil,
+                                    thumbHeight: nil
+                                )
+                                onDismiss()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
             }

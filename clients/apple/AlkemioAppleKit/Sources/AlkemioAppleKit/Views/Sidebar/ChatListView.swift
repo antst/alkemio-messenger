@@ -123,6 +123,16 @@ public struct ChatListView: View {
                                 store.selectRoom(room.id)
                             }
                             .contextMenu {
+                                let hasUnread = room.unreadCount > 0 || room.isMarkedUnread
+                                Button(hasUnread ? "Mark as Read" : "Mark as Unread") {
+                                    Task {
+                                        await store.setMarkedUnread(
+                                            roomId: room.id,
+                                            markedUnread: !hasUnread
+                                        )
+                                    }
+                                }
+                                Divider()
                                 Button(room.isMuted ? "Unmute Notifications" : "Mute Notifications") {
                                     Task {
                                         await store.setMuted(roomId: room.id, muted: !room.isMuted)
@@ -250,6 +260,15 @@ private struct ChatListRowView: View {
                                     : (room.isMuted ? Color.secondary.opacity(0.55) : Color.accentColor),
                                 in: Capsule()
                             )
+                    } else if room.isMarkedUnread {
+                        Circle()
+                            .fill(
+                                isSelected
+                                    ? Color.white
+                                    : (room.isMuted ? Color.secondary.opacity(0.55) : Color.accentColor)
+                            )
+                            .frame(width: 9, height: 9)
+                            .help("Marked as unread")
                     } else if room.isPinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 10))
