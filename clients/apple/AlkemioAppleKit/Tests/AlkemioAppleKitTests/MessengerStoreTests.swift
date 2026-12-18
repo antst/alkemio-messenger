@@ -5530,6 +5530,33 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.activeCall?.callId, "call-other-same-room")
         XCTAssertEqual(store.incomingCall?.eventId, "evt-ring-c")
         await store.leaveActiveCall()
+
+        // Round 12 Finding #3: Manual join for `"call-1"` preserves a same-room ring with
+        // `callId: ""` whose `memberEventId` resolves to `"call-2"`.
+        mockClient.rooms[0].activeCallId = "call-2"
+        mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-r12-call2", callId: "call-2")
+        ]
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-a",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "",
+                isVideo: false,
+                eventId: "evt-r12-empty-callid",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: "$mem-r12-call2"
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-r12-empty-callid")
+        await store.startOrJoinCall(roomId: "room-a", isVideo: false, explicitCallId: "call-1")
+        XCTAssertEqual(store.activeCall?.callId, "call-1")
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-r12-empty-callid")
+        await store.leaveActiveCall()
         // Clean up `room-a`/`room-b` call state for remaining assertions.
         mockClient.rooms[0].activeCallId = nil
         mockClient.rooms[0].activeCallParticipants = []

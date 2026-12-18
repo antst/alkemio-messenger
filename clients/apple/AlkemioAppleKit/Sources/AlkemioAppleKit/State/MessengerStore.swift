@@ -2939,13 +2939,26 @@ public final class MessengerStore {
         showCallStage = true
         if let currentRing = incomingCall {
             let matchesAcceptedEvent = acceptedRing != nil && currentRing.eventId == acceptedRing?.eventId
-            let matchesJoinedCall = currentRing.roomId == roomId
-                && !callId.isEmpty
-                && currentRing.callId == callId
-            let matchesManualLegacyRing = acceptedRing == nil
-                && currentRing.roomId == roomId
-                && currentRing.callId.isEmpty
-            if matchesAcceptedEvent || matchesJoinedCall || matchesManualLegacyRing {
+            let effectiveRingCallId: String
+            if !currentRing.callId.isEmpty {
+                effectiveRingCallId = currentRing.callId
+            } else if currentRing.roomId == roomId,
+                      let ringRoom = allJoinedRoomsById[roomId] ?? room,
+                      let matched = Self.matchingActiveCallMembership(for: currentRing, in: ringRoom)
+            {
+                effectiveRingCallId = matched.callId
+            } else {
+                effectiveRingCallId = ""
+            }
+            let matchesSameRoomCall: Bool
+            if currentRing.roomId != roomId {
+                matchesSameRoomCall = false
+            } else if !callId.isEmpty {
+                matchesSameRoomCall = effectiveRingCallId == callId
+            } else {
+                matchesSameRoomCall = effectiveRingCallId.isEmpty && currentRing.memberEventId == nil
+            }
+            if matchesAcceptedEvent || matchesSameRoomCall {
                 dismissIncomingCall()
             }
         }
