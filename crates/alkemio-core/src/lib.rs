@@ -1053,44 +1053,58 @@ fn begin_room_reset_in(
     }
 }
 
-fn notify_room_lifecycle_change(
-    room_reset_state: &StdMutex<HashMap<RoomId, RoomResetEntry>>,
-    room_id: RoomId,
-) {
-    let mut map = room_reset_state.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry(room_id).or_insert_with(|| RoomResetEntry {
-        active_count: 0,
-        seq: 0,
-        counters: Arc::new(RoomResetCounters::default()),
-        tx: watch::channel(0).0,
-    });
-    entry.seq = entry.seq.saturating_add(1);
-    entry.counters.seq.store(entry.seq, Ordering::SeqCst);
-    let _ = entry.tx.send_replace(entry.seq);
-}
-
-/// Reconciles synced rooms into SQLite while acquiring per-room reset guards for every departing
-/// room *before* committing the SQLite DELETE (maintaining strict `room_reset_state -> store` lock
-/// ordering and zero gap between SQLite departure and `room_reset_rx` receipt cancellation).
+/// Reconciles synced rooms into SQLite while guaranteeing that EVERY departing room holds an
+/// active `RoomResetGuard` (and has already fired `room_reset_rx`) *before* SQLite commits any
+/// deletion — maintaining strict `room_reset_state -> store` lock ordering and zero unguarded
+/// departure gap even if a concurrent `upsert_room` races between scan and commit.
 fn reconcile_synced_rooms_with_lifecycle_guards(
     store: &LocalStore,
     room_reset_state: &Arc<StdMutex<HashMap<RoomId, RoomResetEntry>>>,
     joined_rooms: &[RoomSummary],
     reset_fenced_rooms: &HashSet<RoomId>,
 ) -> DomainResult<Vec<RoomId>> {
-    let pre_departing = store.list_departing_room_ids(joined_rooms)?;
-    let guarded_ids: HashSet<RoomId> = pre_departing.iter().copied().collect();
-    let _departing_guards: Vec<RoomResetGuard> = pre_departing
-        .into_iter()
-        .map(|id| begin_room_reset_in(room_reset_state, id))
-        .collect();
-    let departed = store.sync_rooms_fenced_with_departed(joined_rooms, reset_fenced_rooms)?;
-    for &id in &departed {
-        if !guarded_ids.contains(&id) {
-            notify_room_lifecycle_change(room_reset_state, id);
+    reconcile_synced_rooms_with_lifecycle_guards_hooked(
+        store,
+        room_reset_state,
+        joined_rooms,
+        reset_fenced_rooms,
+        |_| {},
+    )
+}
+
+fn reconcile_synced_rooms_with_lifecycle_guards_hooked(
+    store: &LocalStore,
+    room_reset_state: &Arc<StdMutex<HashMap<RoomId, RoomResetEntry>>>,
+    joined_rooms: &[RoomSummary],
+    reset_fenced_rooms: &HashSet<RoomId>,
+    mut before_attempt: impl FnMut(usize),
+) -> DomainResult<Vec<RoomId>> {
+    let mut guarded_ids = HashSet::new();
+    let mut guards = Vec::new();
+    for id in store.list_departing_room_ids(joined_rooms)? {
+        if guarded_ids.insert(id) {
+            guards.push(begin_room_reset_in(room_reset_state, id));
         }
     }
-    Ok(departed)
+    let mut attempt = 0usize;
+    loop {
+        before_attempt(attempt);
+        attempt += 1;
+        match store.try_sync_rooms_fenced_with_guarded_departures(
+            joined_rooms,
+            reset_fenced_rooms,
+            &guarded_ids,
+        )? {
+            alkemio_store::GuardedRoomSyncOutcome::Committed(departed) => return Ok(departed),
+            alkemio_store::GuardedRoomSyncOutcome::NeedsGuards(missing) => {
+                for id in missing {
+                    if guarded_ids.insert(id) {
+                        guards.push(begin_room_reset_in(room_reset_state, id));
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct LoginCommitContext {
@@ -12410,8 +12424,19 @@ mod tests {
             "overlapping Sliding Sync departure + explicit leave_room must deliver a RoomsUpdated snapshot without the departed room"
         );
 
-        // Finding #2: Sliding Sync departure acquires room reset guards BEFORE committing SQLite
-        // removal, immediately aborting an in-flight `mark_read` paused on `/read_markers`!
+        // Finding #2 (and Round 75 Finding #1): Sliding Sync departure acquires room reset guards
+        // (firing `room_reset_rx`) strictly BEFORE committing SQLite deletion, AND if a concurrent
+        // `upsert_room` introduces another departing room between scan and commit, SQLite refuses
+        // the unguarded deletion (`NeedsGuards`), leaves BOTH rooms intact, acquires the missing
+        // guard (firing its `room_reset_rx` BEFORE commit), and only then commits!
+        let room_raced = RoomId(Uuid::new_v4());
+        let (_seq_abort, _cnt_abort, rx_abort) = rt
+            .capture_room_reset_token(room_sync_abort)
+            .expect("room_sync_abort token");
+        let (_seq_raced, _cnt_raced, rx_raced) = rt
+            .capture_room_reset_token(room_raced)
+            .expect("room_raced token");
+
         let eng_mr = engine.clone();
         let mr_task = tokio::spawn(async move {
             eng_mr
@@ -12420,14 +12445,56 @@ mod tests {
         });
         rm_entered.notified().await;
 
-        let departed_sync = reconcile_synced_rooms_with_lifecycle_guards(
+        let mut saw_pre_commit_attempt_0 = false;
+        let mut saw_pre_commit_attempt_1 = false;
+        let departed_sync = reconcile_synced_rooms_with_lifecycle_guards_hooked(
             &rt.store,
             &rt.room_reset_state,
             &[],
             &HashSet::new(),
+            |attempt| {
+                if attempt == 0 {
+                    // Before SQLite commit on attempt 0: `room_sync_abort` is STILL in SQLite,
+                    // yet its cancellation signal has ALREADY fired!
+                    assert!(
+                        rt.store.get_room(room_sync_abort).unwrap().is_some(),
+                        "room_sync_abort must still exist in SQLite before guarded commit"
+                    );
+                    assert!(
+                        rx_abort.has_changed().unwrap(),
+                        "room_sync_abort cancellation signal must fire BEFORE SQLite commit"
+                    );
+                    // Simulate a concurrent `upsert_room` inserting `room_raced` right between the
+                    // initial scan and SQLite commit: attempt 0 MUST return `NeedsGuards` without
+                    // deleting either room!
+                    rt.store
+                        .upsert_room(&make_room(room_raced, "Concurrent Upsert Room"))
+                        .unwrap();
+                    saw_pre_commit_attempt_0 = true;
+                } else if attempt == 1 {
+                    // On retry attempt 1: BOTH rooms are STILL in SQLite (attempt 0 rolled back
+                    // untouched!) AND BOTH cancellation signals have ALREADY fired BEFORE commit!
+                    assert!(
+                        rt.store.get_room(room_sync_abort).unwrap().is_some(),
+                        "NeedsGuards must not commit partial deletion of room_sync_abort"
+                    );
+                    assert!(
+                        rt.store.get_room(room_raced).unwrap().is_some(),
+                        "NeedsGuards must not delete unguarded room_raced"
+                    );
+                    assert!(
+                        rx_raced.has_changed().unwrap(),
+                        "room_raced cancellation signal must fire BEFORE retry SQLite commit"
+                    );
+                    saw_pre_commit_attempt_1 = true;
+                }
+            },
         )
         .unwrap();
-        assert_eq!(departed_sync, vec![room_sync_abort]);
+        assert!(saw_pre_commit_attempt_0 && saw_pre_commit_attempt_1);
+        assert_eq!(departed_sync.len(), 2);
+        assert!(departed_sync.contains(&room_sync_abort));
+        assert!(departed_sync.contains(&room_raced));
 
         tokio::time::timeout(std::time::Duration::from_secs(2), mr_task)
             .await

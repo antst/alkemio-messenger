@@ -386,6 +386,17 @@ pub enum OutboxDraftClear {
     IfRev(u64),
 }
 
+/// Result of [`LocalStore::try_sync_rooms_fenced_with_guarded_departures`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardedRoomSyncOutcome {
+    /// Every departing room was covered by `guarded_departures` and the SQLite transaction
+    /// committed; contains the departed [`RoomId`]s removed in this tick.
+    Committed(Vec<RoomId>),
+    /// At least one departing room was absent from `guarded_departures`; the transaction was
+    /// aborted untouched so the caller can acquire pre-commit lifecycle guards and retry.
+    NeedsGuards(Vec<RoomId>),
+}
+
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `alkemio-core`.
 /// Enables instant (<16ms) paint of chat lists, timelines, threads, drafts,
 /// multi-level Space/Forum scopes, and crash-safe optimistic send queues.
@@ -883,13 +894,40 @@ impl LocalStore {
     }
 
     /// Variant of [`LocalStore::sync_rooms_fenced`] returning the departed [`RoomId`]s removed
-    /// during reconciliation so the core engine can immediately invalidate in-flight room-scoped
-    /// operations (e.g. pending read receipts) before any subsequent rejoin.
+    /// during reconciliation.
     pub fn sync_rooms_fenced_with_departed(
         &self,
         joined_rooms: &[RoomSummary],
         reset_fenced_rooms: &HashSet<RoomId>,
     ) -> DomainResult<Vec<RoomId>> {
+        match self.sync_rooms_fenced_inner(joined_rooms, reset_fenced_rooms, None)? {
+            GuardedRoomSyncOutcome::Committed(departed) => Ok(departed),
+            GuardedRoomSyncOutcome::NeedsGuards(_) => {
+                unreachable!("unguarded sync never requests guards")
+            }
+        }
+    }
+
+    /// Atomically reconciles `joined_rooms` ONLY if every departing room currently in SQLite is
+    /// already present in `guarded_departures`. If a concurrent `upsert_room` introduced an
+    /// unguarded departing room after the caller's scan, returns
+    /// [`GuardedRoomSyncOutcome::NeedsGuards`] without modifying or committing SQLite so the
+    /// caller can acquire pre-commit lifecycle guards and retry with zero unguarded deletion gap.
+    pub fn try_sync_rooms_fenced_with_guarded_departures(
+        &self,
+        joined_rooms: &[RoomSummary],
+        reset_fenced_rooms: &HashSet<RoomId>,
+        guarded_departures: &HashSet<RoomId>,
+    ) -> DomainResult<GuardedRoomSyncOutcome> {
+        self.sync_rooms_fenced_inner(joined_rooms, reset_fenced_rooms, Some(guarded_departures))
+    }
+
+    fn sync_rooms_fenced_inner(
+        &self,
+        joined_rooms: &[RoomSummary],
+        reset_fenced_rooms: &HashSet<RoomId>,
+        guarded_departures: Option<&HashSet<RoomId>>,
+    ) -> DomainResult<GuardedRoomSyncOutcome> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
 
@@ -965,6 +1003,21 @@ impl LocalStore {
             }
             map
         };
+
+        if let Some(allowed) = guarded_departures {
+            let mut missing_guards = Vec::new();
+            for id in existing_rows.keys() {
+                if !joined_ids.contains(id)
+                    && let Ok(uuid) = Uuid::parse_str(id)
+                    && !allowed.contains(&RoomId(uuid))
+                {
+                    missing_guards.push(RoomId(uuid));
+                }
+            }
+            if !missing_guards.is_empty() {
+                return Ok(GuardedRoomSyncOutcome::NeedsGuards(missing_guards));
+            }
+        }
 
         let mut departed_rooms = Vec::new();
         for id in existing_rows.keys() {
@@ -1260,7 +1313,7 @@ impl LocalStore {
         if !departed_rooms.is_empty() {
             self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(departed_rooms)
+        Ok(GuardedRoomSyncOutcome::Committed(departed_rooms))
     }
 
     /// Persists known redacted `m.reaction` event IDs (even when their parent relation link
