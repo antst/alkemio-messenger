@@ -5710,49 +5710,105 @@ impl LocalStore {
                     "local store retired by sign-out or shutdown".into(),
                 ));
             }
-            // Fast-path BEFORE writing to disk (Round 18 Finding #5): if another concurrent
-            // download already indexed a live file for this immutable `(mxc_uri, variant)`, reuse
-            // it immediately without consuming any extra disk space (safe even on a full disk).
-            let existing_before_write: Option<PathBuf> = conn
-                .query_row(
-                    "SELECT file_path FROM media_cache WHERE cache_key = ?1",
-                    params![key],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(sql_err)?
-                .map(PathBuf::from)
-                .filter(|p| p.exists());
-            if let Some(existing_path) = existing_before_write {
-                let tx = conn
+
+            // Phase 1: Atomically check for an already-indexed live file INSIDE `BEGIN IMMEDIATE`
+            // BEFORE writing any new blob bytes to disk. Holding SQLite's write lock across the
+            // lookup + `exists()` + `UPDATE WHERE cache_key = ?1 AND file_path = ?3` prevents
+            // concurrent eviction from another store connection from racing between check and use.
+            let pre_write_reuse: DomainResult<Option<(PathBuf, Vec<PathBuf>)>> = (|| {
+                let begin_err = match conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(sql_err)?;
-                tx.execute(
-                    "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1",
-                    params![key, now_ms()],
-                )
-                .map_err(sql_err)?;
-                let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
-                tx.commit().map_err(sql_err)?;
-                (existing_path, None, evicted)
-            } else {
-                if let Err(e) = fs::write(&blob_path, bytes) {
-                    let _ = fs::remove_file(&blob_path);
-                    // Even if another connection won the race and filled the remaining disk space,
-                    // reuse its live indexed file if present instead of surfacing a spurious error.
-                    let raced_existing: Option<PathBuf> = conn
+                {
+                    Ok(tx) => {
+                        let prev: Option<String> = tx
+                            .query_row(
+                                "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                                params![key],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(sql_err)?;
+                        if let Some(existing_str) = prev {
+                            let existing_path = PathBuf::from(&existing_str);
+                            if existing_path.exists() {
+                                let touch_res: rusqlite::Result<Vec<PathBuf>> = (|| {
+                                    let updated = tx.execute(
+                                            "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1 AND file_path = ?3",
+                                            params![key, now_ms(), existing_str],
+                                        )?;
+                                    if updated == 0 {
+                                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                                    }
+                                    let evicted =
+                                        evict_media_lru_sql(&tx, self.media_max_bytes, Some(&key))?;
+                                    tx.commit()?;
+                                    Ok(evicted)
+                                })(
+                                );
+                                return match touch_res {
+                                    Ok(evicted) => Ok(Some((existing_path, evicted))),
+                                    Err(err)
+                                        if is_disk_full_or_readonly_sql_err(&err)
+                                            && !self.is_retired()
+                                            && existing_path.exists() =>
+                                    {
+                                        // Full/read-only disk blocked the best-effort LRU touch,
+                                        // but the cached blob is intact and readable: reuse it.
+                                        Ok(Some((existing_path, Vec::new())))
+                                    }
+                                    Err(err) => Err(sql_err(err)),
+                                };
+                            }
+                        }
+                        // No live indexed row yet; roll back read-only tx and proceed to Phase 2.
+                        return Ok(None);
+                    }
+                    Err(err) => err,
+                };
+                if is_disk_full_or_readonly_sql_err(&begin_err) && !self.is_retired() {
+                    // WAL cannot grow / DB is read-only: fall back to a read-only cache lookup
+                    // so an already-indexed intact blob is still reusable on a full disk.
+                    let existing: Option<PathBuf> = conn
                         .query_row(
                             "SELECT file_path FROM media_cache WHERE cache_key = ?1",
                             params![key],
                             |r| r.get::<_, String>(0),
                         )
                         .optional()
-                        .ok()
-                        .flatten()
+                        .map_err(sql_err)?
                         .map(PathBuf::from)
                         .filter(|p| p.exists());
-                    if let Some(existing_path) = raced_existing {
-                        return Ok(existing_path);
+                    if let Some(existing_path) = existing {
+                        return Ok(Some((existing_path, Vec::new())));
+                    }
+                }
+                Err(sql_err(begin_err))
+            })();
+
+            if let Some((existing_path, evicted)) = pre_write_reuse? {
+                (existing_path, None, evicted)
+            } else {
+                // Phase 2: No live cached file existed -> write our unique immutable blob file and
+                // index it atomically inside `BEGIN IMMEDIATE`.
+                if let Err(e) = fs::write(&blob_path, bytes) {
+                    let _ = fs::remove_file(&blob_path);
+                    // Even if another connection won the race and filled the remaining disk space,
+                    // reuse its live indexed file if present instead of surfacing a spurious error.
+                    if !self.is_retired() {
+                        let raced_existing: Option<PathBuf> = conn
+                            .query_row(
+                                "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                                params![key],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .map(PathBuf::from)
+                            .filter(|p| p.exists());
+                        if let Some(existing_path) = raced_existing {
+                            return Ok(existing_path);
+                        }
                     }
                     return Err(DomainError::Storage(format!(
                         "write cached media file: {e}"
@@ -5773,14 +5829,33 @@ impl LocalStore {
                     if let Some(existing_str) = prev {
                         let existing_path = PathBuf::from(&existing_str);
                         if existing_path.exists() {
-                            tx.execute(
-                                "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1",
-                                params![key, now_ms()],
-                            )
-                            .map_err(sql_err)?;
-                            let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
-                            tx.commit().map_err(sql_err)?;
-                            return Ok((existing_path, Some(blob_path.clone()), evicted));
+                            let touch_res: rusqlite::Result<Vec<PathBuf>> = (|| {
+                                let updated = tx.execute(
+                                    "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1 AND file_path = ?3",
+                                    params![key, now_ms(), existing_str],
+                                )?;
+                                if updated == 0 {
+                                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                                }
+                                let evicted =
+                                    evict_media_lru_sql(&tx, self.media_max_bytes, Some(&key))?;
+                                tx.commit()?;
+                                Ok(evicted)
+                            })(
+                            );
+                            return match touch_res {
+                                Ok(evicted) => {
+                                    Ok((existing_path, Some(blob_path.clone()), evicted))
+                                }
+                                Err(err)
+                                    if is_disk_full_or_readonly_sql_err(&err)
+                                        && !self.is_retired()
+                                        && existing_path.exists() =>
+                                {
+                                    Ok((existing_path, Some(blob_path.clone()), Vec::new()))
+                                }
+                                Err(err) => Err(sql_err(err)),
+                            };
                         }
                     }
                     tx.execute(
@@ -5802,7 +5877,8 @@ impl LocalStore {
                         ],
                     )
                     .map_err(sql_err)?;
-                    let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
+                    let evicted = evict_media_lru_sql(&tx, self.media_max_bytes, Some(&key))
+                        .map_err(sql_err)?;
                     tx.commit().map_err(sql_err)?;
                     Ok((blob_path.clone(), None, evicted))
                 })(
@@ -5831,65 +5907,74 @@ impl LocalStore {
         Ok(published_path)
     }
 
-    fn evict_media_lru_on(
-        &self,
-        conn: &Connection,
-        protected_key: Option<&str>,
-    ) -> DomainResult<Vec<PathBuf>> {
-        let mut total: u64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(size_bytes), 0) FROM media_cache",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(sql_err)? as u64;
-
-        if total <= self.media_max_bytes {
-            return Ok(Vec::new());
-        }
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT cache_key, file_path, size_bytes FROM media_cache ORDER BY last_accessed_ms ASC",
-            )
-            .map_err(sql_err)?;
-
-        let victims: Vec<(String, String, u64)> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? as u64,
-                ))
-            })
-            .map_err(sql_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql_err)?;
-
-        let mut paths_to_unlink = Vec::new();
-        for (key, file_path, size) in victims {
-            if total <= self.media_max_bytes {
-                break;
-            }
-            if protected_key == Some(key.as_str()) {
-                continue;
-            }
-            conn.execute(
-                "DELETE FROM media_cache WHERE cache_key = ?1 AND file_path = ?2",
-                params![key, file_path],
-            )
-            .map_err(sql_err)?;
-            paths_to_unlink.push(PathBuf::from(file_path));
-            total = total.saturating_sub(size);
-        }
-        Ok(paths_to_unlink)
-    }
-
     fn lock(&self) -> DomainResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| DomainError::Storage("sqlite mutex poisoned".into()))
     }
+}
+
+fn is_disk_full_or_readonly_sql_err(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DiskFull
+                    | rusqlite::ErrorCode::SystemIoFailure
+                    | rusqlite::ErrorCode::ReadOnly
+                    | rusqlite::ErrorCode::CannotOpen,
+                ..
+            },
+            _,
+        )
+    )
+}
+
+fn evict_media_lru_sql(
+    conn: &Connection,
+    media_max_bytes: u64,
+    protected_key: Option<&str>,
+) -> rusqlite::Result<Vec<PathBuf>> {
+    let mut total: u64 = conn.query_row(
+        "SELECT COALESCE(SUM(size_bytes), 0) FROM media_cache",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? as u64;
+
+    if total <= media_max_bytes {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT cache_key, file_path, size_bytes FROM media_cache ORDER BY last_accessed_ms ASC",
+    )?;
+
+    let victims: Vec<(String, String, u64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as u64,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut paths_to_unlink = Vec::new();
+    for (key, file_path, size) in victims {
+        if total <= media_max_bytes {
+            break;
+        }
+        if protected_key == Some(key.as_str()) {
+            continue;
+        }
+        conn.execute(
+            "DELETE FROM media_cache WHERE cache_key = ?1 AND file_path = ?2",
+            params![key, file_path],
+        )?;
+        paths_to_unlink.push(PathBuf::from(file_path));
+        total = total.saturating_sub(size);
+    }
+    Ok(paths_to_unlink)
 }
 
 fn list_conversations_on(
@@ -12979,9 +13064,10 @@ mod tests {
             "Sliding Sync room departure must bump room_reset_epoch"
         );
 
-        // Round 18 Finding #5: Even when `media_dir` cannot accept new file writes (simulating
-        // full disk / read-only dir), a duplicate `put_cached_media` for an already-indexed live
-        // file MUST succeed and return the existing path without attempting `fs::write`!
+        // Round 18 Finding #5 & Round 19 Finding #3: Even when BOTH `media_dir` AND SQLite
+        // (`PRAGMA query_only = ON`, returning `SQLITE_READONLY` on any write/WAL commit) refuse
+        // writes, a duplicate `put_cached_media` for an already-indexed intact file MUST still
+        // succeed and return the existing readable path!
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -12994,11 +13080,19 @@ mod tests {
                 fs::Permissions::from_mode(0o555),
             )
             .unwrap();
+            {
+                let conn = replacement_store.lock().unwrap();
+                conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+            }
             let dup_ro_res = replacement_store.put_cached_media(
                 &dup_mxc,
                 MediaVariant::Original,
                 b"immutable-payload",
             );
+            {
+                let conn = replacement_store.lock().unwrap();
+                conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
+            }
             fs::set_permissions(
                 &replacement_store.media_dir,
                 fs::Permissions::from_mode(orig_mode),
@@ -13007,7 +13101,7 @@ mod tests {
             assert_eq!(
                 dup_ro_res.unwrap(),
                 first_path,
-                "duplicate put_cached_media must reuse existing live file before attempting disk write"
+                "duplicate put_cached_media must reuse existing live file even when BOTH media_dir and SQLite reject writes"
             );
         }
 
