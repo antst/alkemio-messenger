@@ -7454,6 +7454,28 @@ final class MessengerStoreTests: XCTestCase {
             expectedMinY: -64.0
         ), "Displaced post-prepend frame must keep pendingHeightRestore armed until settled")
 
+        // Round 38 Finding #2: Native scroll clamp settles restore when the row cannot travel
+        // further toward `expectedMinY` (e.g. 900pt doc, 700pt viewport, row at doc Y 500,
+        // expectedMinY=100, bottom-clamped at maxOffset=200 -> measuredMinY=300).
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+            measuredMinY: 300.0,
+            expectedMinY: 100.0,
+            isAtTopScrollClamp: false,
+            isAtBottomScrollClamp: true
+        ), "Bottom scroll clamp must disarm restore when row cannot move higher")
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+            measuredMinY: 40.0,
+            expectedMinY: 100.0,
+            isAtTopScrollClamp: true,
+            isAtBottomScrollClamp: false
+        ), "Top scroll clamp must disarm restore when row cannot move lower")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+            measuredMinY: 300.0,
+            expectedMinY: 100.0,
+            isAtTopScrollClamp: false,
+            isAtBottomScrollClamp: false
+        ), "Unclamped displaced frame must stay armed until settled")
+
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
         // and a subsequent retry clears SQLite + composer cleanly once storage recovers!

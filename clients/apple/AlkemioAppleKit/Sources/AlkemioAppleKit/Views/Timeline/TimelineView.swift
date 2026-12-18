@@ -49,6 +49,9 @@ public struct TimelineView: View {
         let id: UUID
         let roomId: String
         let startPrependGeneration: UInt64
+        var awaitingInitialAnchor: Bool
+        let startViewportIntentGeneration: UInt64
+        let startUserScrollGeneration: UInt64
     }
 
     private struct PendingHeightRestore: Equatable {
@@ -545,15 +548,33 @@ public struct TimelineView: View {
             .onPreferenceChange(VisibleRowFramePreferenceKey.self) { frames in
                 visibleRowFrames = frames
                 if paginationAnchor == nil,
-                   let activeReq = activePaginationRequest,
+                   var activeReq = activePaginationRequest,
+                   activeReq.awaitingInitialAnchor,
                    activeReq.roomId == room.id
                 {
-                    paginationAnchor = captureVisiblePaginationAnchor(
-                        roomId: room.id,
-                        viewportHeight: viewportHeight,
-                        requestId: activeReq.id,
-                        maxPrependGeneration: activeReq.startPrependGeneration
-                    )
+                    if DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
+                        startViewportIntentGeneration: activeReq.startViewportIntentGeneration,
+                        currentViewportIntentGeneration: viewportIntentGeneration,
+                        startUserScrollGeneration: activeReq.startUserScrollGeneration,
+                        currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
+                        isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
+                    ) {
+                        if let captured = captureVisiblePaginationAnchor(
+                            roomId: room.id,
+                            viewportHeight: viewportHeight,
+                            requestId: activeReq.id,
+                            maxPrependGeneration: activeReq.startPrependGeneration,
+                            startViewportIntentGeneration: activeReq.startViewportIntentGeneration,
+                            startUserScrollGeneration: activeReq.startUserScrollGeneration
+                        ) {
+                            paginationAnchor = captured
+                            activeReq.awaitingInitialAnchor = false
+                            activePaginationRequest = activeReq
+                        }
+                    } else {
+                        activeReq.awaitingInitialAnchor = false
+                        activePaginationRequest = activeReq
+                    }
                 }
                 if var restore = pendingHeightRestore {
                     let isValid = restore.roomId == room.id
@@ -609,13 +630,18 @@ public struct TimelineView: View {
                                     anchor: UnitPoint(x: 0.5, y: reTarget.anchorUnitY)
                                 )
                             }
-                        } else if DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
-                            measuredMinY: measured.minY,
-                            expectedMinY: restore.expectedMinY
-                        ) {
-                            // Restore has settled at the achievable offset with matching dimensions:
-                            // disarm so later keyboard scrolls + viewport resizes are never overridden.
-                            pendingHeightRestore = nil
+                        } else {
+                            let clamp = nativeScrollViewRef.scrollClampState
+                            if DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+                                measuredMinY: measured.minY,
+                                expectedMinY: restore.expectedMinY,
+                                isAtTopScrollClamp: clamp.isAtTop,
+                                isAtBottomScrollClamp: clamp.isAtBottom
+                            ) {
+                                // Restore has settled at the achievable offset (or hit scroll clamp)
+                                // with matching dimensions: disarm so later scrolls/resizes are safe.
+                                pendingHeightRestore = nil
+                            }
                         }
                     }
                 }
@@ -882,7 +908,9 @@ public struct TimelineView: View {
         roomId: String,
         viewportHeight: CGFloat,
         requestId: UUID? = nil,
-        maxPrependGeneration: UInt64? = nil
+        maxPrependGeneration: UInt64? = nil,
+        startViewportIntentGeneration: UInt64? = nil,
+        startUserScrollGeneration: UInt64? = nil
     ) -> PaginationAnchor? {
         // Only select rows that have a real measured frame (`height > 0`, never synthetic
         // `minY = 0, height = 0`). Prefer a visible `.sent` row whose top edge is inside
@@ -923,8 +951,8 @@ public struct TimelineView: View {
             startPrependGeneration: maxPrependGeneration ?? store.paginationPrependGeneration,
             capturedMinY: metrics.minY,
             capturedRowHeight: metrics.height,
-            startViewportIntentGeneration: viewportIntentGeneration,
-            startUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
+            startViewportIntentGeneration: startViewportIntentGeneration ?? viewportIntentGeneration,
+            startUserScrollGeneration: startUserScrollGeneration ?? nativeScrollViewRef.userScrollGeneration
         )
     }
 
@@ -936,17 +964,25 @@ public struct TimelineView: View {
         else { return }
         let requestId = UUID()
         let startGen = store.paginationPrependGeneration
-        activePaginationRequest = ActivePaginationRequest(
-            id: requestId,
-            roomId: roomId,
-            startPrependGeneration: startGen
-        )
+        let startIntentGen = viewportIntentGeneration
+        let startScrollGen = nativeScrollViewRef.userScrollGeneration
         pendingHeightRestore = nil
-        paginationAnchor = captureVisiblePaginationAnchor(
+        let initialAnchor = captureVisiblePaginationAnchor(
             roomId: roomId,
             viewportHeight: viewportHeight,
             requestId: requestId,
-            maxPrependGeneration: startGen
+            maxPrependGeneration: startGen,
+            startViewportIntentGeneration: startIntentGen,
+            startUserScrollGeneration: startScrollGen
+        )
+        paginationAnchor = initialAnchor
+        activePaginationRequest = ActivePaginationRequest(
+            id: requestId,
+            roomId: roomId,
+            startPrependGeneration: startGen,
+            awaitingInitialAnchor: initialAnchor == nil,
+            startViewportIntentGeneration: startIntentGen,
+            startUserScrollGeneration: startScrollGen
         )
         Task {
             defer {
@@ -2431,13 +2467,25 @@ public enum DeferredScrollAdjustmentGuard {
         return !isTopEdgeTarget && abs(measuredRowHeight - usedRowHeight) > 0.5
     }
 
-    /// Returns `true` iff a post-prepend restore has settled at its achievable `expectedMinY` so
-    /// `pendingHeightRestore` can disarm and never override later user scrolling or resizes.
+    /// Returns `true` iff a post-prepend restore has settled at its achievable `expectedMinY`
+    /// (or reached the native scroll view's top/bottom clamp in the direction of `expectedMinY`)
+    /// so `pendingHeightRestore` can disarm and never override later user scrolling or resizes.
     public static func hasHeightRestoreSettled(
         measuredMinY: CGFloat,
-        expectedMinY: CGFloat
+        expectedMinY: CGFloat,
+        isAtTopScrollClamp: Bool = false,
+        isAtBottomScrollClamp: Bool = false
     ) -> Bool {
-        abs(measuredMinY - expectedMinY) <= 4.0
+        if abs(measuredMinY - expectedMinY) <= 4.0 {
+            return true
+        }
+        if measuredMinY > expectedMinY + 4.0 && isAtBottomScrollClamp {
+            return true
+        }
+        if measuredMinY < expectedMinY - 4.0 && isAtTopScrollClamp {
+            return true
+        }
+        return false
     }
 
     /// Returns `true` iff no user scroll, wheel event, or programmatic viewport jump occurred
@@ -2524,7 +2572,9 @@ private final class TimelineNativeScrollViewRef {
                             self.userScrollGeneration &+= 1
                         }
                     } else if event.type == .keyDown,
-                              !(sv.window?.firstResponder is NSTextView),
+                              let responder = sv.window?.firstResponder as? NSView,
+                              responder.isDescendant(of: sv),
+                              !(responder is NSTextView),
                               [49, 115, 116, 119, 121, 125, 126].contains(event.keyCode)
                     {
                         self.userScrollGeneration &+= 1
@@ -2536,6 +2586,20 @@ private final class TimelineNativeScrollViewRef {
     }
 
     var isUserActivelyScrolling: Bool { isLiveScrolling }
+
+    var scrollClampState: (isAtTop: Bool, isAtBottom: Bool) {
+        guard let sv = scrollView, let docView = sv.documentView else {
+            return (false, false)
+        }
+        let clipBounds = sv.contentView.bounds
+        let maxOffset = max(0, docView.bounds.height - clipBounds.height)
+        let y = clipBounds.origin.y
+        if docView.isFlipped {
+            return (isAtTop: y <= 1.0, isAtBottom: y >= maxOffset - 1.0)
+        } else {
+            return (isAtTop: y >= maxOffset - 1.0, isAtBottom: y <= 1.0)
+        }
+    }
 
     deinit {
         for token in liveScrollObservers {
@@ -2581,6 +2645,17 @@ private final class TimelineNativeScrollViewRef {
     var isUserActivelyScrolling: Bool {
         guard let scrollView else { return false }
         return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
+    }
+
+    var scrollClampState: (isAtTop: Bool, isAtBottom: Bool) {
+        guard let sv = scrollView else { return (false, false) }
+        let minOffset = -sv.adjustedContentInset.top
+        let maxOffset = max(
+            minOffset,
+            sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom
+        )
+        let y = sv.contentOffset.y
+        return (isAtTop: y <= minOffset + 1.0, isAtBottom: y >= maxOffset - 1.0)
     }
     #endif
 }
