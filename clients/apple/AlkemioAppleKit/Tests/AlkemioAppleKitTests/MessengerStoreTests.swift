@@ -5975,6 +5975,45 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertFalse(multiReconcileThrew, "Retired target's failure must not fail reconcile when live sibling succeeds")
         XCTAssertTrue(liveSiblingPub.isMuted)
 
+        // Round 26 Finding #1: If `retryPubA.mute()` fails once while `retryPubB.mute()` is held on
+        // an `AsyncGate`, and a concurrent retry `reconcile(targets: [retryPubA], desiredMuted: true)`
+        // succeeds (`retryPubA.isMuted == true`) before `retryPubB` releases and succeeds, the original
+        // batch MUST NOT throw the stale superseded error!
+        let retryPubA = MockMutablePublication()
+        let retryPubB = MockMutablePublication()
+        let retryGateA = AsyncGate()
+        let retryGateB = AsyncGate()
+        retryPubA.muteGate = retryGateA
+        retryPubA.muteErrorAfterGate = FfiError.Network(message: "transient first mute error")
+        retryPubB.muteGate = retryGateB
+        var batchThrewAfterRetry = false
+        let batchTask = Task {
+            do {
+                try await muteSerializer.reconcile(targets: [retryPubA, retryPubB], desiredMuted: true)
+            } catch {
+                batchThrewAfterRetry = true
+            }
+        }
+        await retryGateA.waitUntilEntered()
+        await retryGateB.waitUntilEntered()
+        // Release `retryPubA` so its first attempt fails while `retryPubB` stays gated:
+        retryPubA.muteGate = nil
+        await retryGateA.release()
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        // Clear the transient error and retry `retryPubA` concurrently while `retryPubB` is still gated:
+        retryPubA.muteErrorAfterGate = nil
+        try await muteSerializer.reconcile(targets: [retryPubA], desiredMuted: true)
+        XCTAssertTrue(retryPubA.isMuted)
+        // Now release `retryPubB` (succeeds): original batch MUST complete without throwing!
+        retryPubB.muteGate = nil
+        await retryGateB.release()
+        await batchTask.value
+        XCTAssertFalse(batchThrewAfterRetry, "Superseded transient error must not fail batch after retry succeeded")
+        XCTAssertTrue(retryPubA.isMuted)
+        XCTAssertTrue(retryPubB.isMuted)
+
         // Round 16 & 17 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in
         // flight preserves `enableMic == true` AND passes `enableVideo == false` to `connect(...)`!
         let joinCameraGate = AsyncGate()
