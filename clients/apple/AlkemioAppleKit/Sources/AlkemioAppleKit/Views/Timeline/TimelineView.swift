@@ -33,6 +33,7 @@ public struct TimelineView: View {
     }
 
     private struct PaginationAnchor: Equatable {
+        let requestId: UUID?
         let roomId: String
         let messageId: String
         var startPrependGeneration: UInt64
@@ -471,6 +472,8 @@ public struct TimelineView: View {
                             if let anchor = paginationAnchor,
                                anchor.roomId == room.id,
                                anchor.messageId == row.id,
+                               !anchor.appliedIntermediatePrepend,
+                               pendingPixelCorrection == nil,
                                store.paginationPrependGeneration == anchor.startPrependGeneration,
                                store.timeline.contains(where: { $0.id == row.id })
                             {
@@ -597,8 +600,9 @@ public struct TimelineView: View {
                 if store.isLoadingHistory {
                     // Intermediate event-first prepend while `hydrateRoomHistory` is still in
                     // flight: keep `paginationAnchor` armed for the expanded-window commit!
+                    // Keep `prePrependContentHeight` untouched until `applyPendingPixelCorrectionIfReady`
+                    // actually applies a layout-settled adjustment so telescoping deltas stay exact.
                     anchor.startPrependGeneration = newPrependGen
-                    anchor.prePrependContentHeight = nativeScrollViewRef.currentContentHeight
                     anchor.appliedIntermediatePrepend = true
                     paginationAnchor = anchor
                 } else {
@@ -754,7 +758,10 @@ public struct TimelineView: View {
         }
     }
 
-    private func captureVisiblePaginationAnchor(roomId: String) -> PaginationAnchor? {
+    private func captureVisiblePaginationAnchor(
+        roomId: String,
+        requestId: UUID? = nil
+    ) -> PaginationAnchor? {
         // Prefer a visible `.sent` row that fits naturally inside the viewport so a leading
         // local-echo confirmation cannot invalidate the anchor ID.
         let sentNaturalFitRow = store.timeline.first { item in
@@ -798,6 +805,7 @@ public struct TimelineView: View {
             ? 0.0
             : (metrics.minY / denominator)
         return PaginationAnchor(
+            requestId: requestId,
             roomId: roomId,
             messageId: candidateRow.id,
             startPrependGeneration: store.paginationPrependGeneration,
@@ -815,13 +823,15 @@ public struct TimelineView: View {
               store.historyNextBatch != nil,
               !store.isLoadingHistory
         else { return }
-        paginationAnchor = captureVisiblePaginationAnchor(roomId: roomId)
+        let requestId = UUID()
+        paginationAnchor = captureVisiblePaginationAnchor(roomId: roomId, requestId: requestId)
         Task {
             await store.hydrateRoomHistory(
                 roomId: roomId,
                 paginateOlder: true
             )
-            if paginationAnchor?.roomId == roomId,
+            if paginationAnchor?.requestId == requestId,
+               paginationAnchor?.roomId == roomId,
                paginationAnchor?.startPrependGeneration == store.paginationPrependGeneration
             {
                 paginationAnchor = nil
@@ -857,6 +867,11 @@ public struct TimelineView: View {
             // Confirmed post-prepend layout measurement for the anchor row with zero
             // competing `proxy.scrollTo(.top)` in flight: apply exact residual delta once.
             pendingPixelCorrection = nil
+            if let curHeight = nativeScrollViewRef.currentContentHeight,
+               paginationAnchor?.roomId == roomId
+            {
+                paginationAnchor?.prePrependContentHeight = curHeight
+            }
             nativeScrollViewRef.adjustVerticalOffset(
                 forDesiredMinY: pending.desiredMinY,
                 currentAnchorMinY: measured.minY
@@ -876,6 +891,9 @@ public struct TimelineView: View {
             // anchor re-enters the viewport and snaps to `desiredMinY` on the next pass.
             pending.prePrependContentHeight = curHeight
             pendingPixelCorrection = pending
+            if paginationAnchor?.roomId == roomId {
+                paginationAnchor?.prePrependContentHeight = curHeight
+            }
             nativeScrollViewRef.adjustVerticalOffset(
                 forDesiredMinY: 0,
                 currentAnchorMinY: curHeight - preHeight

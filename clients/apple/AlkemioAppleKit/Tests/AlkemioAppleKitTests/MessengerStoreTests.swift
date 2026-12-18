@@ -7992,6 +7992,81 @@ final class MessengerStoreTests: XCTestCase {
             "Prefix swap [echo, A, B] -> [older, A, B, confirmed] must advance paginationPrependGeneration"
         )
 
+        // Round 26 Finding #1: `[pinned, A, B] -> [pinned, older, A, B]` keeps `pinned` at index 0
+        // (`0 -> 0`) while `A` shifts `1 -> 2`; MUST advance `paginationPrependGeneration`!
+        // Meanwhile `[pinned, A, B] -> [pinned, A, B, C]` (tail append) MUST NOT advance it.
+        let pinnedOldItem = FfiTimelineItem(
+            id: "pinned-0",
+            matrixEventId: "$pinned-0",
+            roomId: "room-a",
+            senderId: "@alice:alkem.io",
+            senderName: "Alice",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 1,
+            bodyPlain: "Pinned search hit at index 0",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let midOlderItem = FfiTimelineItem(
+            id: "mid-older-1",
+            matrixEventId: "$mid-older-1",
+            roomId: "room-a",
+            senderId: "@alice:alkem.io",
+            senderName: "Alice",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 3,
+            bodyPlain: "Older row inserted between pinned and A",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.timelines["room-a"] = [pinnedOldItem] + baseRows
+        store.refreshCachedTimeline(for: "room-a")
+        let genBeforePinnedAppend = store.paginationPrependGeneration
+        mockClient.timelines["room-a"] = [pinnedOldItem] + baseRows + [tailConfirmedItem]
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            genBeforePinnedAppend,
+            "Tail append [pinned, A, B] -> [pinned, A, B, C] must NOT advance paginationPrependGeneration"
+        )
+        mockClient.timelines["room-a"] = [pinnedOldItem, midOlderItem] + baseRows + [tailConfirmedItem]
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            genBeforePinnedAppend + 1,
+            "Insert behind pinned [pinned, A, B] -> [pinned, older, A, B] must advance paginationPrependGeneration"
+        )
+
         // Round 23 Finding #1:
         // (a) `subscribeEvents` throwing in `bootstrap()` must NOT call `restoreSession()` or `startSync()`.
         let subFailClient = MockAlkemioClient()

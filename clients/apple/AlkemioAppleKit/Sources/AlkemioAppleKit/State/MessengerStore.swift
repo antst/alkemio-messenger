@@ -1734,16 +1734,19 @@ public final class MessengerStore {
         for (idx, item) in updated.enumerated() {
             updatedIndexById[item.id] = idx
         }
+        var sawSurviving = false
         for (oldIdx, oldItem) in oldTimeline.enumerated() {
             if let newIdx = updatedIndexById[oldItem.id] {
+                sawSurviving = true
                 let prefixChanged = newIdx > oldIdx
-                    || (newIdx > 0 && zip(oldTimeline[..<oldIdx], updated[..<newIdx]).contains { $0.id != $1.id })
+                    || (newIdx > 0 && oldIdx == newIdx && zip(oldTimeline[..<oldIdx], updated[..<newIdx]).contains { $0.id != $1.id })
                 if prefixChanged {
                     paginationPrependGeneration &+= 1
+                    return
                 }
-                return
             }
         }
+        if sawSurviving { return }
         if updated.count > oldTimeline.count,
            let oldFirst = oldTimeline.first,
            let newFirst = updated.first,
