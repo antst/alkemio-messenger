@@ -39,6 +39,7 @@ public struct TimelineView: View {
         let capturedMinY: CGFloat
         let anchorUnitY: CGFloat
         let needsPixelOffsetCorrection: Bool
+        let prePrependContentHeight: CGFloat?
         let startViewportIntentGeneration: UInt64
         let startUserScrollGeneration: UInt64
     }
@@ -515,55 +516,7 @@ public struct TimelineView: View {
             )
             .onPreferenceChange(VisibleRowFramePreferenceKey.self) { frames in
                 visibleRowFrames = frames
-                if var pending = pendingPixelCorrection {
-                    let guardStillValid = store.scrollToMessageId == nil
-                        && pending.guardToken.shouldApply(
-                            currentRoomId: store.selectedRoomId,
-                            currentSessionEpoch: store.sessionEpoch,
-                            currentScrollView: nativeScrollViewRef.scrollView,
-                            currentViewportIntentGeneration: viewportIntentGeneration,
-                            currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
-                            isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
-                        )
-                    if pending.roomId != room.id
-                        || store.timeline.first?.id != pending.expectedTimelineFirstId
-                        || !guardStillValid
-                    {
-                        pendingPixelCorrection = nil
-                    } else if let measured = frames[pending.anchorMessageId],
-                              DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-                                  measuredTimelineFirstId: measured.timelineFirstId,
-                                  expectedTimelineFirstId: pending.expectedTimelineFirstId
-                              )
-                    {
-                        // Confirmed post-prepend layout measurement for the anchor row with zero
-                        // competing `proxy.scrollTo(.top)` in flight: apply exact residual delta once.
-                        pendingPixelCorrection = nil
-                        nativeScrollViewRef.adjustVerticalOffset(
-                            forDesiredMinY: pending.desiredMinY,
-                            currentAnchorMinY: measured.minY
-                        )
-                    } else if frames.values.contains(where: {
-                        DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-                            measuredTimelineFirstId: $0.timelineFirstId,
-                            expectedTimelineFirstId: pending.expectedTimelineFirstId
-                        )
-                    }),
-                    let preHeight = pending.prePrependContentHeight,
-                    let curHeight = nativeScrollViewRef.currentContentHeight,
-                    curHeight > preHeight + 0.5
-                    {
-                        // Prepend pushed the anchor off-screen: scroll down by the prepended
-                        // content-height delta so the anchor re-enters the viewport and snaps
-                        // to `desiredMinY` on the next layout pass.
-                        pending.prePrependContentHeight = curHeight
-                        pendingPixelCorrection = pending
-                        nativeScrollViewRef.adjustVerticalOffset(
-                            forDesiredMinY: 0,
-                            currentAnchorMinY: curHeight - preHeight
-                        )
-                    }
-                }
+                applyPendingPixelCorrectionIfReady(roomId: room.id, frames: frames)
                 if let anchor = paginationAnchor,
                    anchor.roomId == room.id,
                    store.timeline.first?.id == anchor.initialFirstMessageId,
@@ -626,7 +579,7 @@ public struct TimelineView: View {
                         anchorMessageId: anchor.messageId,
                         expectedTimelineFirstId: newFirstId,
                         desiredMinY: anchor.capturedMinY,
-                        prePrependContentHeight: nativeScrollViewRef.currentContentHeight,
+                        prePrependContentHeight: anchor.prePrependContentHeight,
                         guardToken: DeferredScrollAdjustmentGuard(
                             expectedRoomId: room.id,
                             expectedSessionEpoch: store.sessionEpoch,
@@ -635,6 +588,7 @@ public struct TimelineView: View {
                             expectedUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
                         )
                     )
+                    applyPendingPixelCorrectionIfReady(roomId: room.id, frames: visibleRowFrames)
                 } else {
                     var tx = Transaction()
                     tx.disablesAnimations = true
@@ -807,6 +761,7 @@ public struct TimelineView: View {
                 capturedMinY: metrics.minY,
                 anchorUnitY: unitY,
                 needsPixelOffsetCorrection: hasZeroDenominator && abs(metrics.minY) > 0.5,
+                prePrependContentHeight: nativeScrollViewRef.currentContentHeight,
                 startViewportIntentGeneration: viewportIntentGeneration,
                 startUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
             )
@@ -823,6 +778,60 @@ public struct TimelineView: View {
             {
                 paginationAnchor = nil
             }
+        }
+    }
+
+    private func applyPendingPixelCorrectionIfReady(
+        roomId: String,
+        frames: [String: RowFrameMetrics]
+    ) {
+        guard var pending = pendingPixelCorrection else { return }
+        let guardStillValid = store.scrollToMessageId == nil
+            && pending.guardToken.shouldApply(
+                currentRoomId: store.selectedRoomId,
+                currentSessionEpoch: store.sessionEpoch,
+                currentScrollView: nativeScrollViewRef.scrollView,
+                currentViewportIntentGeneration: viewportIntentGeneration,
+                currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
+                isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
+            )
+        if pending.roomId != roomId
+            || store.timeline.first?.id != pending.expectedTimelineFirstId
+            || !guardStillValid
+        {
+            pendingPixelCorrection = nil
+        } else if let measured = frames[pending.anchorMessageId],
+                  DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
+                      measuredTimelineFirstId: measured.timelineFirstId,
+                      expectedTimelineFirstId: pending.expectedTimelineFirstId
+                  )
+        {
+            // Confirmed post-prepend layout measurement for the anchor row with zero
+            // competing `proxy.scrollTo(.top)` in flight: apply exact residual delta once.
+            pendingPixelCorrection = nil
+            nativeScrollViewRef.adjustVerticalOffset(
+                forDesiredMinY: pending.desiredMinY,
+                currentAnchorMinY: measured.minY
+            )
+        } else if frames.values.contains(where: {
+            DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
+                measuredTimelineFirstId: $0.timelineFirstId,
+                expectedTimelineFirstId: pending.expectedTimelineFirstId
+            )
+        }),
+        let preHeight = pending.prePrependContentHeight,
+        let curHeight = nativeScrollViewRef.currentContentHeight,
+        curHeight > preHeight + 0.5
+        {
+            // Prepend pushed the anchor off-screen: scroll down by the prepended
+            // content-height delta (from the pre-pagination baseline height) so the
+            // anchor re-enters the viewport and snaps to `desiredMinY` on the next pass.
+            pending.prePrependContentHeight = curHeight
+            pendingPixelCorrection = pending
+            nativeScrollViewRef.adjustVerticalOffset(
+                forDesiredMinY: 0,
+                currentAnchorMinY: curHeight - preHeight
+            )
         }
     }
 
