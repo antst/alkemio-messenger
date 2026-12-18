@@ -7590,50 +7590,23 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertNil(mockClient.savedDrafts["room-a"], "Orphaned caption must be cleared from SQLite")
 
-        // Round 16 Finding #6: `hasSettledAtTopAlignment` requires a real native scroll-view
-        // bounds change + vertical origin movement (rejecting pre-`scrollTo` prepend frames and
-        // 0px bounds notifications) AND rejects negative clipped rows (`-20`) or unaligned rows.
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
-            currentAnchorMinY: 8.0,
-            preScrollOriginY: 0.0,
-            currentOriginY: 0.0,
-            preScrollBoundsGeneration: 4,
-            currentBoundsGeneration: 4
-        ), "Pre-scrollTo prepend frame with unchanged bounds generation must be rejected")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
-            currentAnchorMinY: 8.0,
-            preScrollOriginY: 0.0,
-            currentOriginY: 0.0,
-            preScrollBoundsGeneration: 4,
-            currentBoundsGeneration: 5
-        ), "Zero-movement bounds notification must be rejected")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
-            currentAnchorMinY: -20.0,
-            preScrollOriginY: 0.0,
-            currentOriginY: 300.0,
-            preScrollBoundsGeneration: 4,
-            currentBoundsGeneration: 5
+        // Round 16 Finding #5: `hasMeasuredPostPrependFrame` accepts ONLY measurements emitted by
+        // the post-prepend layout pass matching `expectedTimelineFirstId` (no competing `scrollTo`).
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
+            measuredTimelineFirstId: "old-first",
+            expectedTimelineFirstId: "new-first"
         ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
-            currentAnchorMinY: 500.0,
-            preScrollOriginY: 0.0,
-            currentOriginY: 300.0,
-            preScrollBoundsGeneration: 4,
-            currentBoundsGeneration: 5
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
+            measuredTimelineFirstId: nil,
+            expectedTimelineFirstId: "new-first"
         ))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
-            currentAnchorMinY: 0.0,
-            preScrollOriginY: 0.0,
-            currentOriginY: 300.0,
-            preScrollBoundsGeneration: 4,
-            currentBoundsGeneration: 5
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
+            measuredTimelineFirstId: "new-first",
+            expectedTimelineFirstId: nil
         ))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
-            currentAnchorMinY: 12.0,
-            preScrollOriginY: 0.0,
-            currentOriginY: 300.0,
-            preScrollBoundsGeneration: 4,
-            currentBoundsGeneration: 5
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
+            measuredTimelineFirstId: "new-first",
+            expectedTimelineFirstId: "new-first"
         ))
 
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
