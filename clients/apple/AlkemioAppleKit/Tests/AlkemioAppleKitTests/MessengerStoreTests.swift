@@ -7424,14 +7424,6 @@ final class MessengerStoreTests: XCTestCase {
             usedViewportHeight: 600,
             currentViewportHeight: 600
         ))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-            isTopEdgeTarget: true,
-            usedRowHeight: 80,
-            measuredRowHeight: 80,
-            usedViewportHeight: 600,
-            currentViewportHeight: 600,
-            didConfirmEchoHandoff: true
-        ), "Round 52 Finding #2: Confirmed-echo handoff must retarget even when row and viewport dimensions are unchanged")
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
             isTopEdgeTarget: false,
             usedRowHeight: 0,
@@ -8296,29 +8288,41 @@ final class MessengerStoreTests: XCTestCase {
             ["older"]
         )
 
-        // Round 51 Finding #1: `resolveSurvivingAnchorMessageId` follows a pending local echo
-        // anchor to its confirmed server ID via `localEchoId`, returns direct IDs unchanged, and
-        // returns `nil` when genuinely absent.
-        XCTAssertEqual(
-            DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
-                "localEcho",
-                in: [rowOlder, rowConfirmedEcho]
-            ),
-            "confirmedEcho",
-            "Confirmed local-echo anchor must resolve to confirmed server row ID"
+        // Round 53: Pagination anchors are restricted strictly to server-confirmed `.sent` rows
+        // (never ephemeral `.localEcho` or `.failed` rows).
+        let rowFailed = FfiTimelineItem(
+            id: "failed-row",
+            matrixEventId: "",
+            roomId: "room-a",
+            senderId: "actor-me",
+            senderName: "Me",
+            timestampMs: 400,
+            bodyPlain: "Failed",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .failed
         )
-        XCTAssertEqual(
-            DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
-                "older",
-                in: [rowOlder, rowConfirmedEcho]
-            ),
-            "older"
+        XCTAssertTrue(
+            DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowOlder),
+            "Server-confirmed .sent row must be eligible as a pagination anchor"
         )
-        XCTAssertNil(
-            DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
-                "missing-id",
-                in: [rowOlder, rowConfirmedEcho]
-            )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowLocalEcho),
+            "Unconfirmed .localEcho row must NOT be eligible as a pagination anchor"
+        )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowFailed),
+            ".failed row must NOT be eligible as a pagination anchor"
         )
 
         // Round 46/47/48: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)

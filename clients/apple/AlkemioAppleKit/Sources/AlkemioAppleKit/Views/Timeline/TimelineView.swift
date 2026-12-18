@@ -36,7 +36,7 @@ public struct TimelineView: View {
     private struct PaginationAnchor: Equatable {
         let requestId: UUID?
         let roomId: String
-        var messageId: String
+        let messageId: String
         var startPrependGeneration: UInt64
         var capturedMinY: CGFloat
         var capturedRowHeight: CGFloat
@@ -44,7 +44,6 @@ public struct TimelineView: View {
         let startUserScrollGeneration: UInt64
         var expectedRestoreGeneration: UInt64? = nil
         var expectedQualifyingRowIds: Set<String> = []
-        var didRebindConfirmedEcho: Bool = false
     }
 
     private struct ActivePaginationRequest: Equatable {
@@ -60,7 +59,7 @@ public struct TimelineView: View {
     private struct PendingHeightRestore: Equatable {
         let requestId: UUID?
         let roomId: String
-        var messageId: String
+        let messageId: String
         let qualifyingRowIds: Set<String>
         let expectedPrependGeneration: UInt64
         var isTopEdgeTarget: Bool
@@ -71,7 +70,6 @@ public struct TimelineView: View {
         let expectedSessionEpoch: UInt64
         let expectedViewportIntentGeneration: UInt64
         let expectedUserScrollGeneration: UInt64
-        var needsRetargetForConfirmedId: Bool = false
     }
 
     private struct VisibleRowFramePreferenceKey: PreferenceKey {
@@ -595,10 +593,6 @@ public struct TimelineView: View {
                     }
                 }
                 if var restore = pendingHeightRestore {
-                    let resolvedRestoreId = DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
-                        restore.messageId,
-                        in: store.timeline
-                    )
                     let isValid = restore.roomId == room.id
                         && store.selectedRoomId == room.id
                         && store.sessionEpoch == restore.expectedSessionEpoch
@@ -611,79 +605,32 @@ public struct TimelineView: View {
                             currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
                             isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                         )
-                        && resolvedRestoreId != nil
+                        && store.timeline.contains(where: { $0.id == restore.messageId })
                         && store.timeline.contains(where: { restore.qualifyingRowIds.contains($0.id) })
                     if !isValid {
                         pendingHeightRestore = nil
-                    } else if let resolvedRestoreId {
-                        if restore.messageId != resolvedRestoreId {
-                            restore.messageId = resolvedRestoreId
-                            restore.needsRetargetForConfirmedId = true
-                            pendingHeightRestore = restore
-                        }
-                        if let measured = frames[resolvedRestoreId],
-                           measured.prependGeneration == restore.expectedPrependGeneration,
-                           measured.height > 0
-                        {
-                            if DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-                                isTopEdgeTarget: restore.isTopEdgeTarget,
-                                usedRowHeight: restore.usedRowHeight,
-                                measuredRowHeight: measured.height,
-                                usedViewportHeight: restore.usedViewportHeight,
-                                currentViewportHeight: measured.viewportHeight,
-                                didConfirmEchoHandoff: restore.needsRetargetForConfirmedId
-                            ) {
-                                let reTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-                                    rowId: resolvedRestoreId,
-                                    rowMinY: restore.desiredMinY,
-                                    rowHeight: measured.height,
-                                    viewportHeight: measured.viewportHeight
-                                )
-                                restore.isTopEdgeTarget =
-                                    reTarget.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(resolvedRestoreId)
-                                restore.expectedMinY = reTarget.expectedMinY
-                                restore.usedRowHeight = measured.height
-                                restore.usedViewportHeight = measured.viewportHeight
-                                restore.needsRetargetForConfirmedId = false
-                                pendingHeightRestore = restore
-                                var tx = Transaction()
-                                tx.disablesAnimations = true
-                                withTransaction(tx) {
-                                    proxy.scrollTo(
-                                        reTarget.scrollTargetId,
-                                        anchor: UnitPoint(x: 0.5, y: reTarget.anchorUnitY)
-                                    )
-                                }
-                            } else {
-                                let clamp = nativeScrollViewRef.scrollClampState
-                                if DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
-                                    measuredMinY: measured.minY,
-                                    expectedMinY: restore.expectedMinY,
-                                    isAtTopScrollClamp: clamp.isAtTop,
-                                    isAtBottomScrollClamp: clamp.isAtBottom
-                                ) {
-                                    // Restore has settled at the achievable offset (or hit scroll clamp)
-                                    // with matching dimensions: disarm so later scrolls/resizes are safe.
-                                    pendingHeightRestore = nil
-                                }
-                            }
-                        } else if restore.needsRetargetForConfirmedId {
-                            // Confirmed echo reordered off-screen: retarget immediately using the
-                            // last known row height so SwiftUI brings `resolvedRestoreId` back.
-                            let effectiveViewportHeight = viewportHeight > 2
-                                ? viewportHeight
-                                : restore.usedViewportHeight
+                    } else if let measured = frames[restore.messageId],
+                              measured.prependGeneration == restore.expectedPrependGeneration,
+                              measured.height > 0
+                    {
+                        if DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+                            isTopEdgeTarget: restore.isTopEdgeTarget,
+                            usedRowHeight: restore.usedRowHeight,
+                            measuredRowHeight: measured.height,
+                            usedViewportHeight: restore.usedViewportHeight,
+                            currentViewportHeight: measured.viewportHeight
+                        ) {
                             let reTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-                                rowId: resolvedRestoreId,
+                                rowId: restore.messageId,
                                 rowMinY: restore.desiredMinY,
-                                rowHeight: restore.usedRowHeight,
-                                viewportHeight: effectiveViewportHeight
+                                rowHeight: measured.height,
+                                viewportHeight: measured.viewportHeight
                             )
                             restore.isTopEdgeTarget =
-                                reTarget.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(resolvedRestoreId)
+                                reTarget.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(restore.messageId)
                             restore.expectedMinY = reTarget.expectedMinY
-                            restore.usedViewportHeight = effectiveViewportHeight
-                            restore.needsRetargetForConfirmedId = false
+                            restore.usedRowHeight = measured.height
+                            restore.usedViewportHeight = measured.viewportHeight
                             pendingHeightRestore = restore
                             var tx = Transaction()
                             tx.disablesAnimations = true
@@ -693,45 +640,44 @@ public struct TimelineView: View {
                                     anchor: UnitPoint(x: 0.5, y: reTarget.anchorUnitY)
                                 )
                             }
+                        } else {
+                            let clamp = nativeScrollViewRef.scrollClampState
+                            if DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+                                measuredMinY: measured.minY,
+                                expectedMinY: restore.expectedMinY,
+                                isAtTopScrollClamp: clamp.isAtTop,
+                                isAtBottomScrollClamp: clamp.isAtBottom
+                            ) {
+                                // Restore has settled at the achievable offset (or hit scroll clamp)
+                                // with matching dimensions: disarm so later scrolls/resizes are safe.
+                                pendingHeightRestore = nil
+                            }
                         }
                     }
                 }
                 if var anchor = paginationAnchor,
                    anchor.roomId == room.id,
                    anchor.expectedRestoreGeneration == nil,
-                   let resolvedAnchorId = DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
-                       anchor.messageId,
-                       in: store.timeline
-                   )
+                   let currentMetrics = frames[anchor.messageId],
+                   currentMetrics.prependGeneration == anchor.startPrependGeneration
                 {
-                    if anchor.messageId != resolvedAnchorId {
-                        anchor.messageId = resolvedAnchorId
-                        anchor.didRebindConfirmedEcho = true
-                        paginationAnchor = anchor
-                    }
-                    if let currentMetrics = frames[resolvedAnchorId],
-                       currentMetrics.prependGeneration == anchor.startPrependGeneration
-                    {
-                        if !anchor.didRebindConfirmedEcho,
-                           abs(currentMetrics.minY - anchor.capturedMinY) > 12
-                        {
-                            // Reader scrolled before the older page prepended: cancel restore.
-                            paginationAnchor = nil
-                            if let activeReq = activePaginationRequest, activeReq.roomId == room.id {
-                                activePaginationRequest?.wasCanceled = true
-                                activePaginationRequest?.awaitingInitialAnchor = false
-                                if pendingHeightRestore?.requestId == activeReq.id {
-                                    pendingHeightRestore = nil
-                                }
+                    if abs(currentMetrics.minY - anchor.capturedMinY) > 12 {
+                        // Reader scrolled before the older page prepended: cancel restore.
+                        paginationAnchor = nil
+                        if let activeReq = activePaginationRequest, activeReq.roomId == room.id {
+                            activePaginationRequest?.wasCanceled = true
+                            activePaginationRequest?.awaitingInitialAnchor = false
+                            if pendingHeightRestore?.requestId == activeReq.id {
+                                pendingHeightRestore = nil
                             }
-                            viewportIntentGeneration &+= 1
-                        } else if currentMetrics.height > 0 {
-                            // Track live row height changes (e.g. reaction/edit growth while fetch is
-                            // in flight) so restore-time anchor resolution stays 0.0pt accurate even
-                            // if the prepend pushes the row off-screen.
-                            anchor.capturedRowHeight = currentMetrics.height
-                            paginationAnchor = anchor
                         }
+                        viewportIntentGeneration &+= 1
+                    } else if currentMetrics.height > 0 {
+                        // Track live row height changes (e.g. reaction/edit growth while fetch is
+                        // in flight) so restore-time anchor resolution stays 0.0pt accurate even
+                        // if the prepend pushes the row off-screen.
+                        anchor.capturedRowHeight = currentMetrics.height
+                        paginationAnchor = anchor
                     }
                 }
             }
@@ -779,10 +725,7 @@ public struct TimelineView: View {
                           qualifyingRowIds: anchor.expectedQualifyingRowIds,
                           currentTimelineIds: currentTimelineIds
                       ),
-                      let resolvedAnchorId = DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
-                          anchor.messageId,
-                          in: store.timeline
-                      )
+                      currentTimelineIds.contains(anchor.messageId)
                 else {
                     pendingHeightRestore = nil
                     if paginationAnchor?.expectedRestoreGeneration != nil {
@@ -808,20 +751,20 @@ public struct TimelineView: View {
                     pendingHeightRestore = nil
                     return
                 }
-                let measuredHeight = visibleRowFrames[resolvedAnchorId]?.height
+                let measuredHeight = visibleRowFrames[anchor.messageId]?.height
                 let currentRowHeight = (measuredHeight ?? 0) > 0 ? measuredHeight! : anchor.capturedRowHeight
                 let target = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-                    rowId: resolvedAnchorId,
+                    rowId: anchor.messageId,
                     rowMinY: anchor.capturedMinY,
                     rowHeight: currentRowHeight,
                     viewportHeight: viewportHeight
                 )
                 if currentRowHeight > 0 {
-                    let isTopEdgeTarget = target.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(resolvedAnchorId)
+                    let isTopEdgeTarget = target.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(anchor.messageId)
                     pendingHeightRestore = PendingHeightRestore(
                         requestId: anchor.requestId,
                         roomId: room.id,
-                        messageId: resolvedAnchorId,
+                        messageId: anchor.messageId,
                         qualifyingRowIds: anchor.expectedQualifyingRowIds,
                         expectedPrependGeneration: store.paginationPrependGeneration,
                         isTopEdgeTarget: isTopEdgeTarget,
@@ -1000,10 +943,10 @@ public struct TimelineView: View {
             else { return false }
             return true
         }
-        let candidateRow = store.timeline.first { $0.sendState == .sent && hasTopEdgeInViewport($0) }
-            ?? store.timeline.first { hasTopEdgeInViewport($0) }
-            ?? store.timeline.first { $0.sendState == .sent && hasMeasuredFrame($0) }
-            ?? store.timeline.first { hasMeasuredFrame($0) }
+        // Restrict anchors strictly to server-confirmed `.sent` rows (immutable server ID and
+        // server timestamp; never an ephemeral `.localEcho` or `.failed` row).
+        let candidateRow = store.timeline.first { DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor($0) && hasTopEdgeInViewport($0) }
+            ?? store.timeline.first { DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor($0) && hasMeasuredFrame($0) }
         guard let candidateRow,
               let metrics = visibleRowFrames[candidateRow.id],
               isEligibleMeasuredFrame(metrics)
@@ -2537,22 +2480,22 @@ public enum DeferredScrollAdjustmentGuard {
         return TimelineScrollAnchorTarget(scrollTargetId: rowId, anchorUnitY: 0, expectedMinY: 0)
     }
 
+    /// Returns `true` iff `item` is eligible as a pagination scroll anchor. Strictly requires
+    /// server-confirmed `.sent` rows whose ID and ordering are immutable across confirmation.
+    public static func isEligiblePaginationAnchor(_ item: FfiTimelineItem) -> Bool {
+        item.sendState == .sent
+    }
+
     /// Returns `true` iff an anchor target should be re-resolved with a pure `proxy.scrollTo`
-    /// after the post-prepend layout pass reports a changed row or viewport height, OR when a
-    /// pending local-echo anchor confirmed and needs retargeting to its new server ID. Top-edge
-    /// anchors are invariant to row height growth and only re-resolve on viewport height changes
-    /// or confirmed-echo handoff.
+    /// after the post-prepend layout pass reports a changed row or viewport height. Top-edge
+    /// anchors are invariant to row height growth and only re-resolve on viewport height changes.
     public static func shouldReResolveAnchorForHeightChange(
         isTopEdgeTarget: Bool,
         usedRowHeight: CGFloat,
         measuredRowHeight: CGFloat,
         usedViewportHeight: CGFloat,
-        currentViewportHeight: CGFloat,
-        didConfirmEchoHandoff: Bool = false
+        currentViewportHeight: CGFloat
     ) -> Bool {
-        if didConfirmEchoHandoff {
-            return measuredRowHeight > 0 && currentViewportHeight > 2
-        }
         guard usedRowHeight > 0,
               measuredRowHeight > 0,
               usedViewportHeight > 2,
@@ -2583,19 +2526,6 @@ public enum DeferredScrollAdjustmentGuard {
             return true
         }
         return false
-    }
-
-    /// Resolves a captured anchor ID against `timeline`: returns `anchorMessageId` if still
-    /// present, or the confirmed row's `id` if the captured anchor was a local echo that
-    /// confirmed (`item.localEchoId == anchorMessageId`).
-    public static func resolveSurvivingAnchorMessageId(
-        _ anchorMessageId: String,
-        in timeline: [FfiTimelineItem]
-    ) -> String? {
-        if timeline.contains(where: { $0.id == anchorMessageId }) {
-            return anchorMessageId
-        }
-        return timeline.first(where: { $0.localEchoId == anchorMessageId })?.id
     }
 
     /// Returns `true` iff `.onChange(of: store.paginationRestoreGeneration)` should fire the
