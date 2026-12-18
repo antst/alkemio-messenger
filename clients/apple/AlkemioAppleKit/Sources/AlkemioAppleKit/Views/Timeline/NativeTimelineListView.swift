@@ -1250,7 +1250,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         targetY,
                         animated: true,
                         isTailFollow: true,
-                        pendingReadReceipt: shouldMarkReadAfterScroll
+                        pendingReadReceipt: shouldMarkReadAfterScroll || newParent.unreadCount > 0
                     ) { [weak self] in
                         guard let self,
                               (shouldMarkReadAfterScroll || self.parent.unreadCount > 0),
@@ -2025,7 +2025,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                     self?.scrollToBottom(
                                         animated: true,
                                         isTailFollow: true,
-                                        pendingReadReceipt: shouldMarkReadAfterScroll
+                                        pendingReadReceipt: shouldMarkReadAfterScroll || newParent.unreadCount > 0
                                     ) { [weak self] settled in
                                         guard let self,
                                               settled,

@@ -9209,11 +9209,57 @@ final class MessengerStoreTests: XCTestCase {
         await readGate.release()
         await stalledReadTask.value
 
-        // Round 68 Finding #3: VC conversation reset bumps roomLifetimeEpoch and cancels any
-        // queued `setMarkedUnread` mutation so it cannot apply to the replacement conversation.
+        // Round 69 Finding #2: An older `setMarkedUnread(..., false)` waiting behind an in-flight
+        // local write is aborted if a newer `setMarkedUnread(..., true)` bumps `manualUnreadEpoch`.
+        let olderReadGate = AsyncGate()
+        mockClient.setRoomMarkedUnreadFalseGate = olderReadGate
+        mockClient.markRoomAsReadCalls.removeAll()
+        await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+        let olderReadEpoch = store.manualUnreadEpoch
+        mockClient.markedUnreadCalls.removeAll()
+
+        let blockerClear = Task {
+            await store.markCurrentRoomReadIfNeeded(
+                target: .pinned(
+                    eventId: nil,
+                    allowEmptyUnreadClear: true,
+                    expectedManualUnreadEpoch: olderReadEpoch
+                )
+            )
+        }
+        await olderReadGate.waitUntilEntered()
+
+        let olderMarkRead = Task {
+            await store.setMarkedUnread(roomId: "room-empty", markedUnread: false)
+        }
+        await Task.yield()
+
+        let newerMarkUnread = Task {
+            await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+        }
+        await Task.yield()
+
+        mockClient.setRoomMarkedUnreadFalseGate = nil
+        await olderReadGate.release()
+        await blockerClear.value
+        await olderMarkRead.value
+        await newerMarkUnread.value
+
+        XCTAssertTrue(
+            mockClient.markRoomAsReadCalls.isEmpty,
+            "Older Mark as Read waiting behind local queue must abort once a newer Mark as Unread bumps manualUnreadEpoch"
+        )
+        XCTAssertTrue(
+            store.selectedRoom?.isMarkedUnread == true,
+            "Newer Mark as Unread must win over older queued Mark as Read"
+        )
+
+        // Round 68/69 Finding #3: VC conversation reset bumps roomLifetimeEpoch, drains any
+        // already-dispatched pre-reset local write BEFORE calling client.resetVirtualContributorConversation,
+        // and cancels any queued `setMarkedUnread` mutation so it cannot mark the replacement room unread.
         let resetGate = AsyncGate()
         mockClient.setRoomMarkedUnreadFalseGate = resetGate
-        mockClient.markedUnreadCalls.removeAll()
+        mockClient.resetVCRooms.removeAll()
         await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
         let preResetEpoch = store.manualUnreadEpoch
         mockClient.markedUnreadCalls.removeAll()
@@ -9229,23 +9275,36 @@ final class MessengerStoreTests: XCTestCase {
         }
         await resetGate.waitUntilEntered()
 
-        // Queue a `setMarkedUnread(true)` behind the suspended local clear, then reset VC!
+        // Queue a `setMarkedUnread(true)` behind the suspended local clear, then start VC reset!
         let queuedManualUnread = Task {
             await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
         }
         await Task.yield()
-        let resetSucceeded = await store.resetVirtualContributorConversation(roomId: "room-empty")
-        XCTAssertTrue(resetSucceeded)
+        let resetTask = Task {
+            await store.resetVirtualContributorConversation(roomId: "room-empty")
+        }
+        await Task.yield()
+        XCTAssertTrue(
+            mockClient.resetVCRooms.isEmpty,
+            "VC reset must wait for already-dispatched pre-reset local write to drain before resetting"
+        )
 
         mockClient.setRoomMarkedUnreadFalseGate = nil
         await resetGate.release()
         await preResetClear.value
         await queuedManualUnread.value
+        let resetSucceeded = await resetTask.value
+        XCTAssertTrue(resetSucceeded)
+        XCTAssertEqual(mockClient.resetVCRooms, ["room-empty"])
 
         XCTAssertEqual(
             mockClient.markedUnreadCalls.map(\.1),
             [false],
             "Queued setMarkedUnread(true) captured before VC reset must be cancelled and never write to the replacement conversation"
+        )
+        XCTAssertFalse(
+            store.selectedRoom?.isMarkedUnread == true,
+            "Replacement conversation after VC reset must remain read"
         )
 
         await store.signOut()
