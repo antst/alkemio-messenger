@@ -1821,9 +1821,8 @@ public final class MessengerStore {
             let mainPageItems = page.items.filter { $0.threadRootId == nil }
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
-            let prevGen = paginationPrependGeneration
             commitTimelineUpdate(updated)
-            return paginationPrependGeneration != prevGen
+            return true
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,

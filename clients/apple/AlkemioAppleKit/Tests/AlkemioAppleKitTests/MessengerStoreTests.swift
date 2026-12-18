@@ -7521,6 +7521,36 @@ final class MessengerStoreTests: XCTestCase {
             newPrependGeneration: 6
         ), "Idle prepends with no active pagination request must never synthesize a scroll restore")
 
+        // Round 44 Findings #1 & #2: Completion guard retains/captures anchor for event-first
+        // committed pages (`didCommitHistory == true && currentGen > anchorStartGen`), disarms
+        // once `.onChange` already consumed `currentGen` (`currentGen == anchorStartGen`), and
+        // ALWAYS disarms on failed (`didCommitHistory == false`) or canceled (`stillAllowed == false`)
+        // requests even if an intervening refresh bumped `currentPrependGeneration`.
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
+            stillAllowed: true,
+            didCommitHistory: true,
+            anchorStartPrependGeneration: 4,
+            currentPrependGeneration: 5
+        ), "Event-first committed page with queued .onChange must retain/capture anchor")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
+            stillAllowed: true,
+            didCommitHistory: true,
+            anchorStartPrependGeneration: 5,
+            currentPrependGeneration: 5
+        ), "Already-consumed or non-prepending committed page must disarm anchor")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
+            stillAllowed: true,
+            didCommitHistory: false,
+            anchorStartPrependGeneration: 4,
+            currentPrependGeneration: 5
+        ), "Failed fetch must disarm anchor even when an unrelated refresh bumped generation")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
+            stillAllowed: false,
+            didCommitHistory: true,
+            anchorStartPrependGeneration: 4,
+            currentPrependGeneration: 5
+        ), "Canceled fetch must disarm anchor")
+
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
         // and a subsequent retry clears SQLite + composer cleanly once storage recovers!
@@ -7955,8 +7985,8 @@ final class MessengerStoreTests: XCTestCase {
             "Event-first prepend ahead of surviving rows must immediately advance paginationPrependGeneration"
         )
         await histGate.release()
-        let histPrependResult = await histTask.value
-        XCTAssertFalse(histPrependResult, "Returning with no additional older rows must return false")
+        let histCommitResult = await histTask.value
+        XCTAssertTrue(histCommitResult, "Event-first successful hydrateRoomHistory commit must return true")
         mockClient.fetchHistoryGate = nil
         XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
         XCTAssertEqual(store.timeline.last?.id, "msg-3-live-during-pagination")
@@ -8097,12 +8127,11 @@ final class MessengerStoreTests: XCTestCase {
             "tok-older-r24-echo",
             "cachedTimeline failure must not advance historyNextBatch"
         )
-        // Retry succeeds and advances `historyNextBatch` (returns `false` because `olderSameMsRow`
-        // was already exposed in `store.timeline` by the intervening `refreshCachedTimeline`):
-        let retryPrependResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertFalse(retryPrependResult)
+        // Retry succeeds and commits `historyNextBatch` (returns `true`):
+        let retryCommitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertTrue(retryCommitResult)
         XCTAssertEqual(store.historyNextBatch, "tok-after-r24-echo")
-        // Brand-new older page that actually prepends returns `true`:
+        // Brand-new older page that commits also returns `true`:
         let brandNewOlderRow = FfiTimelineItem(
             id: "msg-0000-r43-older",
             matrixEventId: "$msg-0000-r43-older",
@@ -8134,15 +8163,17 @@ final class MessengerStoreTests: XCTestCase {
             items: [brandNewOlderRow],
             nextBatch: "tok-after-r43-older"
         )
-        let brandNewPrependResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertTrue(brandNewPrependResult, "Prepending a brand-new older page must return true")
-        // Non-prepending fetch returns `false`:
+        let brandNewCommitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertTrue(brandNewCommitResult, "Committed older page must return true")
+        // Empty committed page returns `true`, then subsequent call with `historyNextBatch == nil` returns `false`:
         mockClient.historyPages["room-a", default: [:]]["tok-after-r43-older"] = FfiTimelinePage(
             items: [],
             nextBatch: nil
         )
-        let emptyPrependResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertFalse(emptyPrependResult)
+        let emptyCommitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertTrue(emptyCommitResult)
+        let noMorePagesResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertFalse(noMorePagesResult)
 
         // Round 25 Finding #3: `[echo, A, B] -> [older, A, B, confirmed]` keeps `A` at index 1
         // (`newIdx == oldIdx`), yet the prefix ahead of `A` changed (`[echo] -> [older]`), so
