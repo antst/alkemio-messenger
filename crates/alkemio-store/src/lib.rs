@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -389,6 +389,7 @@ pub struct LocalStore {
     conn: Mutex<Connection>,
     retired: Arc<AtomicBool>,
     external_retired: Arc<AtomicBool>,
+    room_reset_epoch: Arc<AtomicU64>,
     interrupt_handle: rusqlite::InterruptHandle,
     account_dir: PathBuf,
     media_dir: PathBuf,
@@ -409,6 +410,11 @@ impl LocalStore {
         media_max_bytes: u64,
         external_retired: Arc<AtomicBool>,
     ) -> DomainResult<Self> {
+        if external_retired.load(Ordering::SeqCst) {
+            return Err(DomainError::Unavailable(
+                "local store retired by sign-out or shutdown".into(),
+            ));
+        }
         fs::create_dir_all(account_dir)
             .map_err(|e| DomainError::Storage(format!("create account_dir: {e}")))?;
         let media_dir = account_dir.join("media-cache");
@@ -420,8 +426,22 @@ impl LocalStore {
         let db_path = account_dir.join("amsg-local.sqlite3");
         let mut conn = Connection::open(&db_path)
             .map_err(|e| DomainError::Storage(format!("open sqlite: {e}")))?;
-        conn.execute_batch(SCHEMA_SQL)
-            .map_err(|e| DomainError::Storage(format!("init sqlite schema: {e}")))?;
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_for_hook = retired.clone();
+        let external_for_hook = external_retired.clone();
+        // Install SQLite's native `sqlite3_commit_hook` IMMEDIATELY after `Connection::open`
+        // (BEFORE schema DDL and upgrade migrations!) so if `force_shutdown()` sets
+        // `external_retired = true` while activation is opening the store, no schema or
+        // migration transaction can commit past the retirement boundary (ADR-0008).
+        conn.commit_hook(Some(move || {
+            retired_for_hook.load(Ordering::SeqCst) || external_for_hook.load(Ordering::SeqCst)
+        }));
+        if external_retired.load(Ordering::SeqCst) {
+            return Err(DomainError::Unavailable(
+                "local store retired by sign-out or shutdown".into(),
+            ));
+        }
+        conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
         ensure_column(
             &conn,
             "rooms",
@@ -685,29 +705,26 @@ impl LocalStore {
             tx.commit().map_err(sql_err)?;
         }
 
-        let retired = Arc::new(AtomicBool::new(false));
-        let retired_for_hook = retired.clone();
-        let external_for_hook = external_retired.clone();
-        // Install SQLite's native `sqlite3_commit_hook` (ADR-0008 SQLite retirement boundary):
-        // once `retire_lock_free()` sets `retired = true` OR the owning engine sets its shared
-        // `shut_down` flag (`external_retired = true`) on sign-out, account switch, or shutdown,
-        // any uncommitted transaction reaching `sqlite3_commit_hook` is atomically converted by
-        // SQLite into `ROLLBACK` (`SQLITE_CONSTRAINT_COMMITHOOK`), while a transaction that
-        // already passed `commit_hook` into SQLite's OS WAL write completes its irrevocable
-        // commit boundary without blocking `force_shutdown()`.
-        conn.commit_hook(Some(move || {
-            retired_for_hook.load(Ordering::SeqCst) || external_for_hook.load(Ordering::SeqCst)
-        }));
+        if external_retired.load(Ordering::SeqCst) {
+            return Err(DomainError::Unavailable(
+                "local store retired by sign-out or shutdown".into(),
+            ));
+        }
         let interrupt_handle = conn.get_interrupt_handle();
         Ok(Self {
             conn: Mutex::new(conn),
             retired,
             external_retired,
+            room_reset_epoch: Arc::new(AtomicU64::new(0)),
             interrupt_handle,
             account_dir: account_dir.to_path_buf(),
             media_dir,
             media_max_bytes,
         })
+    }
+
+    pub fn room_reset_epoch_handle(&self) -> Arc<AtomicU64> {
+        self.room_reset_epoch.clone()
     }
 
     /// Lock-free retirement for sign-out, account switch, graceful shutdown, and `force_shutdown`:
@@ -2895,6 +2912,7 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
+        self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(staged_paths)
     }
 
@@ -3056,6 +3074,7 @@ impl LocalStore {
         }
 
         tx.commit().map_err(sql_err)?;
+        self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(staged_paths)
     }
 
@@ -3671,6 +3690,20 @@ impl LocalStore {
     ) -> DomainResult<Vec<RoomSummary>> {
         let conn = self.lock()?;
         list_conversations_on(&conn, filter, include_archived)
+    }
+
+    /// Lists cached conversations atomically with this store's monotonic `room_reset_epoch`
+    /// under the SQLite connection lock, so any cross-room reset committed afterwards
+    /// deterministically invalidates stale full-list snapshots on delivery.
+    pub fn list_conversations_fenced(
+        &self,
+        filter: &ChatFilter,
+        include_archived: bool,
+    ) -> DomainResult<(u64, Vec<RoomSummary>)> {
+        let conn = self.lock()?;
+        let reset_epoch = self.room_reset_epoch.load(Ordering::SeqCst);
+        let rooms = list_conversations_on(&conn, filter, include_archived)?;
+        Ok((reset_epoch, rooms))
     }
 
     // ---- Messages & Threads ----
@@ -5649,11 +5682,15 @@ impl LocalStore {
 
     /// Publishes media bytes to a unique immutable per-write blob file (`{key}.{uuid}`),
     /// atomically updates the `media_cache` index and LRU evictions in a single `BEGIN IMMEDIATE`
-    /// SQLite transaction, and only unlinks replaced/evicted files AFTER `tx.commit()` succeeds.
+    /// SQLite transaction, and only unlinks evicted files AFTER `tx.commit()` succeeds.
     ///
-    /// If SQLite rejects the commit (e.g. retirement via `commit_hook` after sign-out/shutdown or
-    /// DB error), only this write's unique `blob_path` is removed — a retired session can NEVER
-    /// overwrite or delete a replacement session's valid cached file in the shared `media_dir`.
+    /// - If another concurrent download already indexed a live file for the same immutable
+    ///   `(mxc_uri, variant)`, the existing indexed path is preserved (never unlinked out from
+    ///   under an earlier caller such as `forward_message` or media playback), its LRU timestamp
+    ///   is refreshed, and this duplicate write's redundant `blob_path` is removed.
+    /// - If `fs::write` fails partway through (e.g. `ENOSPC`) OR SQLite rejects the commit
+    ///   (e.g. retirement via `commit_hook`), only this write's unique `blob_path` is removed —
+    ///   zero unindexed blobs are leaked and no other session's cached file can ever be touched.
     pub fn put_cached_media(
         &self,
         mxc_uri: &str,
@@ -5663,16 +5700,20 @@ impl LocalStore {
         let key = media_cache_key(mxc_uri, variant);
         let blob_path = self.media_dir.join(format!("{key}.{}", Uuid::new_v4()));
 
-        let (prev_path, evicted_paths) = {
+        let (published_path, redundant_blob, evicted_paths) = {
             let mut conn = self.lock()?;
             if self.is_retired() {
                 return Err(DomainError::Unavailable(
                     "local store retired by sign-out or shutdown".into(),
                 ));
             }
-            fs::write(&blob_path, bytes)
-                .map_err(|e| DomainError::Storage(format!("write cached media file: {e}")))?;
-            let tx_res: DomainResult<(Option<PathBuf>, Vec<PathBuf>)> = (|| {
+            if let Err(e) = fs::write(&blob_path, bytes) {
+                let _ = fs::remove_file(&blob_path);
+                return Err(DomainError::Storage(format!(
+                    "write cached media file: {e}"
+                )));
+            }
+            let tx_res: DomainResult<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> = (|| {
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sql_err)?;
@@ -5684,6 +5725,19 @@ impl LocalStore {
                     )
                     .optional()
                     .map_err(sql_err)?;
+                if let Some(existing_str) = prev {
+                    let existing_path = PathBuf::from(&existing_str);
+                    if existing_path.exists() {
+                        tx.execute(
+                            "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1",
+                            params![key, now_ms()],
+                        )
+                        .map_err(sql_err)?;
+                        let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
+                        tx.commit().map_err(sql_err)?;
+                        return Ok((existing_path, Some(blob_path.clone()), evicted));
+                    }
+                }
                 tx.execute(
                     r#"
                     INSERT INTO media_cache (cache_key, mxc_uri, variant, file_path, size_bytes, last_accessed_ms)
@@ -5705,7 +5759,7 @@ impl LocalStore {
                 .map_err(sql_err)?;
                 let evicted = self.evict_media_lru_on(&tx, Some(&key))?;
                 tx.commit().map_err(sql_err)?;
-                Ok((prev.map(PathBuf::from), evicted))
+                Ok((blob_path.clone(), None, evicted))
             })();
             match tx_res {
                 Ok(res) => res,
@@ -5717,17 +5771,17 @@ impl LocalStore {
             }
         };
 
-        if let Some(prev) = prev_path
-            && prev != blob_path
+        if let Some(redundant) = redundant_blob
+            && redundant != published_path
         {
-            let _ = fs::remove_file(&prev);
+            let _ = fs::remove_file(&redundant);
         }
         for victim in evicted_paths {
-            if victim != blob_path {
+            if victim != published_path {
                 let _ = fs::remove_file(&victim);
             }
         }
-        Ok(blob_path)
+        Ok(published_path)
     }
 
     fn evict_media_lru_on(
@@ -12806,6 +12860,11 @@ mod tests {
                  BEFORE INSERT ON media_cache
                  BEGIN
                      SELECT RAISE(ABORT, 'simulated retirement between write and index');
+                 END;
+                 CREATE TEMP TRIGGER fail_media_cache_update
+                 BEFORE UPDATE ON media_cache
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated retirement between write and index');
                  END;",
             )
             .unwrap();
@@ -12828,8 +12887,55 @@ mod tests {
             "only the replacement session's indexed file may remain (no orphan from failed writer)"
         );
 
+        // Round 17 Finding #5: Duplicate concurrent download for the same `(mxc, variant)` MUST
+        // preserve the first already-indexed live path (never unlinking it out from under an
+        // earlier caller like `forward_message` or media playback) and clean up its own duplicate.
+        let dup_mxc = format!("mxc://alkem.io/{}", Uuid::new_v4());
+        let dup_prefix = media_cache_key(&dup_mxc, MediaVariant::Original);
+        let first_path = replacement_store
+            .put_cached_media(&dup_mxc, MediaVariant::Original, b"immutable-payload")
+            .unwrap();
+        let second_path = replacement_store
+            .put_cached_media(&dup_mxc, MediaVariant::Original, b"immutable-payload")
+            .unwrap();
+        assert_eq!(
+            second_path, first_path,
+            "duplicate put_cached_media must preserve and return the existing indexed path"
+        );
+        assert!(
+            first_path.exists(),
+            "first returned path must remain live after duplicate download"
+        );
+        let dup_files: Vec<_> = fs::read_dir(&replacement_store.media_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&dup_prefix))
+            .collect();
+        assert_eq!(
+            dup_files.len(),
+            1,
+            "duplicate download must unlink its own redundant blob file"
+        );
+
         // External shared shutdown flag (`open_with_shutdown_flag`) atomically retires the store
-        // and aborts uncommitted SQLite writes via `commit_hook` without acquiring any store lock.
+        // BEFORE schema setup/migrations (Round 17 Finding #4) AND aborts uncommitted writes via
+        // `commit_hook` without acquiring any store lock.
+        let pre_retired_dir = tempfile::tempdir().unwrap();
+        let pre_retired_sd = Arc::new(AtomicBool::new(true));
+        let pre_retired_open = LocalStore::open_with_shutdown_flag(
+            pre_retired_dir.path(),
+            1024 * 1024,
+            pre_retired_sd,
+        );
+        assert!(
+            matches!(pre_retired_open, Err(DomainError::Unavailable(_))),
+            "open_with_shutdown_flag must reject before schema setup when shutdown flag is already set"
+        );
+        assert!(
+            !pre_retired_dir.path().join("amsg-local.sqlite3").exists(),
+            "rejected open_with_shutdown_flag must not create or mutate SQLite database"
+        );
+
         let shared_sd = Arc::new(AtomicBool::new(false));
         let ext_store =
             LocalStore::open_with_shutdown_flag(dir.path(), 1024 * 1024, shared_sd.clone())

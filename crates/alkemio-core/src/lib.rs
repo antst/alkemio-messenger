@@ -282,6 +282,7 @@ fn register_media_transfer(
 
 struct ProgressDoneGuard {
     events: CoreEventBus,
+    session_epoch: u64,
     transfer_id: String,
     room_id: Option<RoomId>,
     mxc_uri: Option<String>,
@@ -294,6 +295,7 @@ struct ProgressDoneGuard {
 impl ProgressDoneGuard {
     fn new(
         events: CoreEventBus,
+        session_epoch: u64,
         transfer_id: String,
         room_id: Option<RoomId>,
         mxc_uri: Option<String>,
@@ -302,6 +304,7 @@ impl ProgressDoneGuard {
     ) -> Self {
         Self {
             events,
+            session_epoch,
             transfer_id,
             room_id,
             mxc_uri,
@@ -314,15 +317,18 @@ impl ProgressDoneGuard {
 
     fn finish(mut self, bytes_transferred: u64, total_bytes: Option<u64>) {
         self.armed = false;
-        let _ = self.events.send(CoreEvent::MediaTransferProgress {
-            transfer_id: self.transfer_id.clone(),
-            room_id: self.room_id,
-            mxc_uri: self.mxc_uri.clone(),
-            is_upload: self.is_upload,
-            bytes_transferred,
-            total_bytes,
-            done: true,
-        });
+        let _ = self.events.send_for_session(
+            self.session_epoch,
+            CoreEvent::MediaTransferProgress {
+                transfer_id: self.transfer_id.clone(),
+                room_id: self.room_id,
+                mxc_uri: self.mxc_uri.clone(),
+                is_upload: self.is_upload,
+                bytes_transferred,
+                total_bytes,
+                done: true,
+            },
+        );
     }
 }
 
@@ -331,15 +337,18 @@ impl Drop for ProgressDoneGuard {
         if self.armed {
             let total_raw = self.last_total.load(Ordering::Relaxed);
             let total_bytes = (total_raw != u64::MAX).then_some(total_raw);
-            let _ = self.events.send(CoreEvent::MediaTransferProgress {
-                transfer_id: self.transfer_id.clone(),
-                room_id: self.room_id,
-                mxc_uri: self.mxc_uri.clone(),
-                is_upload: self.is_upload,
-                bytes_transferred: self.last_bytes.load(Ordering::Relaxed),
-                total_bytes,
-                done: true,
-            });
+            let _ = self.events.send_for_session(
+                self.session_epoch,
+                CoreEvent::MediaTransferProgress {
+                    transfer_id: self.transfer_id.clone(),
+                    room_id: self.room_id,
+                    mxc_uri: self.mxc_uri.clone(),
+                    is_upload: self.is_upload,
+                    bytes_transferred: self.last_bytes.load(Ordering::Relaxed),
+                    total_bytes,
+                    done: true,
+                },
+            );
         }
     }
 }
@@ -351,23 +360,34 @@ struct RoomResetCounters {
 }
 
 #[derive(Clone, Debug)]
+struct RoomResetFence {
+    counters: Arc<RoomResetCounters>,
+    expected_seq: u64,
+    require_idle: bool,
+}
+
+#[derive(Clone, Debug)]
 struct EventFence {
+    lifecycle_seq: Option<u64>,
     session_epoch: Option<u64>,
-    room_reset: Option<(Arc<RoomResetCounters>, u64, bool)>,
+    store_reset_epoch: Option<(Arc<AtomicU64>, u64)>,
+    room_reset: Option<RoomResetFence>,
     allow_after_shutdown: bool,
 }
 
 impl EventFence {
-    fn unscoped() -> Self {
-        Self {
-            session_epoch: None,
-            room_reset: None,
-            allow_after_shutdown: false,
-        }
-    }
-
-    fn is_valid(&self, shut_down: &AtomicBool, active_session_epoch: &AtomicU64) -> bool {
+    fn is_valid(
+        &self,
+        shut_down: &AtomicBool,
+        active_session_epoch: &AtomicU64,
+        current_lifecycle_seq: &AtomicU64,
+    ) -> bool {
         if !self.allow_after_shutdown && shut_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(expected_lc) = self.lifecycle_seq
+            && current_lifecycle_seq.load(Ordering::SeqCst) != expected_lc
+        {
             return false;
         }
         if let Some(expected_epoch) = self.session_epoch
@@ -375,15 +395,20 @@ impl EventFence {
         {
             return false;
         }
-        if let Some((ref counters, expected_seq, require_idle)) = self.room_reset {
-            let seq1 = counters.seq.load(Ordering::SeqCst);
-            if seq1 != expected_seq {
+        if let Some((ref store_epoch, expected_store_epoch)) = self.store_reset_epoch
+            && store_epoch.load(Ordering::SeqCst) != expected_store_epoch
+        {
+            return false;
+        }
+        if let Some(ref rf) = self.room_reset {
+            let seq1 = rf.counters.seq.load(Ordering::SeqCst);
+            if seq1 != rf.expected_seq {
                 return false;
             }
-            if require_idle && counters.active_count.load(Ordering::SeqCst) != 0 {
+            if rf.require_idle && rf.counters.active_count.load(Ordering::SeqCst) != 0 {
                 return false;
             }
-            if counters.seq.load(Ordering::SeqCst) != expected_seq {
+            if rf.counters.seq.load(Ordering::SeqCst) != rf.expected_seq {
                 return false;
             }
         }
@@ -397,18 +422,50 @@ struct StampedCoreEvent {
     fence: EventFence,
 }
 
-/// Lock-free fenced event bus backing [`MessengerEngine::subscribe`].
+struct BroadcastSlot {
+    seq: u64,
+    event: StampedCoreEvent,
+}
+
+struct BusInner {
+    capacity: usize,
+    next_seq: u64,
+    ring: VecDeque<BroadcastSlot>,
+    waiters: Vec<std::task::Waker>,
+    closed: bool,
+}
+
+struct BusSendersGuard {
+    inner: Arc<StdMutex<BusInner>>,
+}
+
+impl Drop for BusSendersGuard {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed = true;
+            std::mem::take(&mut inner.waiters)
+        };
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+}
+
+/// Lock-free-wake fenced event bus backing [`MessengerEngine::subscribe`].
 ///
-/// Producers NEVER hold `runtime`, `room_reset_state`, or any engine mutex while invoking
-/// `broadcast::Sender::send()` (so a stalled subscriber `Waker::wake()` can never block
-/// sign-out, account switching, room reset, or forced shutdown), while [`CoreEventReceiver`]
-/// enforces atomic session, room-reset, and shutdown fences on delivery so stale snapshots
-/// are never observed even if a producer pauses right before `send()`.
+/// Producers NEVER hold `lifecycle_lock`, `runtime`, `room_reset_state`, or the bus mutex while
+/// invoking `Waker::wake()` (so a stalled subscriber `Waker::wake()` can never block sign-out,
+/// account switching, room reset, forced shutdown, or other publishers), while
+/// [`CoreEventReceiver`] enforces atomic lifecycle, session, cross-room store-reset, per-room
+/// reset, and shutdown fences on delivery so stale snapshots are never observed.
 #[derive(Clone)]
 struct CoreEventBus {
-    tx: broadcast::Sender<StampedCoreEvent>,
+    inner: Arc<StdMutex<BusInner>>,
+    _senders_guard: Arc<BusSendersGuard>,
     shut_down: Arc<AtomicBool>,
     active_session_epoch: Arc<AtomicU64>,
+    lifecycle_seq: Arc<AtomicU64>,
 }
 
 impl CoreEventBus {
@@ -416,25 +473,87 @@ impl CoreEventBus {
         capacity: usize,
         shut_down: Arc<AtomicBool>,
         active_session_epoch: Arc<AtomicU64>,
+        lifecycle_seq: Arc<AtomicU64>,
     ) -> Self {
-        let (tx, _) = broadcast::channel(capacity);
+        let inner = Arc::new(StdMutex::new(BusInner {
+            capacity: capacity.max(1),
+            next_seq: 0,
+            ring: VecDeque::with_capacity(capacity.max(1)),
+            waiters: Vec::new(),
+            closed: false,
+        }));
+        let senders_guard = Arc::new(BusSendersGuard {
+            inner: inner.clone(),
+        });
         Self {
-            tx,
+            inner,
+            _senders_guard: senders_guard,
             shut_down,
             active_session_epoch,
+            lifecycle_seq,
         }
     }
 
-    fn send(&self, event: CoreEvent) -> usize {
-        self.send_fenced(event, EventFence::unscoped())
+    fn send_lifecycle_event(&self, lifecycle_seq: u64, event: CoreEvent) -> usize {
+        self.send_fenced(
+            event,
+            EventFence {
+                lifecycle_seq: Some(lifecycle_seq),
+                session_epoch: None,
+                store_reset_epoch: None,
+                room_reset: None,
+                allow_after_shutdown: false,
+            },
+        )
     }
 
     fn send_for_session(&self, session_epoch: u64, event: CoreEvent) -> usize {
         self.send_fenced(
             event,
             EventFence {
+                lifecycle_seq: None,
                 session_epoch: Some(session_epoch),
+                store_reset_epoch: None,
                 room_reset: None,
+                allow_after_shutdown: false,
+            },
+        )
+    }
+
+    fn send_rooms_snapshot(
+        &self,
+        session_epoch: u64,
+        store: &LocalStore,
+        reset_epoch: u64,
+        rooms: Vec<RoomSummary>,
+    ) -> usize {
+        self.send_fenced(
+            CoreEvent::RoomsUpdated(rooms),
+            EventFence {
+                lifecycle_seq: None,
+                session_epoch: Some(session_epoch),
+                store_reset_epoch: Some((store.room_reset_epoch_handle(), reset_epoch)),
+                room_reset: None,
+                allow_after_shutdown: false,
+            },
+        )
+    }
+
+    fn send_rooms_snapshot_with_room_reset(
+        &self,
+        session_epoch: u64,
+        store: &LocalStore,
+        reset_epoch: u64,
+        room_reset: RoomResetFence,
+        rooms: Vec<RoomSummary>,
+    ) -> usize {
+        self.send_fenced(
+            CoreEvent::RoomsUpdated(rooms),
+            EventFence {
+                lifecycle_seq: None,
+                session_epoch: Some(session_epoch),
+                store_reset_epoch: Some((store.room_reset_epoch_handle(), reset_epoch)),
+                room_reset: Some(room_reset),
                 allow_after_shutdown: false,
             },
         )
@@ -443,77 +562,164 @@ impl CoreEventBus {
     fn send_room_reset_fenced(
         &self,
         session_epoch: u64,
-        counters: Arc<RoomResetCounters>,
-        expected_seq: u64,
-        require_idle: bool,
+        room_reset: RoomResetFence,
         event: CoreEvent,
     ) -> usize {
         self.send_fenced(
             event,
             EventFence {
+                lifecycle_seq: None,
                 session_epoch: Some(session_epoch),
-                room_reset: Some((counters, expected_seq, require_idle)),
+                store_reset_epoch: None,
+                room_reset: Some(room_reset),
                 allow_after_shutdown: false,
             },
         )
     }
 
     fn send_fenced(&self, event: CoreEvent, fence: EventFence) -> usize {
-        if !fence.is_valid(&self.shut_down, &self.active_session_epoch) {
+        if !fence.is_valid(
+            &self.shut_down,
+            &self.active_session_epoch,
+            &self.lifecycle_seq,
+        ) {
             return 0;
         }
-        self.tx.send(StampedCoreEvent { event, fence }).unwrap_or(0)
+        let waiters = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
+            if inner.ring.len() >= inner.capacity {
+                inner.ring.pop_front();
+            }
+            inner.ring.push_back(BroadcastSlot {
+                seq,
+                event: StampedCoreEvent { event, fence },
+            });
+            std::mem::take(&mut inner.waiters)
+        };
+        let woken = waiters.len();
+        // Wake subscribers strictly AFTER dropping `self.inner` mutex so a stalled waker can
+        // never block concurrent publishers (sign-out, account switch, shutdown, sync).
+        for waker in waiters {
+            waker.wake();
+        }
+        woken
     }
 
     fn subscribe(&self) -> CoreEventReceiver {
+        let next_seq = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq;
         CoreEventReceiver {
-            inner: self.tx.subscribe(),
+            inner: self.inner.clone(),
+            next_seq,
             shut_down: self.shut_down.clone(),
             active_session_epoch: self.active_session_epoch.clone(),
+            lifecycle_seq: self.lifecycle_seq.clone(),
         }
     }
 }
 
 /// Reactive event subscription returned by [`MessengerEngine::subscribe`].
 ///
-/// Drops any stamped event whose session epoch, room-reset sequence, or shutdown fence was
-/// invalidated before delivery.
+/// Drops any stamped event whose lifecycle, session epoch, cross-room reset epoch, per-room
+/// reset sequence, or shutdown fence was invalidated before delivery.
 pub struct CoreEventReceiver {
-    inner: broadcast::Receiver<StampedCoreEvent>,
+    inner: Arc<StdMutex<BusInner>>,
+    next_seq: u64,
     shut_down: Arc<AtomicBool>,
     active_session_epoch: Arc<AtomicU64>,
+    lifecycle_seq: Arc<AtomicU64>,
 }
 
 impl CoreEventReceiver {
     pub async fn recv(&mut self) -> Result<CoreEvent, broadcast::error::RecvError> {
-        loop {
-            let stamped = self.inner.recv().await?;
-            if stamped
-                .fence
-                .is_valid(&self.shut_down, &self.active_session_epoch)
-            {
-                return Ok(stamped.event);
+        std::future::poll_fn(|cx| {
+            loop {
+                let stamped = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let oldest_seq = inner.ring.front().map(|s| s.seq).unwrap_or(inner.next_seq);
+                    if self.next_seq < oldest_seq {
+                        let skipped = oldest_seq - self.next_seq;
+                        self.next_seq = oldest_seq;
+                        return std::task::Poll::Ready(Err(broadcast::error::RecvError::Lagged(
+                            skipped,
+                        )));
+                    }
+                    if self.next_seq >= inner.next_seq {
+                        if inner.closed {
+                            return std::task::Poll::Ready(Err(
+                                broadcast::error::RecvError::Closed,
+                            ));
+                        }
+                        let waker = cx.waker();
+                        if !inner.waiters.iter().any(|w| w.will_wake(waker)) {
+                            inner.waiters.push(waker.clone());
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                    let idx = (self.next_seq - oldest_seq) as usize;
+                    self.next_seq += 1;
+                    inner.ring[idx].event.clone()
+                };
+                if stamped.fence.is_valid(
+                    &self.shut_down,
+                    &self.active_session_epoch,
+                    &self.lifecycle_seq,
+                ) {
+                    return std::task::Poll::Ready(Ok(stamped.event));
+                }
             }
-        }
+        })
+        .await
     }
 
     pub fn try_recv(&mut self) -> Result<CoreEvent, broadcast::error::TryRecvError> {
         loop {
-            let stamped = self.inner.try_recv()?;
-            if stamped
-                .fence
-                .is_valid(&self.shut_down, &self.active_session_epoch)
-            {
+            let stamped = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let oldest_seq = inner.ring.front().map(|s| s.seq).unwrap_or(inner.next_seq);
+                if self.next_seq < oldest_seq {
+                    let skipped = oldest_seq - self.next_seq;
+                    self.next_seq = oldest_seq;
+                    return Err(broadcast::error::TryRecvError::Lagged(skipped));
+                }
+                if self.next_seq >= inner.next_seq {
+                    return if inner.closed {
+                        Err(broadcast::error::TryRecvError::Closed)
+                    } else {
+                        Err(broadcast::error::TryRecvError::Empty)
+                    };
+                }
+                let idx = (self.next_seq - oldest_seq) as usize;
+                self.next_seq += 1;
+                inner.ring[idx].event.clone()
+            };
+            if stamped.fence.is_valid(
+                &self.shut_down,
+                &self.active_session_epoch,
+                &self.lifecycle_seq,
+            ) {
                 return Ok(stamped.event);
             }
         }
     }
 
     pub fn resubscribe(&self) -> Self {
+        let next_seq = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq;
         Self {
-            inner: self.inner.resubscribe(),
+            inner: self.inner.clone(),
+            next_seq,
             shut_down: self.shut_down.clone(),
             active_session_epoch: self.active_session_epoch.clone(),
+            lifecycle_seq: self.lifecycle_seq.clone(),
         }
     }
 }
@@ -1443,6 +1649,10 @@ pub struct MessengerEngine {
     /// [`CoreEventBus`] / [`CoreEventReceiver`] so stale session events are never observed.
     active_session_epoch: Arc<AtomicU64>,
     next_session_epoch: Arc<AtomicU64>,
+    /// Monotonic lifecycle sequence bumped under `lifecycle_lock` on every session activation,
+    /// sign-out, and forced shutdown so `SessionChanged` can be broadcast AFTER releasing
+    /// `lifecycle_lock` without stale transitions ever overtaking newer ones.
+    lifecycle_seq: Arc<AtomicU64>,
     runtime: Arc<RwLock<Option<Arc<ActiveRuntime>>>>,
     pending_auth: Arc<RwLock<Option<(AuthMetadata, AuthorizationRequest, u64)>>>,
     /// Monotonic counter incremented by `begin_login()`, `logout()`, and terminal `shutdown()`
@@ -1626,7 +1836,13 @@ impl MessengerEngine {
         )?);
         let shut_down = Arc::new(AtomicBool::new(false));
         let active_session_epoch = Arc::new(AtomicU64::new(0));
-        let events = CoreEventBus::new(512, shut_down.clone(), active_session_epoch.clone());
+        let lifecycle_seq = Arc::new(AtomicU64::new(0));
+        let events = CoreEventBus::new(
+            512,
+            shut_down.clone(),
+            active_session_epoch.clone(),
+            lifecycle_seq.clone(),
+        );
 
         Ok(Self {
             engine_id: Uuid::new_v4(),
@@ -1642,6 +1858,7 @@ impl MessengerEngine {
             active_store: Arc::new(StdRwLock::new(None)),
             active_session_epoch,
             next_session_epoch: Arc::new(AtomicU64::new(1)),
+            lifecycle_seq,
             runtime: Arc::new(RwLock::new(None)),
             pending_auth: Arc::new(RwLock::new(None)),
             auth_seq: Arc::new(AtomicU64::new(0)),
@@ -2003,6 +2220,7 @@ impl MessengerEngine {
         let active_store = self.active_store.clone();
         let active_session_epoch = self.active_session_epoch.clone();
         let next_session_epoch = self.next_session_epoch.clone();
+        let lifecycle_seq = self.lifecycle_seq.clone();
         let active_calls = self.active_calls.clone();
         let active_push_subscriptions = self.active_push_subscriptions.clone();
         let active_unconfirmed_endpoints = self.active_unconfirmed_endpoints.clone();
@@ -2390,9 +2608,19 @@ impl MessengerEngine {
                 return Err(DomainError::Unavailable("engine is shut down".into()));
             }
 
-            let _ = events.send(CoreEvent::SessionChanged {
-                authenticated: true,
-            });
+            let lc_seq = lifecycle_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            // Release `lifecycle_lock` and yield once so the newly spawned `outbox_worker` is
+            // scheduled out of this Tokio worker's non-stealable LIFO slot BEFORE waking external
+            // subscriber wakers — a stalled `Waker::wake()` can then never block a subsequent
+            // sign-out's `stop_workers()` or `lifecycle_lock`.
+            drop(_lifecycle);
+            tokio::task::yield_now().await;
+            let _ = events.send_lifecycle_event(
+                lc_seq,
+                CoreEvent::SessionChanged {
+                    authenticated: true,
+                },
+            );
             Ok(committed_session)
         });
 
@@ -2418,6 +2646,7 @@ impl MessengerEngine {
         let matrix = rt.matrix.clone();
         let store = rt.store.clone();
         let room_reset_lock = rt.room_reset_lock.clone();
+        let session_epoch = rt.session_epoch;
         let reconcile_lock = self.reconcile_lock.clone();
         let recheck_lock = self.recheck_lock.clone();
         let edit_refresh_lock = self.edit_refresh_lock.clone();
@@ -2481,6 +2710,7 @@ impl MessengerEngine {
                                 &matrix_rec,
                                 &store_rec,
                                 &events_rec,
+                                session_epoch,
                                 &edit_notify_from_rec,
                             )
                             .await
@@ -2551,7 +2781,13 @@ impl MessengerEngine {
                     let outcome = tokio::select! {
                         outcome = async {
                             let _guard = recheck_lock_chk.lock().await;
-                            recheck_fully_read_rooms(&matrix_chk, &store_chk, &events_chk).await
+                            recheck_fully_read_rooms(
+                                &matrix_chk,
+                                &store_chk,
+                                &events_chk,
+                                session_epoch,
+                            )
+                            .await
                         } => outcome,
                         _ = wait_for_shutdown(&mut stop_rx_chk) => {
                             debug!("aborting in-flight m.fully_read recheck on sync shutdown; pending flags preserved");
@@ -2612,7 +2848,13 @@ impl MessengerEngine {
                     let outcome = tokio::select! {
                         outcome = async {
                             let _guard = edit_lock_bg.lock().await;
-                            refresh_pending_edits(&matrix_edit, &store_edit, &events_edit).await
+                            refresh_pending_edits(
+                                &matrix_edit,
+                                &store_edit,
+                                &events_edit,
+                                session_epoch,
+                            )
+                            .await
                         } => outcome,
                         _ = wait_for_shutdown(&mut stop_rx_edit) => {
                             debug!("aborting in-flight edit refresh on sync shutdown; pending markers preserved");
@@ -2650,7 +2892,8 @@ impl MessengerEngine {
                 .run_sliding_sync_loop(
                     stop_rx,
                     move |status| {
-                        let _ = events_status.send(CoreEvent::SyncStatusChanged(status));
+                        let _ = events_status
+                            .send_for_session(session_epoch, CoreEvent::SyncStatusChanged(status));
                     },
                     move |batch| {
                         let store_inner = store.clone();
@@ -2699,8 +2942,10 @@ impl MessengerEngine {
                             match store_inner.record_redacted_reactions(&batch.redacted_reactions) {
                                 Ok(mutated_rooms) => {
                                     for room_id in mutated_rooms {
-                                        let _ = events_inner
-                                            .send(CoreEvent::TimelineUpdated { room_id });
+                                        let _ = events_inner.send_for_session(
+                                            session_epoch,
+                                            CoreEvent::TimelineUpdated { room_id },
+                                        );
                                     }
                                 }
                                 Err(err) => {
@@ -2710,18 +2955,25 @@ impl MessengerEngine {
                             match store_inner.record_redactions(&batch.redacted_events) {
                                 Ok(mutated_rooms) => {
                                     for room_id in mutated_rooms {
-                                        let _ = events_inner
-                                            .send(CoreEvent::TimelineUpdated { room_id });
+                                        let _ = events_inner.send_for_session(
+                                            session_epoch,
+                                            CoreEvent::TimelineUpdated { room_id },
+                                        );
                                     }
                                 }
                                 Err(err) => {
                                     warn!(error = %err, "failed to record Sliding Sync redactions");
                                 }
                             }
-                            if let Ok(cached) =
-                                store_inner.list_conversations(&ChatFilter::All, false)
+                            if let Ok((reset_epoch, cached)) =
+                                store_inner.list_conversations_fenced(&ChatFilter::All, false)
                             {
-                                let _ = events_inner.send(CoreEvent::RoomsUpdated(cached));
+                                let _ = events_inner.send_rooms_snapshot(
+                                    session_epoch,
+                                    &store_inner,
+                                    reset_epoch,
+                                    cached,
+                                );
                             }
                             for mut call in batch.incoming_calls {
                                 // Only emit an incoming ring when the caller still holds an
@@ -2744,17 +2996,21 @@ impl MessengerEngine {
                                 {
                                     call.caller_name = profile.display_name.clone();
                                 }
-                                let _ = events_inner.send(CoreEvent::IncomingCall(call));
+                                let _ = events_inner
+                                    .send_for_session(session_epoch, CoreEvent::IncomingCall(call));
                             }
                             for (room_id, decliner_id, notification_event_id, call_id) in
                                 batch.call_declines
                             {
-                                let _ = events_inner.send(CoreEvent::CallDeclined {
-                                    room_id,
-                                    decliner_id,
-                                    notification_event_id,
-                                    call_id,
-                                });
+                                let _ = events_inner.send_for_session(
+                                    session_epoch,
+                                    CoreEvent::CallDeclined {
+                                        room_id,
+                                        decliner_id,
+                                        notification_event_id,
+                                        call_id,
+                                    },
+                                );
                             }
                             // Always preserve `batch.changed_rooms` (even for reset-fenced rooms):
                             // if a long poll started before reset and returned with a fresh
@@ -2993,6 +3249,7 @@ impl MessengerEngine {
     pub async fn force_shutdown(&self) {
         self.shut_down.store(true, Ordering::SeqCst);
         self.active_session_epoch.store(0, Ordering::SeqCst);
+        self.lifecycle_seq.fetch_add(1, Ordering::SeqCst);
         let _ = self.shutdown_tx.send_replace(true);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
         // Lock-free SQLite retirement (`self.shut_down` is shared directly inside every
@@ -3019,6 +3276,7 @@ impl MessengerEngine {
         // opened by it are ALREADY retired via `self.shut_down` (`external_retired`).
         self.shut_down.store(true, Ordering::SeqCst);
         self.active_session_epoch.store(0, Ordering::SeqCst);
+        self.lifecycle_seq.fetch_add(1, Ordering::SeqCst);
         let _ = self.shutdown_tx.send_replace(true);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
         if let Ok(guard) = self.active_store.try_read()
@@ -3136,6 +3394,7 @@ impl MessengerEngine {
                             &rt.matrix,
                             &rt.store,
                             &self.events,
+                            rt.session_epoch,
                             &self.edit_refresh_notify,
                         )
                         .await;
@@ -3150,8 +3409,13 @@ impl MessengerEngine {
                     && let Ok(_recheck_guard) = self.recheck_lock.try_lock()
                     && !*rt.cancel_tx.borrow()
                 {
-                    let recheck_outcome =
-                        recheck_fully_read_rooms(&rt.matrix, &rt.store, &self.events).await;
+                    let recheck_outcome = recheck_fully_read_rooms(
+                        &rt.matrix,
+                        &rt.store,
+                        &self.events,
+                        rt.session_epoch,
+                    )
+                    .await;
                     queued_timeline_work = recheck_outcome.queued_cross_worker;
                 }
                 if queued_timeline_work && !*rt.cancel_tx.borrow() {
@@ -3161,6 +3425,7 @@ impl MessengerEngine {
                             &rt.matrix,
                             &rt.store,
                             &self.events,
+                            rt.session_epoch,
                             &self.edit_refresh_notify,
                         )
                         .await;
@@ -3173,7 +3438,13 @@ impl MessengerEngine {
                     && let Ok(_edit_guard) = self.edit_refresh_lock.try_lock()
                     && !*rt.cancel_tx.borrow()
                 {
-                    let _ = refresh_pending_edits(&rt.matrix, &rt.store, &self.events).await;
+                    let _ = refresh_pending_edits(
+                        &rt.matrix,
+                        &rt.store,
+                        &self.events,
+                        rt.session_epoch,
+                    )
+                    .await;
                 }
             } => {
                 if *rt.cancel_tx.borrow() {
@@ -3239,10 +3510,13 @@ impl MessengerEngine {
     pub fn save_draft(&self, draft: &Draft) -> DomainResult<u64> {
         let (session_epoch, store) = self.require_store_with_epoch()?;
         let (changed, rev) = store.save_draft_with_rev(draft)?;
-        if changed && let Ok(rooms) = store.list_conversations(&ChatFilter::All, false) {
+        if changed
+            && let Ok((reset_epoch, rooms)) =
+                store.list_conversations_fenced(&ChatFilter::All, false)
+        {
             let _ = self
                 .events
-                .send_for_session(session_epoch, CoreEvent::RoomsUpdated(rooms));
+                .send_rooms_snapshot(session_epoch, &store, reset_epoch, rooms);
         }
         Ok(rev)
     }
@@ -3250,11 +3524,12 @@ impl MessengerEngine {
     pub fn clear_draft(&self, room_id: RoomId) -> DomainResult<()> {
         let (session_epoch, store) = self.require_store_with_epoch()?;
         if store.clear_draft(room_id)?
-            && let Ok(rooms) = store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, rooms)) =
+                store.list_conversations_fenced(&ChatFilter::All, false)
         {
             let _ = self
                 .events
-                .send_for_session(session_epoch, CoreEvent::RoomsUpdated(rooms));
+                .send_rooms_snapshot(session_epoch, &store, reset_epoch, rooms);
         }
         Ok(())
     }
@@ -3379,12 +3654,20 @@ impl MessengerEngine {
         )?;
 
         if main_draft_cleared
-            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            && !rt.store.is_retired()
+            && let Ok((reset_epoch, cached)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+            let _ =
+                self.events
+                    .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, cached);
         }
-        let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
-        let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
+        let _ = self
+            .events
+            .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
+        let _ = self
+            .events
+            .send_for_session(rt.session_epoch, CoreEvent::OutboxUpdated { room_id });
         self.outbox_notify.notify_one();
 
         Ok(item)
@@ -3525,14 +3808,19 @@ impl MessengerEngine {
 
         if main_draft_cleared
             && !rt.store.is_retired()
-            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, cached)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self
-                .events
-                .send_for_session(rt.session_epoch, CoreEvent::RoomsUpdated(cached));
+            let _ =
+                self.events
+                    .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, cached);
         }
-        let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
-        let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
+        let _ = self
+            .events
+            .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
+        let _ = self
+            .events
+            .send_for_session(rt.session_epoch, CoreEvent::OutboxUpdated { room_id });
         self.outbox_notify.notify_one();
         Ok(item)
     }
@@ -3712,8 +4000,12 @@ impl MessengerEngine {
     pub async fn retry_outbox_item(&self, txn_id: Uuid) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
         if let Some(room_id) = rt.store.retry_outbox_with_echo(txn_id)? {
-            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
-            let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::OutboxUpdated { room_id });
             self.outbox_notify.notify_one();
         }
         Ok(())
@@ -3725,12 +4017,18 @@ impl MessengerEngine {
             if let OutboxPayload::Media { ref local_path, .. } = removed.payload {
                 rt.store.remove_staged_outbox_media(local_path);
             }
-            let _ = self.events.send(CoreEvent::TimelineUpdated {
-                room_id: removed.room_id,
-            });
-            let _ = self.events.send(CoreEvent::OutboxUpdated {
-                room_id: removed.room_id,
-            });
+            let _ = self.events.send_for_session(
+                rt.session_epoch,
+                CoreEvent::TimelineUpdated {
+                    room_id: removed.room_id,
+                },
+            );
+            let _ = self.events.send_for_session(
+                rt.session_epoch,
+                CoreEvent::OutboxUpdated {
+                    room_id: removed.room_id,
+                },
+            );
             // Wake the outbox worker immediately in case cancelling a backed-off head item
             // unblocked a newer queued message in the same room.
             self.outbox_notify.notify_one();
@@ -3763,11 +4061,19 @@ impl MessengerEngine {
         if self.ensure_same_runtime(&rt).await.is_ok() {
             match outcome {
                 LocalEditOutcome::Applied { summary_updated } => {
-                    let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+                    let _ = self
+                        .events
+                        .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
                     if summary_updated
-                        && let Ok(rooms) = rt.store.list_conversations(&ChatFilter::All, false)
+                        && let Ok((reset_epoch, rooms)) =
+                            rt.store.list_conversations_fenced(&ChatFilter::All, false)
                     {
-                        let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
+                        let _ = self.events.send_rooms_snapshot(
+                            rt.session_epoch,
+                            &rt.store,
+                            reset_epoch,
+                            rooms,
+                        );
                     }
                 }
                 LocalEditOutcome::DeferredToReconcile => {
@@ -4010,7 +4316,9 @@ impl MessengerEngine {
             }
         }
         if self.ensure_same_runtime(&rt).await.is_ok() {
-            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
         }
         Ok(added_id.is_some())
     }
@@ -4097,11 +4405,16 @@ impl MessengerEngine {
             .filter(|item| page_ids.contains(&item.id) && item.thread_root_id.is_none())
             .collect();
         if outcome.preview_cleared
-            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, cached)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+            let _ =
+                self.events
+                    .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, cached);
         }
-        let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+        let _ = self
+            .events
+            .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
         Ok(page)
     }
 
@@ -4190,9 +4503,12 @@ impl MessengerEngine {
         }
         page.items = outcome.items;
         if outcome.preview_cleared
-            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, cached)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+            let _ =
+                self.events
+                    .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, cached);
         }
         Ok(page)
     }
@@ -4246,11 +4562,15 @@ impl MessengerEngine {
             };
             if updated.is_some()
                 && !rt.store.is_retired()
-                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+                && let Ok((reset_epoch, cached)) =
+                    rt.store.list_conversations_fenced(&ChatFilter::All, false)
             {
-                let _ = self
-                    .events
-                    .send_for_session(rt.session_epoch, CoreEvent::RoomsUpdated(cached));
+                let _ = self.events.send_rooms_snapshot(
+                    rt.session_epoch,
+                    &rt.store,
+                    reset_epoch,
+                    cached,
+                );
             }
         }
         Ok(())
@@ -4262,11 +4582,12 @@ impl MessengerEngine {
         let rt = self.require_runtime().await?;
         if rt.store.set_room_muted(room_id, muted)?.is_some()
             && !rt.store.is_retired()
-            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, cached)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self
-                .events
-                .send_for_session(rt.session_epoch, CoreEvent::RoomsUpdated(cached));
+            let _ =
+                self.events
+                    .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, cached);
         }
         Ok(())
     }
@@ -4284,11 +4605,12 @@ impl MessengerEngine {
             .set_room_marked_unread(room_id, marked_unread)?
             .is_some()
             && !rt.store.is_retired()
-            && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, cached)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self
-                .events
-                .send_for_session(rt.session_epoch, CoreEvent::RoomsUpdated(cached));
+            let _ =
+                self.events
+                    .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, cached);
         }
         Ok(())
     }
@@ -4511,7 +4833,9 @@ impl MessengerEngine {
                 && !self.shut_down.load(Ordering::Acquire)
                 && !rt.store.is_retired()
             {
-                rt.store.list_conversations(&ChatFilter::All, false).ok()
+                rt.store
+                    .list_conversations_fenced(&ChatFilter::All, false)
+                    .ok()
             } else {
                 None
             };
@@ -4519,7 +4843,7 @@ impl MessengerEngine {
             (updated, cached)
         };
 
-        if let Some(cached) = cached_for_broadcast {
+        if let Some((store_reset_epoch, cached)) = cached_for_broadcast {
             #[cfg(test)]
             {
                 let barrier = self
@@ -4534,14 +4858,19 @@ impl MessengerEngine {
             }
             // Publish lock-free (ZERO `runtime.read()` or `room_reset_state` lock held across
             // `broadcast::Sender::send()`): `CoreEventReceiver` enforces the atomic session,
-            // room-reset, and shutdown fences on delivery so neither stalled subscriber wakers
-            // nor late pre-reset / pre-shutdown broadcasts can cause stalls or stale snapshots.
-            let _ = self.events.send_room_reset_fenced(
+            // cross-room `store_reset_epoch`, per-room reset, and shutdown fences on delivery so
+            // neither stalled subscriber wakers nor late pre-reset (same-room OR other-room) /
+            // pre-shutdown broadcasts can cause stalls or stale snapshots.
+            let _ = self.events.send_rooms_snapshot_with_room_reset(
                 rt.session_epoch,
-                reset_counters,
-                captured_reset_seq,
-                true,
-                CoreEvent::RoomsUpdated(cached),
+                &rt.store,
+                store_reset_epoch,
+                RoomResetFence {
+                    counters: reset_counters,
+                    expected_seq: captured_reset_seq,
+                    require_idle: true,
+                },
+                cached,
             );
         }
 
@@ -4762,15 +5091,18 @@ impl MessengerEngine {
         if let Some(cached) = rt.store.get_cached_media(mxc_uri, variant)? {
             if let Some(tid) = transfer_id {
                 let sz = std::fs::metadata(&cached).map(|m| m.len()).unwrap_or(0);
-                let _ = self.events.send(CoreEvent::MediaTransferProgress {
-                    transfer_id: tid,
-                    room_id,
-                    mxc_uri: Some(mxc_uri.to_string()),
-                    is_upload: false,
-                    bytes_transferred: sz,
-                    total_bytes: Some(sz),
-                    done: true,
-                });
+                let _ = self.events.send_for_session(
+                    rt.session_epoch,
+                    CoreEvent::MediaTransferProgress {
+                        transfer_id: tid,
+                        room_id,
+                        mxc_uri: Some(mxc_uri.to_string()),
+                        is_upload: false,
+                        bytes_transferred: sz,
+                        total_bytes: Some(sz),
+                        done: true,
+                    },
+                );
             }
             return Ok(cached);
         }
@@ -4787,6 +5119,7 @@ impl MessengerEngine {
             let (mut user_cancel, _transfer_guard) = register_media_transfer(rt, vec![tid.clone()]);
             let done_guard = ProgressDoneGuard::new(
                 self.events.clone(),
+                rt.session_epoch,
                 tid.clone(),
                 room_id,
                 Some(mxc_uri.to_string()),
@@ -4794,6 +5127,7 @@ impl MessengerEngine {
                 None,
             );
             let events_cb = self.events.clone();
+            let session_epoch_cb = rt.session_epoch;
             let tid_cb = tid.clone();
             let mxc_cb = mxc_uri.to_string();
             let last_bytes_cb = done_guard.last_bytes.clone();
@@ -4804,15 +5138,18 @@ impl MessengerEngine {
                     if let Some(t) = total {
                         last_total_cb.store(t, Ordering::Relaxed);
                     }
-                    let _ = events_cb.send(CoreEvent::MediaTransferProgress {
-                        transfer_id: tid_cb.clone(),
-                        room_id,
-                        mxc_uri: Some(mxc_cb.clone()),
-                        is_upload: false,
-                        bytes_transferred: done,
-                        total_bytes: total,
-                        done: false,
-                    });
+                    let _ = events_cb.send_for_session(
+                        session_epoch_cb,
+                        CoreEvent::MediaTransferProgress {
+                            transfer_id: tid_cb.clone(),
+                            room_id,
+                            mxc_uri: Some(mxc_cb.clone()),
+                            is_upload: false,
+                            bytes_transferred: done,
+                            total_bytes: total,
+                            done: false,
+                        },
+                    );
                 }) => res?,
                 _ = user_cancel.wait_for(|&cancelled| cancelled) => {
                     return Err(DomainError::Unavailable("media download cancelled".into()));
@@ -4883,21 +5220,30 @@ impl MessengerEngine {
             if let OutboxPayload::Media { ref local_path, .. } = removed.payload {
                 rt.store.remove_staged_outbox_media(local_path);
             }
-            let _ = self.events.send(CoreEvent::MediaTransferProgress {
-                transfer_id: transfer_id.to_string(),
-                room_id: Some(removed.room_id),
-                mxc_uri: None,
-                is_upload: true,
-                bytes_transferred: 0,
-                total_bytes: None,
-                done: true,
-            });
-            let _ = self.events.send(CoreEvent::TimelineUpdated {
-                room_id: removed.room_id,
-            });
-            let _ = self.events.send(CoreEvent::OutboxUpdated {
-                room_id: removed.room_id,
-            });
+            let _ = self.events.send_for_session(
+                rt.session_epoch,
+                CoreEvent::MediaTransferProgress {
+                    transfer_id: transfer_id.to_string(),
+                    room_id: Some(removed.room_id),
+                    mxc_uri: None,
+                    is_upload: true,
+                    bytes_transferred: 0,
+                    total_bytes: None,
+                    done: true,
+                },
+            );
+            let _ = self.events.send_for_session(
+                rt.session_epoch,
+                CoreEvent::TimelineUpdated {
+                    room_id: removed.room_id,
+                },
+            );
+            let _ = self.events.send_for_session(
+                rt.session_epoch,
+                CoreEvent::OutboxUpdated {
+                    room_id: removed.room_id,
+                },
+            );
             self.outbox_notify.notify_one();
             return Ok(true);
         }
@@ -4957,7 +5303,9 @@ impl MessengerEngine {
         if rt.store.upsert_actor_profiles(&observed).unwrap_or(false)
             && self.ensure_same_runtime(&rt).await.is_ok()
         {
-            let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
         }
         Ok(members)
     }
@@ -5024,10 +5372,13 @@ impl MessengerEngine {
                 let _ = hb.stop_tx.send(true);
                 let _ = hb.join.await;
             }
-            let _ = self.events.send(CoreEvent::CallStateChanged {
-                room_id,
-                active: false,
-            });
+            let _ = self.events.send_for_session(
+                rt.session_epoch,
+                CoreEvent::CallStateChanged {
+                    room_id,
+                    active: false,
+                },
+            );
         }
         if self.ensure_same_runtime(&rt).await.is_ok() {
             if let Ok(staged_paths) = rt.store.remove_room_locally(room_id) {
@@ -5035,8 +5386,12 @@ impl MessengerEngine {
                     rt.store.remove_staged_outbox_media(&p);
                 }
             }
-            if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+            if let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ =
+                    self.events
+                        .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
             }
         }
         Ok(())
@@ -5050,9 +5405,12 @@ impl MessengerEngine {
                 .store
                 .update_room_metadata_locally(room_id, Some(name), None)
                 .unwrap_or(false)
-            && let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
         }
         Ok(())
     }
@@ -5069,9 +5427,12 @@ impl MessengerEngine {
                 .store
                 .update_room_metadata_locally(room_id, None, Some(mxc_uri))
                 .unwrap_or(false)
-            && let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
         }
         Ok(())
     }
@@ -5106,9 +5467,12 @@ impl MessengerEngine {
                 .store
                 .update_room_metadata_locally(room_id, None, Some(Some(mxc.as_str())))
                 .unwrap_or(false)
-            && let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
         }
         Ok(mxc)
     }
@@ -5129,8 +5493,12 @@ impl MessengerEngine {
         if let Some(mut room) = rt.store.get_room(room_id)? {
             room.is_pinned = pinned;
             rt.store.upsert_room(&room)?;
-            if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+            if let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ =
+                    self.events
+                        .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
             }
         }
         Ok(())
@@ -5142,8 +5510,12 @@ impl MessengerEngine {
         if let Some(mut room) = rt.store.get_room(room_id)? {
             room.is_archived = archived;
             rt.store.upsert_room(&room)?;
-            if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
-                let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+            if let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ =
+                    self.events
+                        .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
             }
         }
         Ok(())
@@ -5183,27 +5555,30 @@ impl MessengerEngine {
             // after the server committed reset (and before our local clear ran) is restored.
             let _ = rt.store.mark_rooms_dirty(&[room_id]);
             self.reconcile_notify.notify_one();
+            let room_fence = RoomResetFence {
+                counters: reset_counters,
+                expected_seq: reset_seq,
+                require_idle: false,
+            };
             let _ = self.events.send_room_reset_fenced(
                 rt.session_epoch,
-                reset_counters.clone(),
-                reset_seq,
-                false,
+                room_fence.clone(),
                 CoreEvent::TimelineUpdated { room_id },
             );
             let _ = self.events.send_room_reset_fenced(
                 rt.session_epoch,
-                reset_counters.clone(),
-                reset_seq,
-                false,
+                room_fence.clone(),
                 CoreEvent::OutboxUpdated { room_id },
             );
-            if let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false) {
-                let _ = self.events.send_room_reset_fenced(
+            if let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ = self.events.send_rooms_snapshot_with_room_reset(
                     rt.session_epoch,
-                    reset_counters,
-                    reset_seq,
-                    false,
-                    CoreEvent::RoomsUpdated(all),
+                    &rt.store,
+                    reset_epoch,
+                    room_fence,
+                    all,
                 );
             }
         }
@@ -5302,10 +5677,13 @@ impl MessengerEngine {
                     && rt.matrix.leave_call(&old).await.is_ok()
                 {
                     self.active_calls.write().await.remove(&room_id);
-                    let _ = self.events.send(CoreEvent::CallStateChanged {
-                        room_id,
-                        active: false,
-                    });
+                    let _ = self.events.send_for_session(
+                        rt.session_epoch,
+                        CoreEvent::CallStateChanged {
+                            room_id,
+                            active: false,
+                        },
+                    );
                 }
                 return Err(err);
             }
@@ -5372,10 +5750,13 @@ impl MessengerEngine {
             ));
         }
 
-        let _ = self.events.send(CoreEvent::CallStateChanged {
-            room_id,
-            active: true,
-        });
+        let _ = self.events.send_for_session(
+            rt.session_epoch,
+            CoreEvent::CallStateChanged {
+                room_id,
+                active: true,
+            },
+        );
         Ok(creds)
     }
 
@@ -5438,10 +5819,13 @@ impl MessengerEngine {
             }
             return Err(err);
         }
-        let _ = self.events.send(CoreEvent::CallStateChanged {
-            room_id,
-            active: false,
-        });
+        let _ = self.events.send_for_session(
+            rt.session_epoch,
+            CoreEvent::CallStateChanged {
+                room_id,
+                active: false,
+            },
+        );
         Ok(())
     }
 
@@ -5553,9 +5937,12 @@ impl MessengerEngine {
             .upsert_actor_kind(profile.id, kind_str)
             .unwrap_or(false)
             && self.ensure_same_runtime(&rt).await.is_ok()
-            && let Ok(all) = rt.store.list_conversations(&ChatFilter::All, false)
+            && let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
-            let _ = self.events.send(CoreEvent::RoomsUpdated(all));
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
         }
         Ok(profile)
     }
@@ -5902,6 +6289,7 @@ impl MessengerEngine {
         let runtime = self.runtime.clone();
         let active_store = self.active_store.clone();
         let active_session_epoch = self.active_session_epoch.clone();
+        let lifecycle_seq = self.lifecycle_seq.clone();
         let pending_auth = self.pending_auth.clone();
         let auth_seq = self.auth_seq.clone();
         let active_calls = self.active_calls.clone();
@@ -6030,10 +6418,6 @@ impl MessengerEngine {
             if let Ok(mut guard) = active_store.write() {
                 *guard = None;
             }
-            let _ = events.send(CoreEvent::SessionChanged {
-                authenticated: false,
-            });
-
             stop_workers(&sync_worker, &outbox_worker, &outbox_notify).await;
             for mut call in drained_calls {
                 if let Some(hb) = call.heartbeat.take() {
@@ -6041,6 +6425,16 @@ impl MessengerEngine {
                     let _ = hb.join.await;
                 }
             }
+            let lc_seq = lifecycle_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            // Release `lifecycle_lock` BEFORE broadcasting `SessionChanged` so a stalled
+            // subscriber `Waker::wake()` can never block a subsequent sign-in or sign-out!
+            drop(_lifecycle);
+            let _ = events.send_lifecycle_event(
+                lc_seq,
+                CoreEvent::SessionChanged {
+                    authenticated: false,
+                },
+            );
             Ok::<_, DomainError>(handle)
         });
 
@@ -6571,6 +6965,7 @@ async fn reconcile_dirty_rooms(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
     events: &CoreEventBus,
+    session_epoch: u64,
     edit_refresh_notify: &Notify,
 ) -> ReconcileOutcome {
     let Ok(dirty_rooms) = store.list_dirty_rooms() else {
@@ -6595,7 +6990,16 @@ async fn reconcile_dirty_rooms(
     let mut queued_cross_worker = false;
     let mut queued_edit_refresh = false;
     let mut stream = stream::iter(dirty_rooms)
-        .map(|room_id| reconcile_single_room(matrix, store, events, edit_refresh_notify, room_id))
+        .map(|room_id| {
+            reconcile_single_room(
+                matrix,
+                store,
+                events,
+                session_epoch,
+                edit_refresh_notify,
+                room_id,
+            )
+        })
         .buffer_unordered(CONCURRENT_RECONCILE_ROOMS);
     while let Some(status) = stream.next().await {
         match status {
@@ -6632,6 +7036,7 @@ async fn reconcile_single_room(
     matrix: &MatrixAdapter,
     store: &LocalStore,
     events: &CoreEventBus,
+    session_epoch: u64,
     edit_refresh_notify: &Notify,
     room_id: RoomId,
 ) -> RoomReconcileStatus {
@@ -6706,13 +7111,21 @@ async fn reconcile_single_room(
                     ) {
                         Ok(Some(res)) => {
                             if res.preview_cleared
-                                && let Ok(cached) =
-                                    store.list_conversations(&ChatFilter::All, false)
+                                && let Ok((reset_epoch, cached)) =
+                                    store.list_conversations_fenced(&ChatFilter::All, false)
                             {
-                                let _ = events.send(CoreEvent::RoomsUpdated(cached));
+                                let _ = events.send_rooms_snapshot(
+                                    session_epoch,
+                                    store,
+                                    reset_epoch,
+                                    cached,
+                                );
                             }
                             if res.mutated_timeline {
-                                let _ = events.send(CoreEvent::TimelineUpdated { room_id });
+                                let _ = events.send_for_session(
+                                    session_epoch,
+                                    CoreEvent::TimelineUpdated { room_id },
+                                );
                             }
                             if store.has_pending_edit_refreshes().unwrap_or(false) {
                                 edit_refresh_notify.notify_one();
@@ -6958,10 +7371,12 @@ async fn reconcile_single_room(
     };
     let queued_edit_refresh =
         queued_edit_refresh || store.has_pending_edit_refreshes().unwrap_or(false);
-    if summary_updated && let Ok(cached) = store.list_conversations(&ChatFilter::All, false) {
-        let _ = events.send(CoreEvent::RoomsUpdated(cached));
+    if summary_updated
+        && let Ok((reset_epoch, cached)) = store.list_conversations_fenced(&ChatFilter::All, false)
+    {
+        let _ = events.send_rooms_snapshot(session_epoch, store, reset_epoch, cached);
     }
-    let _ = events.send(CoreEvent::TimelineUpdated { room_id });
+    let _ = events.send_for_session(session_epoch, CoreEvent::TimelineUpdated { room_id });
     RoomReconcileStatus::Completed {
         queued_cross_worker: discovered_missing_fully_read,
         queued_edit_refresh,
@@ -7209,14 +7624,23 @@ async fn refresh_pending_edits(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
     events: &CoreEventBus,
+    session_epoch: u64,
 ) -> ReconcileOutcome {
-    refresh_pending_edits_with_timeout(matrix, store, events, BACKGROUND_EDIT_REFRESH_TIMEOUT).await
+    refresh_pending_edits_with_timeout(
+        matrix,
+        store,
+        events,
+        session_epoch,
+        BACKGROUND_EDIT_REFRESH_TIMEOUT,
+    )
+    .await
 }
 
 async fn refresh_pending_edits_with_timeout(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
     events: &CoreEventBus,
+    session_epoch: u64,
     per_target_timeout: Duration,
 ) -> ReconcileOutcome {
     let Ok(targets) = store.snapshot_pending_edit_refreshes() else {
@@ -7235,7 +7659,14 @@ async fn refresh_pending_edits_with_timeout(
     let mut any_completed = false;
     let mut stream = stream::iter(targets)
         .map(|target| {
-            refresh_single_pending_edit(matrix, store, events, target, per_target_timeout)
+            refresh_single_pending_edit(
+                matrix,
+                store,
+                events,
+                session_epoch,
+                target,
+                per_target_timeout,
+            )
         })
         .buffer_unordered(CONCURRENT_RECONCILE_ROOMS);
     while let Some(status) = stream.next().await {
@@ -7259,6 +7690,7 @@ async fn refresh_single_pending_edit(
     matrix: &MatrixAdapter,
     store: &LocalStore,
     events: &CoreEventBus,
+    session_epoch: u64,
     target: PendingEditRefresh,
     per_target_timeout: Duration,
 ) -> RoomReconcileStatus {
@@ -7286,13 +7718,17 @@ async fn refresh_single_pending_edit(
         ) {
             Ok(EditRefreshCommitOutcome::Committed { summary_updated }) => {
                 if summary_updated
-                    && let Ok(cached) = store.list_conversations(&ChatFilter::All, false)
+                    && let Ok((reset_epoch, cached)) =
+                        store.list_conversations_fenced(&ChatFilter::All, false)
                 {
-                    let _ = events.send(CoreEvent::RoomsUpdated(cached));
+                    let _ = events.send_rooms_snapshot(session_epoch, store, reset_epoch, cached);
                 }
-                let _ = events.send(CoreEvent::TimelineUpdated {
-                    room_id: target.room_id,
-                });
+                let _ = events.send_for_session(
+                    session_epoch,
+                    CoreEvent::TimelineUpdated {
+                        room_id: target.room_id,
+                    },
+                );
                 RoomReconcileStatus::Completed {
                     queued_cross_worker: false,
                     queued_edit_refresh: false,
@@ -7336,6 +7772,7 @@ async fn recheck_fully_read_rooms(
     matrix: &Arc<MatrixAdapter>,
     store: &Arc<LocalStore>,
     events: &CoreEventBus,
+    session_epoch: u64,
 ) -> ReconcileOutcome {
     let Ok(rooms) = store.list_fully_read_recheck_rooms() else {
         return ReconcileOutcome {
@@ -7353,7 +7790,9 @@ async fn recheck_fully_read_rooms(
     let mut any_completed = false;
     let mut queued_cross_worker = false;
     let mut stream = stream::iter(rooms)
-        .map(|room_id| recheck_single_room_fully_read(matrix, store, events, room_id))
+        .map(|room_id| {
+            recheck_single_room_fully_read(matrix, store, events, session_epoch, room_id)
+        })
         .buffer_unordered(CONCURRENT_RECONCILE_ROOMS);
     while let Some(status) = stream.next().await {
         match status {
@@ -7382,6 +7821,7 @@ async fn recheck_single_room_fully_read(
     matrix: &MatrixAdapter,
     store: &LocalStore,
     events: &CoreEventBus,
+    session_epoch: u64,
     room_id: RoomId,
 ) -> RoomReconcileStatus {
     let snapshot = match store.snapshot_dirty_room(room_id) {
@@ -7416,8 +7856,11 @@ async fn recheck_single_room_fully_read(
             summary_updated: probe_updated,
             queued_timeline_work,
         }) => {
-            if probe_updated && let Ok(cached) = store.list_conversations(&ChatFilter::All, false) {
-                let _ = events.send(CoreEvent::RoomsUpdated(cached));
+            if probe_updated
+                && let Ok((reset_epoch, cached)) =
+                    store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ = events.send_rooms_snapshot(session_epoch, store, reset_epoch, cached);
             }
             RoomReconcileStatus::Completed {
                 queued_cross_worker: queued_timeline_work,
@@ -7638,9 +8081,12 @@ async fn drain_outbox_once(
                                 Some(cur) => cur.min(retry_at_ms),
                                 None => retry_at_ms,
                             });
-                            let _ = events.send(CoreEvent::OutboxUpdated {
-                                room_id: item.room_id,
-                            });
+                            let _ = events.send_for_session(
+                                rt.session_epoch,
+                                CoreEvent::OutboxUpdated {
+                                    room_id: item.room_id,
+                                },
+                            );
                             continue;
                         }
                         Ok(false) => continue,
@@ -7663,18 +8109,27 @@ async fn drain_outbox_once(
                 ) {
                     warn!(txn_id = %item.txn_id, error = %store_err, "failed to persist outbox failure");
                 }
-                let _ = events.send(CoreEvent::Error {
-                    message: format!("Failed to send message: {}", error),
-                });
+                let _ = events.send_for_session(
+                    rt.session_epoch,
+                    CoreEvent::Error {
+                        message: format!("Failed to send message: {}", error),
+                    },
+                );
             }
         }
 
-        let _ = events.send(CoreEvent::TimelineUpdated {
-            room_id: item.room_id,
-        });
-        let _ = events.send(CoreEvent::OutboxUpdated {
-            room_id: item.room_id,
-        });
+        let _ = events.send_for_session(
+            rt.session_epoch,
+            CoreEvent::TimelineUpdated {
+                room_id: item.room_id,
+            },
+        );
+        let _ = events.send_for_session(
+            rt.session_epoch,
+            CoreEvent::OutboxUpdated {
+                room_id: item.room_id,
+            },
+        );
     }
 
     earliest_future_retry_ms
@@ -7767,6 +8222,7 @@ async fn dispatch_outbox_item(
                     let room_id = item.room_id;
                     let done_guard = ProgressDoneGuard::new(
                         events.clone(),
+                        rt.session_epoch,
                         transfer_id.clone(),
                         Some(room_id),
                         None,
@@ -7785,21 +8241,25 @@ async fn dispatch_outbox_item(
                     })?;
                     let sz = bytes.len() as u64;
                     done_guard.last_total.store(sz, Ordering::Relaxed);
-                    let _ = events.send(CoreEvent::MediaTransferProgress {
-                        transfer_id: transfer_id.clone(),
-                        room_id: Some(room_id),
-                        mxc_uri: None,
-                        is_upload: true,
-                        bytes_transferred: 0,
-                        total_bytes: Some(sz),
-                        done: false,
-                    });
+                    let _ = events.send_for_session(
+                        rt.session_epoch,
+                        CoreEvent::MediaTransferProgress {
+                            transfer_id: transfer_id.clone(),
+                            room_id: Some(room_id),
+                            mxc_uri: None,
+                            is_upload: true,
+                            bytes_transferred: 0,
+                            total_bytes: Some(sz),
+                            done: false,
+                        },
+                    );
                     if let Some((ref cancel_rx, _)) = upload_cancel
                         && *cancel_rx.borrow()
                     {
                         return Err(OutboxDispatchFailure::Cancelled);
                     }
                     let events_cb = events.clone();
+                    let session_epoch_cb = rt.session_epoch;
                     let tid_cb = transfer_id.clone();
                     let last_bytes_cb = done_guard.last_bytes.clone();
                     let upload_fut = rt.matrix.upload_media_with_progress(
@@ -7808,15 +8268,18 @@ async fn dispatch_outbox_item(
                         bytes,
                         Arc::new(move |sent, total| {
                             last_bytes_cb.store(sent, Ordering::Relaxed);
-                            let _ = events_cb.send(CoreEvent::MediaTransferProgress {
-                                transfer_id: tid_cb.clone(),
-                                room_id: Some(room_id),
-                                mxc_uri: None,
-                                is_upload: true,
-                                bytes_transferred: sent,
-                                total_bytes: Some(total),
-                                done: false,
-                            });
+                            let _ = events_cb.send_for_session(
+                                session_epoch_cb,
+                                CoreEvent::MediaTransferProgress {
+                                    transfer_id: tid_cb.clone(),
+                                    room_id: Some(room_id),
+                                    mxc_uri: None,
+                                    is_upload: true,
+                                    bytes_transferred: sent,
+                                    total_bytes: Some(total),
+                                    done: false,
+                                },
+                            );
                         }),
                     );
                     // `POST /_matrix/media/v3/upload` is NOT idempotent: never auto-retry
@@ -9358,6 +9821,7 @@ mod tests {
             16,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicU64::new(0)),
         );
 
         // 1. Page-level budget (Finding #4): 20 stalled lookups with a 60ms shared page budget
@@ -9457,6 +9921,7 @@ mod tests {
             &matrix,
             &store,
             &events_tx,
+            1,
             Duration::from_millis(80),
         )
         .await;
@@ -9474,6 +9939,7 @@ mod tests {
             &matrix,
             &store,
             &events_tx,
+            1,
             Duration::from_millis(80),
         )
         .await;
@@ -10141,7 +10607,7 @@ mod tests {
 
         let events_tx = engine.events.clone();
         let sender_thread = std::thread::spawn(move || {
-            let _ = events_tx.send(CoreEvent::RoomsUpdated(Vec::new()));
+            let _ = events_tx.send_for_session(0, CoreEvent::RoomsUpdated(Vec::new()));
         });
         entered.wait();
 
@@ -10588,6 +11054,298 @@ mod tests {
             "no draft may be persisted after force_shutdown"
         );
 
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wp_m3b_round17_cross_account_rooms_cross_room_reset_and_lifecycle_waker_isolation() {
+        use std::future::Future;
+        use std::sync::Barrier;
+        use std::task::{Context, Wake, Waker};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct BlockingWaker {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl Wake for BlockingWaker {
+            fn wake(self: Arc<Self>) {
+                self.entered.wait();
+                self.release.wait();
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/graphql") {
+                        r#"{"data":{"resetConversation":true}}"#
+                    } else if first_line.contains("/read_markers")
+                        || first_line.contains("/logout")
+                        || first_line.contains("/account_data/")
+                    {
+                        "{}"
+                    } else {
+                        r#"{"start":"s0","chunk":[]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let actor_a = ActorId(Uuid::new_v4());
+        let actor_b = ActorId(Uuid::new_v4());
+
+        let make_room = |room_id: RoomId, title: &str, preview: Option<&str>| RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: RoomKind::Direct,
+            title: title.into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "R".into(),
+            avatar_color_index: 0,
+            unread_count: 2,
+            highlight_count: 0,
+            last_message_id: preview.map(|_| MessageId(Uuid::new_v4())),
+            last_message_preview: preview.map(str::to_string),
+            last_message_ts_ms: preview.map(|_| 1_000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: true,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: Some(actor_b),
+            is_virtual_contributor: true,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+
+        // Finding #1: Queued `RoomsUpdated` from Account A's text enqueue (clearing a draft)
+        // MUST NOT be delivered after switching to Account B!
+        let dir1 = tempfile::tempdir().unwrap();
+        let cfg1 = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir1.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine1 = Arc::new(
+            MessengerEngine::new(cfg1, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        engine1
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor_a,
+                matrix_user_id: codec.format_user(actor_a),
+                device_id: DeviceId("DEV-A1".into()),
+                access_token: "tok-a1".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+        let room_acct_a = RoomId(Uuid::new_v4());
+        {
+            let store = engine1.require_store().unwrap();
+            store
+                .upsert_room(&make_room(room_acct_a, "Secret A", Some("secret-a")))
+                .unwrap();
+        }
+        engine1
+            .save_draft(&Draft {
+                room_id: room_acct_a,
+                text: "draft-secret-a".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+        let mut rx1 = engine1.subscribe();
+        let _ = engine1
+            .enqueue_text_message(
+                room_acct_a,
+                MessageBody {
+                    plain: "sending draft".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        // Switch directly to Account B BEFORE consuming rx1.
+        engine1
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor_b,
+                matrix_user_id: codec.format_user(actor_b),
+                device_id: DeviceId("DEV-B1".into()),
+                access_token: "tok-b1".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+        while let Ok(ev) = rx1.try_recv() {
+            if let CoreEvent::RoomsUpdated(rooms) = ev {
+                assert!(
+                    rooms.iter().all(|r| r.id != room_acct_a),
+                    "queued RoomsUpdated from displaced Account A must never be observed after switching to Account B"
+                );
+            }
+        }
+
+        // Finding #2: Cross-room reset fence — Mark as Read on Room A snapshots BOTH Room A and
+        // Room B ("old-B"), then pauses right before `send()`. Room B resets to completion
+        // (clearing Room B's preview to None). When Room A resumes, its stale full-list snapshot
+        // carrying "old-B" MUST be dropped by `CoreEventReceiver`!
+        let room_a = RoomId(Uuid::new_v4());
+        let room_b = RoomId(Uuid::new_v4());
+        {
+            let store = engine1.require_store().unwrap();
+            store
+                .upsert_room(&make_room(room_a, "Room A", Some("msg-a")))
+                .unwrap();
+            store.set_room_marked_unread(room_a, true).unwrap();
+            store
+                .upsert_room(&make_room(room_b, "Room B", Some("old-B")))
+                .unwrap();
+        }
+        let mut rx2 = engine1.subscribe();
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        *engine1.before_mark_room_read_broadcast.lock().unwrap() = Some((arrived_tx, resume_rx));
+        let eng_mark_a = engine1.clone();
+        let mark_a_task = tokio::spawn(async move { eng_mark_a.mark_room_as_read(room_a).await });
+        arrived_rx.await.unwrap();
+
+        // Reset Room B while Room A's snapshot is paused before `send()`.
+        engine1
+            .reset_virtual_contributor_conversation(room_b)
+            .await
+            .unwrap();
+        let _ = resume_tx.send(());
+        let _ = mark_a_task.await.unwrap().unwrap();
+
+        let mut delivered_lists = Vec::new();
+        while let Ok(ev) = rx2.try_recv() {
+            if let CoreEvent::RoomsUpdated(rooms) = ev {
+                delivered_lists.push(rooms);
+            }
+        }
+        assert_eq!(
+            delivered_lists.len(),
+            1,
+            "only Room B's post-reset RoomsUpdated may be delivered; Room A's stale cross-room snapshot must be dropped"
+        );
+        let room_b_after = delivered_lists[0].iter().find(|r| r.id == room_b).unwrap();
+        assert!(
+            room_b_after.last_message_preview.is_none(),
+            "Room B preview must remain cleared, never reverted to 'old-B'"
+        );
+
+        // Finding #3: A stalled subscriber waker inside `SessionChanged(true)` (or `false`)
+        // MUST NOT hold `lifecycle_lock` or block a concurrent `logout()` / account switch!
+        let dir3 = tempfile::tempdir().unwrap();
+        let cfg3 = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir3.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine3 = Arc::new(
+            MessengerEngine::new(cfg3, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        let mut rx_block = engine3.subscribe();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let waker = Waker::from(Arc::new(BlockingWaker {
+            entered: entered.clone(),
+            release: release.clone(),
+        }));
+        let mut recv_fut = Box::pin(rx_block.recv());
+        let mut cx = Context::from_waker(&waker);
+        assert!(recv_fut.as_mut().poll(&mut cx).is_pending());
+
+        let eng3_login = engine3.clone();
+        let base_login = base.clone();
+        let codec_login = codec.clone();
+        let login_task = tokio::spawn(async move {
+            eng3_login
+                .login_with_session(AuthSession {
+                    homeserver_url: base_login.clone(),
+                    graphql_url: base_login.join("/graphql").unwrap(),
+                    server_name: "alkem.io".into(),
+                    actor_id: actor_a,
+                    matrix_user_id: codec_login.format_user(actor_a),
+                    device_id: DeviceId("DEV-LC".into()),
+                    access_token: "tok-lc".into(),
+                    refresh_token: None,
+                    expires_at_unix_secs: Some(9_999_999_999),
+                })
+                .await
+        });
+        entered.wait();
+
+        // While `login_with_session` is parked inside `BlockingWaker::wake()` on `SessionChanged(true)`,
+        // `logout()` MUST acquire `lifecycle_lock` and complete immediately!
+        tokio::time::timeout(Duration::from_millis(500), engine3.logout())
+            .await
+            .expect("logout must not stall behind a blocked subscriber waker in SessionChanged")
+            .unwrap();
+
+        release.wait();
+        let _ = login_task.await.unwrap();
+        drop(recv_fut);
+
+        // Draining `rx_block` must observe ONLY the latest lifecycle event (`authenticated: false`),
+        // never the superseded `authenticated: true`!
+        let mut lc_events = Vec::new();
+        while let Ok(ev) = rx_block.try_recv() {
+            if let CoreEvent::SessionChanged { authenticated } = ev {
+                lc_events.push(authenticated);
+            }
+        }
+        assert_eq!(
+            lc_events,
+            vec![false],
+            "stale SessionChanged(true) superseded by logout must be dropped by lifecycle_seq fence"
+        );
+
+        engine1.force_shutdown().await;
+        engine3.force_shutdown().await;
         srv.abort();
     }
 }
