@@ -514,6 +514,14 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
     }
 
     let (profile, _) = restore_profile(&globals).await?;
+    // Subscribe BEFORE enqueueing so a wake-thread creation failure aborts cleanly without
+    // durably queueing a message or hiding a queued transaction ID from the caller.
+    let mut events = match profile.engine.try_subscribe() {
+        Ok(rx) => rx,
+        Err(err) => {
+            return finish_with_shutdown(&profile.engine, Err(err)).await;
+        }
+    };
     let body = MessageBody {
         plain: text,
         html: None,
@@ -529,14 +537,8 @@ async fn cmd_send(globals: CliGlobals, args: &[String]) -> DomainResult<()> {
             return finish_with_shutdown(&profile.engine, Err(err)).await;
         }
     };
-    // Subscribe AFTER `enqueue_text_message` so the synchronous enqueue notification does not
-    // masquerade as a worker update.
-    let mut events = match profile.engine.try_subscribe() {
-        Ok(rx) => rx,
-        Err(err) => {
-            return finish_with_shutdown(&profile.engine, Err(err)).await;
-        }
-    };
+    // Drain any synchronous enqueue notification so the loop reacts to worker updates.
+    while events.try_recv().is_ok() {}
 
     // Give the background outbox worker a chance to flush and check for immediate failures,
     // without falsely claiming delivery when the projection page is truncated.

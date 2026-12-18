@@ -1276,17 +1276,8 @@ impl AlkemioClient {
     pub async fn subscribe_events(
         &self,
         listener: Box<dyn FfiEventListener>,
-    ) -> Arc<FfiSubscription> {
-        let mut rx = match self.engine.try_subscribe() {
-            Ok(rx) => rx,
-            Err(err) => {
-                listener.on_event(FfiCoreEvent::Error {
-                    message: format!("event subscription failed: {err}"),
-                });
-                let (stop_tx, _) = watch::channel(true);
-                return Arc::new(FfiSubscription { stop_tx });
-            }
-        };
+    ) -> Result<Arc<FfiSubscription>, FfiError> {
+        let mut rx = self.engine.try_subscribe()?;
         let (stop_tx, mut stop_rx) = watch::channel(false);
         tokio::spawn(async move {
             loop {
@@ -1310,7 +1301,7 @@ impl AlkemioClient {
                 }
             }
         });
-        Arc::new(FfiSubscription { stop_tx })
+        Ok(Arc::new(FfiSubscription { stop_tx }))
     }
 
     // ---- Auth & Sync ----
