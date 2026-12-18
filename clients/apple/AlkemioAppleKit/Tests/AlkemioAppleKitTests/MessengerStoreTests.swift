@@ -7425,19 +7425,33 @@ final class MessengerStoreTests: XCTestCase {
             currentViewportHeight: 600
         ))
 
-        // Round 36 Finding #2: `hasHeightRestoreSettled` disarms `pendingHeightRestore` once the
-        // post-prepend restore settles within 4pt of `desiredMinY`, while staying armed while displaced.
+        // Round 36/37 Finding #2: `hasHeightRestoreSettled` disarms `pendingHeightRestore` once the
+        // post-prepend restore settles within 4pt of its achievable `expectedMinY` (including when
+        // clamped by a shrunk viewport), while staying armed while displaced.
+        let clampedTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "r",
+            rowMinY: 450,
+            rowHeight: 80,
+            viewportHeight: 400
+        )
+        XCTAssertEqual(clampedTarget.scrollTargetId, "r")
+        XCTAssertEqual(clampedTarget.anchorUnitY, 1.0, accuracy: 0.001)
+        XCTAssertEqual(clampedTarget.expectedMinY, 320.0, accuracy: 0.001)
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+            measuredMinY: 320.0,
+            expectedMinY: clampedTarget.expectedMinY
+        ), "Clamped restore must disarm when it reaches achievable expectedMinY=320")
         XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
             measuredMinY: -64.0,
-            desiredMinY: -64.0
+            expectedMinY: -64.0
         ))
         XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
             measuredMinY: -61.5,
-            desiredMinY: -64.0
+            expectedMinY: -64.0
         ))
         XCTAssertFalse(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
             measuredMinY: 180.0,
-            desiredMinY: -64.0
+            expectedMinY: -64.0
         ), "Displaced post-prepend frame must keep pendingHeightRestore armed until settled")
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,

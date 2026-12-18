@@ -45,12 +45,19 @@ public struct TimelineView: View {
         var appliedIntermediatePrepend: Bool = false
     }
 
+    private struct ActivePaginationRequest: Equatable {
+        let id: UUID
+        let roomId: String
+        let startPrependGeneration: UInt64
+    }
+
     private struct PendingHeightRestore: Equatable {
         let roomId: String
         let messageId: String
         let expectedPrependGeneration: UInt64
         var isTopEdgeTarget: Bool
         let desiredMinY: CGFloat
+        var expectedMinY: CGFloat
         var usedRowHeight: CGFloat
         var usedViewportHeight: CGFloat
         let expectedSessionEpoch: UInt64
@@ -70,7 +77,7 @@ public struct TimelineView: View {
     /// cancels the restore if the user scrolls while the fetch is in flight.
     @State private var visibleRowIds: Set<String> = []
     @State private var visibleRowFrames: [String: RowFrameMetrics] = [:]
-    @State private var activePaginationRequestId: UUID?
+    @State private var activePaginationRequest: ActivePaginationRequest?
     @State private var paginationAnchor: PaginationAnchor?
     @State private var pendingHeightRestore: PendingHeightRestore?
     @State private var nativeScrollViewRef = TimelineNativeScrollViewRef()
@@ -527,8 +534,27 @@ public struct TimelineView: View {
                 .background(TimelineScrollViewFinder(ref: nativeScrollViewRef))
             }
             .coordinateSpace(name: Self.timelineScrollSpace)
+            .onKeyPress(
+                keys: [.upArrow, .downArrow, .pageUp, .pageDown, .home, .end, .space],
+                phases: [.down, .repeat]
+            ) { _ in
+                nativeScrollViewRef.userScrollGeneration &+= 1
+                pendingHeightRestore = nil
+                return .ignored
+            }
             .onPreferenceChange(VisibleRowFramePreferenceKey.self) { frames in
                 visibleRowFrames = frames
+                if paginationAnchor == nil,
+                   let activeReq = activePaginationRequest,
+                   activeReq.roomId == room.id
+                {
+                    paginationAnchor = captureVisiblePaginationAnchor(
+                        roomId: room.id,
+                        viewportHeight: viewportHeight,
+                        requestId: activeReq.id,
+                        maxPrependGeneration: activeReq.startPrependGeneration
+                    )
+                }
                 if var restore = pendingHeightRestore {
                     let isValid = restore.roomId == room.id
                         && store.selectedRoomId == room.id
@@ -571,6 +597,7 @@ public struct TimelineView: View {
                             )
                             restore.isTopEdgeTarget =
                                 reTarget.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(restore.messageId)
+                            restore.expectedMinY = reTarget.expectedMinY
                             restore.usedRowHeight = measured.height
                             restore.usedViewportHeight = measured.viewportHeight
                             pendingHeightRestore = restore
@@ -584,9 +611,9 @@ public struct TimelineView: View {
                             }
                         } else if DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
                             measuredMinY: measured.minY,
-                            desiredMinY: restore.desiredMinY
+                            expectedMinY: restore.expectedMinY
                         ) {
-                            // Restore has settled at the desired offset with matching dimensions:
+                            // Restore has settled at the achievable offset with matching dimensions:
                             // disarm so later keyboard scrolls + viewport resizes are never overridden.
                             pendingHeightRestore = nil
                         }
@@ -616,7 +643,7 @@ public struct TimelineView: View {
             .id(room.id)
             .onChange(of: store.selectedRoomId) { _, _ in
                 pendingDeleteTarget = nil
-                activePaginationRequestId = nil
+                activePaginationRequest = nil
                 paginationAnchor = nil
                 pendingHeightRestore = nil
                 viewportIntentGeneration &+= 1
@@ -626,7 +653,7 @@ public struct TimelineView: View {
             }
             .onChange(of: store.sessionEpoch) { _, _ in
                 pendingDeleteTarget = nil
-                activePaginationRequestId = nil
+                activePaginationRequest = nil
                 paginationAnchor = nil
                 pendingHeightRestore = nil
                 viewportIntentGeneration &+= 1
@@ -699,6 +726,7 @@ public struct TimelineView: View {
                         expectedPrependGeneration: newPrependGen,
                         isTopEdgeTarget: isTopEdgeTarget,
                         desiredMinY: anchor.capturedMinY,
+                        expectedMinY: target.expectedMinY,
                         usedRowHeight: currentRowHeight,
                         usedViewportHeight: viewportHeight,
                         expectedSessionEpoch: store.sessionEpoch,
@@ -892,7 +920,7 @@ public struct TimelineView: View {
             requestId: requestId,
             roomId: roomId,
             messageId: candidateRow.id,
-            startPrependGeneration: store.paginationPrependGeneration,
+            startPrependGeneration: maxPrependGeneration ?? store.paginationPrependGeneration,
             capturedMinY: metrics.minY,
             capturedRowHeight: metrics.height,
             startViewportIntentGeneration: viewportIntentGeneration,
@@ -904,20 +932,26 @@ public struct TimelineView: View {
         guard store.selectedRoomId == roomId,
               store.historyNextBatch != nil,
               !store.isLoadingHistory,
-              activePaginationRequestId == nil
+              activePaginationRequest == nil
         else { return }
         let requestId = UUID()
-        activePaginationRequestId = requestId
+        let startGen = store.paginationPrependGeneration
+        activePaginationRequest = ActivePaginationRequest(
+            id: requestId,
+            roomId: roomId,
+            startPrependGeneration: startGen
+        )
         pendingHeightRestore = nil
         paginationAnchor = captureVisiblePaginationAnchor(
             roomId: roomId,
             viewportHeight: viewportHeight,
-            requestId: requestId
+            requestId: requestId,
+            maxPrependGeneration: startGen
         )
         Task {
             defer {
-                if activePaginationRequestId == requestId {
-                    activePaginationRequestId = nil
+                if activePaginationRequest?.id == requestId {
+                    activePaginationRequest = nil
                 }
             }
             await store.hydrateRoomHistory(
@@ -2308,10 +2342,12 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
 public struct TimelineScrollAnchorTarget: Equatable, Sendable {
     public let scrollTargetId: String
     public let anchorUnitY: CGFloat
+    public let expectedMinY: CGFloat
 
-    public init(scrollTargetId: String, anchorUnitY: CGFloat) {
+    public init(scrollTargetId: String, anchorUnitY: CGFloat, expectedMinY: CGFloat) {
         self.scrollTargetId = scrollTargetId
         self.anchorUnitY = anchorUnitY
+        self.expectedMinY = expectedMinY
     }
 }
 
@@ -2328,7 +2364,8 @@ public enum DeferredScrollAdjustmentGuard {
 
     /// Resolves a single-call `proxy.scrollTo(target.scrollTargetId, anchor: UnitPoint(x: 0.5, y: target.anchorUnitY))`
     /// target with `anchorUnitY ∈ [0, 1]` that restores `rowMinY` to 0.0pt error whenever either
-    /// row edge is inside the viewport or `abs(viewportHeight - rowHeight) > 0.5`.
+    /// row edge is inside the viewport or `abs(viewportHeight - rowHeight) > 0.5`, and reports
+    /// the achievable `expectedMinY` so clamped restores can still settle and disarm cleanly.
     public static func resolveScrollAnchorTarget(
         rowId: String,
         rowMinY: CGFloat,
@@ -2336,33 +2373,41 @@ public enum DeferredScrollAdjustmentGuard {
         viewportHeight: CGFloat
     ) -> TimelineScrollAnchorTarget {
         guard rowHeight > 0 && viewportHeight > 2 else {
-            return TimelineScrollAnchorTarget(scrollTargetId: rowId, anchorUnitY: 0)
+            return TimelineScrollAnchorTarget(scrollTargetId: rowId, anchorUnitY: 0, expectedMinY: 0)
         }
         let span = viewportHeight - 1
         let rowMaxY = rowMinY + rowHeight
         // Case 1: Top edge inside [1, V] -> target the 1pt top edge anchor at [rowMinY - 1, rowMinY].
         if rowMinY >= 1 && rowMinY <= viewportHeight {
+            let unitY = (rowMinY - 1) / span
             return TimelineScrollAnchorTarget(
                 scrollTargetId: rowTopAnchorId(rowId),
-                anchorUnitY: (rowMinY - 1) / span
+                anchorUnitY: unitY,
+                expectedMinY: unitY * span + 1
             )
         }
         // Case 2: Bottom edge inside [0, V - 1] -> target the 1pt bottom edge anchor at [rowMaxY, rowMaxY + 1].
         if rowMaxY >= 0 && rowMaxY <= viewportHeight - 1 {
+            let unitY = rowMaxY / span
             return TimelineScrollAnchorTarget(
                 scrollTargetId: rowBottomAnchorId(rowId),
-                anchorUnitY: rowMaxY / span
+                anchorUnitY: unitY,
+                expectedMinY: unitY * span - rowHeight
             )
         }
         // Case 3a: Neither edge is inside the viewport (row spans viewport) and H != V ->
-        // direct row anchor has `u = rowMinY / (V - H) ∈ [0, 1]` with 0.0pt error.
+        // direct row anchor has `u = clamp(rowMinY / (V - H), 0, 1)` with achievable `u * (V - H)`.
         let denominator = viewportHeight - rowHeight
         if abs(denominator) > 0.5 {
             let clamped = min(max(rowMinY / denominator, 0), 1)
-            return TimelineScrollAnchorTarget(scrollTargetId: rowId, anchorUnitY: clamped)
+            return TimelineScrollAnchorTarget(
+                scrollTargetId: rowId,
+                anchorUnitY: clamped,
+                expectedMinY: clamped * denominator
+            )
         }
         // Case 3b: Row fills the entire viewport (`|V - H| <= 0.5` and `rowMinY ∈ (-1.5, 1.0)`).
-        return TimelineScrollAnchorTarget(scrollTargetId: rowId, anchorUnitY: 0)
+        return TimelineScrollAnchorTarget(scrollTargetId: rowId, anchorUnitY: 0, expectedMinY: 0)
     }
 
     /// Returns `true` iff an anchor target should be re-resolved with a pure `proxy.scrollTo`
@@ -2386,13 +2431,13 @@ public enum DeferredScrollAdjustmentGuard {
         return !isTopEdgeTarget && abs(measuredRowHeight - usedRowHeight) > 0.5
     }
 
-    /// Returns `true` iff a post-prepend restore has settled at `desiredMinY` so
+    /// Returns `true` iff a post-prepend restore has settled at its achievable `expectedMinY` so
     /// `pendingHeightRestore` can disarm and never override later user scrolling or resizes.
     public static func hasHeightRestoreSettled(
         measuredMinY: CGFloat,
-        desiredMinY: CGFloat
+        expectedMinY: CGFloat
     ) -> Bool {
-        abs(measuredMinY - desiredMinY) <= 4.0
+        abs(measuredMinY - expectedMinY) <= 4.0
     }
 
     /// Returns `true` iff no user scroll, wheel event, or programmatic viewport jump occurred
@@ -2468,14 +2513,20 @@ private final class TimelineNativeScrollViewRef {
             }
             liveScrollObservers = [startToken, scrollToken, endToken]
             // Install a local event monitor for genuinely NEW `.scrollWheel` events targeting
-            // this scroll view (catches legacy non-live mouse wheels synchronously without ever
-            // firing on SwiftUI's own programmatic `scrollTo(.top)` when `NSApp.currentEvent`
-            // still holds an earlier wheel event).
-            wheelEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
+            // this scroll view (plus scroll-navigation `.keyDown` keys when not editing text) so
+            // wheel and keyboard scrolls synchronously bump `userScrollGeneration`.
+            wheelEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
                 MainActor.assumeIsolated {
                     guard let self, let sv = self.scrollView, event.window === sv.window else { return }
-                    let localPoint = sv.convert(event.locationInWindow, from: nil)
-                    if sv.bounds.contains(localPoint) {
+                    if event.type == .scrollWheel {
+                        let localPoint = sv.convert(event.locationInWindow, from: nil)
+                        if sv.bounds.contains(localPoint) {
+                            self.userScrollGeneration &+= 1
+                        }
+                    } else if event.type == .keyDown,
+                              !(sv.window?.firstResponder is NSTextView),
+                              [49, 115, 116, 119, 121, 125, 126].contains(event.keyCode)
+                    {
                         self.userScrollGeneration &+= 1
                     }
                 }
