@@ -40,7 +40,6 @@ public struct TimelineView: View {
         let capturedMinY: CGFloat
         let anchorUnitY: CGFloat
         let needsPixelOffsetCorrection: Bool
-        var prePrependContentHeight: CGFloat?
         let startViewportIntentGeneration: UInt64
         let startUserScrollGeneration: UInt64
         var appliedIntermediatePrepend: Bool = false
@@ -58,7 +57,7 @@ public struct TimelineView: View {
         let anchorMessageId: String
         let expectedPrependGeneration: UInt64
         let desiredMinY: CGFloat
-        var prePrependContentHeight: CGFloat?
+        var didBringAnchorIntoView: Bool = false
         let guardToken: DeferredScrollAdjustmentGuard
     }
 
@@ -68,6 +67,7 @@ public struct TimelineView: View {
     @State private var visibleRowIds: Set<String> = []
     @State private var visibleRowFrames: [String: RowFrameMetrics] = [:]
     @State private var scrollViewportHeight: CGFloat = 0
+    @State private var activePaginationRequestId: UUID?
     @State private var paginationAnchor: PaginationAnchor?
     @State private var pendingPixelCorrection: PendingPixelCorrection?
     @State private var nativeScrollViewRef = TimelineNativeScrollViewRef()
@@ -522,7 +522,7 @@ public struct TimelineView: View {
             )
             .onPreferenceChange(VisibleRowFramePreferenceKey.self) { frames in
                 visibleRowFrames = frames
-                applyPendingPixelCorrectionIfReady(roomId: room.id, frames: frames)
+                applyPendingPixelCorrectionIfReady(roomId: room.id, frames: frames, proxy: proxy)
                 if let anchor = paginationAnchor,
                    anchor.roomId == room.id,
                    !anchor.appliedIntermediatePrepend,
@@ -539,6 +539,7 @@ public struct TimelineView: View {
             .id(room.id)
             .onChange(of: store.selectedRoomId) { _, _ in
                 pendingDeleteTarget = nil
+                activePaginationRequestId = nil
                 paginationAnchor = nil
                 pendingPixelCorrection = nil
                 viewportIntentGeneration &+= 1
@@ -548,6 +549,7 @@ public struct TimelineView: View {
             }
             .onChange(of: store.sessionEpoch) { _, _ in
                 pendingDeleteTarget = nil
+                activePaginationRequestId = nil
                 paginationAnchor = nil
                 pendingPixelCorrection = nil
                 viewportIntentGeneration &+= 1
@@ -596,12 +598,9 @@ public struct TimelineView: View {
                     paginationAnchor = nil
                     return
                 }
-                let prePrependHeightForStep = anchor.prePrependContentHeight
                 if store.isLoadingHistory {
                     // Intermediate event-first prepend while `hydrateRoomHistory` is still in
                     // flight: keep `paginationAnchor` armed for the expanded-window commit!
-                    // Keep `prePrependContentHeight` untouched until `applyPendingPixelCorrectionIfReady`
-                    // actually applies a layout-settled adjustment so telescoping deltas stay exact.
                     anchor.startPrependGeneration = newPrependGen
                     anchor.appliedIntermediatePrepend = true
                     paginationAnchor = anchor
@@ -609,16 +608,15 @@ public struct TimelineView: View {
                     paginationAnchor = nil
                 }
                 if anchor.needsPixelOffsetCorrection {
-                    // Do NOT issue `proxy.scrollTo(.top)` for a viewport-height row: an async
-                    // SwiftUI `scrollTo(.top)` would race `.defaultScrollAnchor(.bottom)` and
-                    // our native residual offset adjustment. Instead, apply the exact native
-                    // offset directly once the post-prepend layout pass reports `anchor.messageId`.
+                    // Do NOT issue `proxy.scrollTo(.top)` while the anchor is still rendered:
+                    // apply exact native offset directly once the post-prepend layout pass reports
+                    // `anchor.messageId` (and only use a single `scrollTo(.top)` fallback if the
+                    // prepend pushed the anchor completely off-screen).
                     pendingPixelCorrection = PendingPixelCorrection(
                         roomId: room.id,
                         anchorMessageId: anchor.messageId,
                         expectedPrependGeneration: newPrependGen,
                         desiredMinY: anchor.capturedMinY,
-                        prePrependContentHeight: prePrependHeightForStep,
                         guardToken: DeferredScrollAdjustmentGuard(
                             expectedRoomId: room.id,
                             expectedSessionEpoch: store.sessionEpoch,
@@ -627,7 +625,7 @@ public struct TimelineView: View {
                             expectedUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
                         )
                     )
-                    applyPendingPixelCorrectionIfReady(roomId: room.id, frames: visibleRowFrames)
+                    applyPendingPixelCorrectionIfReady(roomId: room.id, frames: visibleRowFrames, proxy: proxy)
                 } else {
                     var tx = Transaction()
                     tx.disablesAnimations = true
@@ -812,7 +810,6 @@ public struct TimelineView: View {
             capturedMinY: metrics.minY,
             anchorUnitY: unitY,
             needsPixelOffsetCorrection: hasZeroDenominator && abs(metrics.minY) > 0.5,
-            prePrependContentHeight: nativeScrollViewRef.currentContentHeight,
             startViewportIntentGeneration: viewportIntentGeneration,
             startUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
         )
@@ -821,11 +818,18 @@ public struct TimelineView: View {
     private func triggerOlderHistoryPagination(roomId: String) {
         guard store.selectedRoomId == roomId,
               store.historyNextBatch != nil,
-              !store.isLoadingHistory
+              !store.isLoadingHistory,
+              activePaginationRequestId == nil
         else { return }
         let requestId = UUID()
+        activePaginationRequestId = requestId
         paginationAnchor = captureVisiblePaginationAnchor(roomId: roomId, requestId: requestId)
         Task {
+            defer {
+                if activePaginationRequestId == requestId {
+                    activePaginationRequestId = nil
+                }
+            }
             await store.hydrateRoomHistory(
                 roomId: roomId,
                 paginateOlder: true
@@ -841,7 +845,8 @@ public struct TimelineView: View {
 
     private func applyPendingPixelCorrectionIfReady(
         roomId: String,
-        frames: [String: RowFrameMetrics]
+        frames: [String: RowFrameMetrics],
+        proxy: ScrollViewProxy
     ) {
         guard var pending = pendingPixelCorrection else { return }
         let guardStillValid = store.scrollToMessageId == nil
@@ -864,40 +869,31 @@ public struct TimelineView: View {
                       expectedPrependGeneration: pending.expectedPrependGeneration
                   )
         {
-            // Confirmed post-prepend layout measurement for the anchor row with zero
-            // competing `proxy.scrollTo(.top)` in flight: apply exact residual delta once.
+            // Confirmed post-prepend layout measurement for the anchor row: apply exact residual
+            // pixel delta once.
             pendingPixelCorrection = nil
-            if let curHeight = nativeScrollViewRef.currentContentHeight,
-               paginationAnchor?.roomId == roomId
-            {
-                paginationAnchor?.prePrependContentHeight = curHeight
-            }
             nativeScrollViewRef.adjustVerticalOffset(
                 forDesiredMinY: pending.desiredMinY,
                 currentAnchorMinY: measured.minY
             )
-        } else if frames.values.contains(where: {
-            DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-                measuredPrependGeneration: $0.prependGeneration,
-                expectedPrependGeneration: pending.expectedPrependGeneration
-            )
-        }),
-        let preHeight = pending.prePrependContentHeight,
-        let curHeight = nativeScrollViewRef.currentContentHeight,
-        curHeight > preHeight + 0.5
+        } else if !pending.didBringAnchorIntoView,
+                  frames.values.contains(where: {
+                      DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
+                          measuredPrependGeneration: $0.prependGeneration,
+                          expectedPrependGeneration: pending.expectedPrependGeneration
+                      )
+                  })
         {
-            // Prepend pushed the anchor off-screen: scroll down by the prepended
-            // content-height delta (from the pre-pagination baseline height) so the
-            // anchor re-enters the viewport and snaps to `desiredMinY` on the next pass.
-            pending.prePrependContentHeight = curHeight
+            // Prepend pushed the anchor completely off-screen: bring it back into `LazyVStack`'s
+            // rendered range once via non-animated `scrollTo(.top)` (immune to concurrent tail
+            // growth), then snap to exact `desiredMinY` when its frame reappears on the next pass.
+            pending.didBringAnchorIntoView = true
             pendingPixelCorrection = pending
-            if paginationAnchor?.roomId == roomId {
-                paginationAnchor?.prePrependContentHeight = curHeight
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                proxy.scrollTo(pending.anchorMessageId, anchor: .top)
             }
-            nativeScrollViewRef.adjustVerticalOffset(
-                forDesiredMinY: 0,
-                currentAnchorMinY: curHeight - preHeight
-            )
         }
     }
 
@@ -2356,10 +2352,6 @@ private final class TimelineNativeScrollViewRef {
     private var wheelEventMonitor: Any?
     private var isLiveScrolling: Bool = false
 
-    var currentContentHeight: CGFloat? {
-        scrollView?.documentView?.bounds.height
-    }
-
     weak var scrollView: NSScrollView? {
         didSet {
             guard oldValue !== scrollView else { return }
@@ -2470,10 +2462,6 @@ private final class TimelineNativeScrollViewRef {
         obs.owner = self
         return obs
     }()
-
-    var currentContentHeight: CGFloat? {
-        scrollView?.contentSize.height
-    }
 
     weak var scrollView: UIScrollView? {
         didSet {

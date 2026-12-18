@@ -8067,6 +8067,74 @@ final class MessengerStoreTests: XCTestCase {
             "Insert behind pinned [pinned, A, B] -> [pinned, older, A, B] must advance paginationPrependGeneration"
         )
 
+        // Round 27 Finding #1: `[echo1, echo2, A, B] -> [older, A, B, confirmed1, confirmed2]`
+        // shifts `A` from index 2 to index 1 (`newIdx < oldIdx`), yet `older` is a brand-new item
+        // ahead of surviving row `A`; single-pass O(N) detector MUST advance generation!
+        let echoFloorItem2 = FfiTimelineItem(
+            id: "local-echo-floor-2",
+            matrixEventId: "local-echo-floor-2",
+            roomId: "room-a",
+            senderId: "@me:alkem.io",
+            senderName: "Me",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "M",
+            senderAvatarColorIndex: 2,
+            timestampMs: 51,
+            bodyPlain: "Second leading local echo",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .localEcho
+        )
+        let tailConfirmedItem2 = FfiTimelineItem(
+            id: "server-confirmed-tail-2",
+            matrixEventId: "$server-confirmed-tail-2",
+            roomId: "room-a",
+            senderId: "@me:alkem.io",
+            senderName: "Me",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "M",
+            senderAvatarColorIndex: 2,
+            timestampMs: 9_001,
+            bodyPlain: "Second confirmed echo with later server timestamp",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.timelines["room-a"] = [echoFloorItem, echoFloorItem2] + baseRows
+        store.refreshCachedTimeline(for: "room-a")
+        let genBeforeTwoEchoShift = store.paginationPrependGeneration
+        mockClient.timelines["room-a"] = [olderReplacementPrefix] + baseRows + [tailConfirmedItem, tailConfirmedItem2]
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            genBeforeTwoEchoShift + 1,
+            "[echo1, echo2, A, B] -> [older, A, B, confirmed1, confirmed2] must advance paginationPrependGeneration"
+        )
+
         // Round 23 Finding #1:
         // (a) `subscribeEvents` throwing in `bootstrap()` must NOT call `restoreSession()` or `startSync()`.
         let subFailClient = MockAlkemioClient()

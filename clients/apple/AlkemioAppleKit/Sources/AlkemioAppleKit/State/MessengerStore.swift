@@ -1722,32 +1722,30 @@ public final class MessengerStore {
         }
     }
 
-    /// Commits a timeline snapshot and advances `paginationPrependGeneration` iff older rows were
-    /// prepended ahead of the visible timeline (detected via surviving-item index delta `newIdx > oldIdx`,
-    /// plus the 1-row local-echo replacement case), while ignoring live appends, forward trims,
-    /// and 1-for-1 local-echo confirmations.
+    /// Commits a timeline snapshot and advances `paginationPrependGeneration` iff any brand-new
+    /// row appeared ahead of a surviving row from `oldTimeline` (single-pass O(N)), plus the
+    /// 1-row local-echo replacement fallback, while ignoring bottom appends, forward trims,
+    /// bottom echo confirmations, and in-place edits/redactions.
     private func commitTimelineUpdate(_ updated: [FfiTimelineItem]) {
         let oldTimeline = timeline
         timeline = updated
         guard !oldTimeline.isEmpty else { return }
-        var updatedIndexById: [String: Int] = Dictionary(minimumCapacity: updated.count)
-        for (idx, item) in updated.enumerated() {
-            updatedIndexById[item.id] = idx
-        }
-        var sawSurviving = false
-        for (oldIdx, oldItem) in oldTimeline.enumerated() {
-            if let newIdx = updatedIndexById[oldItem.id] {
-                sawSurviving = true
-                let prefixChanged = newIdx > oldIdx
-                    || (newIdx > 0 && oldIdx == newIdx && zip(oldTimeline[..<oldIdx], updated[..<newIdx]).contains { $0.id != $1.id })
-                if prefixChanged {
+        let oldIdSet = Set(oldTimeline.map(\.id))
+        var sawBrandNewItem = false
+        var sawSurvivingItem = false
+        for item in updated {
+            if !oldIdSet.contains(item.id) {
+                sawBrandNewItem = true
+            } else {
+                sawSurvivingItem = true
+                if sawBrandNewItem {
                     paginationPrependGeneration &+= 1
                     return
                 }
             }
         }
-        if sawSurviving { return }
-        if updated.count > oldTimeline.count,
+        if !sawSurvivingItem,
+           updated.count > oldTimeline.count,
            let oldFirst = oldTimeline.first,
            let newFirst = updated.first,
            newFirst.timestampMs <= oldFirst.timestampMs
