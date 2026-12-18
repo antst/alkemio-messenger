@@ -993,30 +993,7 @@ struct ActiveRuntime {
 
 impl ActiveRuntime {
     fn begin_room_reset(&self, room_id: RoomId) -> RoomResetGuard {
-        let mut map = self
-            .room_reset_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(room_id).or_insert_with(|| RoomResetEntry {
-            active_count: 0,
-            seq: 0,
-            counters: Arc::new(RoomResetCounters::default()),
-            tx: watch::channel(0).0,
-        });
-        entry.active_count = entry.active_count.saturating_add(1);
-        entry.seq = entry.seq.saturating_add(1);
-        entry
-            .counters
-            .active_count
-            .store(entry.active_count, Ordering::SeqCst);
-        entry.counters.seq.store(entry.seq, Ordering::SeqCst);
-        let _ = entry.tx.send_replace(entry.seq);
-        RoomResetGuard {
-            state: self.room_reset_state.clone(),
-            room_id,
-            seq: entry.seq,
-            counters: entry.counters.clone(),
-        }
+        begin_room_reset_in(&self.room_reset_state, room_id)
     }
 
     fn capture_room_reset_token(
@@ -1049,6 +1026,33 @@ impl ActiveRuntime {
     }
 }
 
+fn begin_room_reset_in(
+    room_reset_state: &Arc<StdMutex<HashMap<RoomId, RoomResetEntry>>>,
+    room_id: RoomId,
+) -> RoomResetGuard {
+    let mut map = room_reset_state.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(room_id).or_insert_with(|| RoomResetEntry {
+        active_count: 0,
+        seq: 0,
+        counters: Arc::new(RoomResetCounters::default()),
+        tx: watch::channel(0).0,
+    });
+    entry.active_count = entry.active_count.saturating_add(1);
+    entry.seq = entry.seq.saturating_add(1);
+    entry
+        .counters
+        .active_count
+        .store(entry.active_count, Ordering::SeqCst);
+    entry.counters.seq.store(entry.seq, Ordering::SeqCst);
+    let _ = entry.tx.send_replace(entry.seq);
+    RoomResetGuard {
+        state: room_reset_state.clone(),
+        room_id,
+        seq: entry.seq,
+        counters: entry.counters.clone(),
+    }
+}
+
 fn notify_room_lifecycle_change(
     room_reset_state: &StdMutex<HashMap<RoomId, RoomResetEntry>>,
     room_id: RoomId,
@@ -1063,6 +1067,30 @@ fn notify_room_lifecycle_change(
     entry.seq = entry.seq.saturating_add(1);
     entry.counters.seq.store(entry.seq, Ordering::SeqCst);
     let _ = entry.tx.send_replace(entry.seq);
+}
+
+/// Reconciles synced rooms into SQLite while acquiring per-room reset guards for every departing
+/// room *before* committing the SQLite DELETE (maintaining strict `room_reset_state -> store` lock
+/// ordering and zero gap between SQLite departure and `room_reset_rx` receipt cancellation).
+fn reconcile_synced_rooms_with_lifecycle_guards(
+    store: &LocalStore,
+    room_reset_state: &Arc<StdMutex<HashMap<RoomId, RoomResetEntry>>>,
+    joined_rooms: &[RoomSummary],
+    reset_fenced_rooms: &HashSet<RoomId>,
+) -> DomainResult<Vec<RoomId>> {
+    let pre_departing = store.list_departing_room_ids(joined_rooms)?;
+    let guarded_ids: HashSet<RoomId> = pre_departing.iter().copied().collect();
+    let _departing_guards: Vec<RoomResetGuard> = pre_departing
+        .into_iter()
+        .map(|id| begin_room_reset_in(room_reset_state, id))
+        .collect();
+    let departed = store.sync_rooms_fenced_with_departed(joined_rooms, reset_fenced_rooms)?;
+    for &id in &departed {
+        if !guarded_ids.contains(&id) {
+            notify_room_lifecycle_change(room_reset_state, id);
+        }
+    }
+    Ok(departed)
 }
 
 struct LoginCommitContext {
@@ -3143,23 +3171,19 @@ impl MessengerEngine {
                             // Persist room state, relation links, and dirty markers synchronously
                             // FIRST so aborting reconciliation on shutdown preserves all pending work,
                             // then return immediately so Sliding Sync never stalls behind `/messages`.
-                            let departed_rooms = {
+                            {
                                 let _reset_guard = room_reset_lock_inner.lock().await;
                                 let fenced = matrix_inner
                                     .reset_fenced_rooms_since(&batch.pre_tick_reset_epochs)
                                     .await;
-                                match store_inner
-                                    .sync_rooms_fenced_with_departed(&batch.rooms, &fenced)
-                                {
-                                    Ok(ids) => ids,
-                                    Err(err) => {
-                                        warn!(error = %err, "failed to reconcile synced rooms");
-                                        Vec::new()
-                                    }
+                                if let Err(err) = reconcile_synced_rooms_with_lifecycle_guards(
+                                    &store_inner,
+                                    &room_reset_state_inner,
+                                    &batch.rooms,
+                                    &fenced,
+                                ) {
+                                    warn!(error = %err, "failed to reconcile synced rooms");
                                 }
-                            };
-                            for departed_id in departed_rooms {
-                                notify_room_lifecycle_change(&room_reset_state_inner, departed_id);
                             }
                             if let Err(err) =
                                 store_inner.upsert_actor_profiles(&batch.observed_profiles)
@@ -4791,10 +4815,10 @@ impl MessengerEngine {
         else {
             return Ok(());
         };
+        let Some(fence) = rt.store.room_marked_unread_fence(room_id)? else {
+            return Ok(());
+        };
         let marked_unread_fence = if thread_root.is_none() {
-            let Some(fence) = rt.store.room_marked_unread_fence(room_id)? else {
-                return Ok(());
-            };
             Some(Some(fence))
         } else {
             None
@@ -5686,7 +5710,6 @@ impl MessengerEngine {
         let _call_guard = self.call_lock.lock().await;
         let rt = self.require_runtime().await?;
         let leave_scope = rt.begin_room_reset(room_id);
-        let leave_seq = leave_scope.seq;
         let leave_counters = leave_scope.counters.clone();
         let _ = self.leave_call_locked(room_id, None).await;
         rt.matrix.leave_room(room_id).await?;
@@ -5720,6 +5743,7 @@ impl MessengerEngine {
                     rt.store.remove_staged_outbox_media(&p);
                 }
             }
+            let snapshot_seq = leave_counters.seq.load(Ordering::SeqCst);
             if let Ok((reset_epoch, all)) =
                 rt.store.list_conversations_fenced(&ChatFilter::All, false)
             {
@@ -5729,7 +5753,7 @@ impl MessengerEngine {
                     reset_epoch,
                     RoomResetFence {
                         counters: leave_counters,
-                        expected_seq: leave_seq,
+                        expected_seq: snapshot_seq,
                         require_idle: false,
                     },
                     all,
@@ -12185,5 +12209,234 @@ mod tests {
             2,
             "dropping CoreEventReceiver must drop stored waker outside subscriber mutex"
         );
+    }
+
+    #[tokio::test]
+    async fn round74_sync_departure_and_explicit_leave_deliver_snapshot_and_abort_inflight_receipt()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let actor_id = ActorId(Uuid::new_v4());
+        let room_leave = RoomId(Uuid::new_v4());
+        let room_sync_abort = RoomId(Uuid::new_v4());
+        let ev_abort = MessageId(Uuid::new_v4());
+
+        let leave_entered = Arc::new(Notify::new());
+        let leave_release = Arc::new(Notify::new());
+        let rm_entered = Arc::new(Notify::new());
+        let rm_release = Arc::new(Notify::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+
+        let leave_key = room_leave.0.to_string();
+        let abort_key = room_sync_abort.0.to_string();
+        let l_in = leave_entered.clone();
+        let l_rel = leave_release.clone();
+        let r_in = rm_entered.clone();
+        let r_rel = rm_release.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let leave_key = leave_key.clone();
+                let abort_key = abort_key.clone();
+                let l_in = l_in.clone();
+                let l_rel = l_rel.clone();
+                let r_in = r_in.clone();
+                let r_rel = r_rel.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let first_line = header_str.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let content_len: usize = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len().saturating_sub(header_end) < content_len {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                    }
+                    if path.contains("/leave") && path.contains(&leave_key) {
+                        l_in.notify_one();
+                        l_rel.notified().await;
+                    } else if path.contains("/read_markers") && path.contains(&abort_key) {
+                        r_in.notify_one();
+                        r_rel.notified().await;
+                    }
+                    let body = "{}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine = Arc::new(
+            MessengerEngine::new(cfg, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id,
+                matrix_user_id: codec.format_user(actor_id),
+                device_id: DeviceId("DEV-R74".into()),
+                access_token: "tok-r74".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+
+        let rt = engine.require_runtime().await.unwrap();
+        let make_room = |id: RoomId, title: &str| RoomSummary {
+            id,
+            matrix_room_id: codec.format_room(id),
+            kind: RoomKind::Group,
+            title: title.into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "R".into(),
+            avatar_color_index: 0,
+            unread_count: 1,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: Some(1_000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+
+        let sync_room_summary = make_room(room_sync_abort, "Sync Abort Room");
+        rt.store
+            .upsert_room(&make_room(room_leave, "Leave Overlap Room"))
+            .unwrap();
+        rt.store.upsert_room(&sync_room_summary).unwrap();
+
+        // Finding #1: Sliding Sync removes `room_leave` while explicit `leave_room(room_leave)` is
+        // in flight. Neither snapshot may be suppressed — subscriber MUST observe `room_leave`
+        // absent from `RoomsUpdated` without waiting for another update!
+        let mut rx = engine.subscribe();
+        let eng_leave = engine.clone();
+        let leave_task = tokio::spawn(async move { eng_leave.leave_room(room_leave).await });
+        leave_entered.notified().await;
+
+        let departed = reconcile_synced_rooms_with_lifecycle_guards(
+            &rt.store,
+            &rt.room_reset_state,
+            std::slice::from_ref(&sync_room_summary),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(departed, vec![room_leave]);
+        let (sync_epoch, sync_rooms) = rt
+            .store
+            .list_conversations_fenced(&ChatFilter::All, false)
+            .unwrap();
+        let _ =
+            engine
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, sync_epoch, sync_rooms);
+
+        leave_release.notify_one();
+        leave_task.await.unwrap().unwrap();
+
+        let mut saw_departed_snapshot = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::RoomsUpdated(rooms) = ev
+                && !rooms.iter().any(|r| r.id == room_leave)
+            {
+                saw_departed_snapshot = true;
+            }
+        }
+        assert!(
+            saw_departed_snapshot,
+            "overlapping Sliding Sync departure + explicit leave_room must deliver a RoomsUpdated snapshot without the departed room"
+        );
+
+        // Finding #2: Sliding Sync departure acquires room reset guards BEFORE committing SQLite
+        // removal, immediately aborting an in-flight `mark_read` paused on `/read_markers`!
+        let eng_mr = engine.clone();
+        let mr_task = tokio::spawn(async move {
+            eng_mr
+                .mark_read(room_sync_abort, ev_abort, false, None)
+                .await
+        });
+        rm_entered.notified().await;
+
+        let departed_sync = reconcile_synced_rooms_with_lifecycle_guards(
+            &rt.store,
+            &rt.room_reset_state,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(departed_sync, vec![room_sync_abort]);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), mr_task)
+            .await
+            .expect("Sliding Sync departure must abort stalled /read_markers immediately")
+            .unwrap()
+            .unwrap();
+        rm_release.notify_one();
+
+        engine.force_shutdown().await;
+        srv.abort();
     }
 }

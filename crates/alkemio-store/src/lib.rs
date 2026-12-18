@@ -857,6 +857,31 @@ impl LocalStore {
             .len())
     }
 
+    /// Returns every cached room ID currently in `rooms` that is absent from `joined_rooms`,
+    /// without mutating SQLite. Used by the core engine to acquire room-lifecycle reset guards
+    /// BEFORE committing Sliding Sync departures so in-flight receipts abort with zero gap.
+    pub fn list_departing_room_ids(
+        &self,
+        joined_rooms: &[RoomSummary],
+    ) -> DomainResult<Vec<RoomId>> {
+        let conn = self.lock()?;
+        let joined_ids: HashSet<String> = joined_rooms.iter().map(|r| r.id.0.to_string()).collect();
+        let mut stmt = conn.prepare("SELECT id FROM rooms").map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut departing = Vec::new();
+        for row in rows {
+            let id = row.map_err(sql_err)?;
+            if !joined_ids.contains(&id)
+                && let Ok(uuid) = Uuid::parse_str(&id)
+            {
+                departing.push(RoomId(uuid));
+            }
+        }
+        Ok(departing)
+    }
+
     /// Variant of [`LocalStore::sync_rooms_fenced`] returning the departed [`RoomId`]s removed
     /// during reconciliation so the core engine can immediately invalidate in-flight room-scoped
     /// operations (e.g. pending read receipts) before any subsequent rejoin.
@@ -2899,7 +2924,8 @@ impl LocalStore {
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let staged_paths = collect_room_outbox_media_paths_on(&tx, &room_key)?;
-        tx.execute("DELETE FROM rooms WHERE id = ?1", params![room_key])
+        let deleted_rooms = tx
+            .execute("DELETE FROM rooms WHERE id = ?1", params![room_key])
             .map_err(sql_err)?;
         tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
             .map_err(sql_err)?;
@@ -2934,7 +2960,9 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
-        self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
+        if deleted_rooms > 0 {
+            self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(staged_paths)
     }
 

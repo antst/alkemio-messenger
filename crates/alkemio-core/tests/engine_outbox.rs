@@ -21344,17 +21344,26 @@ async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt(
         read_markers_sent.lock().unwrap()
     );
 
-    // (3) Round 73 Finding #1: Absent room row at `mark_read` entry sends ZERO `/receipt` and
-    // ZERO `/read_markers` requests.
+    // (3) Round 73 Finding #1 & Round 74 Finding #4: Absent room row at `mark_read` entry sends
+    // ZERO `/receipt` and ZERO `/read_markers` requests for BOTH main-timeline and thread receipts.
     let before_rcpt_count = receipts_sent.lock().unwrap().len();
     engine
         .mark_read(room_missing, missing_ev, false, None)
         .await
         .unwrap();
+    engine
+        .mark_read(
+            room_missing,
+            missing_ev,
+            false,
+            Some(MessageId(Uuid::new_v4())),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         receipts_sent.lock().unwrap().len(),
         before_rcpt_count,
-        "mark_read for an absent room row must not dispatch /receipt"
+        "mark_read for an absent room row (main or thread) must not dispatch /receipt"
     );
     assert!(
         read_markers_sent.lock().unwrap().is_empty(),
