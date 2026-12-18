@@ -493,12 +493,14 @@ public struct TimelineView: View {
                 paginationAnchor = nil
                 visibleRowIds.removeAll()
                 visibleRowFrames.removeAll()
+                nativeScrollViewRef.scrollView = nil
             }
             .onChange(of: store.sessionEpoch) { _, _ in
                 pendingDeleteTarget = nil
                 paginationAnchor = nil
                 visibleRowIds.removeAll()
                 visibleRowFrames.removeAll()
+                nativeScrollViewRef.scrollView = nil
             }
             .onChange(of: store.timeline.first?.id) { _, newFirstId in
                 guard let anchor = paginationAnchor,
@@ -519,7 +521,17 @@ public struct TimelineView: View {
                 if anchor.needsPixelOffsetCorrection {
                     let capturedMinY = anchor.capturedMinY
                     let scrollRef = nativeScrollViewRef
+                    let adjustmentGuard = DeferredScrollAdjustmentGuard(
+                        expectedRoomId: room.id,
+                        expectedSessionEpoch: store.sessionEpoch,
+                        expectedScrollView: scrollRef.scrollView
+                    )
                     Task { @MainActor in
+                        guard adjustmentGuard.shouldApply(
+                            currentRoomId: store.selectedRoomId,
+                            currentSessionEpoch: store.sessionEpoch,
+                            currentScrollView: scrollRef.scrollView
+                        ) else { return }
                         scrollRef.adjustVerticalOffset(forDesiredMinYAfterTopAlign: capturedMinY)
                     }
                 }
@@ -2064,6 +2076,39 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     }
 }
 #endif
+
+/// Guards a deferred native scroll-view pixel adjustment so a rapid room switch, session
+/// transition, or scroll-view replacement can never apply an old room's offset delta to a
+/// newly opened conversation.
+public struct DeferredScrollAdjustmentGuard {
+    public let expectedRoomId: String
+    public let expectedSessionEpoch: UInt64
+    public weak var expectedScrollView: AnyObject?
+
+    public init(
+        expectedRoomId: String,
+        expectedSessionEpoch: UInt64,
+        expectedScrollView: AnyObject?
+    ) {
+        self.expectedRoomId = expectedRoomId
+        self.expectedSessionEpoch = expectedSessionEpoch
+        self.expectedScrollView = expectedScrollView
+    }
+
+    public func shouldApply(
+        currentRoomId: String?,
+        currentSessionEpoch: UInt64,
+        currentScrollView: AnyObject?
+    ) -> Bool {
+        guard let expected = expectedScrollView,
+              let current = currentScrollView,
+              expected === current,
+              currentRoomId == expectedRoomId,
+              currentSessionEpoch == expectedSessionEpoch
+        else { return false }
+        return true
+    }
+}
 
 /// Weakly holds the native backing scroll view (`NSScrollView` on macOS, `UIScrollView` on iOS)
 /// so older-history pagination can restore exact pixel scroll offset even when a visible anchor

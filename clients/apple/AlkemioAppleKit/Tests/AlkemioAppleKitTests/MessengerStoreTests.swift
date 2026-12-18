@@ -136,6 +136,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var markRoomAsReadCalls: [String] = []
     var markRoomAsReadResult: Bool?
     var membershipGenByRoomId: [String: Int64] = [:]
+    var roomMembershipGenError: Error?
     var urlPreviewsByUrl: [String: FfiUrlPreview] = [:]
     var fetchUrlPreviewError: Error?
     var fetchedPreviewUrls: [String] = []
@@ -505,6 +506,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         return rooms.first(where: { $0.id == roomUuid })?.isVirtualContributor ?? false
     }
     func roomMembershipGen(roomUuid: String) throws -> Int64? {
+        if let roomMembershipGenError {
+            throw roomMembershipGenError
+        }
         guard rooms.contains(where: { $0.id == roomUuid }) else { return nil }
         return membershipGenByRoomId[roomUuid] ?? 1
     }
@@ -6969,11 +6973,135 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockClient.markRoomAsReadCalls, ["room-empty"])
         XCTAssertTrue(dismissedNotifRooms.isEmpty, "markRoomAsRead returning false must not dismiss notifications")
 
-        mockClient.markRoomAsReadResult = true
+        mockClient.markRoomAsReadResult = nil
         await store.setMarkedUnread(roomId: "room-empty", markedUnread: false)
         XCTAssertEqual(mockClient.markRoomAsReadCalls, ["room-empty", "room-empty"])
         XCTAssertEqual(dismissedNotifRooms, ["room-empty"])
+
+        await store.signOut()
+    }
+
+    func testWPM3bRound8StaleReadSnapshotMembershipLookupErrorAndDeferredScrollGuard() async throws {
+        let mockClient = MockAlkemioClient()
+        mockClient.restoreResult = true
+        let msg1 = FfiTimelineItem(
+            id: "evt-1",
+            matrixEventId: "$evt-1",
+            roomId: "room-a",
+            senderId: "actor-alice",
+            senderName: "Alice",
+            timestampMs: 1_000,
+            bodyPlain: "Unread message",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Unread message")])],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let roomA = FfiRoomSummary(
+            id: "room-a",
+            matrixRoomId: "!room-a:alkem.io",
+            kind: .direct,
+            title: "Alice",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 1,
+            highlightCount: 0,
+            lastMessageId: "evt-1",
+            lastMessagePreview: "Unread message",
+            lastMessageTsMs: 1_000,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        mockClient.rooms = [roomA]
+        mockClient.timelines["room-a"] = [msg1]
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-wpm3b-r8-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.bootstrap()
+        store.selectRoom("room-a")
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-1")
+
+        // Finding #5: `markRoomAsRead` returns `true` but refreshed snapshot ALREADY has
+        // `unreadCount > 0` (or `isMarkedUnread == true`) -> MUST NOT clear divider or notify!
+        var dismissedRooms: [String] = []
+        store.onRoomMarkedRead = { dismissedRooms.append($0) }
+        mockClient.markRoomAsReadResult = true // returns true without clearing rooms[0].unreadCount (still 1)
+        await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
+        XCTAssertTrue(dismissedRooms.isEmpty, "Refreshed unreadCount > 0 must block notification dismissal")
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-1", "Refreshed unreadCount > 0 must preserve unread divider")
+
+        mockClient.rooms[0].unreadCount = 0
+        mockClient.rooms[0].isMarkedUnread = true
+        await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
+        XCTAssertTrue(dismissedRooms.isEmpty, "Refreshed isMarkedUnread == true must block notification dismissal")
+        XCTAssertEqual(store.unreadDividerBeforeEventId, "evt-1", "Refreshed isMarkedUnread == true must preserve unread divider")
         mockClient.markRoomAsReadResult = nil
+
+        // Finding #6: Transient storage error from `roomMembershipGen` MUST NOT delete temp files,
+        // discard staged attachments, or clear composer/durable draft (both normal & preserved retry).
+        let tempNormal = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r8-normal-\(UUID().uuidString).txt")
+        try Data("normal".utf8).write(to: tempNormal)
+        defer { try? FileManager.default.removeItem(at: tempNormal) }
+
+        store.onComposerTextChanged("Important caption")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: tempNormal, isTemporary: true)],
+            targetRoomId: "room-a",
+            threadRootId: nil
+        )
+        mockClient.roomMembershipGenError = FfiError.Storage(message: "sqlite busy")
+        await store.submitComposerMessage()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempNormal.path), "Storage error must not delete temp file")
+        XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 1, "Storage error must preserve staged attachment")
+        XCTAssertEqual(store.composerText, "Important caption", "Storage error must preserve composer text")
+        XCTAssertNotNil(store.errorBanner)
+
+        // Preserved-context retry path: first fail send so attachment carries preserved context,
+        // then throw storage error on `roomMembershipGen` during retry -> must preserve everything!
+        mockClient.roomMembershipGenError = nil
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        await store.submitComposerMessage()
+        XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 1)
+        XCTAssertTrue(store.stagedAttachments(roomId: "room-a")[0].hasPreservedSendContext)
+        mockClient.sendMediaError = nil
+        mockClient.roomMembershipGenError = FfiError.Storage(message: "sqlite busy retry")
+        await store.submitComposerMessage()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempNormal.path), "Storage error on retry must not delete temp file")
+        XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 1, "Storage error on retry must keep failed batch")
+        XCTAssertEqual(store.composerText, "Important caption", "Storage error on retry must keep restored caption")
+        mockClient.roomMembershipGenError = nil
+
+        // Finding #7: DeferredScrollAdjustmentGuard cancels stale pixel corrections on room switch,
+        // session epoch change, scroll-view replacement, or deallocation.
+        var scrollViewA: NSObject? = NSObject()
+        let scrollViewB = NSObject()
+        let guardObj = DeferredScrollAdjustmentGuard(
+            expectedRoomId: "room-a",
+            expectedSessionEpoch: 3,
+            expectedScrollView: scrollViewA
+        )
+        XCTAssertTrue(guardObj.shouldApply(currentRoomId: "room-a", currentSessionEpoch: 3, currentScrollView: scrollViewA))
+        XCTAssertFalse(guardObj.shouldApply(currentRoomId: "room-b", currentSessionEpoch: 3, currentScrollView: scrollViewA))
+        XCTAssertFalse(guardObj.shouldApply(currentRoomId: "room-a", currentSessionEpoch: 4, currentScrollView: scrollViewA))
+        XCTAssertFalse(guardObj.shouldApply(currentRoomId: "room-a", currentSessionEpoch: 3, currentScrollView: scrollViewB))
+        scrollViewA = nil
+        XCTAssertFalse(guardObj.shouldApply(currentRoomId: "room-a", currentSessionEpoch: 3, currentScrollView: nil))
 
         await store.signOut()
     }

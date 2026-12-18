@@ -2022,14 +2022,46 @@ public final class MessengerStore {
         }
     }
 
+    private func isRoomMembershipStillValid(
+        client: AlkemioClientProtocol,
+        roomId: String,
+        expectedGen: Int64
+    ) -> Bool {
+        do {
+            return try client.roomMembershipGen(roomUuid: roomId) == expectedGen
+        } catch {
+            // Do not collapse a transient storage lookup error into a departed/reset room;
+            // keep failed attachments re-staged so temp files and captions are preserved.
+            return true
+        }
+    }
+
     public func submitComposerMessage() async {
         guard let client, let roomId = selectedRoomId else { return }
         let capturedEpoch = sessionEpoch
         let rawComposerText = composerText
         let text = rawComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
+        let peekedStaged = stagedAttachmentsByRoom[scopeKey] ?? []
+        guard !text.isEmpty || !peekedStaged.isEmpty else { return }
+
+        // Validate room membership BEFORE removing staged attachments or clearing any composer
+        // text / durable draft so a transient storage error preserves the entire batch intact.
+        var precheckedBatchMembershipGen: Int64?
+        if !peekedStaged.isEmpty {
+            do {
+                guard let gen = try client.roomMembershipGen(roomUuid: roomId) else {
+                    let discarded = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
+                    cleanupTempAttachments(discarded)
+                    return
+                }
+                precheckedBatchMembershipGen = gen
+            } catch {
+                errorBanner = describeError(error)
+                return
+            }
+        }
         let staged = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
-        guard !text.isEmpty || !staged.isEmpty else { return }
 
         let currentMode = composerMode
         let hasPreservedContext = staged.contains(where: { $0.hasPreservedSendContext })
@@ -2058,7 +2090,7 @@ public final class MessengerStore {
                 notifyTyping(roomId: roomId, typing: false)
             }
             let capturedRetryRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
-            guard let batchMembershipGen = try? client.roomMembershipGen(roomUuid: roomId) else {
+            guard let batchMembershipGen = precheckedBatchMembershipGen else {
                 cleanupTempAttachments(failedBatch)
                 return
             }
@@ -2091,7 +2123,7 @@ public final class MessengerStore {
                 } else {
                     if self.sessionEpoch == capturedEpoch,
                        (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRetryRoomGen,
-                       (try? client.roomMembershipGen(roomUuid: roomId)) == batchMembershipGen
+                       isRoomMembershipStillValid(client: client, roomId: roomId, expectedGen: batchMembershipGen)
                     {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         var merged = remaining
@@ -2153,7 +2185,7 @@ public final class MessengerStore {
         notifyTyping(roomId: roomId, typing: false)
 
         if !staged.isEmpty {
-            guard let batchMembershipGen = try? client.roomMembershipGen(roomUuid: roomId) else {
+            guard let batchMembershipGen = precheckedBatchMembershipGen else {
                 cleanupTempAttachments(staged)
                 return
             }
@@ -2213,7 +2245,7 @@ public final class MessengerStore {
                 } else {
                     if self.sessionEpoch == capturedEpoch,
                        (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen,
-                       (try? client.roomMembershipGen(roomUuid: roomId)) == batchMembershipGen
+                       isRoomMembershipStillValid(client: client, roomId: roomId, expectedGen: batchMembershipGen)
                     {
                         let draftUnchanged = (roomDraftRevisions[roomId] ?? 0) == postClearRevision
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
@@ -2721,8 +2753,24 @@ public final class MessengerStore {
         let text = rawThreadText.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftKey = threadDraftKey(roomId: roomId, rootId: rootId)
         let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: rootId)
+        let peekedStaged = stagedAttachmentsByRoom[scopeKey] ?? []
+        guard !text.isEmpty || !peekedStaged.isEmpty else { return }
+
+        var precheckedBatchMembershipGen: Int64?
+        if !peekedStaged.isEmpty {
+            do {
+                guard let gen = try client.roomMembershipGen(roomUuid: roomId) else {
+                    let discarded = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
+                    cleanupTempAttachments(discarded)
+                    return
+                }
+                precheckedBatchMembershipGen = gen
+            } catch {
+                errorBanner = describeError(error)
+                return
+            }
+        }
         let staged = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
-        guard !text.isEmpty || !staged.isEmpty else { return }
 
         let hasPreservedContext = staged.contains(where: { $0.hasPreservedSendContext })
         if !staged.isEmpty && hasPreservedContext {
@@ -2743,7 +2791,7 @@ public final class MessengerStore {
                 postClearRetryRev = threadDraftRevisions[draftKey] ?? 0
             }
             let capturedRetryRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
-            guard let batchMembershipGen = try? client.roomMembershipGen(roomUuid: roomId) else {
+            guard let batchMembershipGen = precheckedBatchMembershipGen else {
                 cleanupTempAttachments(failedBatch)
                 return
             }
@@ -2776,7 +2824,7 @@ public final class MessengerStore {
                 } else {
                     if self.sessionEpoch == capturedEpoch,
                        (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRetryRoomGen,
-                       (try? client.roomMembershipGen(roomUuid: roomId)) == batchMembershipGen
+                       isRoomMembershipStillValid(client: client, roomId: roomId, expectedGen: batchMembershipGen)
                     {
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
                         var merged = remaining
@@ -2842,7 +2890,7 @@ public final class MessengerStore {
         let capturedRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
 
         if !staged.isEmpty {
-            guard let batchMembershipGen = try? client.roomMembershipGen(roomUuid: roomId) else {
+            guard let batchMembershipGen = precheckedBatchMembershipGen else {
                 cleanupTempAttachments(staged)
                 return
             }
@@ -2887,7 +2935,7 @@ public final class MessengerStore {
                 } else {
                     if self.sessionEpoch == capturedEpoch,
                        (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen,
-                       (try? client.roomMembershipGen(roomUuid: roomId)) == batchMembershipGen
+                       isRoomMembershipStillValid(client: client, roomId: roomId, expectedGen: batchMembershipGen)
                     {
                         let draftUnchanged = (threadDraftRevisions[draftKey] ?? 0) == postClearRevision
                         let hasNewerStaged = !(stagedAttachmentsByRoom[scopeKey]?.isEmpty ?? true)
@@ -3102,7 +3150,14 @@ public final class MessengerStore {
             let confirmedRead = try await client.markRoomAsRead(roomUuid: roomId)
             guard sessionEpoch == capturedEpoch else { return }
             refreshCachedRooms(reconcileActiveRoomReadState: false)
-            if confirmedRead {
+            let refreshedRoom = allJoinedRoomsById[roomId]
+                ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+                ?? rooms.first(where: { $0.id == roomId })
+            if confirmedRead,
+               let refreshedRoom,
+               refreshedRoom.unreadCount == 0,
+               !refreshedRoom.isMarkedUnread
+            {
                 if roomId == selectedRoomId {
                     unreadDividerBeforeEventId = nil
                     pendingUnreadOpenState = nil
