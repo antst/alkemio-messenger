@@ -9083,9 +9083,9 @@ final class MessengerStoreTests: XCTestCase {
         store.selectRoom("room-empty")
         await Task.yield()
 
-        let epochBeforeManualUnread = store.manualUnreadEpoch
+        let epochBeforeManualUnread = store.manualUnreadEpoch(for: "room-empty")
         await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
-        let epochAfterManualUnread = store.manualUnreadEpoch
+        let epochAfterManualUnread = store.manualUnreadEpoch(for: "room-empty")
         XCTAssertGreaterThan(epochAfterManualUnread, epochBeforeManualUnread)
         XCTAssertTrue(store.selectedRoom?.isMarkedUnread == true)
 
@@ -9132,7 +9132,7 @@ final class MessengerStoreTests: XCTestCase {
         // suspended mid-`await` when the user clicks `Mark as Unread`, `setMarkedUnread(true)`
         // serializes behind it and executes strictly LAST so SQLite ends up `isMarkedUnread == true`.
         await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
-        let raceEpoch = store.manualUnreadEpoch
+        let raceEpoch = store.manualUnreadEpoch(for: "room-empty")
         let falseGate = AsyncGate()
         mockClient.setRoomMarkedUnreadFalseGate = falseGate
         mockClient.markedUnreadCalls.removeAll()
@@ -9187,6 +9187,28 @@ final class MessengerStoreTests: XCTestCase {
                 tailIsSent: true
             )
         )
+        // Round 70 Finding #3: Live unread arriving ahead of a `.localEcho` tail during
+        // tail-follow snap still marks read when no unread divider is active.
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldMarkReadAfterTailFollow(
+                carriedTailReadReceipt: false,
+                didAppendAtTail: false,
+                hasCompletedInitialPositioning: true,
+                tailIsSent: false,
+                hasLiveUnreadAtBottom: true
+            ),
+            "Live unread arriving ahead of a .localEcho tail must mark read on bottom snap"
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldMarkReadAfterTailFollow(
+                carriedTailReadReceipt: false,
+                didAppendAtTail: false,
+                hasCompletedInitialPositioning: true,
+                tailIsSent: false,
+                hasLiveUnreadAtBottom: false
+            ),
+            "Without live unread (e.g. unreadCount == 0 or unread divider active), .localEcho bottom snap must not mark read"
+        )
 
         // Round 68 Finding #2: Stalled network `markRoomAsRead` (`setMarkedUnread(..., false)`)
         // MUST NOT block a subsequent local `Mark as Unread` (`setMarkedUnread(..., true)`).
@@ -9215,7 +9237,7 @@ final class MessengerStoreTests: XCTestCase {
         mockClient.setRoomMarkedUnreadFalseGate = olderReadGate
         mockClient.markRoomAsReadCalls.removeAll()
         await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
-        let olderReadEpoch = store.manualUnreadEpoch
+        let olderReadEpoch = store.manualUnreadEpoch(for: "room-empty")
         mockClient.markedUnreadCalls.removeAll()
 
         let blockerClear = Task {
@@ -9261,7 +9283,7 @@ final class MessengerStoreTests: XCTestCase {
         mockClient.setRoomMarkedUnreadFalseGate = resetGate
         mockClient.resetVCRooms.removeAll()
         await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
-        let preResetEpoch = store.manualUnreadEpoch
+        let preResetEpoch = store.manualUnreadEpoch(for: "room-empty")
         mockClient.markedUnreadCalls.removeAll()
 
         let preResetClear = Task {
@@ -9289,6 +9311,10 @@ final class MessengerStoreTests: XCTestCase {
             "VC reset must wait for already-dispatched pre-reset local write to drain before resetting"
         )
 
+        // Round 70 Finding #1: A NEW `setMarkedUnread(true)` invoked AFTER the drain started
+        // (capturing the already-bumped roomLifetimeEpoch) must be rejected while reset is in flight!
+        await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+
         mockClient.setRoomMarkedUnreadFalseGate = nil
         await resetGate.release()
         await preResetClear.value
@@ -9300,12 +9326,63 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(
             mockClient.markedUnreadCalls.map(\.1),
             [false],
-            "Queued setMarkedUnread(true) captured before VC reset must be cancelled and never write to the replacement conversation"
+            "Both pre-reset queued and during-drain setMarkedUnread(true) calls must never write to the replacement conversation"
         )
         XCTAssertFalse(
             store.selectedRoom?.isMarkedUnread == true,
             "Replacement conversation after VC reset must remain read"
         )
+
+        // Round 70 Finding #2: Marking room B unread while room A's `setMarkedUnread(roomA, false)`
+        // is awaiting `markRoomAsRead` MUST NOT abort room A or skip `onRoomMarkedRead(roomA)`.
+        mockClient.rooms.append(
+            FfiRoomSummary(
+                id: "room-b",
+                matrixRoomId: "!room-b:alkem.io",
+                kind: .group,
+                title: "Room B",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        )
+        store.refreshCachedRooms()
+        await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+
+        var markedReadCallbackRooms: [String] = []
+        store.onRoomMarkedRead = { markedReadCallbackRooms.append($0) }
+        mockClient.markRoomAsReadCalls.removeAll()
+
+        let crossRoomReadGate = AsyncGate()
+        mockClient.markRoomAsReadGate = crossRoomReadGate
+        let roomAMarkRead = Task {
+            await store.setMarkedUnread(roomId: "room-empty", markedUnread: false)
+        }
+        await crossRoomReadGate.waitUntilEntered()
+
+        // Mark room B unread while room A is awaiting markRoomAsRead:
+        await store.setMarkedUnread(roomId: "room-b", markedUnread: true)
+
+        mockClient.markRoomAsReadGate = nil
+        await crossRoomReadGate.release()
+        await roomAMarkRead.value
+
+        XCTAssertEqual(mockClient.markRoomAsReadCalls, ["room-empty"])
+        XCTAssertEqual(
+            markedReadCallbackRooms,
+            ["room-empty"],
+            "Marking room B unread must not cancel room A's Mark as Read or skip onRoomMarkedRead(roomA)"
+        )
+        XCTAssertFalse(store.rooms.first(where: { $0.id == "room-empty" })?.isMarkedUnread == true)
+        XCTAssertTrue(store.rooms.first(where: { $0.id == "room-b" })?.isMarkedUnread == true)
 
         await store.signOut()
     }

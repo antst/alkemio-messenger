@@ -277,9 +277,10 @@ public enum TimelineViewportPlanner {
         carriedTailReadReceipt: Bool,
         didAppendAtTail: Bool,
         hasCompletedInitialPositioning: Bool,
-        tailIsSent: Bool
+        tailIsSent: Bool,
+        hasLiveUnreadAtBottom: Bool = false
     ) -> Bool {
-        carriedTailReadReceipt || (didAppendAtTail && hasCompletedInitialPositioning && tailIsSent)
+        carriedTailReadReceipt || (hasCompletedInitialPositioning && ((didAppendAtTail && tailIsSent) || hasLiveUnreadAtBottom))
     }
 
     public static func needsWidthRemeasurement(
@@ -1242,7 +1243,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     carriedTailReadReceipt: carriedTailReadReceipt,
                     didAppendAtTail: didAppendAtTail,
                     hasCompletedInitialPositioning: hasCompletedInitialPositioning,
-                    tailIsSent: newItems.last?.sendState == .sent
+                    tailIsSent: newItems.last?.sendState == .sent,
+                    hasLiveUnreadAtBottom: newParent.unreadCount > 0 && newParent.unreadDividerBeforeEventId == nil
                 )
                 if shouldAnimate {
                     didStartTailAnimation = true
@@ -1250,7 +1252,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         targetY,
                         animated: true,
                         isTailFollow: true,
-                        pendingReadReceipt: shouldMarkReadAfterScroll || newParent.unreadCount > 0
+                        pendingReadReceipt: shouldMarkReadAfterScroll
                     ) { [weak self] in
                         guard let self,
                               (shouldMarkReadAfterScroll || self.parent.unreadCount > 0),
@@ -1274,7 +1276,6 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                newParent.unreadCount > oldParent.unreadCount,
                hasCompletedInitialPositioning,
                programmaticAnimationCount == 0,
-               !didPrepend,
                newParent.unreadDividerBeforeEventId == nil,
                isCurrentlyAtBottom()
             {
@@ -2016,7 +2017,8 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                 carriedTailReadReceipt: carriedTailReadReceipt,
                                 didAppendAtTail: didAppendAtTail,
                                 hasCompletedInitialPositioning: hasCompletedInitialPositioning,
-                                tailIsSent: newItems.last?.sendState == .sent
+                                tailIsSent: newItems.last?.sendState == .sent,
+                                hasLiveUnreadAtBottom: newParent.unreadCount > 0 && newParent.unreadDividerBeforeEventId == nil
                             )
                             if shouldAnimate {
                                 didStartTailAnimation = true
@@ -2025,7 +2027,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                     self?.scrollToBottom(
                                         animated: true,
                                         isTailFollow: true,
-                                        pendingReadReceipt: shouldMarkReadAfterScroll || newParent.unreadCount > 0
+                                        pendingReadReceipt: shouldMarkReadAfterScroll
                                     ) { [weak self] settled in
                                         guard let self,
                                               settled,
@@ -2052,7 +2054,6 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                        newParent.unreadCount > oldParent.unreadCount,
                        hasCompletedInitialPositioning,
                        programmaticAnimationCount == 0,
-                       !didPrepend,
                        newParent.unreadDividerBeforeEventId == nil,
                        isCurrentlyAtBottom()
                     {

@@ -317,7 +317,7 @@ public struct TimelineView: View {
             rows: rows,
             unreadCount: room.unreadCount,
             isMarkedUnread: room.isMarkedUnread,
-            manualUnreadEpoch: store.manualUnreadEpoch,
+            manualUnreadEpoch: store.manualUnreadEpoch(for: room.id),
             historyNextBatch: store.historyNextBatch,
             isLoadingHistory: store.isLoadingHistory,
             unreadDividerBeforeEventId: store.unreadDividerBeforeEventId,

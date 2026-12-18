@@ -337,8 +337,9 @@ public final class MessengerStore {
     private var downloadTransferIdByCacheKey: [String: String] = [:]
     private var typingResetTask: Task<Void, Never>?
     private var highlightClearTask: Task<Void, Never>?
-    private var markedUnreadTaskByRoom: [String: Task<Void, Never>] = [:]
+    private var markedUnreadTaskByRoom: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var roomLifetimeEpochByRoom: [String: UInt64] = [:]
+    private var roomLifecycleInFlightCountByRoom: [String: Int] = [:]
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
     private var urlPreviewCache: [String: FfiUrlPreview] = [:]
     private var inflightUrlPreviewTasks: [String: Task<FfiUrlPreview?, Never>] = [:]
@@ -403,7 +404,15 @@ public final class MessengerStore {
     /// including A -> B -> A, and on VC conversation reset) so older history/member fetches and
     /// view-local pagination anchors are invalidated immediately.
     public private(set) var roomSelectionEpoch: UInt64 = 0
-    public private(set) var manualUnreadEpoch: UInt64 = 0
+    public private(set) var manualUnreadEpochByRoom: [String: UInt64] = [:]
+
+    public func manualUnreadEpoch(for roomId: String) -> UInt64 {
+        manualUnreadEpochByRoom[roomId] ?? 0
+    }
+
+    private func bumpManualUnreadEpoch(for roomId: String) {
+        manualUnreadEpochByRoom[roomId] = (manualUnreadEpochByRoom[roomId] ?? 0) &+ 1
+    }
     /// Monotonically increasing search request counter so room-scoped or rapid searches never
     /// publish stale results across rooms or queries.
     private var searchRequestEpoch: UInt64 = 0
@@ -1115,6 +1124,8 @@ public final class MessengerStore {
         highlightClearTask = nil
         markedUnreadTaskByRoom.removeAll()
         roomLifetimeEpochByRoom.removeAll()
+        roomLifecycleInFlightCountByRoom.removeAll()
+        manualUnreadEpochByRoom.removeAll()
         syncStatus = .disconnected
         sessionState = .signedOut
         rooms = []
@@ -1390,10 +1401,8 @@ public final class MessengerStore {
     private func reconcileJoinedRoomsSnapshot(_ nextJoinedById: [String: FfiRoomSummary]) {
         let previousJoinedById = allJoinedRoomsById
         allJoinedRoomsById = nextJoinedById
-        if nextJoinedById.values.contains(where: { room in
-            room.isMarkedUnread && previousJoinedById[room.id]?.isMarkedUnread != true
-        }) {
-            manualUnreadEpoch &+= 1
+        for room in nextJoinedById.values where room.isMarkedUnread && previousJoinedById[room.id]?.isMarkedUnread != true {
+            bumpManualUnreadEpoch(for: room.id)
         }
         for departedId in previousJoinedById.keys where nextJoinedById[departedId] == nil {
             bumpRoomLifetimeEpoch(for: departedId)
@@ -1680,11 +1689,11 @@ public final class MessengerStore {
                 newest = nil
                 allowEmptyRoomUnreadClear = allowEmptyClear
                     && expectedManualEpoch != nil
-                    && self.manualUnreadEpoch == expectedManualEpoch
+                    && self.manualUnreadEpoch(for: roomId) == expectedManualEpoch
             }
         }
         guard let newest else {
-            if allowEmptyRoomUnreadClear, isMarkedUnread {
+            if allowEmptyRoomUnreadClear, isMarkedUnread, (roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0 {
                 let capturedEpoch = sessionEpoch
                 let capturedSelection = roomSelectionEpoch
                 let capturedRoomLifetime = roomLifetimeEpochByRoom[roomId] ?? 0
@@ -1700,9 +1709,10 @@ public final class MessengerStore {
                           self.sessionEpoch == capturedEpoch,
                           self.roomSelectionEpoch == capturedSelection,
                           self.selectedRoomId == roomId,
-                          (self.roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime
+                          (self.roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime,
+                          (self.roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0
                     else { return }
-                    if let expectedManualEpoch, self.manualUnreadEpoch != expectedManualEpoch {
+                    if let expectedManualEpoch, self.manualUnreadEpoch(for: roomId) != expectedManualEpoch {
                         return
                     }
                     guard self.selectedRoom?.isMarkedUnread == true else { return }
@@ -3669,35 +3679,49 @@ public final class MessengerStore {
         roomLifetimeEpochByRoom[roomId] = (roomLifetimeEpochByRoom[roomId] ?? 0) &+ 1
     }
 
+    private func decrementRoomLifecycleInFlight(for roomId: String) {
+        let next = (roomLifecycleInFlightCountByRoom[roomId] ?? 1) - 1
+        if next <= 0 {
+            roomLifecycleInFlightCountByRoom.removeValue(forKey: roomId)
+        } else {
+            roomLifecycleInFlightCountByRoom[roomId] = next
+        }
+    }
+
     private func enqueueMarkedUnreadMutation(
         roomId: String,
         operation: @escaping @MainActor () async -> Void
     ) async {
-        let previous = markedUnreadTaskByRoom[roomId]
-        let task = Task { @MainActor in
+        guard (roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0 else { return }
+        let token = UUID()
+        let previous = markedUnreadTaskByRoom[roomId]?.task
+        let task = Task { @MainActor [weak self] in
             await previous?.value
-            await operation()
+            if let self, (self.roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0 {
+                await operation()
+            }
+            if let self, self.markedUnreadTaskByRoom[roomId]?.token == token {
+                self.markedUnreadTaskByRoom.removeValue(forKey: roomId)
+            }
         }
-        markedUnreadTaskByRoom[roomId] = task
+        markedUnreadTaskByRoom[roomId] = (token, task)
         await task.value
-        if markedUnreadTaskByRoom[roomId] == task {
-            markedUnreadTaskByRoom.removeValue(forKey: roomId)
-        }
     }
 
     /// Explicitly marks or clears a chat's local unread flag (`6.5`), keeping it persisted in
     /// Rust SQLite across restarts and reflected in the Unread filter and Dock badge.
     public func setMarkedUnread(roomId: String, markedUnread: Bool) async {
-        guard client != nil else { return }
+        guard client != nil, (roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0 else { return }
         let capturedEpoch = sessionEpoch
         let capturedRoomLifetime = roomLifetimeEpochByRoom[roomId] ?? 0
         if markedUnread {
-            manualUnreadEpoch &+= 1
+            bumpManualUnreadEpoch(for: roomId)
             await enqueueMarkedUnreadMutation(roomId: roomId) { [weak self] in
                 guard let self,
                       let client = self.client,
                       self.sessionEpoch == capturedEpoch,
-                      (self.roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime
+                      (self.roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime,
+                      (self.roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0
                 else { return }
                 do {
                     try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: true)
@@ -3717,18 +3741,20 @@ public final class MessengerStore {
         // Wait for any in-flight local SQLite unread mutation without placing this network
         // `markRoomAsRead` into `markedUnreadTaskByRoom`, so a stalled network call never blocks
         // a subsequent local `Mark as Unread`.
-        let capturedManualUnreadEpoch = manualUnreadEpoch
-        await markedUnreadTaskByRoom[roomId]?.value
+        let capturedManualUnreadEpoch = manualUnreadEpoch(for: roomId)
+        await markedUnreadTaskByRoom[roomId]?.task.value
         guard sessionEpoch == capturedEpoch,
               (roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime,
-              self.manualUnreadEpoch == capturedManualUnreadEpoch,
+              (roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0,
+              self.manualUnreadEpoch(for: roomId) == capturedManualUnreadEpoch,
               let client = self.client
         else { return }
         do {
             let confirmedRead = try await client.markRoomAsRead(roomUuid: roomId)
             guard sessionEpoch == capturedEpoch,
                   (roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime,
-                  self.manualUnreadEpoch == capturedManualUnreadEpoch
+                  (roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0,
+                  self.manualUnreadEpoch(for: roomId) == capturedManualUnreadEpoch
             else { return }
             refreshCachedRooms(reconcileActiveRoomReadState: false)
             let refreshedRoom = allJoinedRoomsById[roomId]
@@ -3917,12 +3943,23 @@ public final class MessengerStore {
         }
         guard client != nil else { return }
         let capturedEpoch = sessionEpoch
+        roomLifecycleInFlightCountByRoom[roomId, default: 0] += 1
+        defer {
+            if self.sessionEpoch == capturedEpoch {
+                self.decrementRoomLifecycleInFlight(for: roomId)
+            }
+        }
         bumpRoomLifetimeEpoch(for: roomId)
         if activeCall?.roomId == roomId {
             await leaveActiveCall()
             guard self.sessionEpoch == capturedEpoch else { return }
         }
-        await markedUnreadTaskByRoom[roomId]?.value
+        while let pending = markedUnreadTaskByRoom[roomId] {
+            await pending.task.value
+            if markedUnreadTaskByRoom[roomId]?.token == pending.token {
+                break
+            }
+        }
         guard self.sessionEpoch == capturedEpoch, let client = self.client else { return }
         do {
             try await client.leaveRoom(roomUuid: roomId)
@@ -4565,10 +4602,21 @@ public final class MessengerStore {
         }
         guard client != nil else { return false }
         let capturedEpoch = sessionEpoch
+        roomLifecycleInFlightCountByRoom[roomId, default: 0] += 1
+        defer {
+            if self.sessionEpoch == capturedEpoch {
+                self.decrementRoomLifecycleInFlight(for: roomId)
+            }
+        }
         bumpRoomLifetimeEpoch(for: roomId)
         isMutatingRoomInfo = true
         defer { isMutatingRoomInfo = false }
-        await markedUnreadTaskByRoom[roomId]?.value
+        while let pending = markedUnreadTaskByRoom[roomId] {
+            await pending.task.value
+            if markedUnreadTaskByRoom[roomId]?.token == pending.token {
+                break
+            }
+        }
         guard self.sessionEpoch == capturedEpoch, let client = self.client else { return false }
         do {
             try await client.resetVirtualContributorConversation(roomUuid: roomId)
