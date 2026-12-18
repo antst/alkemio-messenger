@@ -4670,7 +4670,7 @@ impl LocalStore {
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT item_json FROM messages
+                SELECT item_json, server_ts_observed FROM messages
                 WHERE room_id = ?1
                   AND thread_root_id IS NULL
                   AND (?2 IS NULL OR timestamp_ms < ?2)
@@ -4683,12 +4683,14 @@ impl LocalStore {
         let mut items: Vec<TimelineItem> = stmt
             .query_map(
                 params![room_id.0.to_string(), before_ts_ms, limit as i64],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
             .map_err(sql_err)?
             .map(|res| {
-                let raw = res.map_err(sql_err)?;
-                serde_json::from_str(&raw).map_err(ser_err)
+                let (raw, observed) = res.map_err(sql_err)?;
+                let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
+                item.server_ts_observed = observed != 0;
+                Ok(item)
             })
             .collect::<DomainResult<Vec<_>>>()?;
 
@@ -4709,16 +4711,20 @@ impl LocalStore {
         message_id: MessageId,
     ) -> DomainResult<Option<TimelineItem>> {
         let conn = self.lock()?;
-        let raw: Option<String> = conn
+        let raw: Option<(String, i64)> = conn
             .query_row(
-                "SELECT item_json FROM messages WHERE room_id = ?1 AND id = ?2",
+                "SELECT item_json, server_ts_observed FROM messages WHERE room_id = ?1 AND id = ?2",
                 params![room_id.0.to_string(), message_id.0.to_string()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(sql_err)?;
         let mut item = raw
-            .map(|s| serde_json::from_str::<TimelineItem>(&s).map_err(ser_err))
+            .map(|(s, observed)| -> DomainResult<TimelineItem> {
+                let mut it: TimelineItem = serde_json::from_str(&s).map_err(ser_err)?;
+                it.server_ts_observed = observed != 0;
+                Ok(it)
+            })
             .transpose()?;
         if let Some(ref mut it) = item {
             hydrate_timeline_items_on(&conn, std::slice::from_mut(it))?;
@@ -4737,7 +4743,7 @@ impl LocalStore {
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT item_json FROM messages
+                SELECT item_json, server_ts_observed FROM messages
                 WHERE room_id = ?1 AND thread_root_id = ?2
                 ORDER BY timestamp_ms ASC
                 LIMIT ?3
@@ -4752,12 +4758,14 @@ impl LocalStore {
                     thread_root_id.0.to_string(),
                     limit as i64
                 ],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
             .map_err(sql_err)?
             .map(|res| {
-                let raw = res.map_err(sql_err)?;
-                serde_json::from_str(&raw).map_err(ser_err)
+                let (raw, observed) = res.map_err(sql_err)?;
+                let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
+                item.server_ts_observed = observed != 0;
+                Ok(item)
             })
             .collect::<DomainResult<Vec<_>>>()?;
         hydrate_timeline_items_on(&conn, &mut items)?;
@@ -6719,23 +6727,27 @@ fn upsert_message_with_edit_and_source_on(
         } else {
             None
         };
+    let existing_row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT item_json, server_ts_observed FROM messages WHERE id = ?1",
+            params![event_key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let existing_observed = existing_row.as_ref().is_some_and(|(_, obs)| *obs != 0);
     if effective_item.local_echo_id.is_none()
         && effective_item.send_state == SendState::Sent
-        && let Some(existing_json) = conn
-            .query_row(
-                "SELECT item_json FROM messages WHERE id = ?1",
-                params![event_key],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sql_err)?
+        && let Some((existing_json, _)) = existing_row
         && let Ok(existing_item) = serde_json::from_str::<TimelineItem>(&existing_json)
     {
         effective_item.local_echo_id = existing_item.local_echo_id;
     }
+    let effective_observed =
+        (server_ts_observed || existing_observed) && effective_item.send_state == SendState::Sent;
+    effective_item.server_ts_observed = effective_observed;
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
-    let observed_flag =
-        i64::from(server_ts_observed && effective_item.send_state == SendState::Sent);
+    let observed_flag = i64::from(effective_observed);
     conn.execute(
         r#"
         INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json, applied_edit_id, edit_body_suppressed, server_ts_observed)
@@ -8232,6 +8244,7 @@ mod tests {
             reactions: vec![],
             send_state: SendState::LocalEcho,
             local_echo_id: None,
+            server_ts_observed: false,
         }
     }
 
@@ -8377,15 +8390,24 @@ mod tests {
         assert_eq!(tl[0].id, server_id);
         assert_eq!(tl[0].send_state, SendState::Sent);
         assert_eq!(tl[0].local_echo_id, Some(echo_id));
+        assert!(
+            !tl[0].server_ts_observed,
+            "outbox-promoted row carries client clock until server sync observes it"
+        );
         assert!(store.list_outbox_for_room(room_id).unwrap().is_empty());
 
-        // Subsequent server sync/edit upsert with `local_echo_id: None` must preserve `Some(echo_id)`.
+        // Subsequent server sync/edit upsert with `local_echo_id: None` must preserve `Some(echo_id)`
+        // AND flip `server_ts_observed` to `true`!
         let mut server_resync = confirmed.clone();
         server_resync.local_echo_id = None;
         server_resync.timestamp_ms += 500;
         store.upsert_messages_batch(&[server_resync]).unwrap();
         let tl_after_resync = store.list_timeline(room_id, None, 10).unwrap();
         assert_eq!(tl_after_resync[0].local_echo_id, Some(echo_id));
+        assert!(
+            tl_after_resync[0].server_ts_observed,
+            "server sync upsert must mark server_ts_observed = true"
+        );
 
         // Server-observed-first path: sync inserts `server_id2` before `complete_outbox_with_confirmed`.
         let txn_id2 = Uuid::new_v4();
@@ -8693,6 +8715,7 @@ mod tests {
                     reactions: vec![],
                     send_state: SendState::Sent,
                     local_echo_id: None,
+                    server_ts_observed: true,
                 },
                 None,
                 reservation,
@@ -8743,6 +8766,7 @@ mod tests {
                         reactions: vec![],
                         send_state: SendState::Sent,
                         local_echo_id: None,
+                        server_ts_observed: true,
                     },
                     None,
                     res1,
@@ -9071,6 +9095,7 @@ mod tests {
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
+            server_ts_observed: true,
         };
         let (_, resolved) = store.upsert_messages_batch(&[redacted_item]).unwrap();
         assert!(resolved);
@@ -9177,6 +9202,7 @@ mod tests {
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
+            server_ts_observed: true,
         };
         let (_, rcpt_resolved) = store.upsert_messages_batch(&[redacted_rcpt_item]).unwrap();
         assert!(rcpt_resolved);
@@ -9273,6 +9299,7 @@ mod tests {
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
+            server_ts_observed: true,
         };
         let visible_d = TimelineItem {
             timestamp_ms: 4000,

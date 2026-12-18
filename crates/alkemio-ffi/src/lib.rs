@@ -699,6 +699,7 @@ pub struct FfiTimelineItem {
     pub reactions: Vec<FfiReactionGroup>,
     pub send_state: FfiSendState,
     pub local_echo_id: Option<String>,
+    pub server_ts_observed: bool,
 }
 
 impl From<TimelineItem> for FfiTimelineItem {
@@ -870,6 +871,7 @@ impl From<TimelineItem> for FfiTimelineItem {
             reactions: t.reactions.into_iter().map(Into::into).collect(),
             send_state: t.send_state.into(),
             local_echo_id: t.local_echo_id.map(|id| id.0.to_string()),
+            server_ts_observed: t.server_ts_observed,
         }
     }
 }

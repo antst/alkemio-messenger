@@ -120,6 +120,7 @@ pub fn decode_timeline_event(
         reactions,
         send_state: SendState::Sent,
         local_echo_id: None,
+        server_ts_observed: true,
     })
 }
 

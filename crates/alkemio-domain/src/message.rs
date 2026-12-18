@@ -105,6 +105,10 @@ pub enum SendState {
     Failed,
 }
 
+fn default_server_ts_observed() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineItem {
     pub id: MessageId,
@@ -130,6 +134,10 @@ pub struct TimelineItem {
     /// to their local echo by exact identity rather than position/count heuristics.
     #[serde(default)]
     pub local_echo_id: Option<MessageId>,
+    /// True iff `timestamp_ms` came from an authoritative server `origin_server_ts` (false for
+    /// local echoes, failed echoes, and outbox-promoted rows awaiting server sync confirmation).
+    #[serde(default = "default_server_ts_observed")]
+    pub server_ts_observed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
