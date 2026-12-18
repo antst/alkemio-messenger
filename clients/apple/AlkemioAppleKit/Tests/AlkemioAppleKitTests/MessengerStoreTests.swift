@@ -663,7 +663,11 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
             rooms[idx].isMuted = muted
         }
     }
+    var setRoomMarkedUnreadFalseGate: AsyncGate?
     func setRoomMarkedUnread(roomUuid: String, markedUnread: Bool) async throws {
+        if !markedUnread, let gate = setRoomMarkedUnreadFalseGate {
+            await gate.enterAndWait()
+        }
         markedUnreadCalls.append((roomUuid, markedUnread))
         if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
             rooms[idx].isMarkedUnread = markedUnread
@@ -9027,13 +9031,14 @@ final class MessengerStoreTests: XCTestCase {
             ),
             "In-flight search jump must not be clobbered by tail-follow"
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             TimelineViewportPlanner.shouldFollowTailOnUpdate(
                 didPrepend: true,
-                wasAtBottom: true,
+                wasAtBottom: false,
                 programmaticAnimationCount: 1,
                 isAnimatingTailFollow: true
-            )
+            ),
+            "Round 67 Finding #2: Prepend during active tail-follow animation must retarget tail-follow"
         )
 
         // Round 66 Finding #2: Single-row measurement width (585pt) must not mask full-table
@@ -9117,6 +9122,46 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertFalse(
             store.selectedRoom?.isMarkedUnread == true,
             "Fresh empty-room bottom observation with matching manualUnreadEpoch should clear manual unread"
+        )
+
+        // Round 67 Finding #1: Even if an empty-room `setRoomMarkedUnread(false)` is ALREADY
+        // suspended mid-`await` when the user clicks `Mark as Unread`, `setMarkedUnread(true)`
+        // serializes behind it and executes strictly LAST so SQLite ends up `isMarkedUnread == true`.
+        await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+        let raceEpoch = store.manualUnreadEpoch
+        let falseGate = AsyncGate()
+        mockClient.setRoomMarkedUnreadFalseGate = falseGate
+        mockClient.markedUnreadCalls.removeAll()
+
+        let emptyClearTask = Task {
+            await store.markCurrentRoomReadIfNeeded(
+                target: .pinned(
+                    eventId: nil,
+                    allowEmptyUnreadClear: true,
+                    expectedManualUnreadEpoch: raceEpoch
+                )
+            )
+        }
+        await falseGate.waitUntilEntered()
+
+        let manualUnreadTask = Task {
+            await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+        }
+        await Task.yield()
+
+        mockClient.setRoomMarkedUnreadFalseGate = nil
+        await falseGate.release()
+        await emptyClearTask.value
+        await manualUnreadTask.value
+
+        XCTAssertEqual(
+            mockClient.markedUnreadCalls.map(\.1),
+            [false, true],
+            "setMarkedUnread(true) must serialize after in-flight setRoomMarkedUnread(false)"
+        )
+        XCTAssertTrue(
+            store.selectedRoom?.isMarkedUnread == true,
+            "Final persisted state must remain isMarkedUnread == true after serialized race"
         )
 
         await store.signOut()

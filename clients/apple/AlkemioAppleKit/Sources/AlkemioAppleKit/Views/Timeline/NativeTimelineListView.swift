@@ -269,7 +269,8 @@ public enum TimelineViewportPlanner {
         programmaticAnimationCount: Int,
         isAnimatingTailFollow: Bool
     ) -> Bool {
-        !didPrepend && (wasAtBottom || isAnimatingTailFollow) && (programmaticAnimationCount == 0 || isAnimatingTailFollow)
+        if isAnimatingTailFollow { return true }
+        return !didPrepend && wasAtBottom && programmaticAnimationCount == 0
     }
 
     public static func needsWidthRemeasurement(
@@ -948,11 +949,12 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 lastTableLayoutWidth = 0
                 entries = newEntries
                 withProgrammaticScroll {
+                    let preReloadWidth = currentWidth()
                     tv.reloadData()
                     tv.layoutSubtreeIfNeeded()
                     let postLayoutWidth = currentWidth()
                     if TimelineViewportPlanner.needsWidthRemeasurement(
-                        measuredWidth: lastMeasuredWidth,
+                        measuredWidth: preReloadWidth,
                         currentWidth: postLayoutWidth,
                         entryCount: entries.count
                     ) {
@@ -1229,6 +1231,9 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         self.notifyReachedBottom()
                     }
                 } else {
+                    if isAnimatingTailFollow {
+                        invalidateInFlightAnimations()
+                    }
                     setOffsetY(targetY, animated: false)
                     if shouldMarkReadAfterScroll && isCurrentlyAtBottom() {
                         shouldNotifyReachedBottom = true
@@ -1975,6 +1980,9 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                     }
                                 }
                             } else {
+                                if isAnimatingTailFollow {
+                                    invalidateInFlightAnimations()
+                                }
                                 scrollToBottom(animated: false)
                                 if shouldMarkReadAfterScroll && isCurrentlyAtBottom() {
                                     shouldNotifyReachedBottom = true

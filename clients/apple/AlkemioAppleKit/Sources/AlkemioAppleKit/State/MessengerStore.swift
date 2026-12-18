@@ -337,6 +337,7 @@ public final class MessengerStore {
     private var downloadTransferIdByCacheKey: [String: String] = [:]
     private var typingResetTask: Task<Void, Never>?
     private var highlightClearTask: Task<Void, Never>?
+    private var markedUnreadTaskByRoom: [String: Task<Void, Never>] = [:]
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
     private var urlPreviewCache: [String: FfiUrlPreview] = [:]
     private var inflightUrlPreviewTasks: [String: Task<FfiUrlPreview?, Never>] = [:]
@@ -1111,6 +1112,7 @@ public final class MessengerStore {
         urlPreviewCache.removeAll()
         highlightClearTask?.cancel()
         highlightClearTask = nil
+        markedUnreadTaskByRoom.removeAll()
         syncStatus = .disconnected
         sessionState = .signedOut
         rooms = []
@@ -1680,9 +1682,30 @@ public final class MessengerStore {
             }
         }
         guard let newest else {
-            if allowEmptyRoomUnreadClear, isMarkedUnread, let client {
-                try? await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
-                refreshCachedRooms(reconcileActiveRoomReadState: false)
+            if allowEmptyRoomUnreadClear, isMarkedUnread {
+                let capturedEpoch = sessionEpoch
+                let capturedSelection = roomSelectionEpoch
+                let expectedManualEpoch: UInt64?
+                if case .pinned(_, _, let epoch) = target {
+                    expectedManualEpoch = epoch
+                } else {
+                    expectedManualEpoch = nil
+                }
+                await enqueueMarkedUnreadMutation(roomId: roomId) { [weak self] in
+                    guard let self,
+                          let client = self.client,
+                          self.sessionEpoch == capturedEpoch,
+                          self.roomSelectionEpoch == capturedSelection,
+                          self.selectedRoomId == roomId
+                    else { return }
+                    if let expectedManualEpoch, self.manualUnreadEpoch != expectedManualEpoch {
+                        return
+                    }
+                    guard self.selectedRoom?.isMarkedUnread == true else { return }
+                    try? await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
+                    guard self.sessionEpoch == capturedEpoch else { return }
+                    self.refreshCachedRooms(reconcileActiveRoomReadState: false)
+                }
             }
             return
         }
@@ -3636,40 +3659,64 @@ public final class MessengerStore {
         }
     }
 
+    private func enqueueMarkedUnreadMutation(
+        roomId: String,
+        operation: @escaping @MainActor () async -> Void
+    ) async {
+        let previous = markedUnreadTaskByRoom[roomId]
+        let task = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+        markedUnreadTaskByRoom[roomId] = task
+        await task.value
+        if markedUnreadTaskByRoom[roomId] == task {
+            markedUnreadTaskByRoom.removeValue(forKey: roomId)
+        }
+    }
+
     /// Explicitly marks or clears a chat's local unread flag (`6.5`), keeping it persisted in
     /// Rust SQLite across restarts and reflected in the Unread filter and Dock badge.
     public func setMarkedUnread(roomId: String, markedUnread: Bool) async {
-        guard let client else { return }
+        guard client != nil else { return }
         let capturedEpoch = sessionEpoch
-        do {
-            if markedUnread {
-                try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: true)
-                guard sessionEpoch == capturedEpoch else { return }
-                manualUnreadEpoch &+= 1
-                refreshCachedRooms(reconcileActiveRoomReadState: false)
-                return
-            }
-
-            let confirmedRead = try await client.markRoomAsRead(roomUuid: roomId)
-            guard sessionEpoch == capturedEpoch else { return }
-            refreshCachedRooms(reconcileActiveRoomReadState: false)
-            let refreshedRoom = allJoinedRoomsById[roomId]
-                ?? allNonArchivedRooms.first(where: { $0.id == roomId })
-                ?? rooms.first(where: { $0.id == roomId })
-            if confirmedRead,
-               let refreshedRoom,
-               refreshedRoom.unreadCount == 0,
-               !refreshedRoom.isMarkedUnread
-            {
-                if roomId == selectedRoomId {
-                    unreadDividerBeforeEventId = nil
-                    pendingUnreadOpenState = nil
+        if markedUnread {
+            manualUnreadEpoch &+= 1
+        }
+        await enqueueMarkedUnreadMutation(roomId: roomId) { [weak self] in
+            guard let self,
+                  let client = self.client,
+                  self.sessionEpoch == capturedEpoch
+            else { return }
+            do {
+                if markedUnread {
+                    try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: true)
+                    guard self.sessionEpoch == capturedEpoch else { return }
+                    self.refreshCachedRooms(reconcileActiveRoomReadState: false)
+                    return
                 }
-                onRoomMarkedRead?(roomId)
-            }
-        } catch {
-            if sessionEpoch == capturedEpoch {
-                errorBanner = describeError(error)
+
+                let confirmedRead = try await client.markRoomAsRead(roomUuid: roomId)
+                guard self.sessionEpoch == capturedEpoch else { return }
+                self.refreshCachedRooms(reconcileActiveRoomReadState: false)
+                let refreshedRoom = self.allJoinedRoomsById[roomId]
+                    ?? self.allNonArchivedRooms.first(where: { $0.id == roomId })
+                    ?? self.rooms.first(where: { $0.id == roomId })
+                if confirmedRead,
+                   let refreshedRoom,
+                   refreshedRoom.unreadCount == 0,
+                   !refreshedRoom.isMarkedUnread
+                {
+                    if roomId == self.selectedRoomId {
+                        self.unreadDividerBeforeEventId = nil
+                        self.pendingUnreadOpenState = nil
+                    }
+                    self.onRoomMarkedRead?(roomId)
+                }
+            } catch {
+                if self.sessionEpoch == capturedEpoch {
+                    self.errorBanner = self.describeError(error)
+                }
             }
         }
     }
