@@ -1252,6 +1252,12 @@ pub struct MessengerEngine {
     auth_seq: Arc<AtomicU64>,
     /// Set atomically once terminal `shutdown()` / `force_shutdown()` commits.
     shut_down: Arc<AtomicBool>,
+    /// Leaf synchronous commit gate (`false` = open, `true` = closed by shutdown /
+    /// `force_shutdown`). Held ONLY across SQLite `tx.commit()` + in-memory `CoreEvent`
+    /// broadcast (never across `store.lock()` contention, Keychain, network, or `.await`), so
+    /// once `force_shutdown()` closes it and returns, no in-flight `mark_room_as_read` can commit
+    /// or broadcast afterward.
+    commit_gate: Arc<StdMutex<bool>>,
     /// Broadcast signal set to `true` on terminal shutdown / `force_shutdown()` so in-flight
     /// background lookups (e.g. `actor_avatar_mxc`) abort immediately without holding engine refs.
     shutdown_tx: Arc<watch::Sender<bool>>,
@@ -1440,6 +1446,7 @@ impl MessengerEngine {
             pending_auth: Arc::new(RwLock::new(None)),
             auth_seq: Arc::new(AtomicU64::new(0)),
             shut_down: Arc::new(AtomicBool::new(false)),
+            commit_gate: Arc::new(StdMutex::new(false)),
             shutdown_tx: Arc::new(watch::channel(false).0),
             closing_login_waiters: Arc::new(AtomicUsize::new(0)),
             active_login_exchanges: Arc::new(watch::channel(0).0),
@@ -2760,6 +2767,10 @@ impl MessengerEngine {
         self.shut_down.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send_replace(true);
         self.auth_seq.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut closed = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+            *closed = true;
+        }
         self.tokens.force_shutdown().await;
         drop(self.spawn_terminal_teardown(None, true, None));
     }
@@ -2771,6 +2782,7 @@ impl MessengerEngine {
         deadline: Option<tokio::time::Instant>,
     ) -> JoinHandle<()> {
         let shut_down = self.shut_down.clone();
+        let commit_gate = self.commit_gate.clone();
         let shutdown_tx = self.shutdown_tx.clone();
         let pending_auth = self.pending_auth.clone();
         let auth_seq = self.auth_seq.clone();
@@ -2786,6 +2798,10 @@ impl MessengerEngine {
             shut_down.store(true, Ordering::Release);
             let _ = shutdown_tx.send_replace(true);
             auth_seq.fetch_add(1, Ordering::AcqRel);
+            {
+                let mut closed = commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+                *closed = true;
+            }
             if abort_workers {
                 // Forced shutdown ("Quit Anyway") MUST NOT block on `pending_auth.write()`,
                 // which may be held across a wedged Keychain write inside `commit_task`.
@@ -4207,13 +4223,14 @@ impl MessengerEngine {
         }
 
         // Hold `self.runtime.read()` AND `rt.room_reset_state.lock()` across the SQLite commit +
-        // broadcast (strict `runtime -> room_reset_state -> store` lock order, zero `.await`
-        // inside) so:
+        // leaf `self.commit_gate` (strict `runtime -> room_reset_state -> store -> commit_gate`
+        // lock order, zero `.await` inside) so:
         // 1. No `begin_room_reset(room_id)` can register between the reset-fence check and SQLite
         //    commit/broadcast.
         // 2. Concurrent sign-out / account switch / shutdown cannot retire `rt` mid-commit.
-        // 3. `self.shut_down` is checked inside the SQLite lock + pre-commit + pre-broadcast so
-        //    non-blocking `force_shutdown()` never leaves a late write or broadcast behind.
+        // 3. `self.commit_gate` serializes ONLY `tx.commit()` + in-memory `RoomsUpdated` send
+        //    against `force_shutdown()` / `shutdown()` so once shutdown returns, neither commit
+        //    nor broadcast can ever happen afterward.
         let updated = {
             let active_guard = self.runtime.read().await;
             if self.shut_down.load(Ordering::Acquire)
@@ -4235,36 +4252,31 @@ impl MessengerEngine {
             {
                 return Ok(false);
             }
+            let events = &self.events;
             let updated =
                 if let Some((event_id, confirmed_id, verified_timestamps)) = commit_payload {
-                    rt.store
-                        .set_room_fully_read_fenced_with_timestamps_abortable(
-                            room_id,
-                            confirmed_id,
-                            Some(event_id),
-                            &verified_timestamps,
-                            Some(Some(fence)),
-                            Some(self.shut_down.as_ref()),
-                        )?
+                    rt.store.set_room_fully_read_fenced_with_timestamps_gated(
+                        room_id,
+                        confirmed_id,
+                        Some(event_id),
+                        &verified_timestamps,
+                        Some(Some(fence)),
+                        Some(self.commit_gate.as_ref()),
+                        |cached| {
+                            let _ = events.send(CoreEvent::RoomsUpdated(cached));
+                        },
+                    )?
                 } else {
-                    rt.store.set_room_marked_unread_fenced_abortable(
+                    rt.store.set_room_marked_unread_fenced_gated(
                         room_id,
                         false,
                         fence,
-                        Some(self.shut_down.as_ref()),
+                        Some(self.commit_gate.as_ref()),
+                        |cached| {
+                            let _ = events.send(CoreEvent::RoomsUpdated(cached));
+                        },
                     )?
                 };
-            if self.shut_down.load(Ordering::Acquire) {
-                return Err(cancelled_err());
-            }
-            if updated.is_some()
-                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
-            {
-                if self.shut_down.load(Ordering::Acquire) {
-                    return Err(cancelled_err());
-                }
-                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
-            }
             drop(reset_map);
             updated
         };

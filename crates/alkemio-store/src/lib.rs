@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
@@ -3085,25 +3084,33 @@ impl LocalStore {
         marked_unread: bool,
         expected_fence: (i64, i64),
     ) -> DomainResult<Option<RoomSummary>> {
-        self.set_room_marked_unread_fenced_abortable(room_id, marked_unread, expected_fence, None)
+        self.set_room_marked_unread_fenced_gated(
+            room_id,
+            marked_unread,
+            expected_fence,
+            None,
+            |_| {},
+        )
     }
 
-    /// Abortable variant of [`Self::set_room_marked_unread_fenced`]: checks `abort_flag`
-    /// immediately after acquiring the SQLite connection lock AND right before committing the
-    /// transaction so forced shutdown never leaves a late write behind after returning.
-    pub fn set_room_marked_unread_fenced_abortable(
+    /// Commit-gated variant of [`Self::set_room_marked_unread_fenced`]: executes all SQL updates
+    /// and builds the refreshed conversation list inside the transaction, then acquires the leaf
+    /// `commit_gate` mutex (aborting + rolling back if closed), commits `tx`, and invokes
+    /// `on_committed(all_rooms)` while STILL holding `commit_gate`. Once shutdown closes
+    /// `commit_gate`, neither `tx.commit()` nor `on_committed` can ever execute after shutdown
+    /// returns.
+    pub fn set_room_marked_unread_fenced_gated<F>(
         &self,
         room_id: RoomId,
         marked_unread: bool,
         expected_fence: (i64, i64),
-        abort_flag: Option<&AtomicBool>,
-    ) -> DomainResult<Option<RoomSummary>> {
+        commit_gate: Option<&Mutex<bool>>,
+        on_committed: F,
+    ) -> DomainResult<Option<RoomSummary>>
+    where
+        F: FnOnce(Vec<RoomSummary>),
+    {
         let mut conn = self.lock()?;
-        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-            return Err(DomainError::Unavailable(
-                "room read update aborted by shutdown".into(),
-            ));
-        }
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let Some((raw, current_gen, current_rev)) = tx
@@ -3137,12 +3144,16 @@ impl LocalStore {
             params![marked_unread as i64, updated_json, now_ms(), room_key],
         )
         .map_err(sql_err)?;
-        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        let all_rooms = list_conversations_on(&tx, &ChatFilter::All, false)?;
+        let commit_guard = commit_gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+        if commit_guard.as_deref() == Some(&true) {
             return Err(DomainError::Unavailable(
                 "room read update aborted by shutdown".into(),
             ));
         }
         tx.commit().map_err(sql_err)?;
+        on_committed(all_rooms);
+        drop(commit_guard);
         Ok(Some(room))
     }
 
@@ -3324,34 +3335,37 @@ impl LocalStore {
         verified_event_timestamps: &[(MessageId, i64)],
         expected_marked_unread_fence: Option<Option<(i64, i64)>>,
     ) -> DomainResult<Option<RoomSummary>> {
-        self.set_room_fully_read_fenced_with_timestamps_abortable(
+        self.set_room_fully_read_fenced_with_timestamps_gated(
             room_id,
             fully_read_event_id,
             read_receipt_event_id,
             verified_event_timestamps,
             expected_marked_unread_fence,
             None,
+            |_| {},
         )
     }
 
-    /// Abortable variant of [`Self::set_room_fully_read_fenced_with_timestamps`]: checks
-    /// `abort_flag` immediately after acquiring the SQLite connection lock AND right before
-    /// `tx.commit()` so forced shutdown never commits a late read update after returning.
-    pub fn set_room_fully_read_fenced_with_timestamps_abortable(
+    /// Commit-gated variant of [`Self::set_room_fully_read_fenced_with_timestamps`]: executes all
+    /// SQL updates and reads the refreshed conversation list inside `tx`, then acquires the leaf
+    /// `commit_gate` mutex (aborting + rolling back if closed), commits `tx`, and runs
+    /// `on_committed(all_rooms)` while STILL holding `commit_gate`. Once shutdown closes
+    /// `commit_gate`, neither `tx.commit()` nor `on_committed` can execute after shutdown returns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_room_fully_read_fenced_with_timestamps_gated<F>(
         &self,
         room_id: RoomId,
         fully_read_event_id: MessageId,
         read_receipt_event_id: Option<MessageId>,
         verified_event_timestamps: &[(MessageId, i64)],
         expected_marked_unread_fence: Option<Option<(i64, i64)>>,
-        abort_flag: Option<&AtomicBool>,
-    ) -> DomainResult<Option<RoomSummary>> {
+        commit_gate: Option<&Mutex<bool>>,
+        on_committed: F,
+    ) -> DomainResult<Option<RoomSummary>>
+    where
+        F: FnOnce(Vec<RoomSummary>),
+    {
         let mut conn = self.lock()?;
-        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-            return Err(DomainError::Unavailable(
-                "room read update aborted by shutdown".into(),
-            ));
-        }
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let Some((
@@ -3489,12 +3503,16 @@ impl LocalStore {
             ],
         )
         .map_err(sql_err)?;
-        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        let all_rooms = list_conversations_on(&tx, &ChatFilter::All, false)?;
+        let commit_guard = commit_gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+        if commit_guard.as_deref() == Some(&true) {
             return Err(DomainError::Unavailable(
                 "room read update aborted by shutdown".into(),
             ));
         }
         tx.commit().map_err(sql_err)?;
+        on_committed(all_rooms);
+        drop(commit_guard);
         Ok(Some(room))
     }
 
@@ -3661,57 +3679,7 @@ impl LocalStore {
         include_archived: bool,
     ) -> DomainResult<Vec<RoomSummary>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(
-                r#"
-                SELECT r.summary_json, d.draft_json
-                FROM rooms r
-                LEFT JOIN drafts d ON d.room_id = r.id
-                WHERE r.kind IN ('direct', 'group')
-                  AND (?1 = 1 OR r.is_archived = 0)
-                ORDER BY r.is_pinned DESC, COALESCE(r.last_message_ts_ms, 0) DESC
-                "#,
-            )
-            .map_err(sql_err)?;
-
-        let rows = stmt
-            .query_map(params![include_archived as i64], |row| {
-                let summary_json: String = row.get(0)?;
-                let draft_json: Option<String> = row.get(1)?;
-                Ok((summary_json, draft_json))
-            })
-            .map_err(sql_err)?;
-
-        let mut rooms = Vec::new();
-        for item in rows {
-            let (summary_json, draft_json) = item.map_err(sql_err)?;
-            let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
-            if room.avatar_monogram.is_empty() {
-                room.avatar_monogram = match room.kind {
-                    RoomKind::Group => compute_group_avatar_monogram(&[], &room.title),
-                    _ => compute_avatar_monogram(&room.title),
-                };
-                room.avatar_color_index = compute_avatar_color_index(&room.id.0.to_string());
-            }
-            if let Some(dj) = draft_json {
-                let draft: Draft = serde_json::from_str(&dj).map_err(ser_err)?;
-                room.draft_text = Some(draft.text);
-            }
-            apply_direct_peer_kind_on(&conn, &mut room)?;
-            let keep = match filter {
-                ChatFilter::All => true,
-                ChatFilter::Unread => {
-                    room.unread_count > 0 || room.highlight_count > 0 || room.is_marked_unread
-                }
-                ChatFilter::Direct => room.kind == RoomKind::Direct,
-                ChatFilter::Groups => room.kind == RoomKind::Group,
-                ChatFilter::CustomFolder { .. } => true,
-            };
-            if keep {
-                rooms.push(room);
-            }
-        }
-        Ok(rooms)
+        list_conversations_on(&conn, filter, include_archived)
     }
 
     // ---- Messages & Threads ----
@@ -5787,6 +5755,64 @@ impl LocalStore {
             .lock()
             .map_err(|_| DomainError::Storage("sqlite mutex poisoned".into()))
     }
+}
+
+fn list_conversations_on(
+    conn: &Connection,
+    filter: &ChatFilter,
+    include_archived: bool,
+) -> DomainResult<Vec<RoomSummary>> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT r.summary_json, d.draft_json
+            FROM rooms r
+            LEFT JOIN drafts d ON d.room_id = r.id
+            WHERE r.kind IN ('direct', 'group')
+              AND (?1 = 1 OR r.is_archived = 0)
+            ORDER BY r.is_pinned DESC, COALESCE(r.last_message_ts_ms, 0) DESC
+            "#,
+        )
+        .map_err(sql_err)?;
+
+    let rows = stmt
+        .query_map(params![include_archived as i64], |row| {
+            let summary_json: String = row.get(0)?;
+            let draft_json: Option<String> = row.get(1)?;
+            Ok((summary_json, draft_json))
+        })
+        .map_err(sql_err)?;
+
+    let mut rooms = Vec::new();
+    for item in rows {
+        let (summary_json, draft_json) = item.map_err(sql_err)?;
+        let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
+        if room.avatar_monogram.is_empty() {
+            room.avatar_monogram = match room.kind {
+                RoomKind::Group => compute_group_avatar_monogram(&[], &room.title),
+                _ => compute_avatar_monogram(&room.title),
+            };
+            room.avatar_color_index = compute_avatar_color_index(&room.id.0.to_string());
+        }
+        if let Some(dj) = draft_json {
+            let draft: Draft = serde_json::from_str(&dj).map_err(ser_err)?;
+            room.draft_text = Some(draft.text);
+        }
+        apply_direct_peer_kind_on(conn, &mut room)?;
+        let keep = match filter {
+            ChatFilter::All => true,
+            ChatFilter::Unread => {
+                room.unread_count > 0 || room.highlight_count > 0 || room.is_marked_unread
+            }
+            ChatFilter::Direct => room.kind == RoomKind::Direct,
+            ChatFilter::Groups => room.kind == RoomKind::Group,
+            ChatFilter::CustomFolder { .. } => true,
+        };
+        if keep {
+            rooms.push(room);
+        }
+    }
+    Ok(rooms)
 }
 
 fn is_event_redacted_on(conn: &Connection, room_key: &str, event_key: &str) -> DomainResult<bool> {
@@ -12657,38 +12683,81 @@ mod tests {
             "thread draft must remain untouched when main composer draft is consumed"
         );
 
-        // Finding #2: Holding the SQLite mutex while `abort_flag` flips to `true` (forced
-        // shutdown) MUST abort `set_room_fully_read_fenced_with_timestamps_abortable` immediately
-        // after acquiring the lock with ZERO mutation on disk!
+        // Finding #1 (Round 12): Leaf `commit_gate` mutex eliminates EVERY gap between
+        // shutdown check, `tx.commit()`, and `on_committed` (`RoomsUpdated` broadcast):
+        // (a) When shutdown closes `commit_gate` while the worker has already executed its SQL
+        //     `UPDATE` and is waiting at `commit_gate.lock()` (1 instruction before `tx.commit()`),
+        //     `tx` rolls back cleanly, SQLite is untouched, and `on_committed` never runs!
         let fence = store.room_marked_unread_fence(room_id).unwrap().unwrap();
         let ev_id = MessageId(Uuid::new_v4());
-        let abort_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let commit_gate = std::sync::Arc::new(Mutex::new(false));
+        let broadcast_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        let guard = store.lock().unwrap();
+        let mut gate_guard = commit_gate.lock().unwrap();
         let store_bg = store.clone();
-        let flag_bg = abort_flag.clone();
+        let gate_bg = commit_gate.clone();
+        let broadcast_bg = broadcast_ran.clone();
         let handle = std::thread::spawn(move || {
-            store_bg.set_room_fully_read_fenced_with_timestamps_abortable(
+            store_bg.set_room_fully_read_fenced_with_timestamps_gated(
                 room_id,
                 ev_id,
                 Some(ev_id),
                 &[(ev_id, 2_000)],
                 Some(Some(fence)),
-                Some(flag_bg.as_ref()),
+                Some(gate_bg.as_ref()),
+                move |_| {
+                    broadcast_bg.store(true, std::sync::atomic::Ordering::Release);
+                },
             )
         });
-        // Give the worker thread a moment to block on `store.lock()`, then trip forced shutdown.
+        // Give the worker thread a moment to execute SQL and reach `commit_gate.lock()`.
         std::thread::sleep(std::time::Duration::from_millis(25));
-        abort_flag.store(true, Ordering::Release);
-        drop(guard);
+        *gate_guard = true;
+        drop(gate_guard);
 
         let res = handle.join().unwrap();
         assert!(
             matches!(res, Err(DomainError::Unavailable(_))),
-            "abort_flag tripped while waiting on SQLite lock must abort commit, got {res:?}"
+            "closed commit_gate must roll back tx before commit, got {res:?}"
+        );
+        assert!(
+            !broadcast_ran.load(std::sync::atomic::Ordering::Acquire),
+            "on_committed broadcast must not run when commit_gate closed"
         );
         let after = store.get_room(room_id).unwrap().unwrap();
         assert_eq!(after.unread_count, 3);
         assert!(after.is_marked_unread);
+
+        // (b) When `commit_gate` is open, `on_committed` executes WHILE `commit_gate` is STILL
+        //     held (`try_lock` returns `WouldBlock`), proving `force_shutdown()` cannot return
+        //     until both `tx.commit()` AND `RoomsUpdated` broadcast have finished!
+        let open_gate = Mutex::new(false);
+        let mut gate_was_held_during_broadcast = false;
+        let committed = store
+            .set_room_fully_read_fenced_with_timestamps_gated(
+                room_id,
+                ev_id,
+                Some(ev_id),
+                &[(ev_id, 2_000)],
+                Some(Some(fence)),
+                Some(&open_gate),
+                |rooms| {
+                    gate_was_held_during_broadcast = matches!(
+                        open_gate.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    );
+                    assert_eq!(rooms.len(), 1);
+                    assert_eq!(rooms[0].unread_count, 0);
+                    assert!(!rooms[0].is_marked_unread);
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            gate_was_held_during_broadcast,
+            "commit_gate must remain locked across tx.commit() and on_committed broadcast"
+        );
+        assert_eq!(committed.unread_count, 0);
+        assert!(!committed.is_marked_unread);
     }
 }
