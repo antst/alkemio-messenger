@@ -7272,83 +7272,66 @@ final class MessengerStoreTests: XCTestCase {
             XCTAssertTrue(store.stagedAttachments(roomId: "room-a").isEmpty)
         }
 
-        // Finding #7 & Round 10 Finding #5: DeferredScrollAdjustmentGuard does NOT falsely cancel
-        // when SwiftUI moves `originY` during its own `scrollTo(.top)` layout pass, computes exact
-        // residual pixel delta (`desiredMinY - currentAnchorMinY`), and DOES cancel on room switch,
-        // session epoch change, scroll-view replacement, deallocation, same-room jump
-        // (`viewportIntentGeneration`), or real user live scroll (`userScrollGeneration` / active).
-        var scrollViewA: NSObject? = NSObject()
-        let scrollViewB = NSObject()
-        let guardObj = DeferredScrollAdjustmentGuard(
-            expectedRoomId: "room-a",
-            expectedSessionEpoch: 3,
-            expectedScrollView: scrollViewA,
-            expectedViewportIntentGeneration: 7,
-            expectedUserScrollGeneration: 2
+        // 1pt Edge-Anchor Theorem: single-call `proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: u))`
+        // always yields `u ∈ [0, 1]` and restores exact pixel `rowMinY` for every row height
+        // (normal, viewport-height partially clipped above top, giant spanning viewport, and exact
+        // full-viewport) without deferred native offset manipulation.
+        let simulatedMinY: (TimelineScrollAnchorTarget, String, CGFloat, CGFloat) -> CGFloat = { target, rowId, rowHeight, viewportHeight in
+            if target.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(rowId) {
+                return target.anchorUnitY * (viewportHeight - 1) + 1
+            } else if target.scrollTargetId == DeferredScrollAdjustmentGuard.rowBottomAnchorId(rowId) {
+                return target.anchorUnitY * (viewportHeight - 1) - rowHeight
+            } else {
+                return target.anchorUnitY * (viewportHeight - rowHeight)
+            }
+        }
+
+        // Case 1: Top edge visible inside [1, V] (e.g. normal row at minY = 120, H = 80, V = 600)
+        let normalTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "msg-1",
+            rowMinY: 120,
+            rowHeight: 80,
+            viewportHeight: 600
         )
-        XCTAssertTrue(guardObj.shouldApply(
-            currentRoomId: "room-a",
-            currentSessionEpoch: 3,
-            currentScrollView: scrollViewA,
-            currentViewportIntentGeneration: 7,
-            currentUserScrollGeneration: 2,
-            isUserActivelyScrolling: false
-        ))
-        XCTAssertEqual(
-            DeferredScrollAdjustmentGuard.residualMinYDelta(desiredMinY: 120.0, currentAnchorMinY: 4.0),
-            116.0
+        XCTAssertEqual(normalTarget.scrollTargetId, DeferredScrollAdjustmentGuard.rowTopAnchorId("msg-1"))
+        XCTAssertGreaterThanOrEqual(normalTarget.anchorUnitY, 0)
+        XCTAssertLessThanOrEqual(normalTarget.anchorUnitY, 1)
+        XCTAssertEqual(simulatedMinY(normalTarget, "msg-1", 80, 600), 120, accuracy: 0.001)
+
+        // Case 2: Viewport-height row partially scrolled above top (V = 600, H = 600, minY = -64)
+        let viewportHeightTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "msg-vh",
+            rowMinY: -64,
+            rowHeight: 600,
+            viewportHeight: 600
         )
-        XCTAssertFalse(guardObj.shouldApply(
-            currentRoomId: "room-b",
-            currentSessionEpoch: 3,
-            currentScrollView: scrollViewA,
-            currentViewportIntentGeneration: 7,
-            currentUserScrollGeneration: 2
-        ))
-        XCTAssertFalse(guardObj.shouldApply(
-            currentRoomId: "room-a",
-            currentSessionEpoch: 4,
-            currentScrollView: scrollViewA,
-            currentViewportIntentGeneration: 7,
-            currentUserScrollGeneration: 2
-        ))
-        XCTAssertFalse(guardObj.shouldApply(
-            currentRoomId: "room-a",
-            currentSessionEpoch: 3,
-            currentScrollView: scrollViewB,
-            currentViewportIntentGeneration: 7,
-            currentUserScrollGeneration: 2
-        ))
-        XCTAssertFalse(guardObj.shouldApply(
-            currentRoomId: "room-a",
-            currentSessionEpoch: 3,
-            currentScrollView: scrollViewA,
-            currentViewportIntentGeneration: 8,
-            currentUserScrollGeneration: 2
-        ), "Same-room reply jump or jump-to-bottom must cancel pending deferred pixel correction")
-        XCTAssertFalse(guardObj.shouldApply(
-            currentRoomId: "room-a",
-            currentSessionEpoch: 3,
-            currentScrollView: scrollViewA,
-            currentViewportIntentGeneration: 7,
-            currentUserScrollGeneration: 3
-        ), "Real user live scroll must cancel pending deferred pixel correction")
-        XCTAssertFalse(guardObj.shouldApply(
-            currentRoomId: "room-a",
-            currentSessionEpoch: 3,
-            currentScrollView: scrollViewA,
-            currentViewportIntentGeneration: 7,
-            currentUserScrollGeneration: 2,
-            isUserActivelyScrolling: true
-        ), "Active user drag/scroll must cancel pending deferred pixel correction")
-        scrollViewA = nil
-        XCTAssertFalse(guardObj.shouldApply(
-            currentRoomId: "room-a",
-            currentSessionEpoch: 3,
-            currentScrollView: nil,
-            currentViewportIntentGeneration: 7,
-            currentUserScrollGeneration: 2
-        ))
+        XCTAssertEqual(viewportHeightTarget.scrollTargetId, DeferredScrollAdjustmentGuard.rowBottomAnchorId("msg-vh"))
+        XCTAssertGreaterThanOrEqual(viewportHeightTarget.anchorUnitY, 0)
+        XCTAssertLessThanOrEqual(viewportHeightTarget.anchorUnitY, 1)
+        XCTAssertEqual(simulatedMinY(viewportHeightTarget, "msg-vh", 600, 600), -64, accuracy: 0.001)
+
+        // Case 3a: Giant row spanning the entire viewport (V = 600, H = 900, minY = -120)
+        let giantTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "msg-giant",
+            rowMinY: -120,
+            rowHeight: 900,
+            viewportHeight: 600
+        )
+        XCTAssertEqual(giantTarget.scrollTargetId, "msg-giant")
+        XCTAssertGreaterThanOrEqual(giantTarget.anchorUnitY, 0)
+        XCTAssertLessThanOrEqual(giantTarget.anchorUnitY, 1)
+        XCTAssertEqual(simulatedMinY(giantTarget, "msg-giant", 900, 600), -120, accuracy: 0.001)
+
+        // Case 3b: Exact full-viewport row at top (V = 600, H = 600, minY = 0)
+        let fullViewportTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+            rowId: "msg-full",
+            rowMinY: 0,
+            rowHeight: 600,
+            viewportHeight: 600
+        )
+        XCTAssertEqual(fullViewportTarget.scrollTargetId, "msg-full")
+        XCTAssertEqual(fullViewportTarget.anchorUnitY, 0)
+        XCTAssertEqual(simulatedMinY(fullViewportTarget, "msg-full", 600, 600), 0, accuracy: 0.001)
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
@@ -8227,15 +8210,6 @@ final class MessengerStoreTests: XCTestCase {
             "FfiError.Unauthenticated from startSync must stay .signedOut even when shutdown throws"
         )
         XCTAssertNotNil(unauthSyncFailStore.errorBanner)
-
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-            measuredPrependGeneration: genBeforeRefresh,
-            expectedPrependGeneration: genBeforeRefresh + 1
-        ))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-            measuredPrependGeneration: genBeforeRefresh + 1,
-            expectedPrependGeneration: genBeforeRefresh + 1
-        ))
 
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
             startViewportIntentGeneration: 3,
