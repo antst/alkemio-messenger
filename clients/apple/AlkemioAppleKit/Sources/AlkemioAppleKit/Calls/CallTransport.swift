@@ -760,20 +760,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 return nil
             }
             if self.micEpoch != myMicEpoch {
-                let ownedByNewerOn = self.isMicDesired
-                    && (self.activeMicPublication === pub || (self.activeMicPublication?.sid == pub.sid))
-                if !ownedByNewerOn {
-                    try? await track.stop()
-                    // Recheck generation/room/desired state AFTER awaiting `track.stop()` and
-                    // route current-room mutes through `micMuteSerializer`.
-                    if self.transportGeneration != gen || self.room !== room {
-                        try? await pub.mute()
-                    } else if !self.isMicDesired {
-                        try? await micMuteSerializer.reconcile(targets: [pub], desiredMuted: true)
-                    } else if self.activeMicPublication !== pub && self.activeMicPublication?.sid != pub.sid {
-                        try? await pub.mute()
-                    }
-                }
+                await cleanupSupersededMediaPublication(pub, in: room, gen: gen, isMic: true)
                 return nil
             }
             return pub
@@ -869,20 +856,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 return nil
             }
             if let myCameraEpoch, self.cameraEpoch != myCameraEpoch {
-                let ownedByNewerOn = self.isCameraDesired
-                    && (self.activeCameraPublication === pub || (self.activeCameraPublication?.sid == pub.sid))
-                if !ownedByNewerOn {
-                    try? await track.stop()
-                    // Recheck generation/room/desired state AFTER awaiting `track.stop()` and
-                    // route current-room mutes through `cameraMuteSerializer`.
-                    if self.transportGeneration != gen || self.room !== room {
-                        try? await pub.mute()
-                    } else if !self.isCameraDesired {
-                        try? await cameraMuteSerializer.reconcile(targets: [pub], desiredMuted: true)
-                    } else if self.activeCameraPublication !== pub && self.activeCameraPublication?.sid != pub.sid {
-                        try? await pub.mute()
-                    }
-                }
+                await cleanupSupersededMediaPublication(pub, in: room, gen: gen, isMic: false)
                 return nil
             }
             return pub
@@ -902,23 +876,54 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         }
     }
 
+    /// Single invariant for superseded mic/camera publications:
+    /// - Retired room or orphaned duplicate -> stop track + mute directly (never reused).
+    /// - Current-room reusable publication -> NEVER call raw `track.stop()` or raw `pub.mute()`;
+    ///   route strictly through the serializer when `!isDesired`, and do NOTHING when `isDesired`.
+    private func cleanupSupersededMediaPublication(
+        _ pub: LocalTrackPublication,
+        in room: Room,
+        gen: UInt64,
+        isMic: Bool
+    ) async {
+        guard self.transportGeneration == gen, self.room === room else {
+            try? await pub.track?.stop()
+            try? await pub.mute()
+            return
+        }
+        let activeOwned = isMic ? self.activeMicPublication : self.activeCameraPublication
+        let isDesired = isMic ? self.isMicDesired : self.isCameraDesired
+        let serializer = isMic ? self.micMuteSerializer : self.cameraMuteSerializer
+        let isOrphanedDuplicate = activeOwned != nil && activeOwned !== pub && activeOwned?.sid != pub.sid
+        if isOrphanedDuplicate {
+            try? await pub.track?.stop()
+            try? await pub.mute()
+        } else if !isDesired {
+            try? await serializer.reconcile(targets: [pub], desiredMuted: true)
+        }
+    }
+
     /// Creates & publishes (or unmutes) the local microphone track while retaining a direct
     /// handle in `pendingLocalTracks` + `pendingMicTrack` before `start()` / `publish(...)` so
-    /// disable or retirement stops capture immediately even if publish signaling stalls.
+    /// disable or retirement stops unpublished capture immediately even if publish signaling stalls.
     private func enableMicrophoneTrack(
         in room: Room,
         gen: UInt64,
         myMicEpoch: UInt64
     ) async throws -> LocalTrackPublication? {
+        guard !Task.isCancelled,
+              self.transportGeneration == gen,
+              self.room === room,
+              self.micEpoch == myMicEpoch,
+              self.isMicDesired
+        else { return nil }
         if let existing = room.localParticipant.localAudioTracks.first(where: { $0.source == .microphone }) {
             let trackId = existing.track.map { ObjectIdentifier($0) }
             if let track = existing.track, let trackId {
                 pendingLocalTracks[trackId] = track
-                pendingMicTrack = track
             }
             defer {
                 if let trackId { pendingLocalTracks.removeValue(forKey: trackId) }
-                if let track = existing.track, pendingMicTrack === track { pendingMicTrack = nil }
             }
             try await micMuteSerializer.reconcile(targets: [existing], desiredMuted: false)
             if self.transportGeneration != gen || self.room !== room {
@@ -926,20 +931,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 return nil
             }
             if self.micEpoch != myMicEpoch {
-                // In an ON -> OFF -> ON sequence, a newer desired ON may have already reused and
-                // unmuted this exact publication — do NOT mute/stop it while `isMicDesired` is true.
-                if !self.isMicDesired {
-                    try? await existing.track?.stop()
-                    // Recheck generation/room/desired state AFTER awaiting `track.stop()` so we
-                    // never submit a stale mute to a new room's serializer or override a newer ON.
-                    if self.transportGeneration == gen, self.room === room {
-                        if !self.isMicDesired {
-                            try? await micMuteSerializer.reconcile(targets: [existing], desiredMuted: true)
-                        }
-                    } else {
-                        try? await existing.mute()
-                    }
-                }
+                await cleanupSupersededMediaPublication(existing, in: room, gen: gen, isMic: true)
                 return nil
             }
             return existing
@@ -950,21 +942,25 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
 
     /// Creates & publishes (or unmutes) the local camera track while retaining a direct handle in
     /// `pendingLocalTracks` + `pendingCameraTrack` before `start()` / `publish(...)` so disable or
-    /// retirement stops capture immediately even if publish signaling stalls.
+    /// retirement stops unpublished capture immediately even if publish signaling stalls.
     private func enableCameraTrack(
         in room: Room,
         gen: UInt64,
         myCameraEpoch: UInt64
     ) async throws -> LocalTrackPublication? {
+        guard !Task.isCancelled,
+              self.transportGeneration == gen,
+              self.room === room,
+              self.cameraEpoch == myCameraEpoch,
+              self.isCameraDesired
+        else { return nil }
         if let existing = room.localParticipant.localVideoTracks.first(where: { $0.source == .camera }) {
             let trackId = existing.track.map { ObjectIdentifier($0) }
             if let track = existing.track, let trackId {
                 pendingLocalTracks[trackId] = track
-                pendingCameraTrack = track
             }
             defer {
                 if let trackId { pendingLocalTracks.removeValue(forKey: trackId) }
-                if let track = existing.track, pendingCameraTrack === track { pendingCameraTrack = nil }
             }
             try await cameraMuteSerializer.reconcile(targets: [existing], desiredMuted: false)
             if self.transportGeneration != gen || self.room !== room {
@@ -972,20 +968,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 return nil
             }
             if self.cameraEpoch != myCameraEpoch {
-                // In an ON -> OFF -> ON sequence, a newer desired ON may have already reused and
-                // unmuted this exact publication — do NOT mute/stop it while `isCameraDesired` is true.
-                if !self.isCameraDesired {
-                    try? await existing.track?.stop()
-                    // Recheck generation/room/desired state AFTER awaiting `track.stop()` so we
-                    // never submit a stale mute to a new room's serializer or override a newer ON.
-                    if self.transportGeneration == gen, self.room === room {
-                        if !self.isCameraDesired {
-                            try? await cameraMuteSerializer.reconcile(targets: [existing], desiredMuted: true)
-                        }
-                    } else {
-                        try? await existing.mute()
-                    }
-                }
+                await cleanupSupersededMediaPublication(existing, in: room, gen: gen, isMic: false)
                 return nil
             }
             return existing
@@ -1063,12 +1046,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             }
             guard self.micEpoch == myMicEpoch else {
                 if let pub {
-                    let ownedByNewerOn = self.isMicDesired
-                        && (self.activeMicPublication === pub || self.activeMicPublication?.sid == pub.sid)
-                    if !ownedByNewerOn {
-                        try? await pub.track?.stop()
-                        try? await pub.mute()
-                    }
+                    await cleanupSupersededMediaPublication(pub, in: room, gen: gen, isMic: true)
                 }
                 return
             }
@@ -1158,12 +1136,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             }
             guard self.cameraEpoch == myCameraEpoch else {
                 if let pub {
-                    let ownedByNewerOn = self.isCameraDesired
-                        && (self.activeCameraPublication === pub || self.activeCameraPublication?.sid == pub.sid)
-                    if !ownedByNewerOn {
-                        try? await pub.track?.stop()
-                        try? await pub.mute()
-                    }
+                    await cleanupSupersededMediaPublication(pub, in: room, gen: gen, isMic: false)
                 }
                 return
             }
