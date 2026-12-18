@@ -188,19 +188,29 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-echo "==> Signing embedded frameworks and $APP_BUNDLE with resolved entitlements ($EXPECTED_ACCESS_GROUP)..."
+echo "==> Signing embedded frameworks and $APP_BUNDLE (inside-out, without --deep)..."
 shopt -s nullglob
 for fw in "$APP_BUNDLE/Contents/Frameworks"/*.framework; do
+  # Sign embedded frameworks WITHOUT app entitlements so Hardened Runtime / AMFI
+  # never rejects dynamic libraries carrying application-only entitlements.
   codesign --force --options runtime --sign "$SIGN_IDENTITY" "$fw"
 done
 shopt -u nullglob
-codesign --force --deep --options runtime \
+codesign --force --options runtime \
   --entitlements "$RESOLVED_ENTITLEMENTS" \
   --sign "$SIGN_IDENTITY" \
   "$APP_BUNDLE"
 
-echo "==> Verifying signed bundle and keychain-access-groups entitlement..."
+echo "==> Verifying signed bundle, framework entitlements, and keychain-access-groups..."
 codesign --verify --deep --strict "$APP_BUNDLE"
+shopt -s nullglob
+for fw in "$APP_BUNDLE/Contents/Frameworks"/*.framework; do
+  if codesign -d --entitlements :- "$fw" 2>/dev/null | grep -Eq "keychain-access-groups|application-identifier"; then
+    echo "error: embedded framework unexpectedly carries app entitlements: $fw" >&2
+    exit 1
+  fi
+done
+shopt -u nullglob
 if ! codesign -d --entitlements :- "$APP_BUNDLE" 2>/dev/null | grep -Fq "$EXPECTED_ACCESS_GROUP"; then
   echo "error: signed bundle does not contain expected keychain-access-groups entry: $EXPECTED_ACCESS_GROUP" >&2
   exit 1

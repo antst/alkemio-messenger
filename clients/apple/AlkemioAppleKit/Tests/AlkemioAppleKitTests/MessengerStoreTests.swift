@@ -137,6 +137,8 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var markRoomAsReadResult: Bool?
     var membershipGenByRoomId: [String: Int64] = [:]
     var roomMembershipGenError: Error?
+    var saveDraftError: Error?
+    var clearThreadDraftError: Error?
     var urlPreviewsByUrl: [String: FfiUrlPreview] = [:]
     var fetchUrlPreviewError: Error?
     var fetchedPreviewUrls: [String] = []
@@ -299,6 +301,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         return draftRevSeq
     }
     func clearThreadDraft(roomUuid: String, threadRootUuid: String) throws {
+        if let clearThreadDraftError {
+            throw clearThreadDraftError
+        }
         storedThreadDrafts.removeValue(forKey: "\(roomUuid)|\(threadRootUuid)")
     }
     func forwardMessage(sourceRoomUuid: String, messageUuid: String, targetRoomUuid: String) async throws -> FfiOutboxReceipt {
@@ -551,6 +556,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func restoreSession() async throws -> Bool { restoreResult }
     func retryOutboxItem(txnUuid: String) async throws {}
     func saveDraft(roomUuid: String, text: String, replyToUuid: String?, threadRootUuid: String?, editingUuid: String?) throws -> UInt64 {
+        if let saveDraftError {
+            throw saveDraftError
+        }
         savedDrafts[roomUuid] = text
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -7318,6 +7326,81 @@ final class MessengerStoreTests: XCTestCase {
             currentViewportIntentGeneration: 7,
             currentUserScrollGeneration: 2
         ))
+
+        // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
+        // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
+        // and a subsequent retry clears SQLite + composer cleanly once storage recovers!
+        let tempStaleErr = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r11-stale-err-\(UUID().uuidString).txt")
+        try Data("stale-err".utf8).write(to: tempStaleErr)
+        defer { try? FileManager.default.removeItem(at: tempStaleErr) }
+        mockClient.membershipGenByRoomId["room-a"] = 4
+        store.onComposerTextChanged("Gen 4 caption to clear")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: tempStaleErr, isTemporary: true)],
+            targetRoomId: "room-a"
+        )
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        await store.submitComposerMessage()
+        mockClient.sendMediaError = nil
+        XCTAssertEqual(store.composerText, "Gen 4 caption to clear")
+        XCTAssertEqual(mockClient.savedDrafts["room-a"], "Gen 4 caption to clear")
+
+        // Advance to gen=5 and fail SQLite clear on first stale-discard attempt:
+        mockClient.membershipGenByRoomId["room-a"] = 5
+        mockClient.saveDraftError = FfiError.Storage(message: "disk busy")
+        await store.submitComposerMessage()
+        XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 1, "Failed SQLite clear must retain stale batch & ownership")
+        XCTAssertEqual(mockClient.savedDrafts["room-a"], "Gen 4 caption to clear")
+        XCTAssertNotNil(store.errorBanner)
+
+        // Storage recovers -> retry clears durable draft, composer text, and stale batch cleanly!
+        mockClient.saveDraftError = nil
+        await store.submitComposerMessage()
+        XCTAssertTrue(store.stagedAttachments(roomId: "room-a").isEmpty)
+        XCTAssertEqual(store.composerText, "")
+        XCTAssertEqual(mockClient.savedDrafts["room-a"], "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempStaleErr.path))
+
+        // Round 11 Finding #4: Valid retry MUST NOT eagerly clear durable SQLite draft before
+        // enqueue commits; instead it passes `clearDraftRev` on `FfiSendMediaRequest` so Rust
+        // clears the draft atomically inside the outbox transaction!
+        mockClient.sentMediaRequests.removeAll()
+        let tempValidRetry = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r11-valid-retry-\(UUID().uuidString).txt")
+        try Data("valid-retry".utf8).write(to: tempValidRetry)
+        defer { try? FileManager.default.removeItem(at: tempValidRetry) }
+        store.onComposerTextChanged("Atomic retry caption")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: tempValidRetry, isTemporary: true)],
+            targetRoomId: "room-a"
+        )
+        mockClient.sendMediaError = FfiError.Network(message: "transient")
+        await store.submitComposerMessage()
+        mockClient.sendMediaError = nil
+        let expectedRetryDraftRev = try XCTUnwrap(mockClient.savedDraftRevs["room-a"])
+
+        let retryGate = AsyncGate()
+        mockClient.sendMediaGate = retryGate
+        defer { Task { await retryGate.release() } }
+        let validRetryTask = Task { await store.submitComposerMessage() }
+        await retryGate.waitUntilEntered()
+        // Mid-enqueue: durable SQLite draft MUST still exist on disk until Rust commits outbox!
+        XCTAssertEqual(
+            mockClient.savedDrafts["room-a"],
+            "Atomic retry caption",
+            "Valid retry must not eagerly delete durable SQLite draft before enqueue commits"
+        )
+        XCTAssertEqual(store.composerText, "", "Composer clears optimistically during valid retry")
+        mockClient.sendMediaGate = nil
+        await retryGate.release()
+        await validRetryTask.value
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(
+            mockClient.sentMediaRequests[0].clearDraftRev,
+            expectedRetryDraftRev,
+            "Valid retry must pass clearDraftRev for atomic SQLite draft consumption"
+        )
 
         await store.signOut()
     }
