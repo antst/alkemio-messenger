@@ -698,6 +698,7 @@ pub struct FfiTimelineItem {
     pub thread_reply_count: u32,
     pub reactions: Vec<FfiReactionGroup>,
     pub send_state: FfiSendState,
+    pub local_echo_id: Option<String>,
 }
 
 impl From<TimelineItem> for FfiTimelineItem {
@@ -868,6 +869,7 @@ impl From<TimelineItem> for FfiTimelineItem {
             thread_reply_count: t.thread_summary.map(|s| s.reply_count).unwrap_or(0),
             reactions: t.reactions.into_iter().map(Into::into).collect(),
             send_state: t.send_state.into(),
+            local_echo_id: t.local_echo_id.map(|id| id.0.to_string()),
         }
     }
 }
@@ -876,6 +878,7 @@ impl From<TimelineItem> for FfiTimelineItem {
 pub struct FfiTimelinePage {
     pub items: Vec<FfiTimelineItem>,
     pub next_batch: Option<String>,
+    pub persisted_main_item_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1692,6 +1695,11 @@ impl AlkemioClient {
         Ok(FfiTimelinePage {
             items: page.items.into_iter().map(Into::into).collect(),
             next_batch: page.next_batch,
+            persisted_main_item_ids: page
+                .persisted_main_item_ids
+                .into_iter()
+                .map(|id| id.0.to_string())
+                .collect(),
         })
     }
 
@@ -1711,6 +1719,11 @@ impl AlkemioClient {
         Ok(FfiTimelinePage {
             items: page.items.into_iter().map(Into::into).collect(),
             next_batch: page.next_batch,
+            persisted_main_item_ids: page
+                .persisted_main_item_ids
+                .into_iter()
+                .map(|id| id.0.to_string())
+                .collect(),
         })
     }
 

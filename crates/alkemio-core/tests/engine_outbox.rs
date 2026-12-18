@@ -1336,6 +1336,7 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
                 my_reaction_event_id: Some(rxn_ev),
             }],
             send_state: SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     acct_store
@@ -1365,6 +1366,7 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
                 my_reaction_event_id: None,
             }],
             send_state: SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     acct_store
@@ -1389,6 +1391,7 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             thread_summary: None,
             reactions: vec![],
             send_state: SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     // Only `rxn_ev` is pre-marked in `room_dirty_targets`; `other_rxn_ev` arrives ONLY inside
@@ -10614,6 +10617,7 @@ async fn redaction_tombstones_govern_upsert_room_history_apis_and_timeline_event
             thread_summary: None,
             reactions: Vec::new(),
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
 
@@ -10873,6 +10877,7 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             thread_summary: None,
             reactions: Vec::new(),
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     acct_store
@@ -10897,6 +10902,7 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             thread_summary: None,
             reactions: Vec::new(),
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
 
@@ -11169,6 +11175,7 @@ async fn toggle_reaction_works_against_server_go_key_count_aggregates_and_cross_
                 my_reaction_event_id: None,
             }],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
 
@@ -11571,6 +11578,7 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
                 my_reaction_event_id: Some(my_rxn_id),
             }],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     acct_store.mark_rooms_dirty(&[room_id]).unwrap();
@@ -11620,6 +11628,7 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
                 my_reaction_event_id: None,
             }],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     let tl_after_stale = engine.cached_timeline(room_id, None, 10).unwrap();
@@ -12529,6 +12538,7 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             thread_summary: None,
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     acct_store
@@ -12696,6 +12706,7 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
                 thread_summary: None,
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
+                local_echo_id: None,
             },
             alkemio_domain::TimelineItem {
                 id: read_event_id,
@@ -12718,6 +12729,7 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
                 thread_summary: None,
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
+                local_echo_id: None,
             },
         ])
         .unwrap();
@@ -13212,6 +13224,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
                 thread_summary: None,
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
+                local_echo_id: None,
             },
             alkemio_domain::TimelineItem {
                 id: ev_c,
@@ -13234,6 +13247,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
                 thread_summary: None,
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
+                local_echo_id: None,
             },
         ])
         .unwrap();
@@ -13935,6 +13949,7 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
     //    items into `page1.items`.
     let page1 = engine.fetch_room_history(room_id, None, 20).await.unwrap();
     assert!(page1.items.is_empty());
+    assert_eq!(page1.persisted_main_item_ids, vec![orig_id]);
 
     // 2. Older history page contains `orig_id` (ts=1000) + EARLIER `edit1_id` (ts=2000).
     //    Authoritative `GET /event/{orig_id}` returns `"edit 2 newest"`, beating BOTH
@@ -13946,6 +13961,7 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
         .unwrap();
     assert_eq!(page2.items.len(), 1);
     assert_eq!(page2.items[0].id, orig_id);
+    assert_eq!(page2.persisted_main_item_ids, vec![orig_id]);
     assert!(page2.items[0].is_edited);
     assert!(
         matches!(&page2.items[0].content, alkemio_domain::MessageContent::Text(b) if b.plain == "edit 2 newest"),
@@ -14409,6 +14425,7 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
         thread_summary: None,
         reactions: Vec::new(),
         send_state: alkemio_domain::SendState::Sent,
+        local_echo_id: None,
     };
     let _ = acct_store
         .upsert_messages_batch_fenced(
@@ -14652,6 +14669,7 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
         thread_summary: None,
         reactions: Vec::new(),
         send_state: alkemio_domain::SendState::Sent,
+        local_echo_id: None,
     };
     let _ = acct_store
         .upsert_messages_batch_fenced(
@@ -17046,6 +17064,7 @@ async fn edit_message_updates_cache_and_list_message_reactions_hydrates_profiles
             thread_summary: None,
             reactions: vec![],
             send_state: SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
 
@@ -17898,6 +17917,7 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
             thread_summary: None,
             reactions: vec![],
             send_state: SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
 
@@ -18960,6 +18980,7 @@ async fn wp_m3b_forward_message_thread_drafts_and_mark_unread() {
             thread_summary: None,
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         }
     };
     for msg in [
@@ -19333,6 +19354,7 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             thread_summary: None,
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
 
@@ -19531,6 +19553,7 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             thread_summary: None,
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     // 6a. Destination room (`room_b`) reset mid-download:
@@ -19587,6 +19610,7 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             thread_summary: None,
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     let eng_fwd_reset = engine.clone();
@@ -19838,6 +19862,7 @@ async fn wp_m3b_round6_batch_gen_fence_and_authoritative_mark_room_as_read() {
                 thread_summary: None,
                 reactions: vec![],
                 send_state: alkemio_domain::SendState::Sent,
+                local_echo_id: None,
             })
             .unwrap();
     }
@@ -20268,6 +20293,7 @@ async fn wp_m3b_round7_mark_room_as_read_clock_skew_pagination_cold_cache_and_re
             thread_summary: None,
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
     let txn_clock = Uuid::new_v4();
@@ -20311,6 +20337,7 @@ async fn wp_m3b_round7_mark_room_as_read_clock_skew_pagination_cold_cache_and_re
         thread_summary: None,
         reactions: vec![],
         send_state: alkemio_domain::SendState::LocalEcho,
+        local_echo_id: None,
     };
     store
         .enqueue_outbox_with_echo(&outbox_clock, &echo_item, false)
@@ -21022,6 +21049,7 @@ async fn wp_m3b_round9_mark_room_as_read_reset_before_post_and_cancel_during_rea
             thread_summary: None,
             reactions: vec![],
             send_state: alkemio_domain::SendState::Sent,
+            local_echo_id: None,
         })
         .unwrap();
 

@@ -119,6 +119,7 @@ pub fn decode_timeline_event(
         thread_summary,
         reactions,
         send_state: SendState::Sent,
+        local_echo_id: None,
     })
 }
 

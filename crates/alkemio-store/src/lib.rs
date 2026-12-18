@@ -5292,20 +5292,36 @@ impl LocalStore {
         .map_err(sql_err)?;
         // If server sync/reconciliation ALREADY inserted `confirmed.id` with a real
         // `origin_server_ts` (`server_ts_observed = 1`), preserve that authoritative server row
+        // (stamping `local_echo_id` onto it so UI shells match the replacement by exact identity)
         // and only remove the local echo + outbox entry. Otherwise insert `confirmed` with
-        // `server_ts_observed = 0` so its client-clock `timestamp_ms` can NEVER inflate
-        // `reset_cutoff_ts_ms` or `rooms.last_message_ts_ms`.
-        let already_server_observed: bool = tx
+        // `local_echo_id = Some(local_echo_id)` and `server_ts_observed = 0` so its client-clock
+        // `timestamp_ms` can NEVER inflate `reset_cutoff_ts_ms` or `rooms.last_message_ts_ms`.
+        let existing_row: Option<(i64, String)> = tx
             .query_row(
-                "SELECT server_ts_observed FROM messages WHERE id = ?1",
+                "SELECT server_ts_observed, item_json FROM messages WHERE id = ?1",
                 params![confirmed.id.0.to_string()],
-                |r| r.get::<_, i64>(0),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()
-            .map_err(sql_err)?
-            .is_some_and(|v| v != 0);
-        if !already_server_observed {
-            upsert_message_with_edit_and_source_on(&tx, confirmed, None, false)?;
+            .map_err(sql_err)?;
+        if let Some((observed, existing_json)) = existing_row
+            && observed != 0
+        {
+            if let Ok(mut existing_item) = serde_json::from_str::<TimelineItem>(&existing_json)
+                && existing_item.local_echo_id != Some(local_echo_id)
+            {
+                existing_item.local_echo_id = Some(local_echo_id);
+                let updated_json = serde_json::to_string(&existing_item).map_err(ser_err)?;
+                tx.execute(
+                    "UPDATE messages SET item_json = ?2 WHERE id = ?1",
+                    params![confirmed.id.0.to_string(), updated_json],
+                )
+                .map_err(sql_err)?;
+            }
+        } else {
+            let mut confirmed_with_echo = confirmed.clone();
+            confirmed_with_echo.local_echo_id = Some(local_echo_id);
+            upsert_message_with_edit_and_source_on(&tx, &confirmed_with_echo, None, false)?;
         }
         tx.commit().map_err(sql_err)?;
         Ok(true)
@@ -6687,6 +6703,20 @@ fn upsert_message_with_edit_and_source_on(
         } else {
             None
         };
+    if effective_item.local_echo_id.is_none()
+        && effective_item.send_state == SendState::Sent
+        && let Some(existing_json) = conn
+            .query_row(
+                "SELECT item_json FROM messages WHERE id = ?1",
+                params![event_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        && let Ok(existing_item) = serde_json::from_str::<TimelineItem>(&existing_json)
+    {
+        effective_item.local_echo_id = existing_item.local_echo_id;
+    }
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
     let observed_flag =
         i64::from(server_ts_observed && effective_item.send_state == SendState::Sent);
@@ -8185,6 +8215,7 @@ mod tests {
             thread_summary: None,
             reactions: vec![],
             send_state: SendState::LocalEcho,
+            local_echo_id: None,
         }
     }
 
@@ -8329,7 +8360,61 @@ mod tests {
         assert_eq!(tl.len(), 1);
         assert_eq!(tl[0].id, server_id);
         assert_eq!(tl[0].send_state, SendState::Sent);
+        assert_eq!(tl[0].local_echo_id, Some(echo_id));
         assert!(store.list_outbox_for_room(room_id).unwrap().is_empty());
+
+        // Subsequent server sync/edit upsert with `local_echo_id: None` must preserve `Some(echo_id)`.
+        let mut server_resync = confirmed.clone();
+        server_resync.local_echo_id = None;
+        server_resync.timestamp_ms += 500;
+        store.upsert_messages_batch(&[server_resync]).unwrap();
+        let tl_after_resync = store.list_timeline(room_id, None, 10).unwrap();
+        assert_eq!(tl_after_resync[0].local_echo_id, Some(echo_id));
+
+        // Server-observed-first path: sync inserts `server_id2` before `complete_outbox_with_confirmed`.
+        let txn_id2 = Uuid::new_v4();
+        let echo_id2 = MessageId(Uuid::new_v4());
+        let server_id2 = MessageId(Uuid::new_v4());
+        let echo2 = sample_echo(room_id, echo_id2, "sync-first");
+        let item2 = OutboxItem {
+            txn_id: txn_id2,
+            room_id,
+            local_echo_id: echo_id2,
+            payload: OutboxPayload::Text {
+                body: MessageBody {
+                    plain: "sync-first".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                reply_to: None,
+                thread_root: None,
+            },
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            created_at_ms: 2000,
+        };
+        store
+            .enqueue_outbox_with_echo(&item2, &echo2, true)
+            .unwrap();
+        let claim_sync_first = store.claim_outbox_item(txn_id2).unwrap().unwrap();
+        let mut server_first = echo2.clone();
+        server_first.id = server_id2;
+        server_first.matrix_event_id = format!("${}", server_id2.0);
+        server_first.send_state = SendState::Sent;
+        server_first.local_echo_id = None;
+        store
+            .upsert_messages_batch(&[server_first.clone()])
+            .unwrap();
+        assert!(
+            store
+                .complete_outbox_with_confirmed(txn_id2, claim_sync_first, echo_id2, &server_first)
+                .unwrap()
+        );
+        let tl_sync_first = store.list_timeline(room_id, None, 10).unwrap();
+        let synced_row = tl_sync_first.iter().find(|it| it.id == server_id2).unwrap();
+        assert_eq!(synced_row.local_echo_id, Some(echo_id2));
+        assert!(tl_sync_first.iter().all(|it| it.id != echo_id2));
 
         // Cancelling a pending item prevents any subsequent claim and removes its echo.
         let txn2 = Uuid::new_v4();
@@ -8343,7 +8428,9 @@ mod tests {
             .unwrap();
         assert!(store.cancel_outbox_with_echo(echo2_id.0).unwrap().is_some());
         assert!(store.claim_outbox_item(txn2).unwrap().is_none());
-        assert_eq!(store.list_timeline(room_id, None, 10).unwrap().len(), 1);
+        let tl_after_cancel = store.list_timeline(room_id, None, 10).unwrap();
+        assert_eq!(tl_after_cancel.len(), 2);
+        assert!(tl_after_cancel.iter().all(|it| it.id != echo2_id));
     }
 
     #[test]
@@ -8589,6 +8676,7 @@ mod tests {
                     thread_summary: None,
                     reactions: vec![],
                     send_state: SendState::Sent,
+                    local_echo_id: None,
                 },
                 None,
                 reservation,
@@ -8638,6 +8726,7 @@ mod tests {
                         thread_summary: None,
                         reactions: vec![],
                         send_state: SendState::Sent,
+                        local_echo_id: None,
                     },
                     None,
                     res1,
@@ -8965,6 +9054,7 @@ mod tests {
             thread_summary: None,
             reactions: vec![],
             send_state: SendState::Sent,
+            local_echo_id: None,
         };
         let (_, resolved) = store.upsert_messages_batch(&[redacted_item]).unwrap();
         assert!(resolved);
@@ -9070,6 +9160,7 @@ mod tests {
             thread_summary: None,
             reactions: vec![],
             send_state: SendState::Sent,
+            local_echo_id: None,
         };
         let (_, rcpt_resolved) = store.upsert_messages_batch(&[redacted_rcpt_item]).unwrap();
         assert!(rcpt_resolved);
@@ -9165,6 +9256,7 @@ mod tests {
             thread_summary: None,
             reactions: vec![],
             send_state: SendState::Sent,
+            local_echo_id: None,
         };
         let visible_d = TimelineItem {
             timestamp_ms: 4000,

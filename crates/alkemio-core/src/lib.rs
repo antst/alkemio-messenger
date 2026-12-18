@@ -3845,6 +3845,7 @@ impl MessengerEngine {
             thread_summary: None,
             reactions: Vec::new(),
             send_state: SendState::LocalEcho,
+            local_echo_id: None,
         };
 
         let item = OutboxItem {
@@ -3979,6 +3980,7 @@ impl MessengerEngine {
                     thread_summary: None,
                     reactions: Vec::new(),
                     send_state: SendState::LocalEcho,
+                    local_echo_id: None,
                 };
 
                 let item = OutboxItem {
@@ -4608,6 +4610,7 @@ impl MessengerEngine {
             return Ok(TimelinePage {
                 items: Vec::new(),
                 next_batch: None,
+                persisted_main_item_ids: Vec::new(),
             });
         }
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
@@ -4616,11 +4619,18 @@ impl MessengerEngine {
         if rt.store.has_dirty_rooms().unwrap_or(false) {
             self.reconcile_notify.notify_one();
         }
+        let persisted_main_item_ids: Vec<MessageId> = outcome
+            .items
+            .iter()
+            .filter(|item| item.thread_root_id.is_none())
+            .map(|item| item.id)
+            .collect();
         page.items = outcome
             .items
             .into_iter()
             .filter(|item| page_ids.contains(&item.id) && item.thread_root_id.is_none())
             .collect();
+        page.persisted_main_item_ids = persisted_main_item_ids;
         if outcome.preview_cleared
             && let Ok((reset_epoch, cached)) =
                 rt.store.list_conversations_fenced(&ChatFilter::All, false)
@@ -4710,6 +4720,7 @@ impl MessengerEngine {
             return Ok(TimelinePage {
                 items: Vec::new(),
                 next_batch: None,
+                persisted_main_item_ids: Vec::new(),
             });
         }
         if rt.store.has_pending_edit_refreshes().unwrap_or(false) {
@@ -8222,6 +8233,7 @@ async fn drain_outbox_once(
                         thread_summary: None,
                         reactions: Vec::new(),
                         send_state: SendState::Sent,
+                        local_echo_id: Some(item.local_echo_id),
                     };
                     let completed = match rt.store.complete_outbox_with_confirmed(
                         item.txn_id,
@@ -9515,6 +9527,7 @@ mod tests {
             thread_summary: None,
             reactions: Vec::new(),
             send_state: SendState::LocalEcho,
+            local_echo_id: None,
         };
         let item = OutboxItem {
             txn_id: active_txn,
@@ -10068,6 +10081,7 @@ mod tests {
                     thread_summary: None,
                     reactions: vec![],
                     send_state: SendState::Sent,
+                    local_echo_id: None,
                 }
             })
             .collect();
@@ -10730,6 +10744,7 @@ mod tests {
                 thread_summary: None,
                 reactions: vec![],
                 send_state: SendState::Sent,
+                local_echo_id: None,
             })
             .unwrap();
 
@@ -11007,6 +11022,7 @@ mod tests {
                     thread_summary: None,
                     reactions: vec![],
                     send_state: SendState::Sent,
+                    local_echo_id: None,
                 })
                 .unwrap();
         };

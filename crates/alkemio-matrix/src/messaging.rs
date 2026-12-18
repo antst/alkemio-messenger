@@ -370,6 +370,7 @@ impl<'a> MessagingOps<'a> {
             page: TimelinePage {
                 items,
                 next_batch: resp.end,
+                persisted_main_item_ids: Vec::new(),
             },
             mutated_targets,
             relation_links,
@@ -406,6 +407,7 @@ impl<'a> MessagingOps<'a> {
         Ok(TimelinePage {
             items,
             next_batch: resp.next_batch,
+            persisted_main_item_ids: Vec::new(),
         })
     }
 
@@ -447,6 +449,7 @@ impl<'a> MessagingOps<'a> {
         Ok(TimelinePage {
             items,
             next_batch: resp.next_batch,
+            persisted_main_item_ids: Vec::new(),
         })
     }
 

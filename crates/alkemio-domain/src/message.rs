@@ -125,6 +125,11 @@ pub struct TimelineItem {
     pub thread_summary: Option<ThreadSummary>,
     pub reactions: Vec<ReactionGroup>,
     pub send_state: SendState,
+    /// Original local-echo `MessageId` replaced when an outbox send was confirmed by the server.
+    /// Preserved across subsequent server syncs/edits so thin UI shells can match confirmed rows
+    /// to their local echo by exact identity rather than position/count heuristics.
+    #[serde(default)]
+    pub local_echo_id: Option<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +145,10 @@ pub struct SearchHit {
 pub struct TimelinePage {
     pub items: Vec<TimelineItem>,
     pub next_batch: Option<String>,
+    /// Main-timeline (non-thread-reply) message IDs persisted into local storage by this page
+    /// fetch, including cross-page edit targets resolved out-of-band even when `items` is empty.
+    #[serde(default)]
+    pub persisted_main_item_ids: Vec<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
