@@ -83,6 +83,7 @@ public struct TimelineView: View {
     @State private var visibleRowFrames: [String: RowFrameMetrics] = [:]
     @State private var activePaginationRequest: ActivePaginationRequest?
     @State private var canceledPaginationForRoom: (roomId: String, maxGeneration: UInt64)?
+    @State private var canceledUnpublishedSeqForRoom: (roomId: String, seq: UInt64)?
     @State private var paginationAnchor: PaginationAnchor?
     @State private var pendingHeightRestore: PendingHeightRestore?
     @State private var nativeScrollViewRef = TimelineNativeScrollViewRef()
@@ -683,6 +684,7 @@ public struct TimelineView: View {
                 pendingDeleteTarget = nil
                 activePaginationRequest = nil
                 canceledPaginationForRoom = nil
+                canceledUnpublishedSeqForRoom = nil
                 paginationAnchor = nil
                 pendingHeightRestore = nil
                 viewportIntentGeneration &+= 1
@@ -694,6 +696,7 @@ public struct TimelineView: View {
                 pendingDeleteTarget = nil
                 activePaginationRequest = nil
                 canceledPaginationForRoom = nil
+                canceledUnpublishedSeqForRoom = nil
                 paginationAnchor = nil
                 pendingHeightRestore = nil
                 viewportIntentGeneration &+= 1
@@ -702,6 +705,17 @@ public struct TimelineView: View {
                 nativeScrollViewRef.scrollView = nil
             }
             .onChange(of: store.paginationPrependGeneration) { _, newPrependGen in
+                let canceledUnpublishedSeq = canceledUnpublishedSeqForRoom?.roomId == room.id
+                    ? canceledUnpublishedSeqForRoom?.seq
+                    : nil
+                let lastPublished = store.lastPublishedOlderHistorySeq?.roomId == room.id
+                    ? store.lastPublishedOlderHistorySeq
+                    : nil
+                if let canceledSeq = canceledUnpublishedSeq,
+                   store.olderHistoryPublishedSeq >= canceledSeq
+                {
+                    canceledUnpublishedSeqForRoom = nil
+                }
                 guard store.scrollToMessageId == nil else {
                     paginationAnchor = nil
                     pendingHeightRestore = nil
@@ -729,6 +743,9 @@ public struct TimelineView: View {
                         activeRequestWasCanceled: activeInRoom?.wasCanceled ?? false,
                         activeRequestStartPrependGeneration: activeInRoom?.startPrependGeneration,
                         canceledMaxGenerationInRoom: canceledMax,
+                        canceledUnpublishedSeqInRoom: canceledUnpublishedSeq,
+                        publishedOlderHistorySeqInRoom: store.olderHistoryPublishedSeq,
+                        lastPublishedOlderHistoryPrependGeneration: lastPublished?.prependGeneration,
                         newPrependGeneration: newPrependGen
                     ) {
                         if var activeReq = activeInRoom {
@@ -1053,19 +1070,25 @@ public struct TimelineView: View {
                             isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                         )
                     if !stillAllowed {
-                        var nextCanceledMax: UInt64?
                         if store.paginationPrependGeneration > req.startPrependGeneration {
-                            nextCanceledMax = store.paginationPrependGeneration
-                        } else if store.lastPaginationFailedAfterPersistingRoomId == roomId {
-                            nextCanceledMax = req.startPrependGeneration &+ 1
-                        }
-                        if let nextCanceledMax {
                             let existingMax = canceledPaginationForRoom?.roomId == roomId
                                 ? (canceledPaginationForRoom?.maxGeneration ?? 0)
                                 : 0
                             canceledPaginationForRoom = (
                                 roomId: roomId,
-                                maxGeneration: max(existingMax, nextCanceledMax)
+                                maxGeneration: max(existingMax, store.paginationPrependGeneration)
+                            )
+                        }
+                        // Independently track any persisted-but-unpublished older history fetch so
+                        // an intervening live refresh before `cachedTimeline()` throws can never
+                        // consume the cancellation cutoff before the persisted rows are published.
+                        if store.olderHistoryPersistedSeq > store.olderHistoryPublishedSeq {
+                            let existingSeq = canceledUnpublishedSeqForRoom?.roomId == roomId
+                                ? (canceledUnpublishedSeqForRoom?.seq ?? 0)
+                                : 0
+                            canceledUnpublishedSeqForRoom = (
+                                roomId: roomId,
+                                seq: max(existingSeq, store.olderHistoryPersistedSeq)
                             )
                         }
                     }
@@ -2572,18 +2595,32 @@ public enum DeferredScrollAdjustmentGuard {
 
     /// Returns `true` iff `.onChange(of: paginationPrependGeneration)` may synthesize a fallback
     /// anchor when `paginationAnchor == nil`. Never synthesizes for any generation covered by a
-    /// prior canceled pagination (`newPrependGeneration <= canceledMaxGenerationInRoom`), even if
-    /// a newer request B is now active, nor for a generation not strictly newer than B's start.
+    /// prior canceled pagination (`newPrependGeneration <= canceledMaxGenerationInRoom`), nor
+    /// while a canceled fetch's persisted rows remain unpublished or are published with a prepend,
+    /// nor for a generation not strictly newer than a new active request's start generation.
     public static func shouldSynthesizePaginationAnchor(
         hasActiveRequestInRoom: Bool,
         activeRequestAwaitingInitialAnchor: Bool,
         activeRequestWasCanceled: Bool,
         activeRequestStartPrependGeneration: UInt64?,
         canceledMaxGenerationInRoom: UInt64?,
+        canceledUnpublishedSeqInRoom: UInt64?,
+        publishedOlderHistorySeqInRoom: UInt64,
+        lastPublishedOlderHistoryPrependGeneration: UInt64?,
         newPrependGeneration: UInt64
     ) -> Bool {
         if let canceledMax = canceledMaxGenerationInRoom, newPrependGeneration <= canceledMax {
             return false
+        }
+        if let canceledSeq = canceledUnpublishedSeqInRoom {
+            if publishedOlderHistorySeqInRoom < canceledSeq {
+                return false
+            }
+            if publishedOlderHistorySeqInRoom == canceledSeq,
+               lastPublishedOlderHistoryPrependGeneration != nil
+            {
+                return false
+            }
         }
         if hasActiveRequestInRoom {
             let startGen = activeRequestStartPrependGeneration ?? 0
