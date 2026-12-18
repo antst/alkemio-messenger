@@ -8217,11 +8217,12 @@ final class MessengerStoreTests: XCTestCase {
         let noMorePagesResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
         XCTAssertFalse(noMorePagesResult)
 
-        // Round 45 Finding #1: `prependedPrefixIds` ignores mid-timeline local-echo confirmation
-        // (`[A, localEcho, B] -> [A, confirmedEcho, B]`) and 1-for-1 top echo swap
-        // (`[localEcho, A, B] -> [confirmedEcho, A, B]`), while detecting pinned-search prepends,
-        // multi-row replacements, and 1-row echo swaps.
-        let makeRow: (String, Int64, FfiSendState) -> FfiTimelineItem = { id, ts, state in
+        // Round 45/46 Finding #2: `prependedPrefixIds` uses exact `localEchoId` identity matching
+        // from Rust/SQLite so mid-timeline confirmations (`[A, echo, B] -> [A, confirmed, B, C]`)
+        // and leading echo confirmations (`[echo, A, B] -> [confirmed, A, B]`) return `[]`, while
+        // `[echo, A, B] -> [older, A, B]` returns `["older"]`, `[echo] -> [older, confirmed]`
+        // returns `["older"]`, and `[pinned, A, B] -> [pinned, older, A, B]` returns `["older"]`.
+        let makeRow: (String, Int64, FfiSendState, String?) -> FfiTimelineItem = { id, ts, state, echoId in
             FfiTimelineItem(
                 id: id,
                 matrixEventId: "$\(id)",
@@ -8247,28 +8248,38 @@ final class MessengerStoreTests: XCTestCase {
                 threadRootId: nil,
                 threadReplyCount: 0,
                 reactions: [],
-                sendState: state
+                sendState: state,
+                localEchoId: echoId
             )
         }
-        let rowA = makeRow("A", 100, .sent)
-        let rowB = makeRow("B", 300, .sent)
-        let rowLocalEcho = makeRow("localEcho", 200, .localEcho)
-        let rowConfirmedEcho = makeRow("confirmedEcho", 200, .sent)
-        let rowOlder = makeRow("older", 50, .sent)
-        let rowPinned = makeRow("pinned", 10, .sent)
+        let rowA = makeRow("A", 100, .sent, nil)
+        let rowB = makeRow("B", 300, .sent, nil)
+        let rowC = makeRow("C", 400, .sent, nil)
+        let rowLocalEcho = makeRow("localEcho", 200, .localEcho, nil)
+        let rowConfirmedEcho = makeRow("confirmedEcho", 200, .sent, "localEcho")
+        let rowOlder = makeRow("older", 50, .sent, nil)
+        let rowPinned = makeRow("pinned", 10, .sent, nil)
         XCTAssertTrue(
             MessengerStore.prependedPrefixIds(
                 from: [rowA, rowLocalEcho, rowB],
-                to: [rowA, rowConfirmedEcho, rowB]
+                to: [rowA, rowConfirmedEcho, rowB, rowC]
             ).isEmpty,
-            "Mid-timeline local-echo confirmation must NOT count as a prepend"
+            "Mid-timeline local-echo confirmation with tail append must NOT count as a prepend"
         )
         XCTAssertTrue(
             MessengerStore.prependedPrefixIds(
                 from: [rowLocalEcho, rowA, rowB],
                 to: [rowConfirmedEcho, rowA, rowB]
             ).isEmpty,
-            "1-for-1 leading local-echo confirmation swap must NOT count as a prepend"
+            "Leading local-echo confirmation swap must NOT count as a prepend"
+        )
+        XCTAssertEqual(
+            MessengerStore.prependedPrefixIds(
+                from: [rowLocalEcho, rowA, rowB],
+                to: [rowOlder, rowA, rowB]
+            ),
+            ["older"],
+            "Replacing leading echo with an unrelated older row MUST count as a prepend"
         )
         XCTAssertEqual(
             MessengerStore.prependedPrefixIds(
@@ -8290,8 +8301,74 @@ final class MessengerStoreTests: XCTestCase {
                 from: [rowLocalEcho],
                 to: [rowOlder, rowConfirmedEcho]
             ),
-            ["older", "confirmedEcho"]
+            ["older"]
         )
+
+        // Round 46 Finding #3: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
+        // where `TimelineUpdated` (`refreshCachedTimeline`) publishes `extraOlderId` before
+        // `hydrateRoomHistory` finishes MUST return `true`.
+        mockClient.historyPages["room-a", default: [:]][nil] = FfiTimelinePage(
+            items: [],
+            nextBatch: "tok-r46-edits-only",
+            persistedMainItemIds: []
+        )
+        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: false)
+        let editsOnlyGate = AsyncGate()
+        mockClient.fetchHistoryGate = editsOnlyGate
+        mockClient.historyPages["room-a", default: [:]]["tok-r46-edits-only"] = FfiTimelinePage(
+            items: [],
+            nextBatch: "tok-r46-empty-cached",
+            persistedMainItemIds: ["extra-older-r46"]
+        )
+        let editsOnlyTask = Task {
+            await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        }
+        await editsOnlyGate.waitUntilEntered()
+        let extraOlderRow = makeRow("extra-older-r46", 2, .sent, nil)
+        mockClient.timelines["room-a"] = [extraOlderRow] + (mockClient.timelines["room-a"] ?? [])
+        store.refreshCachedTimeline(for: "room-a")
+        await editsOnlyGate.release()
+        let editsOnlyResult = await editsOnlyTask.value
+        mockClient.fetchHistoryGate = nil
+        XCTAssertTrue(
+            editsOnlyResult,
+            "Edits-only page publishing extraOlderRow via TimelineUpdated must return true"
+        )
+
+        // Round 46 Finding #1: Empty page (`items: []`, `persistedMainItemIds: []`) when SQLite
+        // already holds older cached rows beyond `timelineWindowLimit` MUST NOT expand the window
+        // and MUST return `false`.
+        let manyCachedRows = (0..<260).map { idx in
+            makeRow("r46-cached-\(String(format: "%03d", idx))", Int64(1000 + idx), .sent, nil)
+        }
+        mockClient.timelines["room-a"] = manyCachedRows
+        store.selectRoom("room-b")
+        store.selectRoom("room-a")
+        let countBeforeEmptyBeyondLimit = store.timeline.count
+        XCTAssertLessThan(countBeforeEmptyBeyondLimit, manyCachedRows.count)
+        mockClient.historyPages["room-a", default: [:]][nil] = FfiTimelinePage(
+            items: [],
+            nextBatch: "tok-r46-empty-page",
+            persistedMainItemIds: []
+        )
+        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: false)
+        mockClient.historyPages["room-a", default: [:]]["tok-r46-empty-page"] = FfiTimelinePage(
+            items: [],
+            nextBatch: nil,
+            persistedMainItemIds: []
+        )
+        let genBeforeEmptyBeyondLimit = store.paginationPrependGeneration
+        let emptyBeyondLimitResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertFalse(
+            emptyBeyondLimitResult,
+            "Empty page with no persistedMainItemIds must return false even when SQLite holds older cached rows"
+        )
+        XCTAssertEqual(
+            store.timeline.count,
+            countBeforeEmptyBeyondLimit,
+            "Empty page must NOT expand timelineWindowLimit to expose unrelated cached rows"
+        )
+        XCTAssertEqual(store.paginationPrependGeneration, genBeforeEmptyBeyondLimit)
 
         // Round 25 Finding #3: `[echo, A, B] -> [older, A, B, confirmed]` keeps `A` at index 1
         // (`newIdx == oldIdx`), yet the prefix ahead of `A` changed (`[echo] -> [older]`), so
@@ -9012,7 +9089,75 @@ private extension FfiTimelineItem {
             threadRootId: threadRootId,
             threadReplyCount: threadReplyCount,
             reactions: reactions,
-            sendState: sendState
+            sendState: sendState,
+            localEchoId: nil
+        )
+    }
+
+    init(
+        id: String,
+        matrixEventId: String,
+        roomId: String,
+        senderId: String,
+        senderName: String?,
+        senderAvatarMxc: String?,
+        senderAvatarMonogram: String,
+        senderAvatarColorIndex: UInt8,
+        timestampMs: Int64,
+        bodyPlain: String,
+        bodyHtml: String?,
+        richBlocks: [FfiRichBlock],
+        mentionedUserIds: [String],
+        mentionsRoom: Bool,
+        mediaMxcUri: String?,
+        mediaMimeType: String?,
+        mediaFilename: String?,
+        isVoiceNote: Bool,
+        isRedacted: Bool,
+        isEdited: Bool,
+        replyToId: String?,
+        threadRootId: String?,
+        threadReplyCount: UInt32,
+        reactions: [FfiReactionGroup],
+        sendState: FfiSendState
+    ) {
+        self.init(
+            id: id,
+            matrixEventId: matrixEventId,
+            roomId: roomId,
+            senderId: senderId,
+            senderName: senderName,
+            senderAvatarMxc: senderAvatarMxc,
+            senderAvatarMonogram: senderAvatarMonogram,
+            senderAvatarColorIndex: senderAvatarColorIndex,
+            timestampMs: timestampMs,
+            bodyPlain: bodyPlain,
+            bodyHtml: bodyHtml,
+            richBlocks: richBlocks,
+            mentionedUserIds: mentionedUserIds,
+            mentionsRoom: mentionsRoom,
+            mediaMxcUri: mediaMxcUri,
+            mediaMimeType: mediaMimeType,
+            mediaFilename: mediaFilename,
+            isVoiceNote: isVoiceNote,
+            isRedacted: isRedacted,
+            isEdited: isEdited,
+            replyToId: replyToId,
+            threadRootId: threadRootId,
+            threadReplyCount: threadReplyCount,
+            reactions: reactions,
+            sendState: sendState,
+            localEchoId: nil
+        )
+    }
+}
+
+private extension FfiTimelinePage {
+    init(items: [FfiTimelineItem], nextBatch: String?) {
+        self.init(
+            items: items,
+            nextBatch: nextBatch,
+            persistedMainItemIds: []
         )
     }
 }
