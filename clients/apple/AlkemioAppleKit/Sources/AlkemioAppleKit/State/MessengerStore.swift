@@ -214,6 +214,10 @@ public final class MessengerStore {
     public var timeline: [FfiTimelineItem] = []
     public var historyNextBatch: String?
     public var isLoadingHistory: Bool = false
+    /// Monotonic generation incremented ONLY when `hydrateRoomHistory(roomId:paginateOlder: true)`
+    /// prepends older messages into `timeline`, so live timeline refreshes shifting the bounded
+    /// window forward can never falsely consume a pending pagination anchor.
+    public private(set) var paginationPrependGeneration: UInt64 = 0
     public var scrollToMessageId: String?
     /// Event ID before which the Telegram-style `"Unread Messages"` divider is rendered when
     /// opening a room with unread messages. Cleared once the user reaches the bottom / marks read.
@@ -1717,6 +1721,8 @@ public final class MessengerStore {
                   self.selectedRoomId == roomId
             else { return }
             historyNextBatch = page.nextBatch
+            let previousFirstId = timeline.first?.id
+            let previousCount = timeline.count
             if paginateOlder {
                 let growth = max(Self.historyPageSize, UInt32(page.items.count))
                 timelineWindowLimit = timelineWindowLimit &+ growth
@@ -1728,7 +1734,13 @@ public final class MessengerStore {
             )
             let mainPageItems = page.items.filter { $0.threadRootId == nil }
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
-            timeline = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
+            let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
+            timeline = updated
+            if paginateOlder,
+               updated.first?.id != previousFirstId || updated.count > previousCount
+            {
+                paginationPrependGeneration &+= 1
+            }
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,

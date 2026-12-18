@@ -7590,23 +7590,98 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertNil(mockClient.savedDrafts["room-a"], "Orphaned caption must be cleared from SQLite")
 
-        // Round 16 Finding #5: `hasMeasuredPostPrependFrame` accepts ONLY measurements emitted by
-        // the post-prepend layout pass matching `expectedTimelineFirstId` (no competing `scrollTo`).
+        // Round 19 Finding #5: Live timeline refreshes shifting `timeline.first?.id` forward MUST
+        // NOT advance `paginationPrependGeneration`, while `hydrateRoomHistory(paginateOlder: true)`
+        // prepending older messages DOES advance it; `hasMeasuredPostPrependFrame` matches only
+        // the exact post-prepend generation.
+        let genBeforeRefresh = store.paginationPrependGeneration
+        mockClient.timelines["room-a"] = [
+            FfiTimelineItem(
+                id: "msg-2-shifted",
+                matrixEventId: "$msg-2-shifted",
+                roomId: "room-a",
+                senderId: "@bob:alkem.io",
+                senderName: "Bob",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "B",
+                senderAvatarColorIndex: 1,
+                timestampMs: 2_000,
+                bodyPlain: "Newer live message",
+                bodyHtml: nil,
+                richBlocks: [],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            )
+        ]
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(store.timeline.first?.id, "msg-2-shifted")
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            genBeforeRefresh,
+            "Live refresh shifting timeline.first must not advance paginationPrependGeneration"
+        )
+
+        store.historyNextBatch = "tok-older-r19"
+        mockClient.historyPages["room-a"] = [
+            "tok-older-r19": FfiTimelinePage(
+                items: [
+                    FfiTimelineItem(
+                        id: "msg-0-older",
+                        matrixEventId: "$msg-0-older",
+                        roomId: "room-a",
+                        senderId: "@alice:alkem.io",
+                        senderName: "Alice",
+                        senderAvatarMxc: nil,
+                        senderAvatarMonogram: "A",
+                        senderAvatarColorIndex: 0,
+                        timestampMs: 500,
+                        bodyPlain: "Older prepended message",
+                        bodyHtml: nil,
+                        richBlocks: [],
+                        mentionedUserIds: [],
+                        mentionsRoom: false,
+                        mediaMxcUri: nil,
+                        mediaMimeType: nil,
+                        mediaFilename: nil,
+                        isVoiceNote: false,
+                        isRedacted: false,
+                        isEdited: false,
+                        replyToId: nil,
+                        threadRootId: nil,
+                        threadReplyCount: 0,
+                        reactions: [],
+                        sendState: .sent
+                    )
+                ],
+                nextBatch: nil
+            )
+        ]
+        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertEqual(store.timeline.first?.id, "msg-0-older")
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            genBeforeRefresh + 1,
+            "Older-history prepend must advance paginationPrependGeneration"
+        )
+
         XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-            measuredTimelineFirstId: "old-first",
-            expectedTimelineFirstId: "new-first"
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-            measuredTimelineFirstId: nil,
-            expectedTimelineFirstId: "new-first"
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-            measuredTimelineFirstId: "new-first",
-            expectedTimelineFirstId: nil
+            measuredPrependGeneration: genBeforeRefresh,
+            expectedPrependGeneration: genBeforeRefresh + 1
         ))
         XCTAssertTrue(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-            measuredTimelineFirstId: "new-first",
-            expectedTimelineFirstId: "new-first"
+            measuredPrependGeneration: genBeforeRefresh + 1,
+            expectedPrependGeneration: genBeforeRefresh + 1
         ))
 
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(

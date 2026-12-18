@@ -29,13 +29,13 @@ public struct TimelineView: View {
     private struct RowFrameMetrics: Equatable {
         let minY: CGFloat
         let height: CGFloat
-        let timelineFirstId: String?
+        let prependGeneration: UInt64
     }
 
     private struct PaginationAnchor: Equatable {
         let roomId: String
         let messageId: String
-        let initialFirstMessageId: String?
+        let startPrependGeneration: UInt64
         let capturedMinY: CGFloat
         let anchorUnitY: CGFloat
         let needsPixelOffsetCorrection: Bool
@@ -54,7 +54,7 @@ public struct TimelineView: View {
     private struct PendingPixelCorrection {
         let roomId: String
         let anchorMessageId: String
-        let expectedTimelineFirstId: String?
+        let expectedPrependGeneration: UInt64
         let desiredMinY: CGFloat
         var prePrependContentHeight: CGFloat?
         let guardToken: DeferredScrollAdjustmentGuard
@@ -406,7 +406,7 @@ public struct TimelineView: View {
                         }
                     }
 
-                    let firstRowId = rows.first?.id
+                    let currentPrependGeneration = store.paginationPrependGeneration
                     let lastRowId = rows.last?.id
                     ForEach(rows) { row in
                         if row.showDateDivider {
@@ -447,7 +447,7 @@ public struct TimelineView: View {
                                             row.id: RowFrameMetrics(
                                                 minY: frame.minY,
                                                 height: frame.height,
-                                                timelineFirstId: firstRowId
+                                                prependGeneration: currentPrependGeneration
                                             )
                                         ]
                                     )
@@ -469,12 +469,13 @@ public struct TimelineView: View {
                             if let anchor = paginationAnchor,
                                anchor.roomId == room.id,
                                anchor.messageId == row.id,
-                               store.timeline.first?.id == anchor.initialFirstMessageId
+                               store.paginationPrependGeneration == anchor.startPrependGeneration,
+                               store.timeline.contains(where: { $0.id == row.id })
                             {
-                                // Anchor row left the viewport before the prepend arrived (e.g.
-                                // scrollbar drag): cancel restore. Do NOT cancel if `timeline.first`
-                                // already changed, because the prepend itself can push the anchor
-                                // out of `LazyVStack`'s rendered range.
+                                // Anchor row left the viewport before the older page prepended
+                                // (e.g. scrollbar drag) while still in `store.timeline`: cancel
+                                // restore. Do NOT cancel if a live refresh trimmed it or if
+                                // `paginationPrependGeneration` already advanced.
                                 paginationAnchor = nil
                                 viewportIntentGeneration &+= 1
                             }
@@ -519,7 +520,7 @@ public struct TimelineView: View {
                 applyPendingPixelCorrectionIfReady(roomId: room.id, frames: frames)
                 if let anchor = paginationAnchor,
                    anchor.roomId == room.id,
-                   store.timeline.first?.id == anchor.initialFirstMessageId,
+                   store.paginationPrependGeneration == anchor.startPrependGeneration,
                    let currentMetrics = frames[anchor.messageId],
                    abs(currentMetrics.minY - anchor.capturedMinY) > 12
                 {
@@ -548,10 +549,10 @@ public struct TimelineView: View {
                 visibleRowFrames.removeAll()
                 nativeScrollViewRef.scrollView = nil
             }
-            .onChange(of: store.timeline.first?.id) { _, newFirstId in
+            .onChange(of: store.paginationPrependGeneration) { _, newPrependGen in
                 guard let anchor = paginationAnchor,
                       anchor.roomId == room.id,
-                      newFirstId != anchor.messageId,
+                      newPrependGen != anchor.startPrependGeneration,
                       store.scrollToMessageId == nil,
                       store.timeline.contains(where: { $0.id == anchor.messageId })
                 else { return }
@@ -577,7 +578,7 @@ public struct TimelineView: View {
                     pendingPixelCorrection = PendingPixelCorrection(
                         roomId: room.id,
                         anchorMessageId: anchor.messageId,
-                        expectedTimelineFirstId: newFirstId,
+                        expectedPrependGeneration: newPrependGen,
                         desiredMinY: anchor.capturedMinY,
                         prePrependContentHeight: anchor.prePrependContentHeight,
                         guardToken: DeferredScrollAdjustmentGuard(
@@ -745,7 +746,7 @@ public struct TimelineView: View {
                 visibleRowIds.contains(item.id)
             }
         if let candidateRow {
-            let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0, timelineFirstId: nil)
+            let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0, prependGeneration: store.paginationPrependGeneration)
             // SwiftUI's `scrollTo(id, anchor: UnitPoint(x: 0.5, y: u))` places the row's top at
             // `u * (viewportHeight - rowHeight)` (including when `rowHeight > viewportHeight` or
             // `minY` is outside `[0, denominator]`), so keep `u` unclamped whenever `abs(denom) > 0.5`.
@@ -757,7 +758,7 @@ public struct TimelineView: View {
             paginationAnchor = PaginationAnchor(
                 roomId: roomId,
                 messageId: candidateRow.id,
-                initialFirstMessageId: store.timeline.first?.id,
+                startPrependGeneration: store.paginationPrependGeneration,
                 capturedMinY: metrics.minY,
                 anchorUnitY: unitY,
                 needsPixelOffsetCorrection: hasZeroDenominator && abs(metrics.minY) > 0.5,
@@ -774,7 +775,7 @@ public struct TimelineView: View {
                 paginateOlder: true
             )
             if paginationAnchor?.roomId == roomId,
-               store.timeline.first?.id == paginationAnchor?.messageId
+               paginationAnchor?.startPrependGeneration == store.paginationPrependGeneration
             {
                 paginationAnchor = nil
             }
@@ -796,14 +797,14 @@ public struct TimelineView: View {
                 isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
             )
         if pending.roomId != roomId
-            || store.timeline.first?.id != pending.expectedTimelineFirstId
+            || store.paginationPrependGeneration != pending.expectedPrependGeneration
             || !guardStillValid
         {
             pendingPixelCorrection = nil
         } else if let measured = frames[pending.anchorMessageId],
                   DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-                      measuredTimelineFirstId: measured.timelineFirstId,
-                      expectedTimelineFirstId: pending.expectedTimelineFirstId
+                      measuredPrependGeneration: measured.prependGeneration,
+                      expectedPrependGeneration: pending.expectedPrependGeneration
                   )
         {
             // Confirmed post-prepend layout measurement for the anchor row with zero
@@ -815,8 +816,8 @@ public struct TimelineView: View {
             )
         } else if frames.values.contains(where: {
             DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
-                measuredTimelineFirstId: $0.timelineFirstId,
-                expectedTimelineFirstId: pending.expectedTimelineFirstId
+                measuredPrependGeneration: $0.prependGeneration,
+                expectedPrependGeneration: pending.expectedPrependGeneration
             )
         }),
         let preHeight = pending.prePrependContentHeight,
@@ -2269,13 +2270,12 @@ public struct DeferredScrollAdjustmentGuard {
     }
 
     /// Returns `true` iff the measured row frame was emitted by the post-prepend layout pass
-    /// for `expectedTimelineFirstId` (rejecting stale pre-prepend preference snapshots).
+    /// for `expectedPrependGeneration` (rejecting stale pre-prepend preference snapshots).
     public static func hasMeasuredPostPrependFrame(
-        measuredTimelineFirstId: String?,
-        expectedTimelineFirstId: String?
+        measuredPrependGeneration: UInt64,
+        expectedPrependGeneration: UInt64
     ) -> Bool {
-        guard let expectedTimelineFirstId else { return false }
-        return measuredTimelineFirstId == expectedTimelineFirstId
+        measuredPrependGeneration == expectedPrependGeneration
     }
 }
 
