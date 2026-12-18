@@ -1805,8 +1805,22 @@ public final class MessengerStore {
         return mergeTimelineItems(existing: [pinned], incoming: window)
     }
 
+    /// Returned by `hydrateRoomHistory(paginateOlder: true)` when this request's persisted rows
+    /// prepended and survived in the committed timeline snapshot, carrying both the one-shot
+    /// `paginationRestoreGeneration` and the qualifying row IDs so the view can revalidate
+    /// survival right before `scrollTo` and during pre-settlement height refinement.
+    public struct PaginationRestoreToken: Equatable, Sendable {
+        public let generation: UInt64
+        public let qualifyingRowIds: Set<String>
+
+        public init(generation: UInt64, qualifyingRowIds: Set<String>) {
+            self.generation = generation
+            self.qualifyingRowIds = qualifyingRowIds
+        }
+    }
+
     @discardableResult
-    public func hydrateRoomHistory(roomId: String, paginateOlder: Bool) async -> UInt64? {
+    public func hydrateRoomHistory(roomId: String, paginateOlder: Bool) async -> PaginationRestoreToken? {
         guard let client, !isLoadingHistory else { return nil }
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
@@ -1855,14 +1869,15 @@ public final class MessengerStore {
             commitTimelineUpdate(updated)
             guard paginateOlder, !persistedMainIds.isEmpty else { return nil }
             let updatedIds = Set(updated.map(\.id))
-            let publishedGen = persistedMainIds
-                .filter { updatedIds.contains($0) }
-                .compactMap { prependGenerationByItemId[$0] }
-                .filter { $0 > preFetchGen }
-                .max()
-            guard publishedGen != nil else { return nil }
+            let qualifyingIds = Set(persistedMainIds.filter { id in
+                updatedIds.contains(id) && (prependGenerationByItemId[id] ?? 0) > preFetchGen
+            })
+            guard !qualifyingIds.isEmpty else { return nil }
             paginationRestoreGeneration &+= 1
-            return paginationRestoreGeneration
+            return PaginationRestoreToken(
+                generation: paginationRestoreGeneration,
+                qualifyingRowIds: qualifyingIds
+            )
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,

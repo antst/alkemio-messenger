@@ -7483,20 +7483,39 @@ final class MessengerStoreTests: XCTestCase {
             isAtBottomScrollClamp: false
         ), "Unclamped displaced frame must stay armed until settled")
 
-        // Round 48: Scroll restores are driven strictly by one-shot `paginationRestoreGeneration`
+        // Round 48/50: Scroll restores are driven strictly by `paginationRestoreGeneration`
         // (owned by `hydrateRoomHistory(paginateOlder: true)`); `shouldRestoreForGeneration`
-        // matches ONLY the request's exact stamped `expectedRestoreGeneration`.
+        // matches ONLY the request's exact stamped `expectedRestoreGeneration` AND verifies at
+        // least one qualifying page row still survives in `currentTimelineIds`.
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
             anchorExpectedRestoreGeneration: 3,
-            newRestoreGeneration: 3
+            newRestoreGeneration: 3,
+            qualifyingRowIds: ["older-1", "older-2"],
+            currentTimelineIds: ["older-2", "anchor", "tail"]
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
+            anchorExpectedRestoreGeneration: 3,
+            newRestoreGeneration: 3,
+            qualifyingRowIds: ["older-1", "older-2"],
+            currentTimelineIds: ["anchor", "tail"]
+        ), "Must not scroll when all qualifying rows were trimmed out before .onChange ran")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
+            anchorExpectedRestoreGeneration: 3,
+            newRestoreGeneration: 3,
+            qualifyingRowIds: [],
+            currentTimelineIds: ["anchor", "tail"]
         ))
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
             anchorExpectedRestoreGeneration: nil,
-            newRestoreGeneration: 3
+            newRestoreGeneration: 3,
+            qualifyingRowIds: ["older-1"],
+            currentTimelineIds: ["older-1", "anchor"]
         ), "Unstamped in-flight anchor must never match a prior restore generation")
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
             anchorExpectedRestoreGeneration: 2,
-            newRestoreGeneration: 3
+            newRestoreGeneration: 3,
+            qualifyingRowIds: ["older-1"],
+            currentTimelineIds: ["older-1", "anchor"]
         ), "Stale anchor must never match a newer restore generation")
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
@@ -7934,12 +7953,13 @@ final class MessengerStoreTests: XCTestCase {
         )
         let restoreBeforeEventFirst = store.paginationRestoreGeneration
         await histGate.release()
-        let histRestoreGen = await histTask.value
+        let histRestoreToken = await histTask.value
         XCTAssertEqual(
-            histRestoreGen,
+            histRestoreToken?.generation,
             restoreBeforeEventFirst + 1,
             "Event-first successful hydrateRoomHistory must increment and return paginationRestoreGeneration"
         )
+        XCTAssertEqual(histRestoreToken?.qualifyingRowIds, ["msg-00-oldest"])
         XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEventFirst + 1)
         mockClient.fetchHistoryGate = nil
         XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
@@ -8119,8 +8139,9 @@ final class MessengerStoreTests: XCTestCase {
             nextBatch: "tok-after-r43-older"
         )
         let restoreBeforeBrandNew = store.paginationRestoreGeneration
-        let brandNewRestoreGen = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertEqual(brandNewRestoreGen, restoreBeforeBrandNew + 1, "Committed older page must increment and return paginationRestoreGeneration")
+        let brandNewRestoreToken = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertEqual(brandNewRestoreToken?.generation, restoreBeforeBrandNew + 1, "Committed older page must increment and return paginationRestoreGeneration")
+        XCTAssertEqual(brandNewRestoreToken?.qualifyingRowIds, ["msg-0000-r43-older"])
         XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeBrandNew + 1)
         // Empty older page (`page.items = []`) returns `nil` and NEVER increments `paginationRestoreGeneration`,
         // even if an unrelated prepend (or sync-first confirmation) occurred while awaiting:
@@ -8303,13 +8324,14 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.paginationPrependGeneration, genAfterEditsPublish + 1)
         XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEditsOnly)
         await editsOnlyGate.release()
-        let editsOnlyRestoreGen = await editsOnlyTask.value
+        let editsOnlyRestoreToken = await editsOnlyTask.value
         mockClient.fetchHistoryGate = nil
         XCTAssertEqual(
-            editsOnlyRestoreGen,
+            editsOnlyRestoreToken?.generation,
             restoreBeforeEditsOnly + 1,
             "hydrateRoomHistory must increment paginationRestoreGeneration ONCE when THIS request's rows prepended"
         )
+        XCTAssertEqual(editsOnlyRestoreToken?.qualifyingRowIds, ["extra-older-r46"])
         XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEditsOnly + 1)
 
         // Round 46/47 Finding #2: Page with displayable `page.items` but empty `persistedMainItemIds: []`
@@ -8363,10 +8385,18 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.timeline.count, countBeforeEmptyBeyondLimit)
         XCTAssertGreaterThanOrEqual(store.paginationPrependGeneration, genBeforeEmptyBeyondLimit)
 
-        // Round 49 Finding #2: If an event-first `refreshCachedTimeline` briefly prepends a
-        // `persistedMainItemIds` row and newer messages trim that row out of `updated` before
-        // `hydrateRoomHistory` commits, `hydrateRoomHistory` MUST return `nil` and NOT increment
-        // `paginationRestoreGeneration`.
+        // Round 49/50 Finding #2: Reset to a small 5-row timeline so the event-first refresh
+        // ACTUALLY displays `r49-briefly-visible` (asserting both visibility and generation bump!),
+        // then flood with 320 newer rows so `r49-briefly-visible` is pushed out of even the
+        // expanded window before `hydrateRoomHistory` commits -> must return `nil` without
+        // incrementing `paginationRestoreGeneration`.
+        let smallBaseRows = (0..<5).map { idx in
+            makeRow("r50-base-\(idx)", Int64(2000 + idx), .sent, nil)
+        }
+        mockClient.timelines["room-a"] = smallBaseRows
+        store.selectRoom("room-b")
+        store.selectRoom("room-a")
+        XCTAssertEqual(store.timeline.count, 5)
         mockClient.historyPages["room-a", default: [:]][nil] = FfiTimelinePage(
             items: [],
             nextBatch: "tok-r49-trimmed",
@@ -8380,15 +8410,25 @@ final class MessengerStoreTests: XCTestCase {
             nextBatch: nil,
             persistedMainItemIds: ["r49-briefly-visible"]
         )
+        let preGenR50 = store.paginationPrependGeneration
         let restoreBeforeR49Trim = store.paginationRestoreGeneration
         let r49Task = Task {
             await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
         }
         await r49Gate.waitUntilEntered()
-        // Event-first refresh briefly displays `r49-briefly-visible`, recording it in `prependGenerationByItemId`:
+        // Event-first refresh ACTUALLY displays `r49-briefly-visible`, recording it in `prependGenerationByItemId`:
         let r49BriefRow = makeRow("r49-briefly-visible", 1, .sent, nil)
-        mockClient.timelines["room-a"] = [r49BriefRow] + manyCachedRows
+        mockClient.timelines["room-a"] = [r49BriefRow] + smallBaseRows
         store.refreshCachedTimeline(for: "room-a")
+        XCTAssertTrue(
+            store.timeline.contains(where: { $0.id == "r49-briefly-visible" }),
+            "Regression precondition: event-first refresh must actually publish r49-briefly-visible"
+        )
+        XCTAssertEqual(
+            store.paginationPrependGeneration,
+            preGenR50 + 1,
+            "Regression precondition: event-first refresh must record prependGenerationByItemId"
+        )
         // Newer messages then push `r49-briefly-visible` out of even the expanded window before commit:
         let newerFlood = (0..<320).map { idx in
             makeRow("r49-flood-\(String(format: "%03d", idx))", Int64(5000 + idx), .sent, nil)
@@ -8397,9 +8437,10 @@ final class MessengerStoreTests: XCTestCase {
         await r49Gate.release()
         let r49Result = await r49Task.value
         mockClient.fetchHistoryGate = nil
+        XCTAssertFalse(store.timeline.contains(where: { $0.id == "r49-briefly-visible" }))
         XCTAssertNil(
             r49Result,
-            "Round 49 Finding #2: persisted row trimmed out of final `updated` must return nil"
+            "Round 49/50 Finding #2: persisted row trimmed out of final `updated` must return nil"
         )
         XCTAssertEqual(
             store.paginationRestoreGeneration,

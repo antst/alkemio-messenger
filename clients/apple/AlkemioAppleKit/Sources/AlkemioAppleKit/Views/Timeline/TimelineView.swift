@@ -43,6 +43,7 @@ public struct TimelineView: View {
         let startViewportIntentGeneration: UInt64
         let startUserScrollGeneration: UInt64
         var expectedRestoreGeneration: UInt64? = nil
+        var expectedQualifyingRowIds: Set<String> = []
     }
 
     private struct ActivePaginationRequest: Equatable {
@@ -59,6 +60,7 @@ public struct TimelineView: View {
         let requestId: UUID?
         let roomId: String
         let messageId: String
+        let qualifyingRowIds: Set<String>
         let expectedPrependGeneration: UInt64
         var isTopEdgeTarget: Bool
         let desiredMinY: CGFloat
@@ -604,6 +606,7 @@ public struct TimelineView: View {
                             isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                         )
                         && store.timeline.contains(where: { $0.id == restore.messageId })
+                        && store.timeline.contains(where: { restore.qualifyingRowIds.contains($0.id) })
                     if !isValid {
                         pendingHeightRestore = nil
                     } else if let measured = frames[restore.messageId],
@@ -713,13 +716,16 @@ public struct TimelineView: View {
                     pendingHeightRestore = nil
                     return
                 }
+                let currentTimelineIds = Set(store.timeline.map(\.id))
                 guard let anchor = paginationAnchor,
                       anchor.roomId == room.id,
                       DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
                           anchorExpectedRestoreGeneration: anchor.expectedRestoreGeneration,
-                          newRestoreGeneration: newRestoreGen
+                          newRestoreGeneration: newRestoreGen,
+                          qualifyingRowIds: anchor.expectedQualifyingRowIds,
+                          currentTimelineIds: currentTimelineIds
                       ),
-                      store.timeline.contains(where: { $0.id == anchor.messageId })
+                      currentTimelineIds.contains(anchor.messageId)
                 else {
                     pendingHeightRestore = nil
                     if paginationAnchor?.expectedRestoreGeneration != nil {
@@ -759,6 +765,7 @@ public struct TimelineView: View {
                         requestId: anchor.requestId,
                         roomId: room.id,
                         messageId: anchor.messageId,
+                        qualifyingRowIds: anchor.expectedQualifyingRowIds,
                         expectedPrependGeneration: store.paginationPrependGeneration,
                         isTopEdgeTarget: isTopEdgeTarget,
                         desiredMinY: anchor.capturedMinY,
@@ -990,7 +997,7 @@ public struct TimelineView: View {
                     activePaginationRequest = nil
                 }
             }
-            let restoreGen = await store.hydrateRoomHistory(
+            let restoreToken = await store.hydrateRoomHistory(
                 roomId: roomId,
                 paginateOlder: true
             )
@@ -1003,14 +1010,14 @@ public struct TimelineView: View {
                         currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
                         isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                     )
-                if !stillAllowed || restoreGen == nil {
+                if !stillAllowed || restoreToken == nil {
                     if paginationAnchor?.requestId == requestId {
                         paginationAnchor = nil
                     }
                     if pendingHeightRestore?.requestId == requestId {
                         pendingHeightRestore = nil
                     }
-                } else if let restoreGen {
+                } else if let restoreToken {
                     if paginationAnchor == nil && req.awaitingInitialAnchor {
                         paginationAnchor = captureVisiblePaginationAnchor(
                             roomId: roomId,
@@ -1022,7 +1029,8 @@ public struct TimelineView: View {
                         )
                     }
                     if paginationAnchor?.requestId == requestId {
-                        paginationAnchor?.expectedRestoreGeneration = restoreGen
+                        paginationAnchor?.expectedRestoreGeneration = restoreToken.generation
+                        paginationAnchor?.expectedQualifyingRowIds = restoreToken.qualifyingRowIds
                     }
                 }
             }
@@ -2516,13 +2524,18 @@ public enum DeferredScrollAdjustmentGuard {
 
     /// Returns `true` iff `.onChange(of: store.paginationRestoreGeneration)` should fire the
     /// initial scroll restore for `newRestoreGeneration`: matches strictly the request's exact
-    /// stamped `expectedRestoreGeneration` (never nil, never stale, never unrelated). Pre-settlement
-    /// row/viewport size refinement is handled separately by `PendingHeightRestore`.
+    /// stamped `expectedRestoreGeneration` AND verifies at least one qualifying persisted page row
+    /// still survives in `currentTimelineIds`. Pre-settlement row/viewport size refinement is
+    /// handled separately by `PendingHeightRestore`.
     public static func shouldRestoreForGeneration(
         anchorExpectedRestoreGeneration: UInt64?,
-        newRestoreGeneration: UInt64
+        newRestoreGeneration: UInt64,
+        qualifyingRowIds: Set<String>,
+        currentTimelineIds: Set<String>
     ) -> Bool {
         anchorExpectedRestoreGeneration == newRestoreGeneration
+            && !qualifyingRowIds.isEmpty
+            && !qualifyingRowIds.isDisjoint(with: currentTimelineIds)
     }
 
     /// Returns `true` iff no user scroll, wheel event, or programmatic viewport jump occurred
