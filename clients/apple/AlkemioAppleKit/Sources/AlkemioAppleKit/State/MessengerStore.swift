@@ -1643,17 +1643,31 @@ public final class MessengerStore {
     /// Preserves the unread divider and delivered notifications if `client.markRead(...)` fails
     /// OR if a newer unread message arrives while `markRead` for an older tail is in flight,
     /// while ensuring a late ack for an older event never resurrects an already-cleared divider.
-    public func markCurrentRoomReadIfNeeded(force: Bool = false, upToEventId: String? = nil) async {
+    public enum ReadReceiptTarget: Equatable, Sendable {
+        case latestSent
+        case pinned(eventId: String?)
+    }
+
+    public func markCurrentRoomReadIfNeeded(force: Bool = false, target: ReadReceiptTarget = .latestSent) async {
         guard let roomId = selectedRoomId else { return }
         let isMarkedUnread = selectedRoom?.isMarkedUnread ?? false
         let newest: FfiTimelineItem?
-        if let upToEventId {
-            newest = timeline.first(where: { $0.roomId == roomId && $0.id == upToEventId && $0.sendState == .sent })
-        } else {
+        let allowEmptyRoomUnreadClear: Bool
+        switch target {
+        case .latestSent:
             newest = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })
+            allowEmptyRoomUnreadClear = true
+        case .pinned(let eventId):
+            if let eventId {
+                newest = timeline.first(where: { $0.roomId == roomId && $0.id == eventId && $0.sendState == .sent })
+                allowEmptyRoomUnreadClear = false
+            } else {
+                newest = nil
+                allowEmptyRoomUnreadClear = true
+            }
         }
         guard let newest else {
-            if upToEventId == nil, isMarkedUnread, let client {
+            if allowEmptyRoomUnreadClear, isMarkedUnread, let client {
                 try? await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
                 refreshCachedRooms(reconcileActiveRoomReadState: false)
             }

@@ -8898,7 +8898,7 @@ final class MessengerStoreTests: XCTestCase {
         store.selectRoom("room-pin")
         await Task.yield()
 
-        await store.markCurrentRoomReadIfNeeded(upToEventId: "evt-1")
+        await store.markCurrentRoomReadIfNeeded(target: .pinned(eventId: "evt-1"))
         XCTAssertEqual(mockClient.markedReadCalls.count, 1)
         XCTAssertEqual(
             mockClient.markedReadCalls.last?.eventId,
@@ -8906,14 +8906,89 @@ final class MessengerStoreTests: XCTestCase {
             "Pinned bottom receipt must mark evt-1 read and never advance past it to unseen evt-2"
         )
 
+        // Round 65 Finding #1: `.pinned(eventId: nil)` (bottom observed when only local/pending
+        // messages existed) MUST NEVER fall back to `timeline.last` and mark newly arrived `evt-2` read.
+        await store.markCurrentRoomReadIfNeeded(target: .pinned(eventId: nil))
+        XCTAssertEqual(
+            mockClient.markedReadCalls.count,
+            1,
+            ".pinned(eventId: nil) must never mark a newly arrived sent message read"
+        )
+
         // Unknown / redacted pinned ID must be a no-op (never silently fall back to evt-2).
-        await store.markCurrentRoomReadIfNeeded(upToEventId: "evt-missing")
+        await store.markCurrentRoomReadIfNeeded(target: .pinned(eventId: "evt-missing"))
         XCTAssertEqual(mockClient.markedReadCalls.count, 1)
 
         // Explicit unpinned force-read (e.g. scroll-to-bottom button) advances to latest evt-2.
         await store.markCurrentRoomReadIfNeeded(force: true)
         XCTAssertEqual(mockClient.markedReadCalls.count, 2)
         XCTAssertEqual(mockClient.markedReadCalls.last?.eventId, "evt-2")
+
+        // Round 65 Finding #2: Anchor preservation skips while an animated jump is in flight or
+        // when layout did not mutate (routine unread/typing refresh), preventing jump cancellation.
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                programmaticAnimationCount: 1,
+                didPrepend: false,
+                wasAtBottom: false,
+                layoutMutated: true
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                programmaticAnimationCount: 1,
+                didPrepend: true,
+                wasAtBottom: false,
+                layoutMutated: true
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                programmaticAnimationCount: 0,
+                didPrepend: false,
+                wasAtBottom: false,
+                layoutMutated: false
+            )
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                programmaticAnimationCount: 0,
+                didPrepend: true,
+                wasAtBottom: true,
+                layoutMutated: true
+            )
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                programmaticAnimationCount: 0,
+                didPrepend: false,
+                wasAtBottom: false,
+                layoutMutated: true
+            )
+        )
+
+        // Round 65 Finding #3: Legacy scrollbar narrowing width (600 -> 585pt) triggers remeasurement.
+        XCTAssertTrue(
+            TimelineViewportPlanner.needsWidthRemeasurement(
+                measuredWidth: 600,
+                currentWidth: 585,
+                entryCount: 12
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.needsWidthRemeasurement(
+                measuredWidth: 600,
+                currentWidth: 599.7,
+                entryCount: 12
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.needsWidthRemeasurement(
+                measuredWidth: 600,
+                currentWidth: 585,
+                entryCount: 0
+            )
+        )
 
         // Finding #4: Same-room newer viewport command invalidates earlier in-flight jump completion.
         let earlierJumpEpoch: UInt64 = 1

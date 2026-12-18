@@ -252,6 +252,24 @@ public enum TimelineViewportPlanner {
     ) -> CGFloat {
         max(minOffsetY, maxOffsetY)
     }
+
+    public static func shouldPreserveScrollAnchor(
+        programmaticAnimationCount: Int,
+        didPrepend: Bool,
+        wasAtBottom: Bool,
+        layoutMutated: Bool
+    ) -> Bool {
+        guard programmaticAnimationCount == 0 else { return false }
+        return didPrepend || (!wasAtBottom && layoutMutated)
+    }
+
+    public static func needsWidthRemeasurement(
+        measuredWidth: CGFloat,
+        currentWidth: CGFloat,
+        entryCount: Int
+    ) -> Bool {
+        entryCount > 0 && abs(currentWidth - measuredWidth) > 0.5
+    }
 }
 
 private enum TimelineListEntry: Equatable {
@@ -889,6 +907,21 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 withProgrammaticScroll {
                     tv.reloadData()
                     tv.layoutSubtreeIfNeeded()
+                    let postLayoutWidth = currentWidth()
+                    if TimelineViewportPlanner.needsWidthRemeasurement(
+                        measuredWidth: lastMeasuredWidth,
+                        currentWidth: postLayoutWidth,
+                        entryCount: entries.count
+                    ) {
+                        heightCache.removeAll()
+                        heightMeasurementEntryById.removeAll()
+                        lastMeasuredWidth = postLayoutWidth
+                        NSAnimationContext.runAnimationGroup { ctx in
+                            ctx.duration = 0
+                            tv.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count))
+                        }
+                        tv.layoutSubtreeIfNeeded()
+                    }
                 }
                 positionInitialViewport(animated: false)
                 return
@@ -918,6 +951,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
             entries = newEntries
             let width = currentWidth()
+            var layoutMutated = structureChanged
 
             withProgrammaticScroll {
                 if !structureChanged {
@@ -937,6 +971,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         }
                     }
                     if !changedHeightIndices.isEmpty {
+                        layoutMutated = true
                         NSAnimationContext.runAnimationGroup { ctx in
                             ctx.duration = 0
                             tv.noteHeightOfRows(withIndexesChanged: changedHeightIndices)
@@ -1002,6 +1037,22 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                                 tv.noteHeightOfRows(withIndexesChanged: changedHeightIndices)
                             }
                         }
+                    }
+                    tv.layoutSubtreeIfNeeded()
+                }
+                let postLayoutWidth = currentWidth()
+                if TimelineViewportPlanner.needsWidthRemeasurement(
+                    measuredWidth: lastMeasuredWidth,
+                    currentWidth: postLayoutWidth,
+                    entryCount: entries.count
+                ) {
+                    heightCache.removeAll()
+                    heightMeasurementEntryById.removeAll()
+                    lastMeasuredWidth = postLayoutWidth
+                    layoutMutated = true
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0
+                        tv.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count))
                     }
                     tv.layoutSubtreeIfNeeded()
                 }
@@ -1077,7 +1128,12 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             // 4. Synchronous prepend or scrolled-up anchor preservation (0.0pt exact)
             var didStartTailAnimation = false
             var shouldNotifyReachedBottom = false
-            if didPrepend || !wasAtBottom {
+            if TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                programmaticAnimationCount: programmaticAnimationCount,
+                didPrepend: didPrepend,
+                wasAtBottom: wasAtBottom,
+                layoutMutated: layoutMutated
+            ) {
                 if let match = TimelineViewportPlanner.resolveSurvivingAnchor(
                     candidates: visibleAnchors,
                     in: newItems
@@ -1095,7 +1151,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         setOffsetY(targetY, animated: false)
                     }
                 }
-            } else if wasAtBottom {
+            } else if !didPrepend && wasAtBottom && programmaticAnimationCount == 0 {
                 // Reader is at bottom: stay pinned to tail (smoothly on new tail message,
                 // synchronously on cold hydration / height growth).
                 let bounds = scrollBounds()
@@ -1716,15 +1772,17 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
             snapshot.appendSections([0])
             snapshot.appendItems(newIds, toSection: 0)
+            var reconfiguredIds: [String] = []
             if !roomOrSessionChanged {
-                let reconfigured = newEntries.compactMap { entry -> String? in
+                reconfiguredIds = newEntries.compactMap { entry -> String? in
                     guard let prev = oldById[entry.id], prev != entry else { return nil }
                     return entry.id
                 }
-                if !reconfigured.isEmpty {
-                    snapshot.reconfigureItems(reconfigured)
+                if !reconfiguredIds.isEmpty {
+                    snapshot.reconfigureItems(reconfiguredIds)
                 }
             }
+            let layoutMutated = structureChanged || !reconfiguredIds.isEmpty
 
             let hadPreviousTail = !roomOrSessionChanged && oldItems.last != nil
             let didPrepend = !roomOrSessionChanged && !MessengerStore.prependedPrefixIds(
@@ -1787,7 +1845,12 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                             needsInitialPositioningOnLayout = false
                             didCompleteInitialPositioningNow = true
                             shouldNotifyReachedBottom = isCurrentlyAtBottom()
-                        } else if didPrepend || !wasAtBottom {
+                        } else if TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                            programmaticAnimationCount: programmaticAnimationCount,
+                            didPrepend: didPrepend,
+                            wasAtBottom: wasAtBottom,
+                            layoutMutated: layoutMutated
+                        ) {
                             // 4. Synchronous prepend or scrolled-up anchor preservation (0.0pt exact)
                             if let match = TimelineViewportPlanner.resolveSurvivingAnchor(
                                 candidates: visibleAnchors,
@@ -1811,7 +1874,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                     }
                                 }
                             }
-                        } else if wasAtBottom {
+                        } else if !didPrepend && wasAtBottom && programmaticAnimationCount == 0 {
                             let shouldAnimate = TimelineViewportPlanner.shouldAnimateTailAppend(
                                 hasCompletedInitialPositioning: hasCompletedInitialPositioning,
                                 hadPreviousTail: hadPreviousTail,

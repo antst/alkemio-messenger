@@ -353,7 +353,7 @@ public struct TimelineView: View {
                           store.roomSelectionEpoch == reportedSelectionEpoch,
                           store.sessionEpoch == reportedSessionEpoch
                     else { return }
-                    await store.markCurrentRoomReadIfNeeded(upToEventId: reportedNewestSentEventId)
+                    await store.markCurrentRoomReadIfNeeded(target: .pinned(eventId: reportedNewestSentEventId))
                 }
             },
             rowContent: { row in
