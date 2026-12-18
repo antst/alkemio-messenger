@@ -350,10 +350,11 @@ public final class MessengerStore {
     /// in-flight attachment/text send can restore its caption even across a room switch
     /// without ever clobbering newer typing in that room.
     private var roomDraftRevisions: [String: UInt64] = [:]
-    /// Per-staging-scope draft revision at which a failed captioned attachment restored its
-    /// caption into the composer. Lets the next retry consume the untouched restored caption
-    /// while keeping the failed batch isolated if the user edits the draft or stages a new file.
-    private var restoredFailedDraftRevisionByScope: [String: UInt64] = [:]
+    /// Per-staging-scope draft revision and membership generation at which a failed captioned
+    /// attachment restored its caption into the composer. Lets the next retry consume the
+    /// untouched restored caption while also clearing it if that failed batch is later discarded
+    /// due to a room reset/rejoin (without ever clobbering a newer draft typed by the user).
+    private var restoredFailedDraftRevisionByScope: [String: (rev: UInt64, membershipGen: Int64?)] = [:]
 
     /// Monotonically increasing session generation counter used to discard stale async
     /// completions from an earlier session or a previously selected room.
@@ -2055,35 +2056,66 @@ public final class MessengerStore {
 
         // Validate room membership BEFORE removing staged attachments or clearing any composer
         // text / durable draft so a transient storage error preserves the entire batch intact.
-        // Validate room membership BEFORE removing staged attachments or clearing any composer
-        // text / durable draft so a transient storage error preserves the entire batch intact.
-        // For preserved-context retries, also enforce the batch's original `preservedMembershipGen`
-        // so a previously failed batch can NEVER cross a room reset/rejoin on retry.
+        // For preserved-context retries, validate EACH failed attachment individually against its
+        // own `preservedMembershipGen` so mixed-generation batches discard ONLY stale items (and
+        // clear any untouched restored caption owned by a discarded stale batch) while retrying
+        // current-generation items cleanly.
         var precheckedBatchMembershipGen: Int64?
         if !peekedStaged.isEmpty {
-            let pinnedRetryGen = peekedStaged
-                .filter(\.hasPreservedSendContext)
-                .compactMap(\.preservedMembershipGen)
-                .first
             do {
                 guard let currentGen = try client.roomMembershipGen(roomUuid: roomId) else {
                     let discarded = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
                     cleanupTempAttachments(discarded)
-                    restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
-                    return
-                }
-                if let pinnedRetryGen, currentGen != pinnedRetryGen {
-                    let currentList = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
-                    let staleFailed = currentList.filter(\.hasPreservedSendContext)
-                    let newerDraftAttachments = currentList.filter { !$0.hasPreservedSendContext }
-                    if !newerDraftAttachments.isEmpty {
-                        stagedAttachmentsByRoom[scopeKey] = newerDraftAttachments
+                    if let restored = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey),
+                       (roomDraftRevisions[roomId] ?? 0) == restored.rev
+                    {
+                        draftSaveTask?.cancel()
+                        draftSaveTask = nil
+                        composerText = ""
+                        composerMode = .normal
+                        _ = persistDraft(roomId: roomId, text: "", mode: .normal)
+                        pendingMentionsByScope.removeValue(forKey: scopeKey)
+                        roomDraftRevisions[roomId, default: 0] &+= 1
                     }
-                    cleanupTempAttachments(staleFailed)
-                    restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
                     return
                 }
-                precheckedBatchMembershipGen = pinnedRetryGen ?? currentGen
+                if peekedStaged.contains(where: \.hasPreservedSendContext) {
+                    let failedAll = peekedStaged.filter(\.hasPreservedSendContext)
+                    let staleFailed = failedAll.filter {
+                        $0.preservedMembershipGen != nil && $0.preservedMembershipGen != currentGen
+                    }
+                    let validFailed = failedAll.filter {
+                        $0.preservedMembershipGen == nil || $0.preservedMembershipGen == currentGen
+                    }
+                    if !staleFailed.isEmpty {
+                        let draftAttachments = peekedStaged.filter { !$0.hasPreservedSendContext }
+                        let surviving = validFailed + draftAttachments
+                        if surviving.isEmpty {
+                            stagedAttachmentsByRoom.removeValue(forKey: scopeKey)
+                        } else {
+                            stagedAttachmentsByRoom[scopeKey] = surviving
+                        }
+                        cleanupTempAttachments(staleFailed)
+                        if let restored = restoredFailedDraftRevisionByScope[scopeKey],
+                           restored.membershipGen != nil && restored.membershipGen != currentGen
+                        {
+                            restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
+                            if (roomDraftRevisions[roomId] ?? 0) == restored.rev {
+                                draftSaveTask?.cancel()
+                                draftSaveTask = nil
+                                composerText = ""
+                                composerMode = .normal
+                                _ = persistDraft(roomId: roomId, text: "", mode: .normal)
+                                pendingMentionsByScope.removeValue(forKey: scopeKey)
+                                roomDraftRevisions[roomId, default: 0] &+= 1
+                            }
+                        }
+                        if validFailed.isEmpty {
+                            return
+                        }
+                    }
+                }
+                precheckedBatchMembershipGen = currentGen
             } catch {
                 errorBanner = describeError(error)
                 return
@@ -2102,8 +2134,8 @@ public final class MessengerStore {
                 stagedAttachmentsByRoom[scopeKey] = draftAttachments
             }
             let currentRev = roomDraftRevisions[roomId] ?? 0
-            let restoredRev = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
-            let consumeRestoredDraft = draftAttachments.isEmpty && restoredRev != nil && restoredRev == currentRev
+            let restoredEntry = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
+            let consumeRestoredDraft = draftAttachments.isEmpty && restoredEntry != nil && restoredEntry?.rev == currentRev
             var postClearRetryRev: UInt64?
             var consumedRetrySelections: [SelectedMention] = []
             if consumeRestoredDraft {
@@ -2174,7 +2206,10 @@ public final class MessengerStore {
                             if !consumedRetrySelections.isEmpty {
                                 pendingMentionsByScope[scopeKey] = consumedRetrySelections
                             }
-                            restoredFailedDraftRevisionByScope[scopeKey] = roomDraftRevisions[roomId] ?? 0
+                            restoredFailedDraftRevisionByScope[scopeKey] = (
+                                rev: roomDraftRevisions[roomId] ?? 0,
+                                membershipGen: batchMembershipGen
+                            )
                         }
                     } else {
                         cleanupTempAttachments(remaining)
@@ -2324,7 +2359,10 @@ public final class MessengerStore {
                             if !submittedSelections.isEmpty {
                                 pendingMentionsByScope[scopeKey] = submittedSelections
                             }
-                            restoredFailedDraftRevisionByScope[scopeKey] = roomDraftRevisions[roomId] ?? 0
+                            restoredFailedDraftRevisionByScope[scopeKey] = (
+                                rev: roomDraftRevisions[roomId] ?? 0,
+                                membershipGen: batchMembershipGen
+                            )
                         }
                     } else {
                         cleanupTempAttachments(remaining)
@@ -2786,35 +2824,54 @@ public final class MessengerStore {
         let peekedStaged = stagedAttachmentsByRoom[scopeKey] ?? []
         guard !text.isEmpty || !peekedStaged.isEmpty else { return }
 
-        // Validate room membership BEFORE removing staged attachments or clearing any composer
-        // text / durable draft so a transient storage error preserves the entire batch intact.
-        // For preserved-context retries, also enforce the batch's original `preservedMembershipGen`
-        // so a previously failed batch can NEVER cross a room reset/rejoin on retry.
         var precheckedBatchMembershipGen: Int64?
         if !peekedStaged.isEmpty {
-            let pinnedRetryGen = peekedStaged
-                .filter(\.hasPreservedSendContext)
-                .compactMap(\.preservedMembershipGen)
-                .first
             do {
                 guard let currentGen = try client.roomMembershipGen(roomUuid: roomId) else {
                     let discarded = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
                     cleanupTempAttachments(discarded)
-                    restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
-                    return
-                }
-                if let pinnedRetryGen, currentGen != pinnedRetryGen {
-                    let currentList = stagedAttachmentsByRoom.removeValue(forKey: scopeKey) ?? []
-                    let staleFailed = currentList.filter(\.hasPreservedSendContext)
-                    let newerDraftAttachments = currentList.filter { !$0.hasPreservedSendContext }
-                    if !newerDraftAttachments.isEmpty {
-                        stagedAttachmentsByRoom[scopeKey] = newerDraftAttachments
+                    if let restored = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey),
+                       (threadDraftRevisions[draftKey] ?? 0) == restored.rev
+                    {
+                        threadComposerText = ""
+                        saveThreadDraft(roomId: roomId, rootId: rootId, text: "", immediate: true)
+                        pendingMentionsByScope.removeValue(forKey: scopeKey)
                     }
-                    cleanupTempAttachments(staleFailed)
-                    restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
                     return
                 }
-                precheckedBatchMembershipGen = pinnedRetryGen ?? currentGen
+                if peekedStaged.contains(where: \.hasPreservedSendContext) {
+                    let failedAll = peekedStaged.filter(\.hasPreservedSendContext)
+                    let staleFailed = failedAll.filter {
+                        $0.preservedMembershipGen != nil && $0.preservedMembershipGen != currentGen
+                    }
+                    let validFailed = failedAll.filter {
+                        $0.preservedMembershipGen == nil || $0.preservedMembershipGen == currentGen
+                    }
+                    if !staleFailed.isEmpty {
+                        let draftAttachments = peekedStaged.filter { !$0.hasPreservedSendContext }
+                        let surviving = validFailed + draftAttachments
+                        if surviving.isEmpty {
+                            stagedAttachmentsByRoom.removeValue(forKey: scopeKey)
+                        } else {
+                            stagedAttachmentsByRoom[scopeKey] = surviving
+                        }
+                        cleanupTempAttachments(staleFailed)
+                        if let restored = restoredFailedDraftRevisionByScope[scopeKey],
+                           restored.membershipGen != nil && restored.membershipGen != currentGen
+                        {
+                            restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
+                            if (threadDraftRevisions[draftKey] ?? 0) == restored.rev {
+                                threadComposerText = ""
+                                saveThreadDraft(roomId: roomId, rootId: rootId, text: "", immediate: true)
+                                pendingMentionsByScope.removeValue(forKey: scopeKey)
+                            }
+                        }
+                        if validFailed.isEmpty {
+                            return
+                        }
+                    }
+                }
+                precheckedBatchMembershipGen = currentGen
             } catch {
                 errorBanner = describeError(error)
                 return
@@ -2830,8 +2887,8 @@ public final class MessengerStore {
                 stagedAttachmentsByRoom[scopeKey] = draftAttachments
             }
             let currentRev = threadDraftRevisions[draftKey] ?? 0
-            let restoredRev = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
-            let consumeRestoredDraft = draftAttachments.isEmpty && restoredRev != nil && restoredRev == currentRev
+            let restoredEntry = restoredFailedDraftRevisionByScope.removeValue(forKey: scopeKey)
+            let consumeRestoredDraft = draftAttachments.isEmpty && restoredEntry != nil && restoredEntry?.rev == currentRev
             var postClearRetryRev: UInt64?
             var consumedRetrySelections: [SelectedMention] = []
             if consumeRestoredDraft {
@@ -2899,7 +2956,10 @@ public final class MessengerStore {
                             if !consumedRetrySelections.isEmpty {
                                 pendingMentionsByScope[scopeKey] = consumedRetrySelections
                             }
-                            restoredFailedDraftRevisionByScope[scopeKey] = threadDraftRevisions[draftKey] ?? 0
+                            restoredFailedDraftRevisionByScope[scopeKey] = (
+                                rev: threadDraftRevisions[draftKey] ?? 0,
+                                membershipGen: batchMembershipGen
+                            )
                         }
                     } else {
                         cleanupTempAttachments(remaining)
@@ -3030,7 +3090,10 @@ public final class MessengerStore {
                             if !submittedSelections.isEmpty {
                                 pendingMentionsByScope[scopeKey] = submittedSelections
                             }
-                            restoredFailedDraftRevisionByScope[scopeKey] = threadDraftRevisions[draftKey] ?? 0
+                            restoredFailedDraftRevisionByScope[scopeKey] = (
+                                rev: threadDraftRevisions[draftKey] ?? 0,
+                                membershipGen: batchMembershipGen
+                            )
                         }
                     } else {
                         cleanupTempAttachments(remaining)

@@ -527,13 +527,14 @@ public struct TimelineView: View {
                 }
                 if anchor.needsPixelOffsetCorrection {
                     let capturedMinY = anchor.capturedMinY
+                    let anchorMessageId = anchor.messageId
                     let scrollRef = nativeScrollViewRef
                     let adjustmentGuard = DeferredScrollAdjustmentGuard(
                         expectedRoomId: room.id,
                         expectedSessionEpoch: store.sessionEpoch,
                         expectedScrollView: scrollRef.scrollView,
                         expectedViewportIntentGeneration: viewportIntentGeneration,
-                        expectedOriginY: scrollRef.currentOriginY
+                        expectedUserScrollGeneration: scrollRef.userScrollGeneration
                     )
                     Task { @MainActor in
                         guard store.scrollToMessageId == nil,
@@ -542,10 +543,15 @@ public struct TimelineView: View {
                                   currentSessionEpoch: store.sessionEpoch,
                                   currentScrollView: scrollRef.scrollView,
                                   currentViewportIntentGeneration: viewportIntentGeneration,
-                                  currentOriginY: scrollRef.currentOriginY
+                                  currentUserScrollGeneration: scrollRef.userScrollGeneration,
+                                  isUserActivelyScrolling: scrollRef.isUserActivelyScrolling
                               )
                         else { return }
-                        scrollRef.adjustVerticalOffset(forDesiredMinYAfterTopAlign: capturedMinY)
+                        let currentMinY = visibleRowFrames[anchorMessageId]?.minY ?? 0
+                        scrollRef.adjustVerticalOffset(
+                            forDesiredMinY: capturedMinY,
+                            currentAnchorMinY: currentMinY
+                        )
                     }
                 }
             }
@@ -2097,26 +2103,27 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
 
 /// Guards a deferred native scroll-view pixel adjustment so a rapid room switch, session
 /// transition, scroll-view replacement, or any newer user/programmatic scroll in the same room
-/// (reply jump, jump-to-bottom, unread-divider snap, or manual scroll) can never be overridden.
+/// (reply jump, jump-to-bottom, unread-divider snap, or real user live scroll) cancels the
+/// adjustment — while SwiftUI's own `scrollTo(.top)` layout shift never falsely cancels it.
 public struct DeferredScrollAdjustmentGuard {
     public let expectedRoomId: String
     public let expectedSessionEpoch: UInt64
     public weak var expectedScrollView: AnyObject?
     public let expectedViewportIntentGeneration: UInt64
-    public let expectedOriginY: CGFloat?
+    public let expectedUserScrollGeneration: UInt64
 
     public init(
         expectedRoomId: String,
         expectedSessionEpoch: UInt64,
         expectedScrollView: AnyObject?,
         expectedViewportIntentGeneration: UInt64 = 0,
-        expectedOriginY: CGFloat? = nil
+        expectedUserScrollGeneration: UInt64 = 0
     ) {
         self.expectedRoomId = expectedRoomId
         self.expectedSessionEpoch = expectedSessionEpoch
         self.expectedScrollView = expectedScrollView
         self.expectedViewportIntentGeneration = expectedViewportIntentGeneration
-        self.expectedOriginY = expectedOriginY
+        self.expectedUserScrollGeneration = expectedUserScrollGeneration
     }
 
     public func shouldApply(
@@ -2124,36 +2131,88 @@ public struct DeferredScrollAdjustmentGuard {
         currentSessionEpoch: UInt64,
         currentScrollView: AnyObject?,
         currentViewportIntentGeneration: UInt64 = 0,
-        currentOriginY: CGFloat? = nil,
-        originTolerance: CGFloat = 2.0
+        currentUserScrollGeneration: UInt64 = 0,
+        isUserActivelyScrolling: Bool = false
     ) -> Bool {
-        guard let expected = expectedScrollView,
+        guard !isUserActivelyScrolling,
+              let expected = expectedScrollView,
               let current = currentScrollView,
               expected === current,
               currentRoomId == expectedRoomId,
               currentSessionEpoch == expectedSessionEpoch,
-              currentViewportIntentGeneration == expectedViewportIntentGeneration
+              currentViewportIntentGeneration == expectedViewportIntentGeneration,
+              currentUserScrollGeneration == expectedUserScrollGeneration
         else { return false }
-        if let expectedY = expectedOriginY, let currentY = currentOriginY {
-            guard abs(currentY - expectedY) <= originTolerance else { return false }
-        }
         return true
+    }
+
+    /// Computes the residual pixel shift (`desiredMinY - currentAnchorMinY`) needed after
+    /// SwiftUI's `scrollTo(anchorId, anchor: .top)` layout pass.
+    public static func residualMinYDelta(desiredMinY: CGFloat, currentAnchorMinY: CGFloat) -> CGFloat {
+        desiredMinY - currentAnchorMinY
     }
 }
 
 /// Weakly holds the native backing scroll view (`NSScrollView` on macOS, `UIScrollView` on iOS)
-/// so older-history pagination can restore exact pixel scroll offset even when a visible anchor
-/// row's height equals the viewport height (`UnitPoint` zero-denominator singularity).
+/// and tracks real user live-scroll events so older-history pagination can restore exact pixel
+/// scroll offset for viewport-height rows without racing SwiftUI's own `scrollTo(.top)` layout.
 @MainActor
 private final class TimelineNativeScrollViewRef {
-    #if os(macOS)
-    weak var scrollView: NSScrollView?
+    var userScrollGeneration: UInt64 = 0
 
-    var currentOriginY: CGFloat? {
-        scrollView?.contentView.bounds.origin.y
+    #if os(macOS)
+    private var liveScrollObservers: [NSObjectProtocol] = []
+    private var isLiveScrolling: Bool = false
+
+    weak var scrollView: NSScrollView? {
+        didSet {
+            guard oldValue !== scrollView else { return }
+            for token in liveScrollObservers {
+                NotificationCenter.default.removeObserver(token)
+            }
+            liveScrollObservers.removeAll()
+            isLiveScrolling = false
+            guard let sv = scrollView else { return }
+            let startToken = NotificationCenter.default.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification,
+                object: sv,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isLiveScrolling = true
+                    self?.userScrollGeneration &+= 1
+                }
+            }
+            let scrollToken = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didLiveScrollNotification,
+                object: sv,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.userScrollGeneration &+= 1
+                }
+            }
+            let endToken = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification,
+                object: sv,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isLiveScrolling = false
+                }
+            }
+            liveScrollObservers = [startToken, scrollToken, endToken]
+        }
     }
 
-    func adjustVerticalOffset(forDesiredMinYAfterTopAlign desiredMinY: CGFloat) {
+    var isUserActivelyScrolling: Bool { isLiveScrolling }
+
+    func adjustVerticalOffset(forDesiredMinY desiredMinY: CGFloat, currentAnchorMinY: CGFloat) {
+        let delta = DeferredScrollAdjustmentGuard.residualMinYDelta(
+            desiredMinY: desiredMinY,
+            currentAnchorMinY: currentAnchorMinY
+        )
+        guard abs(delta) > 0.5 else { return }
         guard let scrollView, let docView = scrollView.documentView else { return }
         let clipView = scrollView.contentView
         let visibleHeight = clipView.bounds.height
@@ -2161,27 +2220,39 @@ private final class TimelineNativeScrollViewRef {
         let maxY = max(0, docHeight - visibleHeight)
         let currentOrigin = clipView.bounds.origin
         let adjustedY = docView.isFlipped
-            ? (currentOrigin.y - desiredMinY)
-            : (currentOrigin.y + desiredMinY)
+            ? (currentOrigin.y - delta)
+            : (currentOrigin.y + delta)
         let clampedY = min(max(adjustedY, 0), maxY)
         clipView.scroll(to: NSPoint(x: currentOrigin.x, y: clampedY))
         scrollView.reflectScrolledClipView(clipView)
     }
+
+    deinit {
+        for token in liveScrollObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
     #else
     weak var scrollView: UIScrollView?
 
-    var currentOriginY: CGFloat? {
-        scrollView?.contentOffset.y
+    var isUserActivelyScrolling: Bool {
+        guard let scrollView else { return false }
+        return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
     }
 
-    func adjustVerticalOffset(forDesiredMinYAfterTopAlign desiredMinY: CGFloat) {
+    func adjustVerticalOffset(forDesiredMinY desiredMinY: CGFloat, currentAnchorMinY: CGFloat) {
+        let delta = DeferredScrollAdjustmentGuard.residualMinYDelta(
+            desiredMinY: desiredMinY,
+            currentAnchorMinY: currentAnchorMinY
+        )
+        guard abs(delta) > 0.5 else { return }
         guard let scrollView else { return }
         let minY = -scrollView.adjustedContentInset.top
         let maxY = max(
             minY,
             scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
         )
-        let clampedY = min(max(scrollView.contentOffset.y - desiredMinY, minY), maxY)
+        let clampedY = min(max(scrollView.contentOffset.y - delta, minY), maxY)
         scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: clampedY), animated: false)
     }
     #endif

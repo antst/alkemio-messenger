@@ -7123,16 +7123,129 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(restagedAfterBusy.count, 1)
         XCTAssertEqual(restagedAfterBusy[0].preservedMembershipGen, 1)
 
-        // Room now resets to gen=2; retrying MUST discard stale gen=1 batch without sending!
+        // Room now resets to gen=2; retrying MUST discard stale gen=1 batch, delete its temp file,
+        // AND clear the untouched restored caption from both `composerText` and SQLite (Finding #4a)!
         mockClient.membershipGenByRoomId["room-a"] = 2
         await store.submitComposerMessage()
         XCTAssertEqual(mockClient.sentMediaRequests.count, 0, "Stale gen=1 batch must never send into gen=2 room")
         XCTAssertTrue(store.stagedAttachments(roomId: "room-a").isEmpty, "Stale gen=1 batch must be discarded on retry")
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempStaleGen1.path), "Stale gen=1 temp file must be deleted")
+        XCTAssertEqual(store.composerText, "", "Discarding stale retry must clear untouched restored caption from composer")
+        XCTAssertEqual(mockClient.savedDrafts["room-a"], "", "Discarding stale retry must clear untouched restored caption from SQLite")
 
-        // Finding #7 & Round 9 Finding #6: DeferredScrollAdjustmentGuard cancels stale pixel
-        // corrections on room switch, session epoch change, scroll-view replacement, deallocation,
-        // same-room reply-jump/jump-to-bottom (`viewportIntentGeneration`), or manual scroll (`originY`).
+        // Round 10 Finding #4b: If user edited a NEWER draft before retrying stale batch,
+        // discarding stale batch MUST preserve the user's newer draft!
+        let tempStaleGen2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r10-stale-gen2-\(UUID().uuidString).txt")
+        try Data("stale-gen-2".utf8).write(to: tempStaleGen2)
+        defer { try? FileManager.default.removeItem(at: tempStaleGen2) }
+        store.onComposerTextChanged("Gen 2 restored caption")
+        store.stagePastedAttachments(
+            [PastedAttachment(url: tempStaleGen2, isTemporary: true)],
+            targetRoomId: "room-a",
+            threadRootId: nil
+        )
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        await store.submitComposerMessage()
+        mockClient.sendMediaError = nil
+        XCTAssertEqual(store.composerText, "Gen 2 restored caption")
+        // User edits a newer draft, then room resets to gen=3:
+        store.onComposerTextChanged("Fresh gen 3 draft")
+        mockClient.membershipGenByRoomId["room-a"] = 3
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 0)
+        XCTAssertTrue(store.stagedAttachments(roomId: "room-a").isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempStaleGen2.path))
+        XCTAssertEqual(store.composerText, "Fresh gen 3 draft", "User's newer draft must survive stale batch discard")
+
+        // Round 10 Finding #3: Mixed-generation failed attachments in the same scope (both orders:
+        // [currentGen, staleGen] and [staleGen, currentGen]) discard ONLY stale-gen items and
+        // send current-gen items cleanly!
+        for orderName in ["currentFirst", "staleFirst"] {
+            mockClient.sentMediaRequests.removeAll()
+            let curFile = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wpm3b-r10-\(orderName)-cur-\(UUID().uuidString).txt")
+            let staleFile = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wpm3b-r10-\(orderName)-stale-\(UUID().uuidString).txt")
+            try Data("cur".utf8).write(to: curFile)
+            try Data("stale".utf8).write(to: staleFile)
+            defer {
+                try? FileManager.default.removeItem(at: curFile)
+                try? FileManager.default.removeItem(at: staleFile)
+            }
+            // Trigger two separate failed sends at gen=3 and gen=4 so both merge into staged scope.
+            mockClient.sendMediaError = FfiError.Network(message: "offline")
+            if orderName == "staleFirst" {
+                mockClient.membershipGenByRoomId["room-a"] = 3
+                store.onComposerTextChanged("")
+                store.stagePastedAttachments([PastedAttachment(url: staleFile, isTemporary: true)], targetRoomId: "room-a")
+                await store.submitComposerMessage()
+                mockClient.membershipGenByRoomId["room-a"] = 4
+                store.stagePastedAttachments([PastedAttachment(url: curFile, isTemporary: true)], targetRoomId: "room-a")
+                // First submit retries stale (gen=3) and discards it, leaving curFile (draft) ->
+                // stage curFile as failed at gen=4 by simulating overlapping send:
+                // Actually let's test the exact overlapping-merge scenario:
+                // Send A (gen=3) starts, Send B (gen=4) fails first -> [gen4], then Send A (gen=3) fails with busy lookup -> [gen3, gen4] or [gen4, gen3]!
+            }
+            mockClient.sendMediaError = nil
+            // Clean scope for deterministic overlapping-send test:
+            for att in store.stagedAttachments(roomId: "room-a") {
+                store.removeStagedAttachment(id: att.id)
+            }
+            // Start Send 1 (gen=3) gated, then start Send 2 (gen=4) gated, then fail in chosen order!
+            let gateA = AsyncGate()
+            let gateB = AsyncGate()
+            mockClient.sendMediaGateQueue = [gateA, gateB]
+            mockClient.sendMediaError = FfiError.Network(message: "fail both")
+            defer {
+                Task {
+                    await gateA.release()
+                    await gateB.release()
+                }
+            }
+            mockClient.membershipGenByRoomId["room-a"] = 3
+            store.stagePastedAttachments([PastedAttachment(url: staleFile, isTemporary: true)], targetRoomId: "room-a")
+            let taskStale = Task { await store.submitComposerMessage() }
+            await gateA.waitUntilEntered()
+
+            mockClient.membershipGenByRoomId["room-a"] = 4
+            store.stagePastedAttachments([PastedAttachment(url: curFile, isTemporary: true)], targetRoomId: "room-a")
+            let taskCur = Task { await store.submitComposerMessage() }
+            await gateB.waitUntilEntered()
+
+            // Force `isRoomMembershipStillValid` to throw transient error so stale (gen=3) also re-stages.
+            mockClient.roomMembershipGenError = FfiError.Storage(message: "busy")
+            if orderName == "currentFirst" {
+                // Fail stale first -> [stale], then fail cur -> [cur, stale]
+                await gateA.release()
+                await taskStale.value
+                await gateB.release()
+                await taskCur.value
+            } else {
+                // Fail cur first -> [cur], then fail stale -> [stale, cur]
+                await gateB.release()
+                await taskCur.value
+                await gateA.release()
+                await taskStale.value
+            }
+            mockClient.sendMediaError = nil
+            mockClient.roomMembershipGenError = nil
+            XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 2, "Both failed items merged (\(orderName))")
+
+            // Retry at gen=4: MUST discard ONLY staleFile (gen=3) and send curFile (gen=4)!
+            await store.submitComposerMessage()
+            XCTAssertEqual(mockClient.sentMediaRequests.count, 1, "Only current-gen attachment must send (\(orderName))")
+            XCTAssertEqual(mockClient.sentMediaRequests[0].filename, curFile.lastPathComponent)
+            XCTAssertEqual(mockClient.sentMediaRequests[0].expectedMembershipGen, 4)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staleFile.path), "Stale temp file must be deleted (\(orderName))")
+            XCTAssertTrue(store.stagedAttachments(roomId: "room-a").isEmpty)
+        }
+
+        // Finding #7 & Round 10 Finding #5: DeferredScrollAdjustmentGuard does NOT falsely cancel
+        // when SwiftUI moves `originY` during its own `scrollTo(.top)` layout pass, computes exact
+        // residual pixel delta (`desiredMinY - currentAnchorMinY`), and DOES cancel on room switch,
+        // session epoch change, scroll-view replacement, deallocation, same-room jump
+        // (`viewportIntentGeneration`), or real user live scroll (`userScrollGeneration` / active).
         var scrollViewA: NSObject? = NSObject()
         let scrollViewB = NSObject()
         let guardObj = DeferredScrollAdjustmentGuard(
@@ -7140,57 +7253,70 @@ final class MessengerStoreTests: XCTestCase {
             expectedSessionEpoch: 3,
             expectedScrollView: scrollViewA,
             expectedViewportIntentGeneration: 7,
-            expectedOriginY: 420.0
+            expectedUserScrollGeneration: 2
         )
         XCTAssertTrue(guardObj.shouldApply(
             currentRoomId: "room-a",
             currentSessionEpoch: 3,
             currentScrollView: scrollViewA,
             currentViewportIntentGeneration: 7,
-            currentOriginY: 420.5
+            currentUserScrollGeneration: 2,
+            isUserActivelyScrolling: false
         ))
+        XCTAssertEqual(
+            DeferredScrollAdjustmentGuard.residualMinYDelta(desiredMinY: 120.0, currentAnchorMinY: 4.0),
+            116.0
+        )
         XCTAssertFalse(guardObj.shouldApply(
             currentRoomId: "room-b",
             currentSessionEpoch: 3,
             currentScrollView: scrollViewA,
             currentViewportIntentGeneration: 7,
-            currentOriginY: 420.0
+            currentUserScrollGeneration: 2
         ))
         XCTAssertFalse(guardObj.shouldApply(
             currentRoomId: "room-a",
             currentSessionEpoch: 4,
             currentScrollView: scrollViewA,
             currentViewportIntentGeneration: 7,
-            currentOriginY: 420.0
+            currentUserScrollGeneration: 2
         ))
         XCTAssertFalse(guardObj.shouldApply(
             currentRoomId: "room-a",
             currentSessionEpoch: 3,
             currentScrollView: scrollViewB,
             currentViewportIntentGeneration: 7,
-            currentOriginY: 420.0
+            currentUserScrollGeneration: 2
         ))
         XCTAssertFalse(guardObj.shouldApply(
             currentRoomId: "room-a",
             currentSessionEpoch: 3,
             currentScrollView: scrollViewA,
             currentViewportIntentGeneration: 8,
-            currentOriginY: 420.0
+            currentUserScrollGeneration: 2
         ), "Same-room reply jump or jump-to-bottom must cancel pending deferred pixel correction")
         XCTAssertFalse(guardObj.shouldApply(
             currentRoomId: "room-a",
             currentSessionEpoch: 3,
             currentScrollView: scrollViewA,
             currentViewportIntentGeneration: 7,
-            currentOriginY: 500.0
-        ), "Manual scroll before deferred task runs must cancel pending deferred pixel correction")
+            currentUserScrollGeneration: 3
+        ), "Real user live scroll must cancel pending deferred pixel correction")
+        XCTAssertFalse(guardObj.shouldApply(
+            currentRoomId: "room-a",
+            currentSessionEpoch: 3,
+            currentScrollView: scrollViewA,
+            currentViewportIntentGeneration: 7,
+            currentUserScrollGeneration: 2,
+            isUserActivelyScrolling: true
+        ), "Active user drag/scroll must cancel pending deferred pixel correction")
         scrollViewA = nil
         XCTAssertFalse(guardObj.shouldApply(
             currentRoomId: "room-a",
             currentSessionEpoch: 3,
             currentScrollView: nil,
             currentViewportIntentGeneration: 7,
-            currentOriginY: 420.0
+            currentUserScrollGeneration: 2
         ))
 
         await store.signOut()
