@@ -44,6 +44,7 @@ public struct TimelineView: View {
         let startUserScrollGeneration: UInt64
         var expectedRestoreGeneration: UInt64? = nil
         var expectedQualifyingRowIds: Set<String> = []
+        var didRebindConfirmedEcho: Bool = false
     }
 
     private struct ActivePaginationRequest: Equatable {
@@ -70,6 +71,7 @@ public struct TimelineView: View {
         let expectedSessionEpoch: UInt64
         let expectedViewportIntentGeneration: UInt64
         let expectedUserScrollGeneration: UInt64
+        var needsRetargetForConfirmedId: Bool = false
     }
 
     private struct VisibleRowFramePreferenceKey: PreferenceKey {
@@ -616,6 +618,7 @@ public struct TimelineView: View {
                     } else if let resolvedRestoreId {
                         if restore.messageId != resolvedRestoreId {
                             restore.messageId = resolvedRestoreId
+                            restore.needsRetargetForConfirmedId = true
                             pendingHeightRestore = restore
                         }
                         if let measured = frames[resolvedRestoreId],
@@ -627,7 +630,8 @@ public struct TimelineView: View {
                                 usedRowHeight: restore.usedRowHeight,
                                 measuredRowHeight: measured.height,
                                 usedViewportHeight: restore.usedViewportHeight,
-                                currentViewportHeight: measured.viewportHeight
+                                currentViewportHeight: measured.viewportHeight,
+                                didConfirmEchoHandoff: restore.needsRetargetForConfirmedId
                             ) {
                                 let reTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
                                     rowId: resolvedRestoreId,
@@ -640,6 +644,7 @@ public struct TimelineView: View {
                                 restore.expectedMinY = reTarget.expectedMinY
                                 restore.usedRowHeight = measured.height
                                 restore.usedViewportHeight = measured.viewportHeight
+                                restore.needsRetargetForConfirmedId = false
                                 pendingHeightRestore = restore
                                 var tx = Transaction()
                                 tx.disablesAnimations = true
@@ -662,6 +667,32 @@ public struct TimelineView: View {
                                     pendingHeightRestore = nil
                                 }
                             }
+                        } else if restore.needsRetargetForConfirmedId {
+                            // Confirmed echo reordered off-screen: retarget immediately using the
+                            // last known row height so SwiftUI brings `resolvedRestoreId` back.
+                            let effectiveViewportHeight = viewportHeight > 2
+                                ? viewportHeight
+                                : restore.usedViewportHeight
+                            let reTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+                                rowId: resolvedRestoreId,
+                                rowMinY: restore.desiredMinY,
+                                rowHeight: restore.usedRowHeight,
+                                viewportHeight: effectiveViewportHeight
+                            )
+                            restore.isTopEdgeTarget =
+                                reTarget.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(resolvedRestoreId)
+                            restore.expectedMinY = reTarget.expectedMinY
+                            restore.usedViewportHeight = effectiveViewportHeight
+                            restore.needsRetargetForConfirmedId = false
+                            pendingHeightRestore = restore
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
+                                proxy.scrollTo(
+                                    reTarget.scrollTargetId,
+                                    anchor: UnitPoint(x: 0.5, y: reTarget.anchorUnitY)
+                                )
+                            }
                         }
                     }
                 }
@@ -675,12 +706,15 @@ public struct TimelineView: View {
                 {
                     if anchor.messageId != resolvedAnchorId {
                         anchor.messageId = resolvedAnchorId
+                        anchor.didRebindConfirmedEcho = true
                         paginationAnchor = anchor
                     }
                     if let currentMetrics = frames[resolvedAnchorId],
                        currentMetrics.prependGeneration == anchor.startPrependGeneration
                     {
-                        if abs(currentMetrics.minY - anchor.capturedMinY) > 12 {
+                        if !anchor.didRebindConfirmedEcho,
+                           abs(currentMetrics.minY - anchor.capturedMinY) > 12
+                        {
                             // Reader scrolled before the older page prepended: cancel restore.
                             paginationAnchor = nil
                             if let activeReq = activePaginationRequest, activeReq.roomId == room.id {
@@ -2504,15 +2538,21 @@ public enum DeferredScrollAdjustmentGuard {
     }
 
     /// Returns `true` iff an anchor target should be re-resolved with a pure `proxy.scrollTo`
-    /// after the post-prepend layout pass reports a changed row or viewport height. Top-edge
-    /// anchors are invariant to row height growth and only re-resolve on viewport height changes.
+    /// after the post-prepend layout pass reports a changed row or viewport height, OR when a
+    /// pending local-echo anchor confirmed and needs retargeting to its new server ID. Top-edge
+    /// anchors are invariant to row height growth and only re-resolve on viewport height changes
+    /// or confirmed-echo handoff.
     public static func shouldReResolveAnchorForHeightChange(
         isTopEdgeTarget: Bool,
         usedRowHeight: CGFloat,
         measuredRowHeight: CGFloat,
         usedViewportHeight: CGFloat,
-        currentViewportHeight: CGFloat
+        currentViewportHeight: CGFloat,
+        didConfirmEchoHandoff: Bool = false
     ) -> Bool {
+        if didConfirmEchoHandoff {
+            return measuredRowHeight > 0 && currentViewportHeight > 2
+        }
         guard usedRowHeight > 0,
               measuredRowHeight > 0,
               usedViewportHeight > 2,

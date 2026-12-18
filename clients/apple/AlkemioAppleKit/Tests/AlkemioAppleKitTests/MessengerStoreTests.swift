@@ -7424,6 +7424,14 @@ final class MessengerStoreTests: XCTestCase {
             usedViewportHeight: 600,
             currentViewportHeight: 600
         ))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            isTopEdgeTarget: true,
+            usedRowHeight: 80,
+            measuredRowHeight: 80,
+            usedViewportHeight: 600,
+            currentViewportHeight: 600,
+            didConfirmEchoHandoff: true
+        ), "Round 52 Finding #2: Confirmed-echo handoff must retarget even when row and viewport dimensions are unchanged")
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
             isTopEdgeTarget: false,
             usedRowHeight: 0,
