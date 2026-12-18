@@ -321,12 +321,24 @@ public final class MessengerStore {
     /// Per-(room, threadRoot) revision counter incremented on every draft write/clear so a
     /// failed in-flight thread send never overwrites a newer draft typed afterward.
     private var threadDraftRevisions: [String: UInt64] = [:]
-    /// Per-thread-scope (`roomId|rootId`) count of in-flight media sends so overlapping sends
-    /// never clear the suppression early and reopening the thread never resurrects the caption.
+    /// Per-(room, roomLifetimeGen, threadRoot) count of in-flight media sends so overlapping sends
+    /// never clear the suppression early and a stale send from before leave/rejoin can never
+    /// decrement a newer send's count.
     private var inFlightThreadAttachmentCounts: [String: Int] = [:]
+    /// Per-(room, roomLifetimeGen) count of in-flight main-composer captioned media sends whose
+    /// durable SQLite draft is intentionally retained until Rust's `clearDraftRev` consumes it.
+    private var inFlightMainAttachmentCounts: [String: Int] = [:]
+    /// Post-clear `roomDraftRevisions[roomId]` at which the in-flight main draft suppression was
+    /// armed. If the user types a newer draft while the attachment is in flight, the revision
+    /// advances and the newer draft is NOT suppressed.
+    private var inFlightMainSuppressedRevByKey: [String: UInt64] = [:]
     /// Monotonic per-room lifetime counter (incremented on leave/depart/reset, NEVER removed)
     /// so stale failed sends from a prior membership can never overwrite drafts after rejoin/reset.
     private var roomLifetimeGenByRoomId: [String: UInt64] = [:]
+    /// Monotonic per-room counter incremented whenever the user explicitly marks a room unread,
+    /// fencing in-flight `setMarkedUnread(false)` history fetches so they cannot undo a newer
+    /// "Mark as Unread" action.
+    private var markedUnreadToggleEpochByRoomId: [String: UInt64] = [:]
     /// Per-room revision counter incremented on every main draft write/clear so a failed
     /// in-flight attachment/text send can restore its caption even across a room switch
     /// without ever clobbering newer typing in that room.
@@ -1037,7 +1049,10 @@ public final class MessengerStore {
         threadDrafts.removeAll()
         threadDraftRevisions.removeAll()
         inFlightThreadAttachmentCounts.removeAll()
+        inFlightMainAttachmentCounts.removeAll()
+        inFlightMainSuppressedRevByKey.removeAll()
         roomLifetimeGenByRoomId.removeAll()
+        markedUnreadToggleEpochByRoomId.removeAll()
         roomDraftRevisions.removeAll()
         roomMembers = []
         roomMembersByActorId = [:]
@@ -1241,15 +1256,15 @@ public final class MessengerStore {
             let loaded = try client.cachedConversations(
                 filter: selectedFilter.ffiFilter,
                 includeArchived: showArchivedRooms
-            )
+            ).map(sanitizingInFlightMainDraft)
             rooms = loaded
             if selectedFilter == .all && !showArchivedRooms {
                 allNonArchivedRooms = loaded
             } else {
-                allNonArchivedRooms = (try? client.cachedConversations(
+                allNonArchivedRooms = ((try? client.cachedConversations(
                     filter: .all,
                     includeArchived: false
-                )) ?? loaded
+                )) ?? loaded).map(sanitizingInFlightMainDraft)
             }
             let joinedAll = (try? client.cachedConversations(
                 filter: .all,
@@ -1452,8 +1467,9 @@ public final class MessengerStore {
             fullyReadUpToTsMs: initialFullyReadUpToTsMs
         )
 
-        // Restore per-room draft instantly from room summary projection.
-        composerText = initialRoom?.draftText ?? ""
+        // Restore per-room draft instantly from room summary projection unless an in-flight
+        // captioned media send for this room's current lifetime still owns the durable SQLite draft.
+        composerText = shouldSuppressMainDraft(forRoomId: roomId) ? "" : (initialRoom?.draftText ?? "")
 
         // Paint instantly from SQLite (<16ms TDLib pattern), then hydrate history.
         refreshCachedTimeline(for: roomId)
@@ -2039,6 +2055,9 @@ public final class MessengerStore {
             let capturedRetryRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
             var remaining = failedBatch
             for att in failedBatch {
+                guard self.sessionEpoch == capturedEpoch,
+                      (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRetryRoomGen
+                else { break }
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
                     targetRoomId: roomId,
@@ -2118,6 +2137,26 @@ public final class MessengerStore {
         notifyTyping(roomId: roomId, typing: false)
 
         if !staged.isEmpty {
+            let mainInFlightKey = self.mainInFlightKey(roomId: roomId, roomGen: capturedRoomGen)
+            let suppressInFlightDraft = submittedMainDraftRev > 0
+            if suppressInFlightDraft {
+                inFlightMainAttachmentCounts[mainInFlightKey, default: 0] += 1
+                inFlightMainSuppressedRevByKey[mainInFlightKey] = postClearRevision
+            }
+            defer {
+                if suppressInFlightDraft,
+                   self.sessionEpoch == capturedEpoch,
+                   (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen,
+                   let current = inFlightMainAttachmentCounts[mainInFlightKey]
+                {
+                    if current <= 1 {
+                        inFlightMainAttachmentCounts.removeValue(forKey: mainInFlightKey)
+                        inFlightMainSuppressedRevByKey.removeValue(forKey: mainInFlightKey)
+                    } else {
+                        inFlightMainAttachmentCounts[mainInFlightKey] = current - 1
+                    }
+                }
+            }
             let replyTo: String? = {
                 if case .reply(let target) = currentMode { return target.id }
                 return nil
@@ -2128,6 +2167,9 @@ public final class MessengerStore {
             }()
             var remaining = staged
             for (index, att) in staged.enumerated() {
+                guard self.sessionEpoch == capturedEpoch,
+                      (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen
+                else { break }
                 let caption = (index == 0 && !text.isEmpty) ? text : nil
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
@@ -2441,6 +2483,32 @@ public final class MessengerStore {
         pendingThreadDraftSaves.removeValue(forKey: key)
     }
 
+    private func threadInFlightKey(roomId: String, roomGen: UInt64, rootId: String) -> String {
+        "\(roomId)|\(roomGen)|\(rootId)"
+    }
+
+    private func mainInFlightKey(roomId: String, roomGen: UInt64) -> String {
+        "\(roomId)|\(roomGen)"
+    }
+
+    private func shouldSuppressMainDraft(forRoomId roomId: String) -> Bool {
+        let currentGen = roomLifetimeGenByRoomId[roomId] ?? 0
+        let key = mainInFlightKey(roomId: roomId, roomGen: currentGen)
+        guard (inFlightMainAttachmentCounts[key] ?? 0) > 0,
+              let suppressedRev = inFlightMainSuppressedRevByKey[key]
+        else { return false }
+        return (roomDraftRevisions[roomId] ?? 0) == suppressedRev
+    }
+
+    private func sanitizingInFlightMainDraft(_ room: FfiRoomSummary) -> FfiRoomSummary {
+        guard room.draftText != nil, shouldSuppressMainDraft(forRoomId: room.id) else {
+            return room
+        }
+        var copy = room
+        copy.draftText = nil
+        return copy
+    }
+
     private func evictThreadDrafts(forRoomId roomId: String) {
         roomLifetimeGenByRoomId[roomId, default: 0] &+= 1
         let prefix = "\(roomId)|"
@@ -2455,6 +2523,12 @@ public final class MessengerStore {
         }
         for key in Array(inFlightThreadAttachmentCounts.keys) where key.hasPrefix(prefix) {
             inFlightThreadAttachmentCounts.removeValue(forKey: key)
+        }
+        for key in Array(inFlightMainAttachmentCounts.keys) where key.hasPrefix(prefix) {
+            inFlightMainAttachmentCounts.removeValue(forKey: key)
+        }
+        for key in Array(inFlightMainSuppressedRevByKey.keys) where key.hasPrefix(prefix) {
+            inFlightMainSuppressedRevByKey.removeValue(forKey: key)
         }
         if selectedRoomId == roomId, case .thread = inspectorMode {
             threadComposerText = ""
@@ -2500,7 +2574,9 @@ public final class MessengerStore {
         if let cached = threadDrafts[key] {
             return cached
         }
-        if (inFlightThreadAttachmentCounts[key] ?? 0) > 0 {
+        let currentGen = roomLifetimeGenByRoomId[roomId] ?? 0
+        let inFlightKey = threadInFlightKey(roomId: roomId, roomGen: currentGen, rootId: rootId)
+        if (inFlightThreadAttachmentCounts[inFlightKey] ?? 0) > 0 {
             return ""
         }
         if let stored = try? client?.getThreadDraft(roomUuid: roomId, threadRootUuid: rootId),
@@ -2638,6 +2714,9 @@ public final class MessengerStore {
             let capturedRetryRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
             var remaining = failedBatch
             for att in failedBatch {
+                guard self.sessionEpoch == capturedEpoch,
+                      (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRetryRoomGen
+                else { break }
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
                     targetRoomId: roomId,
@@ -2721,18 +2800,25 @@ public final class MessengerStore {
         let capturedRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
 
         if !staged.isEmpty {
-            inFlightThreadAttachmentCounts[draftKey, default: 0] += 1
+            let inFlightKey = threadInFlightKey(roomId: roomId, roomGen: capturedRoomGen, rootId: rootId)
+            inFlightThreadAttachmentCounts[inFlightKey, default: 0] += 1
             defer {
-                if let current = inFlightThreadAttachmentCounts[draftKey] {
+                if self.sessionEpoch == capturedEpoch,
+                   (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen,
+                   let current = inFlightThreadAttachmentCounts[inFlightKey]
+                {
                     if current <= 1 {
-                        inFlightThreadAttachmentCounts.removeValue(forKey: draftKey)
+                        inFlightThreadAttachmentCounts.removeValue(forKey: inFlightKey)
                     } else {
-                        inFlightThreadAttachmentCounts[draftKey] = current - 1
+                        inFlightThreadAttachmentCounts[inFlightKey] = current - 1
                     }
                 }
             }
             var remaining = staged
             for (index, att) in staged.enumerated() {
+                guard self.sessionEpoch == capturedEpoch,
+                      (self.roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen
+                else { break }
                 let caption = (index == 0 && !text.isEmpty) ? text : nil
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
@@ -2954,36 +3040,53 @@ public final class MessengerStore {
         let capturedEpoch = sessionEpoch
         do {
             if markedUnread {
+                markedUnreadToggleEpochByRoomId[roomId, default: 0] &+= 1
                 try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: true)
                 guard sessionEpoch == capturedEpoch else { return }
                 refreshCachedRooms(reconcileActiveRoomReadState: false)
                 return
             }
 
+            let capturedRoomGen = roomLifetimeGenByRoomId[roomId] ?? 0
+            let capturedUnreadToggleEpoch = markedUnreadToggleEpochByRoomId[roomId] ?? 0
             let targetRoom = allJoinedRoomsById[roomId]
                 ?? allNonArchivedRooms.first(where: { $0.id == roomId })
                 ?? rooms.first(where: { $0.id == roomId })
 
-            // Resolve the authoritative receipt target identically for BOTH selected and inactive
-            // rooms: prefer server-confirmed `room.lastMessageId` first (never stale `timeline.last`),
-            // falling back to active timeline -> cached `.sent` -> 1-page history fetch.
-            var targetEventId = targetRoom?.lastMessageId
-            if targetEventId == nil, roomId == selectedRoomId {
-                targetEventId = timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent })?.id
+            // Resolve the newest server-confirmed `.sent` receipt target across the room summary,
+            // active timeline, and cached timeline by timestamp recency, falling back to a 1-page
+            // history fetch only when no local source has a `.sent` event.
+            var bestTarget: (id: String, tsMs: Int64)? = nil
+            if let summaryId = targetRoom?.lastMessageId {
+                bestTarget = (id: summaryId, tsMs: targetRoom?.lastMessageTsMs ?? Int64.min)
             }
-            if targetEventId == nil,
-               let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 25)
-            {
-                targetEventId = cached.last(where: { $0.sendState == .sent })?.id
+            func considerTarget(_ item: FfiTimelineItem?) {
+                guard let item, item.sendState == .sent else { return }
+                if let current = bestTarget {
+                    if item.timestampMs > current.tsMs {
+                        bestTarget = (id: item.id, tsMs: item.timestampMs)
+                    }
+                } else {
+                    bestTarget = (id: item.id, tsMs: item.timestampMs)
+                }
             }
-            if targetEventId == nil,
+            if roomId == selectedRoomId {
+                considerTarget(timeline.last(where: { $0.roomId == roomId && $0.sendState == .sent }))
+            }
+            if let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 25) {
+                considerTarget(cached.last(where: { $0.sendState == .sent }))
+            }
+            if bestTarget == nil,
                let page = try? await client.fetchRoomHistory(roomUuid: roomId, fromToken: nil, limit: 20)
             {
-                targetEventId = page.items.last(where: { $0.sendState == .sent })?.id
+                considerTarget(page.items.last(where: { $0.sendState == .sent }))
             }
-            guard sessionEpoch == capturedEpoch else { return }
+            guard sessionEpoch == capturedEpoch,
+                  (roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen,
+                  (markedUnreadToggleEpochByRoomId[roomId] ?? 0) == capturedUnreadToggleEpoch
+            else { return }
 
-            if let targetEventId {
+            if let targetEventId = bestTarget?.id {
                 let marked = await markLatestRead(
                     roomId: roomId,
                     eventId: targetEventId,
@@ -2994,11 +3097,18 @@ public final class MessengerStore {
                     reconcileReadStateAfterMarkRead(roomId: roomId, ackedEventId: targetEventId)
                     return
                 }
-            } else if (targetRoom?.unreadCount ?? 0) == 0 && (targetRoom?.isMarkedUnread ?? false) {
-                try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
-                guard sessionEpoch == capturedEpoch else { return }
             } else {
-                return
+                let latestRoom = allJoinedRoomsById[roomId]
+                    ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+                    ?? rooms.first(where: { $0.id == roomId })
+                guard (latestRoom?.unreadCount ?? 0) == 0,
+                      (latestRoom?.isMarkedUnread ?? false)
+                else { return }
+                try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
+                guard sessionEpoch == capturedEpoch,
+                      (roomLifetimeGenByRoomId[roomId] ?? 0) == capturedRoomGen,
+                      (markedUnreadToggleEpochByRoomId[roomId] ?? 0) == capturedUnreadToggleEpoch
+                else { return }
             }
 
             refreshCachedRooms(reconcileActiveRoomReadState: false)

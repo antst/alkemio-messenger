@@ -633,19 +633,34 @@ public struct TimelineView: View {
               store.historyNextBatch != nil,
               !store.isLoadingHistory
         else { return }
-        let candidateRow = store.timeline.first { item in
-            visibleRowIds.contains(item.id) && (visibleRowFrames[item.id]?.minY ?? -1) >= 0
-        } ?? store.timeline.first { item in
-            visibleRowIds.contains(item.id)
+        // Prefer a visible row that fits inside the viewport (`0 <= minY <= viewportHeight - height`)
+        // so its exact `UnitPoint` anchor falls naturally inside `0...1`. If every visible row is
+        // taller than the viewport (or starts off-screen), fall back to the topmost visible row and
+        // preserve its exact unclamped `minY / (viewportHeight - height)` so a tall row starting
+        // inside the viewport (`minY > 0`, `denom < 0`, `u < 0`) is not clamped to `0` (top jump).
+        let naturalFitRow = store.timeline.first { item in
+            guard visibleRowIds.contains(item.id),
+                  let metrics = visibleRowFrames[item.id]
+            else { return false }
+            let denom = scrollViewportHeight - metrics.height
+            guard denom > 0.5 else { return false }
+            return metrics.minY >= 0 && metrics.minY <= denom
         }
+        let candidateRow = naturalFitRow
+            ?? store.timeline.first { item in
+                visibleRowIds.contains(item.id) && (visibleRowFrames[item.id]?.minY ?? -1) >= 0
+            }
+            ?? store.timeline.first { item in
+                visibleRowIds.contains(item.id)
+            }
         if let candidateRow {
             let metrics = visibleRowFrames[candidateRow.id] ?? RowFrameMetrics(minY: 0, height: 0)
             // SwiftUI's `scrollTo(id, anchor: UnitPoint(x: 0.5, y: u))` places the row's top at
-            // `u * (viewportHeight - rowHeight)` (including when `rowHeight > viewportHeight` and
-            // both `minY` and `denominator` are negative), so solve for `u` whenever `abs(denom) > 0.5`.
+            // `u * (viewportHeight - rowHeight)` (including when `rowHeight > viewportHeight` or
+            // `minY` is outside `[0, denominator]`), so keep `u` unclamped whenever `abs(denom) > 0.5`.
             let denominator = scrollViewportHeight - metrics.height
             let unitY: CGFloat = abs(denominator) > 0.5
-                ? min(max(metrics.minY / denominator, 0.0), 1.0)
+                ? (metrics.minY / denominator)
                 : 0.0
             paginationAnchor = PaginationAnchor(
                 roomId: roomId,
