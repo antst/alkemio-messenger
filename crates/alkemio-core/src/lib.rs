@@ -3965,17 +3965,33 @@ impl MessengerEngine {
     ///    `origin_server_ts` (never trusting client-clock outbox echoes `server_ts_observed = 0`
     ///    or conflating `room.last_message_id` with unrelated SDK activity `room.last_message_ts_ms`,
     ///    and paginating `/messages` when local timestamps are incomplete or cache is cold so a
-    ///    page of reactions/edits/state events cannot mask an older `.sent` message).
-    /// 2. If a `.sent` target exists, posts Matrix read receipt + `m.fully_read` and commits via
-    ///    `set_room_fully_read_fenced_with_timestamps(..., Some(fence))` carrying the verified
-    ///    server `origin_server_ts` so cold-cache rooms clear `unread_count` immediately.
-    /// 3. If the room is genuinely empty (all `/messages` pages exhausted with no local or server
-    ///    `.sent` events), clears `is_marked_unread` via SQLite-fenced
+    ///    page of reactions/edits/state events cannot mask an older `.sent` message). A stalled
+    ///    (repeated or empty) pagination cursor errors instead of mistaking the room for empty.
+    /// 2. If a `.sent` target exists, posts room-wide unthreaded `/read_markers` (`m.fully_read` +
+    ///    unthreaded `m.read` — accepted by `server-go` for both main messages and thread replies)
+    ///    and commits via `set_room_fully_read_fenced_with_timestamps(..., Some(fence))` carrying
+    ///    the verified server `origin_server_ts` so cold-cache rooms clear `unread_count`
+    ///    immediately.
+    /// 3. If the room is genuinely empty (all `/messages` pages exhausted with `next_batch == None`
+    ///    and no local or server `.sent` events), clears `is_marked_unread` via SQLite-fenced
     ///    `set_room_marked_unread_fenced(..., fence)`.
-    /// 4. Broadcasts `CoreEvent::RoomsUpdated` (fenced on `Arc::ptr_eq`) and returns `Ok(true)`
+    /// 4. Honors runtime/engine cancellation across every network boundary (aborting in-flight
+    ///    history lookups and never posting a receipt or mutating SQLite on a retired runtime),
+    ///    broadcasts `CoreEvent::RoomsUpdated` (fenced on `Arc::ptr_eq`), and returns `Ok(true)`
     ///    ONLY when the refreshed room row is confirmed `unread_count == 0 && !is_marked_unread`.
     pub async fn mark_room_as_read(&self, room_id: RoomId) -> DomainResult<bool> {
         let rt = self.require_runtime().await?;
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        let cancelled_err = || {
+            DomainError::Unavailable(
+                "mark_room_as_read cancelled by session change or shutdown".into(),
+            )
+        };
+        if *rt_cancel.borrow() || *engine_cancel.borrow() {
+            return Err(cancelled_err());
+        }
+
         let Some(fence) = rt.store.room_marked_unread_fence(room_id)? else {
             return Ok(false);
         };
@@ -3985,24 +4001,27 @@ impl MessengerEngine {
             match rt.store.resolve_latest_sent_receipt_target(room_id)? {
                 ReceiptTargetLookup::Resolved(id) => Some((id, None)),
                 ReceiptTargetLookup::NeedsServerTail(local_fallback) => {
-                    // Paginate `/messages` backwards until a decoded `.sent` timeline message is found
-                    // or history is exhausted (guarding against empty/repeated pagination tokens and
-                    // cancelling promptly on session change or shutdown), so a leading page of
-                    // reactions, edits, or state events is never mistaken for an empty room.
+                    // Paginate `/messages` backwards until a decoded `.sent` timeline message is
+                    // found or history is genuinely exhausted (`next_batch == None`). A repeated
+                    // or empty continuation token fails instead of misclassifying the room as
+                    // empty, and session switch / shutdown aborts any in-flight page fetch.
                     let mut cursor: Option<String> = None;
                     let mut seen_tokens: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
                     let mut server_latest: Option<(MessageId, i64)> = None;
                     loop {
-                        if *rt.cancel_tx.borrow() || *self.shutdown_tx.borrow() {
-                            return Err(DomainError::Unavailable(
-                                "mark_room_as_read cancelled by session change or shutdown".into(),
-                            ));
+                        if *rt_cancel.borrow() || *engine_cancel.borrow() {
+                            return Err(cancelled_err());
                         }
-                        let page = rt
-                            .matrix
-                            .fetch_messages(room_id, cursor.as_deref(), 50)
-                            .await?;
+                        let page = tokio::select! {
+                            biased;
+                            _ = rt_cancel.changed() => return Err(cancelled_err()),
+                            _ = engine_cancel.changed() => return Err(cancelled_err()),
+                            res = rt.matrix.fetch_messages(room_id, cursor.as_deref(), 50) => res?,
+                        };
+                        if *rt_cancel.borrow() || *engine_cancel.borrow() {
+                            return Err(cancelled_err());
+                        }
                         let sent_items: Vec<(MessageId, i64)> = page
                             .items
                             .into_iter()
@@ -4014,11 +4033,16 @@ impl MessengerEngine {
                             server_latest = Some(latest);
                             break;
                         }
-                        match page.next_batch.filter(|t| !t.is_empty()) {
-                            Some(next) if seen_tokens.insert(next.clone()) => {
+                        match page.next_batch {
+                            Some(next) if !next.is_empty() && seen_tokens.insert(next.clone()) => {
                                 cursor = Some(next);
                             }
-                            _ => break,
+                            Some(_) => {
+                                return Err(DomainError::Unavailable(
+                                    "history pagination stalled while resolving read target".into(),
+                                ));
+                            }
+                            None => break,
                         }
                     }
                     match (server_latest, local_fallback) {
@@ -4036,15 +4060,26 @@ impl MessengerEngine {
                 }
             };
 
+        if *rt_cancel.borrow() || *engine_cancel.borrow() {
+            return Err(cancelled_err());
+        }
+
         let updated = if let Some((event_id, event_server_ts)) = target_event {
-            rt.matrix.mark_read(room_id, event_id, false, None).await?;
-            let confirmed_id = rt
-                .matrix
-                .fetch_fully_read(room_id)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(event_id);
+            rt.matrix
+                .mark_room_read_unthreaded(room_id, event_id)
+                .await?;
+            if *rt_cancel.borrow() || *engine_cancel.borrow() {
+                return Err(cancelled_err());
+            }
+            let confirmed_id = tokio::select! {
+                biased;
+                _ = rt_cancel.changed() => return Err(cancelled_err()),
+                _ = engine_cancel.changed() => return Err(cancelled_err()),
+                res = rt.matrix.fetch_fully_read(room_id) => res.ok().flatten().unwrap_or(event_id),
+            };
+            if *rt_cancel.borrow() || *engine_cancel.borrow() {
+                return Err(cancelled_err());
+            }
             let mut verified_timestamps: Vec<(MessageId, i64)> = Vec::new();
             if let Some(ts) = event_server_ts {
                 verified_timestamps.push((event_id, ts));

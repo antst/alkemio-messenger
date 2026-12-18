@@ -592,6 +592,83 @@ impl LocalStore {
             tx.commit().map_err(sql_err)?;
         }
 
+        // One-time upgrade migration: pre-provenance databases could have populated
+        // `rooms.local_read_receipt_ts_ms` (and cached `fully_read_up_to_ts_ms` /
+        // `peer_read_up_to_ts_ms` in `summary_json`) from an unhydrated outbox-confirmed row's
+        // fast client clock (`server_ts_observed = 0`), suppressing Sliding Sync unread counts
+        // through monotonic `max`. Scrub `local_read_receipt_ts_ms` and re-derive read-marker
+        // timestamps strictly from server-observed rows (`server_ts_observed = 1` /
+        // `room_event_timestamps`).
+        let migrated_read_watermarks: bool = conn
+            .query_row(
+                "SELECT 1 FROM kv_meta WHERE key = 'migrated_local_read_receipt_ts_v1'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(false);
+        if !migrated_read_watermarks {
+            let tx = conn.transaction().map_err(sql_err)?;
+            let room_rows: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, summary_json FROM rooms")
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(sql_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+            };
+            for (room_id_key, raw_json) in room_rows {
+                if let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_json) {
+                    let verified_fr_ts = match room.fully_read_event_id {
+                        Some(fr_id) => {
+                            let ts = message_timestamp_on(&tx, &room_id_key, fr_id)?;
+                            if ts.is_none() {
+                                enqueue_dirty_target_if_not_missing_on(&tx, &room_id_key, fr_id)?;
+                            }
+                            ts
+                        }
+                        None => None,
+                    };
+                    let verified_peer_ts = match room.peer_read_event_id {
+                        Some(peer_id) => message_timestamp_on(&tx, &room_id_key, peer_id)?,
+                        None => None,
+                    };
+                    if room.fully_read_up_to_ts_ms != verified_fr_ts
+                        || room.peer_read_up_to_ts_ms != verified_peer_ts
+                    {
+                        room.fully_read_up_to_ts_ms = verified_fr_ts;
+                        room.peer_read_up_to_ts_ms = verified_peer_ts;
+                        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+                        tx.execute(
+                            "UPDATE rooms SET local_read_receipt_ts_ms = NULL, summary_json = ?1 WHERE id = ?2",
+                            params![updated_json, room_id_key],
+                        )
+                        .map_err(sql_err)?;
+                    } else {
+                        tx.execute(
+                            "UPDATE rooms SET local_read_receipt_ts_ms = NULL WHERE id = ?1",
+                            params![room_id_key],
+                        )
+                        .map_err(sql_err)?;
+                    }
+                } else {
+                    tx.execute(
+                        "UPDATE rooms SET local_read_receipt_ts_ms = NULL WHERE id = ?1",
+                        params![room_id_key],
+                    )
+                    .map_err(sql_err)?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('migrated_local_read_receipt_ts_v1', '1')",
+                [],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
             account_dir: account_dir.to_path_buf(),
@@ -12329,6 +12406,124 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .is_marked_unread
+        );
+    }
+
+    #[test]
+    fn upgraded_db_scrubs_inflated_local_read_receipt_ts_and_rederives_marker_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let room_inflated_uuid = Uuid::new_v4();
+        let room_inflated = RoomId(room_inflated_uuid);
+        let ev_outbox = MessageId(Uuid::new_v4());
+        let room_clean_uuid = Uuid::new_v4();
+        let room_clean = RoomId(room_clean_uuid);
+        let ev_verified = MessageId(Uuid::new_v4());
+
+        {
+            let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+            let mut inflated_summary =
+                sample_room(room_inflated_uuid, RoomKind::Direct, false, 1_000, 0);
+            inflated_summary.fully_read_event_id = Some(ev_outbox);
+            inflated_summary.fully_read_up_to_ts_ms = Some(99_999_999);
+            store.upsert_room(&inflated_summary).unwrap();
+
+            let txn = Uuid::new_v4();
+            let echo_id = MessageId(txn);
+            let echo = TimelineItem {
+                timestamp_ms: 99_999_999,
+                ..sample_echo(room_inflated, echo_id, "fast clock")
+            };
+            let outbox = OutboxItem {
+                txn_id: txn,
+                room_id: room_inflated,
+                local_echo_id: echo_id,
+                state: OutboxState::Pending,
+                attempts: 0,
+                last_error: None,
+                payload: OutboxPayload::Text {
+                    body: MessageBody {
+                        plain: "fast clock".into(),
+                        html: None,
+                        mentions: Mentions::default(),
+                    },
+                    reply_to: None,
+                    thread_root: None,
+                },
+                created_at_ms: 99_999_999,
+            };
+            store
+                .enqueue_outbox_with_echo(&outbox, &echo, false)
+                .unwrap();
+            let attempt = store.claim_outbox_item(txn).unwrap().unwrap();
+            let confirmed = TimelineItem {
+                timestamp_ms: 99_999_999,
+                ..sample_sent(room_inflated, ev_outbox, "fast clock")
+            };
+            assert!(
+                store
+                    .complete_outbox_with_confirmed(txn, attempt, echo_id, &confirmed)
+                    .unwrap()
+            );
+
+            // Second room has a verified server-observed fully_read marker (`ts = 2_000`).
+            let mut clean_summary = sample_room(room_clean_uuid, RoomKind::Direct, false, 2_000, 0);
+            clean_summary.fully_read_event_id = Some(ev_verified);
+            clean_summary.fully_read_up_to_ts_ms = Some(2_000);
+            store.upsert_room(&clean_summary).unwrap();
+            store
+                .upsert_message(&TimelineItem {
+                    timestamp_ms: 2_000,
+                    ..sample_sent(room_clean, ev_verified, "verified server msg")
+                })
+                .unwrap();
+
+            // Simulate pre-migration DB with an inflated `local_read_receipt_ts_ms = 99_999_999`
+            // and missing `migrated_local_read_receipt_ts_v1` sentinel.
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE rooms SET local_read_receipt_ts_ms = 99999999 WHERE id = ?1",
+                params![room_inflated_uuid.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM kv_meta WHERE key = 'migrated_local_read_receipt_ts_v1'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Reopen triggers one-time `migrated_local_read_receipt_ts_v1` migration.
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        // Verified server-observed marker in the second room is preserved accurately.
+        let migrated_clean = store.get_room(room_clean).unwrap().unwrap();
+        assert_eq!(migrated_clean.fully_read_up_to_ts_ms, Some(2_000));
+
+        let migrated_inflated = store.get_room(room_inflated).unwrap().unwrap();
+        assert_eq!(
+            migrated_inflated.fully_read_up_to_ts_ms, None,
+            "inflated fully_read_up_to_ts_ms from unhydrated outbox row must be scrubbed"
+        );
+        assert!(
+            store
+                .list_dirty_targets(room_inflated)
+                .unwrap()
+                .contains(&ev_outbox),
+            "scrubbed unverified fully_read_event_id must be queued in room_dirty_targets"
+        );
+        // Subsequent Sliding Sync at `ts = 3_000` with `unread_count = 2` MUST surface unread!
+        store
+            .sync_rooms(&[sample_room(
+                room_inflated_uuid,
+                RoomKind::Direct,
+                false,
+                3_000,
+                2,
+            )])
+            .unwrap();
+        assert_eq!(
+            store.get_room(room_inflated).unwrap().unwrap().unread_count,
+            2,
+            "scrubbed local_read_receipt_ts_ms must allow Sliding Sync unread counts to surface"
         );
     }
 }

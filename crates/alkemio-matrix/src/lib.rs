@@ -1562,6 +1562,20 @@ impl MatrixAdapter {
         Ok(())
     }
 
+    /// Posts room-wide `m.fully_read` and unthreaded `m.read` markers via `/read_markers`.
+    /// Per `server-go` (`send_state.go:132`, `matrix_read_marks.sql:19`, `native_sync.sql:275`),
+    /// `/read_markers` records an `"unthreaded"` receipt that is valid for both main-timeline
+    /// messages AND thread replies and advances unread counters across the entire room.
+    pub async fn mark_room_read_unthreaded(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+    ) -> DomainResult<()> {
+        self.messaging()
+            .set_read_markers(room_id, event_id, Some(event_id))
+            .await
+    }
+
     pub async fn fetch_fully_read(&self, room_id: RoomId) -> DomainResult<Option<MessageId>> {
         self.messaging().fetch_fully_read(room_id).await
     }

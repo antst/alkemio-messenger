@@ -20454,3 +20454,323 @@ async fn wp_m3b_round7_mark_room_as_read_clock_skew_pagination_cold_cache_and_re
     engine.shutdown().await.unwrap();
     srv.abort();
 }
+
+#[tokio::test]
+async fn wp_m3b_round8_thread_reply_unthreaded_receipt_cancelled_history_and_stalled_cursor() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server_name = "alkem.io".to_string();
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+    let actor_id = ActorId(Uuid::new_v4());
+    let peer_id = ActorId(Uuid::new_v4());
+
+    let room_thread = RoomId(Uuid::new_v4());
+    let ev_thread_root = MessageId(Uuid::new_v4());
+    let ev_thread_reply = MessageId(Uuid::new_v4());
+
+    let room_stalled = RoomId(Uuid::new_v4());
+    let room_cancel = RoomId(Uuid::new_v4());
+    let ev_cancel_msg = MessageId(Uuid::new_v4());
+
+    let receipt_paths: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let read_markers_sent: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cancel_hist_entered = Arc::new(tokio::sync::Notify::new());
+    let cancel_hist_release = Arc::new(tokio::sync::Notify::new());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+    let peer_mxid = codec.format_user(peer_id);
+    let thread_room_key = room_thread.0.to_string();
+    let stalled_room_key = room_stalled.0.to_string();
+    let cancel_room_key = room_cancel.0.to_string();
+
+    let thread_chunk_json = serde_json::json!({
+        "chunk": [
+            {
+                "type": "m.room.message",
+                "event_id": codec.format_event(ev_thread_reply),
+                "sender": peer_mxid,
+                "origin_server_ts": 4_500,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "latest thread reply",
+                    "m.relates_to": {
+                        "rel_type": "m.thread",
+                        "event_id": codec.format_event(ev_thread_root)
+                    }
+                }
+            }
+        ]
+    })
+    .to_string();
+
+    let stalled_chunk_json = serde_json::json!({
+        "chunk": [
+            {
+                "type": "m.reaction",
+                "event_id": codec.format_event(MessageId(Uuid::new_v4())),
+                "sender": peer_mxid,
+                "origin_server_ts": 5_000,
+                "content": {
+                    "m.relates_to": {
+                        "rel_type": "m.annotation",
+                        "event_id": codec.format_event(ev_thread_root),
+                        "key": "👍"
+                    }
+                }
+            }
+        ],
+        "end": "stalled-tok"
+    })
+    .to_string();
+
+    let cancel_chunk_json = serde_json::json!({
+        "chunk": [
+            {
+                "type": "m.room.message",
+                "event_id": codec.format_event(ev_cancel_msg),
+                "sender": peer_mxid,
+                "origin_server_ts": 6_000,
+                "content": { "msgtype": "m.text", "body": "msg during cancel" }
+            }
+        ]
+    })
+    .to_string();
+
+    let rcpt_s = receipt_paths.clone();
+    let rm_s = read_markers_sent.clone();
+    let ch_in = cancel_hist_entered.clone();
+    let ch_rel = cancel_hist_release.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rcpt = rcpt_s.clone();
+            let rm = rm_s.clone();
+            let ch_in = ch_in.clone();
+            let ch_rel = ch_rel.clone();
+            let thread_room_key = thread_room_key.clone();
+            let stalled_room_key = stalled_room_key.clone();
+            let cancel_room_key = cancel_room_key.clone();
+            let thread_chunk_json = thread_chunk_json.clone();
+            let stalled_chunk_json = stalled_chunk_json.clone();
+            let cancel_chunk_json = cancel_chunk_json.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len().saturating_sub(header_end) < content_len {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let req_body = String::from_utf8_lossy(&raw[header_end..]).to_string();
+
+                let (status, resp_body) = if path.contains("/receipt/") {
+                    rcpt.lock().unwrap().push(path.to_string());
+                    // Mirror server-go rejecting `thread_id: "main"` on a thread reply.
+                    (
+                        "400 Bad Request",
+                        r#"{"errcode":"M_INVALID_PARAM"}"#.to_string(),
+                    )
+                } else if path.contains("/read_markers") {
+                    rm.lock().unwrap().push((path.to_string(), req_body));
+                    ("200 OK", "{}".to_string())
+                } else if path.contains("/account_data/m.fully_read") {
+                    ("404 Not Found", "{}".to_string())
+                } else if path.contains("/messages") && path.contains(&thread_room_key) {
+                    ("200 OK", thread_chunk_json)
+                } else if path.contains("/messages") && path.contains(&stalled_room_key) {
+                    ("200 OK", stalled_chunk_json)
+                } else if path.contains("/messages") && path.contains(&cancel_room_key) {
+                    ch_in.notify_one();
+                    ch_rel.notified().await;
+                    ("200 OK", cancel_chunk_json)
+                } else {
+                    ("200 OK", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id,
+            matrix_user_id: codec.format_user(actor_id),
+            device_id: DeviceId("DEV-R8".into()),
+            access_token: "tok-r8".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        actor_id,
+    );
+    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+
+    let make_room =
+        |id: RoomId, title: &str, unread: u32, ts: Option<i64>| alkemio_domain::RoomSummary {
+            id,
+            matrix_room_id: codec.format_room(id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: title.into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "R8".into(),
+            avatar_color_index: 0,
+            unread_count: unread,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: ts,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: true,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+
+    // Finding #1: Latest event in room is a thread reply -> `mark_room_as_read` MUST use
+    // unthreaded `/read_markers` (NEVER `/receipt/` with `thread_id: "main"` which server-go rejects).
+    store
+        .upsert_room(&make_room(room_thread, "Thread Tail", 1, Some(4_500)))
+        .unwrap();
+    assert!(engine.mark_room_as_read(room_thread).await.unwrap());
+    assert!(
+        receipt_paths.lock().unwrap().is_empty(),
+        "mark_room_as_read must not send /receipt/ with thread_id:main for thread replies"
+    );
+    let rm_thread = read_markers_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p.contains(&room_thread.0.to_string()))
+        .map(|(_, b)| b.clone())
+        .expect("unthreaded /read_markers posted for thread reply");
+    let rm_thread_json: serde_json::Value = serde_json::from_str(&rm_thread).unwrap();
+    assert_eq!(
+        rm_thread_json["m.read"],
+        codec.format_event(ev_thread_reply)
+    );
+    assert_eq!(
+        rm_thread_json["m.fully_read"],
+        codec.format_event(ev_thread_reply)
+    );
+    let thread_after = store.get_room(room_thread).unwrap().unwrap();
+    assert_eq!(thread_after.unread_count, 0);
+    assert!(!thread_after.is_marked_unread);
+
+    // Finding #4: Repeated `end` pagination cursor MUST error and preserve `is_marked_unread`!
+    store
+        .upsert_room(&make_room(room_stalled, "Stalled Cursor", 0, None))
+        .unwrap();
+    let stalled_res = engine.mark_room_as_read(room_stalled).await;
+    assert!(
+        matches!(
+            stalled_res,
+            Err(alkemio_domain::DomainError::Unavailable(_))
+        ),
+        "stalled pagination cursor must fail instead of treating room as empty, got {stalled_res:?}"
+    );
+    assert!(
+        store
+            .get_room(room_stalled)
+            .unwrap()
+            .unwrap()
+            .is_marked_unread,
+        "stalled pagination must preserve manual unread state"
+    );
+
+    // Finding #2: Cancelling/shutting down during an in-flight `/messages` fetch MUST abort and
+    // NEVER post `/read_markers` on the retired runtime!
+    store
+        .upsert_room(&make_room(room_cancel, "Cancelled History", 1, Some(6_000)))
+        .unwrap();
+    let eng_cancel = engine.clone();
+    let cancel_task = tokio::spawn(async move { eng_cancel.mark_room_as_read(room_cancel).await });
+    cancel_hist_entered.notified().await;
+    engine.shutdown().await.unwrap();
+    cancel_hist_release.notify_one();
+    let cancel_res = cancel_task.await.unwrap();
+    assert!(
+        matches!(cancel_res, Err(alkemio_domain::DomainError::Unavailable(_))),
+        "cancelled mark_room_as_read must return Unavailable, got {cancel_res:?}"
+    );
+    assert!(
+        !read_markers_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, _)| p.contains(&room_cancel.0.to_string())),
+        "retired runtime must never post /read_markers after cancellation"
+    );
+
+    srv.abort();
+}
