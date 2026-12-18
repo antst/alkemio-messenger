@@ -65,7 +65,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread_ts
 CREATE TABLE IF NOT EXISTS drafts (
     room_id TEXT PRIMARY KEY,
     draft_json TEXT NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    draft_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS thread_drafts (
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS thread_drafts (
     thread_root_id TEXT NOT NULL,
     text TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL,
+    draft_rev INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (room_id, thread_root_id)
 );
 
@@ -363,10 +365,10 @@ pub struct RoomReconcileCommit<'a> {
 
 /// Controls which draft row (if any) is cleared atomically inside an outbox enqueue transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutboxDraftClear<'a> {
+pub enum OutboxDraftClear {
     None,
     Scope,
-    IfMatches(&'a str),
+    IfRev(u64),
 }
 
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `alkemio-core`.
@@ -490,6 +492,13 @@ impl LocalStore {
             &conn,
             "rooms",
             "marked_unread_rev",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "drafts", "draft_rev", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(
+            &conn,
+            "thread_drafts",
+            "draft_rev",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
@@ -3073,6 +3082,19 @@ impl LocalStore {
             return Ok(None);
         };
         let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        // Reject the entire acknowledgement when the room was absent at request start or its
+        // membership generation changed (leave+rejoin or reset), before touching `m.fully_read`,
+        // receipts, or unread/highlight counts.
+        let fence_allows_clear_marked_unread = match expected_marked_unread_fence {
+            None => true,
+            Some(None) => return Ok(None),
+            Some(Some((exp_gen, exp_rev))) => {
+                if current_membership_gen != exp_gen {
+                    return Ok(None);
+                }
+                current_marked_unread_rev == exp_rev
+            }
+        };
         let new_ts = message_timestamp_on(&tx, &room_key, fully_read_event_id)?;
 
         // 1. Advance `m.fully_read` monotonically (completely independent of `m.read` receipts).
@@ -3100,14 +3122,7 @@ impl LocalStore {
         //    adoption so an unrelated uncached `m.fully_read` anchor can never delay or drop a
         //    verified local receipt.
         if let Some(receipt_id) = read_receipt_event_id {
-            let fence_allows_clear = match expected_marked_unread_fence {
-                None => true,
-                Some(None) => false,
-                Some(Some((exp_gen, exp_rev))) => {
-                    current_membership_gen == exp_gen && current_marked_unread_rev == exp_rev
-                }
-            };
-            if fence_allows_clear {
+            if fence_allows_clear_marked_unread {
                 room.is_marked_unread = false;
             }
             let receipt_ts = if receipt_id == fully_read_event_id {
@@ -4433,47 +4448,70 @@ impl LocalStore {
     /// Saves or clears a room draft, returning `Ok(true)` only when stored draft state actually
     /// changed so callers skip redundant SQLite writes and `RoomsUpdated` broadcasts on no-ops.
     pub fn save_draft(&self, draft: &Draft) -> DomainResult<bool> {
-        let conn = self.lock()?;
+        Ok(self.save_draft_with_rev(draft)?.0)
+    }
+
+    /// Saves or clears a room draft, returning `(changed, draft_rev)`.
+    /// Every non-empty persisted draft receives a strictly monotonic `draft_rev >= 1` (allocated
+    /// from `kv_meta`) that survives delete/re-insert cycles so outbox enqueue can consume the
+    /// exact submitted draft revision atomically. Empty drafts clear the row and return `(deleted > 0, 0)`.
+    pub fn save_draft_with_rev(&self, draft: &Draft) -> DomainResult<(bool, u64)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
         let room_key = draft.room_id.0.to_string();
         if draft.text.trim().is_empty()
             && draft.reply_to_message_id.is_none()
             && draft.editing_message_id.is_none()
         {
-            let deleted = conn
+            let deleted = tx
                 .execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
                 .map_err(sql_err)?;
-            return Ok(deleted > 0);
+            tx.commit().map_err(sql_err)?;
+            return Ok((deleted > 0, 0));
         }
-        let existing_raw: Option<String> = conn
+        let existing: Option<(String, i64)> = tx
             .query_row(
-                "SELECT draft_json FROM drafts WHERE room_id = ?1",
+                "SELECT draft_json, draft_rev FROM drafts WHERE room_id = ?1",
                 params![room_key],
-                |r| r.get(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()
             .map_err(sql_err)?;
-        if let Some(raw) = existing_raw
+        if let Some((raw, prev_rev)) = existing
             && let Ok(prev) = serde_json::from_str::<Draft>(&raw)
             && prev.text == draft.text
             && prev.reply_to_message_id == draft.reply_to_message_id
             && prev.thread_root_id == draft.thread_root_id
             && prev.editing_message_id == draft.editing_message_id
         {
-            return Ok(false);
+            if prev_rev > 0 {
+                return Ok((false, prev_rev as u64));
+            }
+            let rev = allocate_draft_rev(&tx)?;
+            tx.execute(
+                "UPDATE drafts SET draft_rev = ?1 WHERE room_id = ?2",
+                params![rev as i64, room_key],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+            return Ok((false, rev));
         }
+        let rev = allocate_draft_rev(&tx)?;
         let json = serde_json::to_string(draft).map_err(ser_err)?;
-        conn.execute(
+        tx.execute(
             r#"
-            INSERT INTO drafts (room_id, draft_json, updated_at_ms)
-            VALUES (?1, ?2, ?3)
+            INSERT INTO drafts (room_id, draft_json, updated_at_ms, draft_rev)
+            VALUES (?1, ?2, ?3, ?4)
             ON CONFLICT(room_id) DO UPDATE SET
                 draft_json = excluded.draft_json,
-                updated_at_ms = excluded.updated_at_ms
+                updated_at_ms = excluded.updated_at_ms,
+                draft_rev = excluded.draft_rev
             "#,
-            params![room_key, json, draft.updated_at_ms],
+            params![room_key, json, draft.updated_at_ms, rev as i64],
         )
         .map_err(sql_err)?;
-        Ok(true)
+        tx.commit().map_err(sql_err)?;
+        Ok((true, rev))
     }
 
     pub fn get_draft(&self, room_id: RoomId) -> DomainResult<Option<Draft>> {
@@ -4510,41 +4548,71 @@ impl LocalStore {
         thread_root_id: MessageId,
         text: &str,
     ) -> DomainResult<bool> {
-        let conn = self.lock()?;
+        Ok(self
+            .save_thread_draft_with_rev(room_id, thread_root_id, text)?
+            .0)
+    }
+
+    /// Saves or clears a per-thread draft keyed by `(room_id, thread_root_id)`, returning
+    /// `(changed, draft_rev)` with a strictly monotonic `draft_rev >= 1` for non-empty drafts.
+    pub fn save_thread_draft_with_rev(
+        &self,
+        room_id: RoomId,
+        thread_root_id: MessageId,
+        text: &str,
+    ) -> DomainResult<(bool, u64)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let root_key = thread_root_id.0.to_string();
         if text.trim().is_empty() {
-            let deleted = conn
+            let deleted = tx
                 .execute(
                     "DELETE FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
                     params![room_key, root_key],
                 )
                 .map_err(sql_err)?;
-            return Ok(deleted > 0);
+            tx.commit().map_err(sql_err)?;
+            return Ok((deleted > 0, 0));
         }
-        let existing: Option<String> = conn
+        let existing: Option<(String, i64)> = tx
             .query_row(
-                "SELECT text FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
+                "SELECT text, draft_rev FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
                 params![room_key, root_key],
-                |r| r.get(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()
             .map_err(sql_err)?;
-        if existing.as_deref() == Some(text) {
-            return Ok(false);
+        if let Some((prev_text, prev_rev)) = existing
+            && prev_text == text
+        {
+            if prev_rev > 0 {
+                return Ok((false, prev_rev as u64));
+            }
+            let rev = allocate_draft_rev(&tx)?;
+            tx.execute(
+                "UPDATE thread_drafts SET draft_rev = ?1 WHERE room_id = ?2 AND thread_root_id = ?3",
+                params![rev as i64, room_key, root_key],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+            return Ok((false, rev));
         }
-        conn.execute(
+        let rev = allocate_draft_rev(&tx)?;
+        tx.execute(
             r#"
-            INSERT INTO thread_drafts (room_id, thread_root_id, text, updated_at_ms)
-            VALUES (?1, ?2, ?3, ?4)
+            INSERT INTO thread_drafts (room_id, thread_root_id, text, updated_at_ms, draft_rev)
+            VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT(room_id, thread_root_id) DO UPDATE SET
                 text = excluded.text,
-                updated_at_ms = excluded.updated_at_ms
+                updated_at_ms = excluded.updated_at_ms,
+                draft_rev = excluded.draft_rev
             "#,
-            params![room_key, root_key, text, now_ms()],
+            params![room_key, root_key, text, now_ms(), rev as i64],
         )
         .map_err(sql_err)?;
-        Ok(true)
+        tx.commit().map_err(sql_err)?;
+        Ok((true, rev))
     }
 
     pub fn get_thread_draft(
@@ -4592,17 +4660,20 @@ impl LocalStore {
         } else {
             OutboxDraftClear::None
         };
-        let _ = self.enqueue_outbox_with_echo_options(item, echo, policy, None)?;
+        let _ = self.enqueue_outbox_with_echo_options(item, echo, policy, None, None)?;
         Ok(())
     }
 
     /// Extended atomic outbox enqueue supporting:
-    /// - `draft_clear`: clearing either the full scope (`Scope`), only an exact matching draft
-    ///   text (`IfMatches`, preserving newer concurrent edits), or nothing (`None`).
+    /// - `draft_clear`: clearing either the full scope (`Scope`), only an exact submitted draft
+    ///   revision (`IfRev`, preserving any newer edit even with identical text), or nothing (`None`).
     /// - `require_unredacted_source`: revalidating inside the same SQLite transaction that a
     ///   forwarded source `(room_id, message_id, expected_membership_gen)` still belongs to the
     ///   same room membership generation (rejecting source-room reset or departure) and has NOT
     ///   been redacted while media was being downloaded or staged.
+    /// - `require_target_membership_gen`: revalidating inside the same SQLite transaction that
+    ///   the destination room (`item.room_id`) still belongs to the same membership generation
+    ///   captured before an async forward fetch/download.
     ///
     /// Returns `Ok(true)` if a main-room `drafts` row was removed (so callers can broadcast
     /// `RoomsUpdated`).
@@ -4610,11 +4681,28 @@ impl LocalStore {
         &self,
         item: &OutboxItem,
         echo: &TimelineItem,
-        draft_clear: OutboxDraftClear<'_>,
+        draft_clear: OutboxDraftClear,
         require_unredacted_source: Option<(RoomId, MessageId, i64)>,
+        require_target_membership_gen: Option<i64>,
     ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
+
+        if let Some(expected_target_gen) = require_target_membership_gen {
+            let current_target_gen: Option<i64> = tx
+                .query_row(
+                    "SELECT membership_gen FROM rooms WHERE id = ?1",
+                    params![item.room_id.0.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if current_target_gen != Some(expected_target_gen) {
+                return Err(DomainError::InvalidConfig(
+                    "destination room was reset or left before forward committed".into(),
+                ));
+            }
+        }
 
         if let Some((src_room, src_msg, expected_src_gen)) = require_unredacted_source {
             let src_room_key = src_room.0.to_string();
@@ -4694,35 +4782,24 @@ impl LocalStore {
                         > 0;
                 }
             }
-            OutboxDraftClear::IfMatches(expected) if !expected.trim().is_empty() => {
+            OutboxDraftClear::IfRev(rev) if rev > 0 => {
                 if let Some(root_id) = echo.thread_root_id {
                     tx.execute(
-                        "DELETE FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2 AND text = ?3",
-                        params![item.room_id.0.to_string(), root_id.0.to_string(), expected],
+                        "DELETE FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2 AND draft_rev = ?3",
+                        params![item.room_id.0.to_string(), root_id.0.to_string(), rev as i64],
                     )
                     .map_err(sql_err)?;
                 } else {
-                    let room_key = item.room_id.0.to_string();
-                    let existing_json: Option<String> = tx
-                        .query_row(
-                            "SELECT draft_json FROM drafts WHERE room_id = ?1",
-                            params![room_key],
-                            |r| r.get(0),
+                    main_draft_cleared = tx
+                        .execute(
+                            "DELETE FROM drafts WHERE room_id = ?1 AND draft_rev = ?2",
+                            params![item.room_id.0.to_string(), rev as i64],
                         )
-                        .optional()
-                        .map_err(sql_err)?;
-                    if let Some(raw) = existing_json
-                        && let Ok(existing) = serde_json::from_str::<Draft>(&raw)
-                        && existing.text == expected
-                    {
-                        main_draft_cleared = tx
-                            .execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
-                            .map_err(sql_err)?
-                            > 0;
-                    }
+                        .map_err(sql_err)?
+                        > 0;
                 }
             }
-            OutboxDraftClear::IfMatches(_) => {}
+            OutboxDraftClear::IfRev(_) => {}
         }
 
         tx.commit().map_err(sql_err)?;
@@ -6162,6 +6239,29 @@ fn outbox_state_key(state: OutboxState) -> &'static str {
         OutboxState::Sending => "sending",
         OutboxState::Failed => "failed",
     }
+}
+
+fn allocate_draft_rev(tx: &rusqlite::Transaction<'_>) -> DomainResult<u64> {
+    let current: u64 = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'draft_rev_seq'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    let next = current.saturating_add(1);
+    tx.execute(
+        r#"
+        INSERT INTO kv_meta (key, value) VALUES ('draft_rev_seq', ?1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        "#,
+        params![next.to_string()],
+    )
+    .map_err(sql_err)?;
+    Ok(next)
 }
 
 fn allocate_membership_gen(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
@@ -11642,32 +11742,54 @@ mod tests {
             stale_ack.is_marked_unread,
             "delayed mark_read ack must not erase newer manual unread mark"
         );
-        // Leave + rejoin: old fence `(gen1, rev1)` vs recreated room at `(gen2, rev1)` -> MUST preserve!
+        // Leave + rejoin: old fence `(gen1, rev1)` vs recreated room at `(gen2, rev1)` ->
+        // Round 3 #4: MUST reject the ENTIRE acknowledgement (returning `Ok(None)` without
+        // setting `m.fully_read`, clearing `unread_count`, or clearing `is_marked_unread`)!
         store.remove_room_locally(room_id).unwrap();
-        store.upsert_room(&room).unwrap();
+        let mut rejoined_room = room.clone();
+        rejoined_room.unread_count = 3;
+        store.upsert_room(&rejoined_room).unwrap();
+        let mut tail_msg = sample_echo(room_id, msg_id, "tail");
+        tail_msg.timestamp_ms = 1_000;
+        tail_msg.send_state = SendState::Sent;
+        store.upsert_message(&tail_msg).unwrap();
         store.set_room_marked_unread(room_id, true).unwrap();
         let fence_rejoined = store.room_marked_unread_fence(room_id).unwrap();
         assert_eq!(fence_rejoined.unwrap().1, fence_after.unwrap().1);
         assert_ne!(fence_rejoined.unwrap().0, fence_after.unwrap().0);
-        let stale_rejoin_ack = store
-            .set_room_fully_read_fenced(room_id, msg_id, Some(msg_id), Some(fence_after))
-            .unwrap()
-            .unwrap();
         assert!(
-            stale_rejoin_ack.is_marked_unread,
-            "delayed mark_read from prior membership_gen must not erase unread mark after leave+rejoin"
+            store
+                .set_room_fully_read_fenced(room_id, msg_id, Some(msg_id), Some(fence_after))
+                .unwrap()
+                .is_none(),
+            "stale membership_gen ack must be rejected completely"
         );
-        // A fresh mark_read capturing `fence_rejoined` DOES clear it.
+        // Room absent at request start (`Some(None)`) must also be rejected completely.
+        assert!(
+            store
+                .set_room_fully_read_fenced(room_id, msg_id, Some(msg_id), Some(None))
+                .unwrap()
+                .is_none(),
+            "absent-at-start ack must be rejected completely"
+        );
+        let after_rejected = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_rejected.fully_read_event_id, None);
+        assert_eq!(after_rejected.unread_count, 3);
+        assert!(after_rejected.is_marked_unread);
+
+        // A fresh mark_read capturing `fence_rejoined` DOES advance & clear it.
         let fresh_ack = store
             .set_room_fully_read_fenced(room_id, msg_id, Some(msg_id), Some(fence_rejoined))
             .unwrap()
             .unwrap();
         assert!(!fresh_ack.is_marked_unread);
+        assert_eq!(fresh_ack.unread_count, 0);
 
-        // Finding #6 & Round 2 #1: `OutboxDraftClear::IfMatches` clears BOTH main `drafts`
-        // (via `draft_json`) AND `thread_drafts` when matching, preserving newer different drafts.
-        store
-            .save_draft(&Draft {
+        // Finding #6 & Round 3 #1: `OutboxDraftClear::IfRev` clears BOTH main `drafts` AND
+        // `thread_drafts` ONLY when the exact monotonic `draft_rev` matches — preserving a newer
+        // edit even if the user typed the exact same text again!
+        let (changed_main, rev_main_1) = store
+            .save_draft_with_rev(&Draft {
                 room_id,
                 text: "main attachment caption".into(),
                 reply_to_message_id: None,
@@ -11676,6 +11798,21 @@ mod tests {
                 updated_at_ms: 1_500,
             })
             .unwrap();
+        assert!(changed_main && rev_main_1 >= 1);
+        // No-op re-save returns the exact same `draft_rev` without reporting `changed == true`.
+        let (noop_main, rev_main_1_again) = store
+            .save_draft_with_rev(&Draft {
+                room_id,
+                text: "main attachment caption".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 1_550,
+            })
+            .unwrap();
+        assert!(!noop_main);
+        assert_eq!(rev_main_1_again, rev_main_1);
+
         let txn_main_ok = Uuid::new_v4();
         let echo_main_ok = sample_echo(room_id, MessageId(txn_main_ok), "main attachment caption");
         let item_main_ok = OutboxItem {
@@ -11703,23 +11840,27 @@ mod tests {
                 .enqueue_outbox_with_echo_options(
                     &item_main_ok,
                     &echo_main_ok,
-                    OutboxDraftClear::IfMatches("main attachment caption"),
+                    OutboxDraftClear::IfRev(rev_main_1),
+                    None,
                     None,
                 )
                 .unwrap()
         );
         assert_eq!(store.get_draft(room_id).unwrap(), None);
 
-        store
-            .save_draft(&Draft {
+        // Re-typing the EXACT same text allocates a strictly higher `draft_rev`; a stale
+        // `IfRev(rev_main_1)` MUST NOT delete the newer draft!
+        let (_, rev_main_2) = store
+            .save_draft_with_rev(&Draft {
                 room_id,
-                text: "newer main draft".into(),
+                text: "main attachment caption".into(),
                 reply_to_message_id: None,
                 thread_root_id: None,
                 editing_message_id: None,
                 updated_at_ms: 1_700,
             })
             .unwrap();
+        assert!(rev_main_2 > rev_main_1);
         let txn_main_keep = Uuid::new_v4();
         let echo_main_keep = sample_echo(room_id, MessageId(txn_main_keep), "old caption");
         let mut item_main_keep = item_main_ok;
@@ -11730,19 +11871,21 @@ mod tests {
                 .enqueue_outbox_with_echo_options(
                     &item_main_keep,
                     &echo_main_keep,
-                    OutboxDraftClear::IfMatches("old caption"),
+                    OutboxDraftClear::IfRev(rev_main_1),
+                    None,
                     None,
                 )
                 .unwrap()
         );
         assert_eq!(
             store.get_draft(room_id).unwrap().map(|d| d.text).as_deref(),
-            Some("newer main draft")
+            Some("main attachment caption")
         );
 
-        store
-            .save_thread_draft(room_id, root_id, "submitted caption")
+        let (changed_th, rev_th_1) = store
+            .save_thread_draft_with_rev(room_id, root_id, "submitted caption")
             .unwrap();
+        assert!(changed_th && rev_th_1 > rev_main_2);
         let txn1 = Uuid::new_v4();
         let mut echo1 = sample_echo(room_id, MessageId(txn1), "submitted caption");
         echo1.thread_root_id = Some(root_id);
@@ -11770,16 +11913,18 @@ mod tests {
             .enqueue_outbox_with_echo_options(
                 &item1,
                 &echo1,
-                OutboxDraftClear::IfMatches("submitted caption"),
+                OutboxDraftClear::IfRev(rev_th_1),
+                None,
                 None,
             )
             .unwrap();
         assert_eq!(store.get_thread_draft(room_id, root_id).unwrap(), None);
 
-        // Newer draft is preserved when `IfMatches` does not match.
-        store
-            .save_thread_draft(room_id, root_id, "newer draft")
+        // Newer thread draft (even with identical text) is preserved when `IfRev` is older.
+        let (_, rev_th_2) = store
+            .save_thread_draft_with_rev(room_id, root_id, "submitted caption")
             .unwrap();
+        assert!(rev_th_2 > rev_th_1);
         let txn2 = Uuid::new_v4();
         let mut echo2 = sample_echo(room_id, MessageId(txn2), "old caption");
         echo2.thread_root_id = Some(root_id);
@@ -11790,17 +11935,19 @@ mod tests {
             .enqueue_outbox_with_echo_options(
                 &item2,
                 &echo2,
-                OutboxDraftClear::IfMatches("old caption"),
+                OutboxDraftClear::IfRev(rev_th_1),
+                None,
                 None,
             )
             .unwrap();
         assert_eq!(
             store.get_thread_draft(room_id, root_id).unwrap().as_deref(),
-            Some("newer draft")
+            Some("submitted caption")
         );
 
-        // Finding #3 & Round 2 #6: `require_unredacted_source` rejects enqueue inside the
-        // transaction if source was tombstoned OR if source room was reset / departed!
+        // Finding #3, Round 2 #6, Round 3 #6: `require_unredacted_source` and
+        // `require_target_membership_gen` reject enqueue inside the transaction if source was
+        // tombstoned OR if either source or destination room was reset / departed!
         let src_gen = store.room_membership_gen(room_id).unwrap().unwrap();
         let redacted_src = MessageId(Uuid::new_v4());
         store.record_redactions(&[(room_id, redacted_src)]).unwrap();
@@ -11815,15 +11962,18 @@ mod tests {
                 &echo3,
                 OutboxDraftClear::None,
                 Some((room_id, redacted_src, src_gen)),
+                Some(src_gen),
             ),
             Err(DomainError::InvalidConfig(_))
         ));
-        // Unredacted source whose room was reset (bumping membership_gen) is also rejected.
+        // Unredacted source whose room was reset (bumping membership_gen) is rejected.
         let unredacted_src = MessageId(Uuid::new_v4());
         store.reset_room_conversation_cache(room_id, None).unwrap();
+        let new_gen = store.room_membership_gen(room_id).unwrap().unwrap();
+        assert_ne!(new_gen, src_gen);
         let txn4 = Uuid::new_v4();
         let echo4 = sample_echo(room_id, MessageId(txn4), "forwarded after reset");
-        let mut item4 = item1;
+        let mut item4 = item1.clone();
         item4.txn_id = txn4;
         item4.local_echo_id = MessageId(txn4);
         assert!(matches!(
@@ -11832,6 +11982,23 @@ mod tests {
                 &echo4,
                 OutboxDraftClear::None,
                 Some((room_id, unredacted_src, src_gen)),
+                Some(new_gen),
+            ),
+            Err(DomainError::InvalidConfig(_))
+        ));
+        // Valid source gen + stale destination gen is ALSO rejected.
+        let txn5 = Uuid::new_v4();
+        let echo5 = sample_echo(room_id, MessageId(txn5), "forwarded into stale dest");
+        let mut item5 = item1;
+        item5.txn_id = txn5;
+        item5.local_echo_id = MessageId(txn5);
+        assert!(matches!(
+            store.enqueue_outbox_with_echo_options(
+                &item5,
+                &echo5,
+                OutboxDraftClear::None,
+                Some((room_id, unredacted_src, new_gen)),
+                Some(src_gen),
             ),
             Err(DomainError::InvalidConfig(_))
         ));

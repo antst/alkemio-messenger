@@ -1296,7 +1296,7 @@ async fn run_two_party_steps(
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
-            clear_draft_if_matches: None,
+            clear_draft_rev: None,
         })
         .await?;
     let bob_media_item = poll_until(cfg.timeout, "bob receiving image message", || {

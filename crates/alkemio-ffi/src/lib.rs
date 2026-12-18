@@ -1162,7 +1162,7 @@ pub struct FfiSendMediaRequest {
     pub thread_root_uuid: Option<String>,
     pub mention_user_ids: Vec<String>,
     pub mention_room: bool,
-    pub clear_draft_if_matches: Option<String>,
+    pub clear_draft_rev: Option<u64>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1421,7 +1421,7 @@ impl AlkemioClient {
         reply_to_uuid: Option<String>,
         thread_root_uuid: Option<String>,
         editing_uuid: Option<String>,
-    ) -> Result<(), FfiError> {
+    ) -> Result<u64, FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         let reply_to_message_id = reply_to_uuid
             .as_deref()
@@ -1436,7 +1436,7 @@ impl AlkemioClient {
             .map(|s| parse_uuid(s, "editing_uuid").map(MessageId))
             .transpose()?;
 
-        self.engine.save_draft(&Draft {
+        let rev = self.engine.save_draft(&Draft {
             room_id,
             text,
             reply_to_message_id,
@@ -1444,7 +1444,7 @@ impl AlkemioClient {
             editing_message_id,
             updated_at_ms: now_ms(),
         })?;
-        Ok(())
+        Ok(rev)
     }
 
     pub fn get_thread_draft(
@@ -1462,12 +1462,12 @@ impl AlkemioClient {
         room_uuid: String,
         thread_root_uuid: String,
         text: String,
-    ) -> Result<(), FfiError> {
+    ) -> Result<u64, FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         let thread_root_id = MessageId(parse_uuid(&thread_root_uuid, "thread_root_uuid")?);
-        self.engine
-            .save_thread_draft(room_id, thread_root_id, &text)?;
-        Ok(())
+        Ok(self
+            .engine
+            .save_thread_draft(room_id, thread_root_id, &text)?)
     }
 
     pub fn clear_thread_draft(
@@ -1550,7 +1550,7 @@ impl AlkemioClient {
                 is_voice_note: req.is_voice_note,
                 reply_to,
                 thread_root,
-                clear_draft_if_matches: req.clear_draft_if_matches,
+                clear_draft_rev: req.clear_draft_rev,
             })
             .await?;
         Ok(item.into())

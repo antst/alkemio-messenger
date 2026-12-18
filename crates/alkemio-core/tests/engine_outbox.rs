@@ -256,7 +256,7 @@ async fn outbox_failure_marks_echo_failed_and_media_retry_reuses_uploaded_mxc() 
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
-            clear_draft_if_matches: None,
+            clear_draft_rev: None,
         })
         .await
         .unwrap();
@@ -17211,7 +17211,7 @@ async fn media_upload_503_is_never_auto_retried_while_post_upload_send_503_retri
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
-            clear_draft_if_matches: None,
+            clear_draft_rev: None,
         })
         .await
         .unwrap();
@@ -17247,7 +17247,7 @@ async fn media_upload_503_is_never_auto_retried_while_post_upload_send_503_retri
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
-            clear_draft_if_matches: None,
+            clear_draft_rev: None,
         })
         .await
         .unwrap();
@@ -18430,7 +18430,7 @@ async fn wp_m3b_media_transfer_progress_and_cancellation() {
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
-            clear_draft_if_matches: None,
+            clear_draft_rev: None,
         })
         .await
         .unwrap();
@@ -18510,7 +18510,7 @@ async fn wp_m3b_media_transfer_progress_and_cancellation() {
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
-            clear_draft_if_matches: None,
+            clear_draft_rev: None,
         })
         .await
         .unwrap();
@@ -19266,14 +19266,16 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
         "delayed mark_read ack must preserve newer manual unread mark"
     );
 
-    // Finding #6: Thread attachment enqueue with `clear_draft_if_matches` atomically clears the
-    // matching thread draft while preserving a newer different draft.
+    // Finding #6 & Round 3 #1: Thread attachment enqueue with `clear_draft_rev` atomically
+    // clears ONLY that exact persisted `draft_rev` while preserving any newer edit (even with
+    // identical text!).
     let root_id = MessageId(Uuid::new_v4());
     let local_bin = dir.path().join("att.png");
     std::fs::write(&local_bin, &*img_bytes).unwrap();
-    engine
+    let th_rev1 = engine
         .save_thread_draft(room_a, root_id, "submitted thread caption")
         .unwrap();
+    assert!(th_rev1 >= 1);
     engine
         .enqueue_media_message(EnqueueMediaRequest {
             room_id: room_a,
@@ -19288,15 +19290,16 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             is_voice_note: false,
             reply_to: None,
             thread_root: Some(root_id),
-            clear_draft_if_matches: Some("submitted thread caption".into()),
+            clear_draft_rev: Some(th_rev1),
         })
         .await
         .unwrap();
     assert_eq!(engine.get_thread_draft(room_a, root_id).unwrap(), None);
 
-    engine
-        .save_thread_draft(room_a, root_id, "newer thread draft")
+    let th_rev2 = engine
+        .save_thread_draft(room_a, root_id, "submitted thread caption")
         .unwrap();
+    assert!(th_rev2 > th_rev1);
     engine
         .enqueue_media_message(EnqueueMediaRequest {
             room_id: room_a,
@@ -19311,19 +19314,18 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             is_voice_note: false,
             reply_to: None,
             thread_root: Some(root_id),
-            clear_draft_if_matches: Some("retried old caption".into()),
+            clear_draft_rev: Some(th_rev1),
         })
         .await
         .unwrap();
     assert_eq!(
         engine.get_thread_draft(room_a, root_id).unwrap().as_deref(),
-        Some("newer thread draft")
+        Some("submitted thread caption")
     );
 
-    // Round 2 #1: Main-composer attachment with caption + `clear_draft_if_matches` MUST succeed
-    // (parsing `draft_json` rather than querying a nonexistent `text` column) and clear ONLY the
-    // matching main draft while preserving a newer different main draft.
-    engine
+    // Round 2 #1 & Round 3 #1: Main-composer attachment with caption + `clear_draft_rev`
+    // atomically consumes ONLY the exact `draft_rev`, preserving newer edits even with identical text.
+    let main_rev1 = engine
         .save_draft(&alkemio_domain::Draft {
             room_id: room_a,
             text: "main attachment caption".into(),
@@ -19333,6 +19335,7 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             updated_at_ms: 2_000,
         })
         .unwrap();
+    assert!(main_rev1 > th_rev2);
     engine
         .enqueue_media_message(EnqueueMediaRequest {
             room_id: room_a,
@@ -19347,22 +19350,23 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
-            clear_draft_if_matches: Some("main attachment caption".into()),
+            clear_draft_rev: Some(main_rev1),
         })
         .await
         .unwrap();
     assert_eq!(engine.get_draft(room_a).unwrap(), None);
 
-    engine
+    let main_rev2 = engine
         .save_draft(&alkemio_domain::Draft {
             room_id: room_a,
-            text: "newer main draft".into(),
+            text: "main attachment caption".into(),
             reply_to_message_id: None,
             thread_root_id: None,
             editing_message_id: None,
             updated_at_ms: 2_100,
         })
         .unwrap();
+    assert!(main_rev2 > main_rev1);
     engine
         .enqueue_media_message(EnqueueMediaRequest {
             room_id: room_a,
@@ -19377,17 +19381,18 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             is_voice_note: false,
             reply_to: None,
             thread_root: None,
-            clear_draft_if_matches: Some("older main caption".into()),
+            clear_draft_rev: Some(main_rev1),
         })
         .await
         .unwrap();
     assert_eq!(
         engine.get_draft(room_a).unwrap().map(|d| d.text).as_deref(),
-        Some("newer main draft")
+        Some("main attachment caption")
     );
 
-    // Round 2 #6: Media forward paused mid-download when the source room is RESET (bumping
-    // `membership_gen`) MUST fail at outbox commit with InvalidConfig and enqueue 0 rows in room_b.
+    // Round 2 #6 & Round 3 #6: Media forward paused mid-download when EITHER the source room OR
+    // the destination room is reset (bumping `membership_gen`) MUST fail at outbox commit with
+    // InvalidConfig and enqueue 0 rows in `room_b`.
     let reset_img_msg = MessageId(Uuid::new_v4());
     let reset_img_mxc = format!("mxc://alkem.io/{}", Uuid::new_v4());
     store
@@ -19426,10 +19431,66 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             send_state: alkemio_domain::SendState::Sent,
         })
         .unwrap();
+    // 6a. Destination room (`room_b`) reset mid-download:
+    let eng_fwd_dest = engine.clone();
+    let fwd_dest_task = tokio::spawn(async move {
+        eng_fwd_dest
+            .forward_message(room_a, reset_img_msg, room_b)
+            .await
+    });
+    dl_entered.notified().await;
+    store.reset_room_conversation_cache(room_b, None).unwrap();
+    dl_release.notify_one();
+    let fwd_dest_res = fwd_dest_task.await.unwrap();
+    assert!(
+        matches!(
+            fwd_dest_res,
+            Err(alkemio_domain::DomainError::InvalidConfig(_))
+        ),
+        "forward whose destination room was reset mid-download must fail with InvalidConfig, got {fwd_dest_res:?}"
+    );
+    assert!(store.list_outbox_for_room(room_b).unwrap().is_empty());
+    assert!(engine.cached_timeline(room_b, None, 20).unwrap().is_empty());
+
+    // 6b. Source room (`room_a`) reset mid-download (fresh uncached mxc):
+    let src_reset_msg = MessageId(Uuid::new_v4());
+    let src_reset_mxc = format!("mxc://alkem.io/{}", Uuid::new_v4());
+    store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: src_reset_msg,
+            matrix_event_id: codec.format_event(src_reset_msg),
+            room_id: room_a,
+            sender_id: peer_id,
+            sender_name: Some("Peer".into()),
+            sender_avatar_mxc: None,
+            sender_avatar_monogram: "P".into(),
+            sender_avatar_color_index: 0,
+            timestamp_ms: 2_600,
+            content: alkemio_domain::MessageContent::Image {
+                caption: None,
+                media: alkemio_domain::MediaAttachment {
+                    mxc_uri: src_reset_mxc,
+                    filename: Some("src-reset.png".into()),
+                    mime_type: Some("image/png".into()),
+                    size_bytes: Some(img_bytes.len() as u64),
+                    width: None,
+                    height: None,
+                    duration_ms: None,
+                    thumbnail_mxc_uri: None,
+                },
+            },
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
     let eng_fwd_reset = engine.clone();
     let fwd_reset_task = tokio::spawn(async move {
         eng_fwd_reset
-            .forward_message(room_a, reset_img_msg, room_b)
+            .forward_message(room_a, src_reset_msg, room_b)
             .await
     });
     dl_entered.notified().await;

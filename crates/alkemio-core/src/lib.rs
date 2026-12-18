@@ -99,10 +99,11 @@ pub struct EnqueueMediaRequest {
     pub is_voice_note: bool,
     pub reply_to: Option<MessageId>,
     pub thread_root: Option<MessageId>,
-    /// When set, atomically deletes the matching room or thread draft (`WHERE text = ?`) inside
-    /// the same SQLite transaction as the outbox/echo insert, preserving any newer concurrent
-    /// draft edits and leaving forwarding destinations untouched when `None`.
-    pub clear_draft_if_matches: Option<String>,
+    /// When set (`rev >= 1`), atomically deletes ONLY that exact persisted `draft_rev` from
+    /// `drafts` or `thread_drafts` inside the same SQLite transaction as the outbox/echo insert,
+    /// preserving any newer concurrent draft edit (even with identical text) and leaving
+    /// forwarding destinations untouched when `None`.
+    pub clear_draft_rev: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2882,14 +2883,13 @@ impl MessengerEngine {
         self.require_store()?.get_draft(room_id)
     }
 
-    pub fn save_draft(&self, draft: &Draft) -> DomainResult<()> {
+    pub fn save_draft(&self, draft: &Draft) -> DomainResult<u64> {
         let store = self.require_store()?;
-        if store.save_draft(draft)?
-            && let Ok(rooms) = store.list_conversations(&ChatFilter::All, false)
-        {
+        let (changed, rev) = store.save_draft_with_rev(draft)?;
+        if changed && let Ok(rooms) = store.list_conversations(&ChatFilter::All, false) {
             let _ = self.events.send(CoreEvent::RoomsUpdated(rooms));
         }
-        Ok(())
+        Ok(rev)
     }
 
     pub fn clear_draft(&self, room_id: RoomId) -> DomainResult<()> {
@@ -2916,10 +2916,10 @@ impl MessengerEngine {
         room_id: RoomId,
         thread_root_id: MessageId,
         text: &str,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<u64> {
         let store = self.require_store()?;
-        let _ = store.save_thread_draft(room_id, thread_root_id, text)?;
-        Ok(())
+        let (_, rev) = store.save_thread_draft_with_rev(room_id, thread_root_id, text)?;
+        Ok(rev)
     }
 
     pub fn clear_thread_draft(
@@ -2950,6 +2950,7 @@ impl MessengerEngine {
             thread_root,
             OutboxDraftClear::Scope,
             None,
+            None,
         )
     }
 
@@ -2961,8 +2962,9 @@ impl MessengerEngine {
         mut body: MessageBody,
         reply_to: Option<MessageId>,
         thread_root: Option<MessageId>,
-        draft_clear: OutboxDraftClear<'_>,
+        draft_clear: OutboxDraftClear,
         require_unredacted_source: Option<(RoomId, MessageId, i64)>,
+        require_target_membership_gen: Option<i64>,
     ) -> DomainResult<OutboxItem> {
         if body.html.is_none() {
             body.html = format_message_markdown(&body.plain);
@@ -3016,6 +3018,7 @@ impl MessengerEngine {
             &echo,
             draft_clear,
             require_unredacted_source,
+            require_target_membership_gen,
         )?;
 
         if main_draft_cleared
@@ -3035,7 +3038,7 @@ impl MessengerEngine {
         req: EnqueueMediaRequest,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
-        self.enqueue_media_message_on(&rt, req, None).await
+        self.enqueue_media_message_on(&rt, req, None, None).await
     }
 
     async fn enqueue_media_message_on(
@@ -3043,6 +3046,7 @@ impl MessengerEngine {
         rt: &Arc<ActiveRuntime>,
         req: EnqueueMediaRequest,
         require_unredacted_source: Option<(RoomId, MessageId, i64)>,
+        require_target_membership_gen: Option<i64>,
     ) -> DomainResult<OutboxItem> {
         let now = now_ms();
         let txn_id = Uuid::new_v4();
@@ -3054,7 +3058,7 @@ impl MessengerEngine {
         let store_clone = rt.store.clone();
         let actor_id = rt.actor_id;
         let room_id = req.room_id;
-        let clear_draft_if_matches = req.clear_draft_if_matches;
+        let clear_draft_rev = req.clear_draft_rev;
         let (item, main_draft_cleared) =
             tokio::task::spawn_blocking(move || -> DomainResult<(OutboxItem, bool)> {
                 let _file_lock = store_clone.lock_outbox_media()?;
@@ -3123,15 +3127,16 @@ impl MessengerEngine {
                     created_at_ms: now,
                 };
 
-                let draft_policy = match clear_draft_if_matches.as_deref() {
-                    Some(expected) => OutboxDraftClear::IfMatches(expected),
-                    None => OutboxDraftClear::None,
+                let draft_policy = match clear_draft_rev {
+                    Some(rev) if rev > 0 => OutboxDraftClear::IfRev(rev),
+                    _ => OutboxDraftClear::None,
                 };
                 match store_clone.enqueue_outbox_with_echo_options(
                     &item,
                     &echo,
                     draft_policy,
                     require_unredacted_source,
+                    require_target_membership_gen,
                 ) {
                     Ok(cleared) => Ok((item, cleared)),
                     Err(err) => {
@@ -3175,7 +3180,14 @@ impl MessengerEngine {
             .ok_or_else(|| {
                 DomainError::NotFound(format!("source room {} not found", source_room_id.0))
             })?;
+        let target_gen = rt
+            .store
+            .room_membership_gen(target_room_id)?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("destination room {} not found", target_room_id.0))
+            })?;
         let source_ref = Some((source_room_id, message_id, source_gen));
+        let target_gen_fence = Some(target_gen);
         if rt.store.is_event_redacted(source_room_id, message_id)? {
             return Err(DomainError::InvalidConfig(
                 "cannot forward redacted or call events".into(),
@@ -3212,12 +3224,14 @@ impl MessengerEngine {
                     None,
                     OutboxDraftClear::None,
                     source_ref,
+                    target_gen_fence,
                 )
             }
             MessageContent::Image { caption, media } => {
                 self.forward_media_on(
                     &rt,
                     source_ref,
+                    target_gen_fence,
                     target_room_id,
                     media,
                     caption,
@@ -3230,6 +3244,7 @@ impl MessengerEngine {
                 self.forward_media_on(
                     &rt,
                     source_ref,
+                    target_gen_fence,
                     target_room_id,
                     media,
                     caption,
@@ -3246,6 +3261,7 @@ impl MessengerEngine {
                 self.forward_media_on(
                     &rt,
                     source_ref,
+                    target_gen_fence,
                     target_room_id,
                     media,
                     caption,
@@ -3258,6 +3274,7 @@ impl MessengerEngine {
                 self.forward_media_on(
                     &rt,
                     source_ref,
+                    target_gen_fence,
                     target_room_id,
                     media,
                     caption,
@@ -3277,6 +3294,7 @@ impl MessengerEngine {
         &self,
         rt: &Arc<ActiveRuntime>,
         source_ref: Option<(RoomId, MessageId, i64)>,
+        target_gen_fence: Option<i64>,
         target_room_id: RoomId,
         media: MediaAttachment,
         mut caption: Option<MessageBody>,
@@ -3309,9 +3327,10 @@ impl MessengerEngine {
                 is_voice_note,
                 reply_to: None,
                 thread_root: None,
-                clear_draft_if_matches: None,
+                clear_draft_rev: None,
             },
             source_ref,
+            target_gen_fence,
         )
         .await
     }
