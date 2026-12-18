@@ -8206,7 +8206,13 @@ final class MessengerStoreTests: XCTestCase {
         // and leading echo confirmations (`[echo, A, B] -> [confirmed, A, B]`) return `[]`, while
         // `[echo, A, B] -> [older, A, B]` returns `["older"]`, `[echo] -> [older, confirmed]`
         // returns `["older"]`, and `[pinned, A, B] -> [pinned, older, A, B]` returns `["older"]`.
-        let makeRow: (String, Int64, FfiSendState, String?) -> FfiTimelineItem = { id, ts, state, echoId in
+        func makeRow(
+            _ id: String,
+            _ ts: Int64,
+            _ state: FfiSendState,
+            _ echoId: String?,
+            serverTsObserved: Bool? = nil
+        ) -> FfiTimelineItem {
             FfiTimelineItem(
                 id: id,
                 matrixEventId: "$\(id)",
@@ -8233,7 +8239,8 @@ final class MessengerStoreTests: XCTestCase {
                 threadReplyCount: 0,
                 reactions: [],
                 sendState: state,
-                localEchoId: echoId
+                localEchoId: echoId,
+                serverTsObserved: serverTsObserved ?? (state == .sent)
             )
         }
         let rowA = makeRow("A", 100, .sent, nil)
@@ -8288,8 +8295,10 @@ final class MessengerStoreTests: XCTestCase {
             ["older"]
         )
 
-        // Round 53: Pagination anchors are restricted strictly to server-confirmed `.sent` rows
-        // (never ephemeral `.localEcho` or `.failed` rows).
+        // Round 53/54 Finding #1: Pagination anchors are restricted strictly to server-confirmed
+        // `.sent` rows with `serverTsObserved == true` (never `.localEcho`, `.failed`, or
+        // client-clock promoted `.sent` rows before server sync observes `origin_server_ts`).
+        let rowPromotedClientClock = makeRow("promoted-client-clock", 350, .sent, "echo-promoted", serverTsObserved: false)
         let rowFailed = FfiTimelineItem(
             id: "failed-row",
             matrixEventId: "",
@@ -8314,7 +8323,11 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertTrue(
             DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowOlder),
-            "Server-confirmed .sent row must be eligible as a pagination anchor"
+            "Server-confirmed .sent row with observed server timestamp must be eligible as a pagination anchor"
+        )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowPromotedClientClock),
+            "Client-clock promoted .sent row (serverTsObserved == false) must NOT be eligible as a pagination anchor"
         )
         XCTAssertFalse(
             DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowLocalEcho),
@@ -8323,6 +8336,53 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertFalse(
             DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowFailed),
             ".failed row must NOT be eligible as a pagination anchor"
+        )
+
+        // Round 54 Finding #2: `.prependBoundary` targets `rowBottomAnchorId(newestPrependedRowId)`
+        // at exact 0.0pt boundary offset when zero server-observed `.sent` rows are visible.
+        let boundaryTarget = DeferredScrollAdjustmentGuard.resolvePrependBoundaryTarget(
+            newestPrependedRowId: "newest-prepended",
+            boundaryMinY: 121,
+            viewportHeight: 601
+        )
+        XCTAssertEqual(
+            boundaryTarget.scrollTargetId,
+            DeferredScrollAdjustmentGuard.rowBottomAnchorId("newest-prepended")
+        )
+        XCTAssertEqual(boundaryTarget.anchorUnitY, 120.0 / 600.0, accuracy: 0.0001)
+        XCTAssertEqual(boundaryTarget.expectedMinY, 120.0, accuracy: 0.0001)
+
+        // Round 54 Finding #3: Observed native scroll offset changes ignore an event-first prepend
+        // (where `contentHeight` changes) and detect a subsequent VoiceOver/accessibility scroll
+        // (where `contentHeight` stays stable and `offsetY` moves by > 1pt).
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
+                isObservingPaginationScroll: false,
+                previousOffsetY: 100,
+                currentOffsetY: 240,
+                previousContentHeight: 1000,
+                currentContentHeight: 1000
+            )
+        )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
+                isObservingPaginationScroll: true,
+                previousOffsetY: 100,
+                currentOffsetY: 320,
+                previousContentHeight: 1000,
+                currentContentHeight: 1500
+            ),
+            "Event-first prepend changes content height and must NOT false-cancel pagination restore"
+        )
+        XCTAssertTrue(
+            DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
+                isObservingPaginationScroll: true,
+                previousOffsetY: 320,
+                currentOffsetY: 480,
+                previousContentHeight: 1500,
+                currentContentHeight: 1500
+            ),
+            "VoiceOver/accessibility scroll after prepend (stable content height, offset changed) MUST cancel pagination restore"
         )
 
         // Round 46/47/48: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
@@ -8369,6 +8429,7 @@ final class MessengerStoreTests: XCTestCase {
             "hydrateRoomHistory must increment paginationRestoreGeneration ONCE when THIS request's rows prepended"
         )
         XCTAssertEqual(editsOnlyRestoreToken?.qualifyingRowIds, ["extra-older-r46"])
+        XCTAssertEqual(editsOnlyRestoreToken?.newestPrependedRowId, "extra-older-r46")
         XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEditsOnly + 1)
 
         // Round 46/47 Finding #2: Page with displayable `page.items` but empty `persistedMainItemIds: []`
@@ -9205,7 +9266,8 @@ private extension FfiTimelineItem {
             threadReplyCount: threadReplyCount,
             reactions: reactions,
             sendState: sendState,
-            localEchoId: nil
+            localEchoId: nil,
+            serverTsObserved: sendState == .sent
         )
     }
 
@@ -9262,7 +9324,8 @@ private extension FfiTimelineItem {
             threadReplyCount: threadReplyCount,
             reactions: reactions,
             sendState: sendState,
-            localEchoId: nil
+            localEchoId: nil,
+            serverTsObserved: sendState == .sent
         )
     }
 }
