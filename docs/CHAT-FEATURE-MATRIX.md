@@ -83,7 +83,7 @@ Legend:
 | 5.10 | **Scroll-to-bottom floating pill (`↓ N new`) + unread divider ("New Messages")** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): Telegram-exact upper-third (`y: 0.25`) `"Unread Messages"` divider, instant snap (zero scroll-through), non-eager `markRead`, floating `↓ N` button, causally sound `m.fully_read` / `m.read` tracking |
 | 5.11 | **Infinite scroll-up pagination with scroll-position preservation** | P0 | **Done** | **Partial** | Manual "Load older" button exists; upgrade to seamless automatic pagination without jump |
 | 5.12 | **Sender avatar & name click -> rich GraphQL Actor Profile sheet** | P0 | **Done** | **Done** | ADR-0007 User / Organization / VC Agent profiles + own-profile editing |
-| 5.13 | **Virtual Contributor (AI Agent) badge & reset conversation** | P1 | **Done** | **In Progress** | WP-M3: `actor_profiles.actor_kind` VC detection (`is_virtual_contributor`, `can_reset_conversation`) + generation-fenced local cache clear on `reset_virtual_contributor_conversation`; wiring Apple UI |
+| 5.13 | **Virtual Contributor (AI Agent) badge & reset conversation** | P1 | **Done** | **Done** | Shipped in WP-M3 (`1a98657`): `actor_profiles.actor_kind` VC detection (`is_virtual_contributor`, `can_reset_conversation`), server-observed provenance reset cutoff & generation-fenced local cache clear + Apple AI badge & reset dialog |
 
 ---
 
@@ -99,7 +99,7 @@ Legend:
 | 6.6 | **Live typing indicator in chat list row & timeline header** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): live `"typing…"` indicator in chat row & timeline header |
 | 6.7 | **Read receipts (`✓` sent / `✓✓` read) & presence dots** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): outgoing `✓` / `✓✓` peer read checkmarks over `m.read` receipts + presence indicators |
 | 6.8 | In-room search + global Quick Switcher (`⌘K`) | P0 | **Done** | **Done** | Jump-to-message with highlight |
-| 6.9 | **Create DM / Group chat + Room moderation (rename, avatar, invite, kick, ban/unban, Admin/Member roles)** | P1 | **Done** | **In Progress** | WP-M3: real `RoomCapabilities` from `m.room.power_levels`, `set_room_avatar`/`set_room_avatar_from_file`, `list_banned_members`, `unban_member`, local cache sync on rename/avatar/leave; wiring Apple Room Info UI |
+| 6.9 | **Create DM / Group chat + Room moderation (rename, avatar, invite, kick, ban/unban, Admin/Member roles)** | P1 | **Done** | **Done** | Shipped in WP-M3 (`1a98657`): real `RoomCapabilities` from `m.room.power_levels`, `set_room_avatar`/`set_room_avatar_from_file`, `list_banned_members`, `unban_member`, local cache sync on rename/avatar/leave, capability-gated Apple Room Info moderation UI |
 | 6.10 | **Desktop notifications (macOS `UNUserNotificationCenter`) + Dock unread badge** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): `MacNotificationCoordinator` with per-account isolation, click-to-room routing, and unmuted Dock badge sync |
 | 6.11 | **Standard macOS app/window lifecycle** (close window keeps app alive, Dock reopen & deminiaturize) | P0 | N/A | **Done** | Shipped in `53f63a2` |
 | 6.12 | **2-Messenger Live E2E Verification Suite** | P0 | **Done** | N/A | `alkemio e2e-two-party` + `live_two_party_messenger_e2e` verified 13/13 steps PASS (1.84s, 77ms first sync) against live `alkem-io/server-go` `develop` (`1b8768b`), catching & fixing unbundled `/messages` `m.replace` edits |
@@ -110,7 +110,7 @@ Legend:
 
 | # | Capability | Priority | Rust Core | macOS UI | Notes / Target Behavior |
 |---|---|---|---|---|---|
-| 7.1 | LiveKit audio/video calls (`prepare_call_join`, heartbeat, hangup, active-call sync, ring/decline) | P1 | **Done** | **In Progress** | WP-M3: Sliding Sync `org.matrix.msc3401.call.member` participant tracking + `MSC4075`/`MSC4310` ring/decline signaling wired in Rust; integrating native LiveKit Swift SDK + active call UI |
+| 7.1 | LiveKit audio/video calls + Teams-style screen sharing (`prepare_call_join`, heartbeat, hangup, active-call sync, ring/decline) | P1 | **Done** | **Done** | Shipped in WP-M3 (`1a98657`): Sliding Sync `ActiveCallMembership` tracking, `MSC4075`/`MSC4310` ring/decline signaling, LiveKit Swift SDK `2.21.0` `CallTransport` with Teams-style `ScreenCaptureKit` display/window/system-audio picker, Sharp Text / Smooth Video presets, live source switching, and `CallStageView` |
 | 7.2 | Native APNs / FCM push registration & deep links | P1 | **Core Only** | **Missing** | Release gated on `server-go#264`, `#265`, `#270` |
 
 ---
@@ -129,4 +129,5 @@ Legend:
    - Telegram-exact upper-third (`y: 0.25`) `"Unread Messages"` divider + instant open positioning + floating `↓ N` button, causally sound `m.fully_read` / `m.read` separation, quote-click jump, `↑` edit-last-message, `Esc` cancel, message delete confirmation, live typing indicator in chat row/header, `✓✓` read checkmarks, local per-room mute toggle.
 4. **2-Messenger Live E2E Verification** — **DONE**: verified 13/13 two-party steps (1.84s, 77ms first sync) + 8/8 single-party OIDC/refresh steps against live `alkem-io/server-go` `develop` (`1b8768b`), catching & fixing unbundled `/messages` `m.replace` edit folding.
 5. **WP-M2f — Prod Polish, Avatars, Mentions & Reliability** — **DONE (`ea0a85e`)**: Rust-owned DM avatars & monograms, `actor_profiles` sender/reply hydration, ADR-0011 cancellable non-blocking outbox retries + HTML error summarization, `list_message_reactions` reactor popover, `@` mentions (`server-go#232`), unnamed dynamic groups.
-6. **Now — WP-M3 (LiveKit Calls, Room Moderation UI & Virtual Contributor Badge/Reset)**, followed immediately by the **In-Chat P0/P1 Polish Pack** (`1.4`, `2.5`, `2.6`, `3.3`, `5.3`, `5.6`, `5.7`, `5.11`, `6.5`).
+6. **WP-M3 — LiveKit Calls, Teams-Style Screen Sharing, Room Moderation UI & Virtual Contributor Badge/Reset** — **DONE (`1a98657`)**: MatrixRTC `ActiveCallMembership` sync & `MSC4075`/`MSC4310` ring/decline signaling, LiveKit Swift SDK `2.21.0` calls + Teams-style `ScreenCaptureKit` display/window/system-audio screen sharing, capability-gated Room Info moderation (rename, avatar, invite, kick, ban/unban, Admin/Member roles), VC badge & generation-fenced conversation reset.
+7. **Now — WP-M3b (In-Chat P0/P1 Polish Pack)**: persistent per-thread drafts (`1.4`), upload/download progress & cancel (`2.5`), inline video/audio playback (`2.6`), URL Copy/Open context menu (`3.3`), double-click to reply (`5.3`), Copy Message + smooth rich-block selection (`5.6`), forward message (`5.7`), seamless automatic infinite scroll-up pagination without jump (`5.11`), and mark chat as unread/read (`6.5`).
