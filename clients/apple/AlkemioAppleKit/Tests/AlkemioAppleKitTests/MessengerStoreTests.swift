@@ -7425,44 +7425,20 @@ final class MessengerStoreTests: XCTestCase {
             currentViewportHeight: 600
         ))
 
-        // Round 33/34/35 Finding #1 & #3: Unmeasured anchor (`capturedRowHeight == 0`) adopts its
-        // pre-prepend measured frame ONLY when `framePrependGeneration == startPrependGeneration`
-        // and before any intermediate prepend (never mixing post-prepend frames with synthetic 0).
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
-            capturedRowHeight: 0,
-            measuredRowHeight: 600,
-            appliedIntermediatePrepend: false,
-            framePrependGeneration: 4,
-            startPrependGeneration: 4
+        // Round 36 Finding #2: `hasHeightRestoreSettled` disarms `pendingHeightRestore` once the
+        // post-prepend restore settles within 4pt of `desiredMinY`, while staying armed while displaced.
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+            measuredMinY: -64.0,
+            desiredMinY: -64.0
         ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
-            capturedRowHeight: 0,
-            measuredRowHeight: 600,
-            appliedIntermediatePrepend: false,
-            framePrependGeneration: 5,
-            startPrependGeneration: 4
-        ), "Never adopt a post-prepend frame into an unmeasured anchor")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
-            capturedRowHeight: 0,
-            measuredRowHeight: 600,
-            appliedIntermediatePrepend: true,
-            framePrependGeneration: 4,
-            startPrependGeneration: 4
-        ), "Never adopt displaced post-prepend minY into an unmeasured anchor")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
-            capturedRowHeight: 600,
-            measuredRowHeight: 632,
-            appliedIntermediatePrepend: false,
-            framePrependGeneration: 4,
-            startPrependGeneration: 4
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+            measuredMinY: -61.5,
+            desiredMinY: -64.0
         ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
-            capturedRowHeight: 0,
-            measuredRowHeight: 0,
-            appliedIntermediatePrepend: false,
-            framePrependGeneration: 4,
-            startPrependGeneration: 4
-        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
+            measuredMinY: 180.0,
+            desiredMinY: -64.0
+        ), "Displaced post-prepend frame must keep pendingHeightRestore armed until settled")
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
