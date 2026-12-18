@@ -2152,10 +2152,9 @@ public final class MessengerStore {
             }
             let currentRev = roomDraftRevisions[roomId] ?? 0
             // Identify the EXACT attachment owning the currently restored composer caption (if any),
-            // so an unrelated overlapping failed send prepended ahead of it can NEVER consume its draft.
-            let draftOwnerId: UUID? = draftAttachments.isEmpty
-                ? failedBatch.first(where: { $0.preservedRestoredDraftRev == currentRev })?.id
-                : nil
+            // independently of whether fresh `draftAttachments` were staged in the meantime, so B
+            // still consumes its own restored caption instead of leaving it behind for C.
+            let draftOwnerId: UUID? = failedBatch.first(where: { $0.preservedRestoredDraftRev == currentRev })?.id
             let consumeRestoredDraft = draftOwnerId != nil
             var postClearRetryRev: UInt64?
             var retryOwnerClearDraftRev: UInt64 = 0
@@ -2955,9 +2954,7 @@ public final class MessengerStore {
                 stagedAttachmentsByRoom[scopeKey] = draftAttachments
             }
             let currentRev = threadDraftRevisions[draftKey] ?? 0
-            let draftOwnerId: UUID? = draftAttachments.isEmpty
-                ? failedBatch.first(where: { $0.preservedRestoredDraftRev == currentRev })?.id
-                : nil
+            let draftOwnerId: UUID? = failedBatch.first(where: { $0.preservedRestoredDraftRev == currentRev })?.id
             let consumeRestoredDraft = draftOwnerId != nil
             var postClearRetryRev: UInt64?
             var retryOwnerClearDraftRev: UInt64 = 0

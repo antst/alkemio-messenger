@@ -7459,11 +7459,74 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockClient.sentMediaRequests[1].filename, fileB.lastPathComponent)
         XCTAssertEqual(mockClient.sentMediaRequests[1].clearDraftRev, expectedBDraftRev, "Only owning attachment B may consume its restored draft")
 
-        // Round 12 Finding #5: Pre-`scrollTo(.top)` prepend frames where the anchor was pushed down
-        // must NOT satisfy `hasSettledAtTopAlignment`, while post-`scrollTo(.top)` frames do.
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(currentAnchorMinY: 500.0, desiredMinY: 120.0))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(currentAnchorMinY: 12.0, desiredMinY: 120.0))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(currentAnchorMinY: 0.0, desiredMinY: -60.0))
+        // Round 13 Finding #2: B fails & restores caption -> user stages C WITHOUT editing caption
+        // -> retrying sends ONLY B with B's `clearDraftRev`, clears editor & leaves C staged cleanly!
+        mockClient.sentMediaRequests.removeAll()
+        let fileB2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r13-B-\(UUID().uuidString).txt")
+        let fileC = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-r13-C-\(UUID().uuidString).txt")
+        try Data("B2".utf8).write(to: fileB2)
+        try Data("C".utf8).write(to: fileC)
+        defer {
+            try? FileManager.default.removeItem(at: fileB2)
+            try? FileManager.default.removeItem(at: fileC)
+        }
+        store.onComposerTextChanged("Caption for B only")
+        store.stagePastedAttachments([PastedAttachment(url: fileB2, isTemporary: true)], targetRoomId: "room-a")
+        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        await store.submitComposerMessage()
+        mockClient.sendMediaError = nil
+        let expectedB2DraftRev = try XCTUnwrap(mockClient.savedDraftRevs["room-a"])
+        XCTAssertEqual(store.composerText, "Caption for B only")
+
+        // Stage file C without editing the restored caption:
+        store.stagePastedAttachments([PastedAttachment(url: fileC, isTemporary: true)], targetRoomId: "room-a")
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].filename, fileB2.lastPathComponent)
+        XCTAssertEqual(mockClient.sentMediaRequests[0].clearDraftRev, expectedB2DraftRev, "B must still consume its own restored caption even when C is staged")
+        XCTAssertEqual(store.composerText, "", "Editor must be cleared after B consumes its restored caption")
+        XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 1)
+        XCTAssertEqual(store.stagedAttachments(roomId: "room-a")[0].filename, fileC.lastPathComponent)
+
+        // Round 13 Finding #3 & #4: `hasSettledAtTopAlignment` rejects pre-scrollTo frames AND
+        // negative clipped rows (`-20`), and `shouldBeginPaginationRestore` cancels even the initial
+        // `scrollTo` if the user scrolled via wheel/trackpad during the pagination fetch.
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: false, currentAnchorMinY: 0.0))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: true, currentAnchorMinY: -20.0))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: true, currentAnchorMinY: 500.0))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: true, currentAnchorMinY: 0.0))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: true, currentAnchorMinY: 12.0))
+
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
+            startViewportIntentGeneration: 3,
+            currentViewportIntentGeneration: 3,
+            startUserScrollGeneration: 5,
+            currentUserScrollGeneration: 5,
+            isUserActivelyScrolling: false
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
+            startViewportIntentGeneration: 3,
+            currentViewportIntentGeneration: 3,
+            startUserScrollGeneration: 5,
+            currentUserScrollGeneration: 6,
+            isUserActivelyScrolling: false
+        ), "Wheel scroll during pagination fetch must cancel initial scrollTo restoration")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
+            startViewportIntentGeneration: 3,
+            currentViewportIntentGeneration: 4,
+            startUserScrollGeneration: 5,
+            currentUserScrollGeneration: 5,
+            isUserActivelyScrolling: false
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
+            startViewportIntentGeneration: 3,
+            currentViewportIntentGeneration: 3,
+            startUserScrollGeneration: 5,
+            currentUserScrollGeneration: 5,
+            isUserActivelyScrolling: true
+        ))
 
         await store.signOut()
     }

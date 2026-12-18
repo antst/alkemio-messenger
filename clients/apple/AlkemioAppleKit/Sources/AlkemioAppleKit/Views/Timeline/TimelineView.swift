@@ -38,6 +38,8 @@ public struct TimelineView: View {
         let capturedMinY: CGFloat
         let anchorUnitY: CGFloat
         let needsPixelOffsetCorrection: Bool
+        let startViewportIntentGeneration: UInt64
+        let startUserScrollGeneration: UInt64
     }
 
     private struct VisibleRowFramePreferenceKey: PreferenceKey {
@@ -52,6 +54,7 @@ public struct TimelineView: View {
         let anchorMessageId: String
         let expectedTimelineFirstId: String?
         let desiredMinY: CGFloat
+        let didIssueTopAlignmentScroll: Bool
         let guardToken: DeferredScrollAdjustmentGuard
     }
 
@@ -497,8 +500,8 @@ public struct TimelineView: View {
                         pendingPixelCorrection = nil
                     } else if let measured = frames[pending.anchorMessageId],
                               DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(
-                                  currentAnchorMinY: measured.minY,
-                                  desiredMinY: pending.desiredMinY
+                                  didIssueTopAlignmentScroll: pending.didIssueTopAlignmentScroll,
+                                  currentAnchorMinY: measured.minY
                               )
                     {
                         // Confirmed post-prepend, post-`scrollTo(.top)` layout measurement for the
@@ -561,9 +564,17 @@ public struct TimelineView: View {
                       store.timeline.contains(where: { $0.id == anchor.messageId })
                 else { return }
                 paginationAnchor = nil
-                // Only restore scroll position if the reader is still viewing the anchor row
-                // (never yank a user who scrolled elsewhere while the older page was loading).
-                guard visibleRowIds.contains(anchor.messageId) else { return }
+                // Only restore scroll position if the reader is still viewing the anchor row AND
+                // did not scroll (even slightly via wheel/trackpad) or jump while the fetch ran.
+                guard visibleRowIds.contains(anchor.messageId),
+                      DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
+                          startViewportIntentGeneration: anchor.startViewportIntentGeneration,
+                          currentViewportIntentGeneration: viewportIntentGeneration,
+                          startUserScrollGeneration: anchor.startUserScrollGeneration,
+                          currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
+                          isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
+                      )
+                else { return }
                 var tx = Transaction()
                 tx.disablesAnimations = true
                 withTransaction(tx) {
@@ -577,6 +588,7 @@ public struct TimelineView: View {
                         anchorMessageId: anchor.messageId,
                         expectedTimelineFirstId: newFirstId,
                         desiredMinY: anchor.capturedMinY,
+                        didIssueTopAlignmentScroll: true,
                         guardToken: DeferredScrollAdjustmentGuard(
                             expectedRoomId: room.id,
                             expectedSessionEpoch: store.sessionEpoch,
@@ -750,7 +762,9 @@ public struct TimelineView: View {
                 initialFirstMessageId: store.timeline.first?.id,
                 capturedMinY: metrics.minY,
                 anchorUnitY: unitY,
-                needsPixelOffsetCorrection: hasZeroDenominator && abs(metrics.minY) > 0.5
+                needsPixelOffsetCorrection: hasZeroDenominator && abs(metrics.minY) > 0.5,
+                startViewportIntentGeneration: viewportIntentGeneration,
+                startUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
             )
         } else {
             paginationAnchor = nil
@@ -2187,15 +2201,31 @@ public struct DeferredScrollAdjustmentGuard {
         desiredMinY - currentAnchorMinY
     }
 
-    /// Returns `true` only once SwiftUI's `scrollTo(anchorId, anchor: .top)` has settled the
-    /// anchor row near the top of the viewport, ignoring earlier pre-`scrollTo` prepend layout
-    /// frames where the anchor was temporarily pushed down by the newly prepended rows.
-    public static func hasSettledAtTopAlignment(
-        currentAnchorMinY: CGFloat,
-        desiredMinY: CGFloat,
-        topAlignmentTolerance: CGFloat = 24.0
+    /// Returns `true` iff no user scroll, wheel event, or programmatic viewport jump occurred
+    /// while the older-history pagination fetch was in flight.
+    public static func shouldBeginPaginationRestore(
+        startViewportIntentGeneration: UInt64,
+        currentViewportIntentGeneration: UInt64,
+        startUserScrollGeneration: UInt64,
+        currentUserScrollGeneration: UInt64,
+        isUserActivelyScrolling: Bool
     ) -> Bool {
-        currentAnchorMinY <= topAlignmentTolerance || abs(currentAnchorMinY - desiredMinY) <= 1.0
+        !isUserActivelyScrolling
+            && currentViewportIntentGeneration == startViewportIntentGeneration
+            && currentUserScrollGeneration == startUserScrollGeneration
+    }
+
+    /// Returns `true` only once `proxy.scrollTo(anchorId, anchor: .top)` has been issued AND
+    /// the anchor row's measured `minY` has settled at the top edge of the viewport
+    /// (`-2.0...topAlignmentTolerance`), rejecting both negative clipped rows (e.g. `-20`) and
+    /// pre-`scrollTo` prepend layout frames pushed down below the top edge.
+    public static func hasSettledAtTopAlignment(
+        didIssueTopAlignmentScroll: Bool,
+        currentAnchorMinY: CGFloat,
+        topAlignmentTolerance: CGFloat = 16.0
+    ) -> Bool {
+        guard didIssueTopAlignmentScroll else { return false }
+        return currentAnchorMinY >= -2.0 && currentAnchorMinY <= topAlignmentTolerance
     }
 }
 
