@@ -222,7 +222,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         return Array(all.suffix(Int(limit)))
     }
     func cancelOutboxItem(txnUuid: String) async throws {}
+    var completeLoginCalls = 0
     func completeLogin(code: String, state: String) async throws {
+        completeLoginCalls += 1
         if completeLoginDelayNs > 0 {
             try? await Task.sleep(nanoseconds: completeLoginDelayNs)
         }
@@ -557,7 +559,11 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         declinedCalls.append((roomUuid, notificationEventUuid, callId))
         return "decline-evt-1"
     }
-    func restoreSession() async throws -> Bool { restoreResult }
+    var restoreSessionCalls = 0
+    func restoreSession() async throws -> Bool {
+        restoreSessionCalls += 1
+        return restoreResult
+    }
     func retryOutboxItem(txnUuid: String) async throws {}
     func saveDraft(roomUuid: String, text: String, replyToUuid: String?, threadRootUuid: String?, editingUuid: String?) throws -> UInt64 {
         if let saveDraftError {
@@ -682,7 +688,13 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         return urlPreviewsByUrl[url]
     }
     func setTyping(roomUuid: String, typing: Bool) async throws {}
-    func startSync() async throws { startedSync = true }
+    var startSyncError: Error?
+    func startSync() async throws {
+        if let startSyncError {
+            throw startSyncError
+        }
+        startedSync = true
+    }
     func stopSync() async { startedSync = false }
     var lastShutdownTimeoutMs: UInt64?
     func shutdown(timeoutMs: UInt64?) async throws {
@@ -1138,7 +1150,7 @@ final class MessengerStoreTests: XCTestCase {
         await preActivateStore.signOut()
         await pendingPreActivate.value
         XCTAssertEqual(preActivateStore.sessionState, .signedOut)
-        XCTAssertTrue(preActivateClient.issuedSubscriptions.isEmpty)
+        XCTAssertEqual(preActivateClient.issuedSubscriptions.first?.cancelled, true)
 
         let freshClient = MockAlkemioClient()
         freshClient.rooms = [roomA]
@@ -7782,23 +7794,136 @@ final class MessengerStoreTests: XCTestCase {
             "Returning from fetchRoomHistory must commit full expanded page and advance generation once"
         )
 
-        // Round 22 Finding #3: If `cachedTimeline` throws inside `hydrateRoomHistory`, `historyNextBatch`
-        // MUST NOT advance so the next pagination retry starts from the original cursor.
-        store.historyNextBatch = "tok-older-r22-err"
+        // Round 23 Finding #2: Leading local echo replaced by a confirmed server event ID
+        // mid-pagination while older rows are already in SQLite MUST NOT leak those older rows!
+        let echoFloorItem = FfiTimelineItem(
+            id: "local-echo-floor",
+            matrixEventId: "local-echo-floor",
+            roomId: "room-a",
+            senderId: "@me:alkem.io",
+            senderName: "Me",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "M",
+            senderAvatarColorIndex: 2,
+            timestampMs: 50,
+            bodyPlain: "Leading local echo",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .localEcho
+        )
+        let confirmedFloorItem = FfiTimelineItem(
+            id: "server-confirmed-floor",
+            matrixEventId: "$server-confirmed-floor",
+            roomId: "room-a",
+            senderId: "@me:alkem.io",
+            senderName: "Me",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "M",
+            senderAvatarColorIndex: 2,
+            timestampMs: 50,
+            bodyPlain: "Leading local echo",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let olderRowBeforeEcho = FfiTimelineItem(
+            id: "msg-000-before-echo",
+            matrixEventId: "$msg-000-before-echo",
+            roomId: "room-a",
+            senderId: "@alice:alkem.io",
+            senderName: "Alice",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 10,
+            bodyPlain: "Older row persisted during pagination",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.timelines["room-a"] = [echoFloorItem] + store.timeline
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(store.timeline.first?.id, "local-echo-floor")
+
+        store.historyNextBatch = "tok-older-r23-echo"
         mockClient.historyPages["room-a"] = [
-            "tok-older-r22-err": FfiTimelinePage(items: [], nextBatch: "tok-advanced-bad")
+            "tok-older-r23-echo": FfiTimelinePage(items: [olderRowBeforeEcho], nextBatch: "tok-after-r23-echo")
         ]
+        let echoHistGate = AsyncGate()
+        mockClient.fetchHistoryGate = echoHistGate
+        defer { Task { await echoHistGate.release() } }
+        let echoHistTask = Task { await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true) }
+        await echoHistGate.waitUntilEntered()
+        // Outbox confirmation replaces `local-echo-floor` with `server-confirmed-floor` while
+        // `olderRowBeforeEcho` is already in SQLite:
+        mockClient.timelines["room-a"] = [olderRowBeforeEcho, confirmedFloorItem] + store.timeline.dropFirst()
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertFalse(
+            store.timeline.contains(where: { $0.id == "msg-000-before-echo" }),
+            "Replacing a leading local echo mid-pagination must NOT expose older SQLite rows early"
+        )
+        // Round 23 Finding #3: Now simulate `cachedTimeline()` throwing after `fetchRoomHistory`
+        // returned a non-empty persisted older page: BOTH `historyNextBatch` AND `timelineFloor`
+        // must survive so a subsequent live `refreshCachedTimeline` STILL hides `olderRowBeforeEcho`
+        // until a retry succeeds!
         mockClient.cachedTimelineError = FfiError.Storage(message: "sqlite busy")
-        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        await echoHistGate.release()
+        await echoHistTask.value
+        mockClient.fetchHistoryGate = nil
         mockClient.cachedTimelineError = nil
         XCTAssertEqual(
             store.historyNextBatch,
-            "tok-older-r22-err",
+            "tok-older-r23-echo",
             "cachedTimeline failure must not advance historyNextBatch"
         )
+        store.refreshCachedTimeline(for: "room-a")
+        XCTAssertFalse(
+            store.timeline.contains(where: { $0.id == "msg-000-before-echo" }),
+            "Live refresh after cachedTimeline failure must keep persisted older rows hidden until retry succeeds"
+        )
+        // Retry succeeds: full page commits and releases the floor!
+        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertEqual(store.timeline.first?.id, "msg-000-before-echo")
+        XCTAssertEqual(store.historyNextBatch, "tok-after-r23-echo")
 
-        // Round 22 Finding #2: If `subscribeEvents` throws during bootstrap, store must NOT call
-        // `startSync()` and must stay `.signedOut` with an error banner.
+        // Round 23 Finding #1:
+        // (a) `subscribeEvents` throwing in `bootstrap()` must NOT call `restoreSession()` or `startSync()`.
         let subFailClient = MockAlkemioClient()
         subFailClient.restoreResult = true
         subFailClient.subscribeEventsError = FfiError.Internal(message: "wake thread spawn failed")
@@ -7810,8 +7935,42 @@ final class MessengerStoreTests: XCTestCase {
         )
         await subFailStore.bootstrap()
         XCTAssertEqual(subFailStore.sessionState, .signedOut, "Failed subscribeEvents must not enter .signedIn")
+        XCTAssertEqual(subFailClient.restoreSessionCalls, 0, "Failed subscribeEvents must not activate Rust via restoreSession")
         XCTAssertFalse(subFailClient.startedSync, "Failed subscribeEvents must not call startSync()")
         XCTAssertNotNil(subFailStore.errorBanner, "Failed subscribeEvents must surface error")
+
+        // (b) `subscribeEvents` throwing in `signIn()` must NOT call `completeLogin()` or `startSync()`.
+        let signInSubFailClient = MockAlkemioClient()
+        signInSubFailClient.subscribeEventsError = FfiError.Internal(message: "wake thread spawn failed")
+        let signInSubFailStore = MessengerStore(
+            dataDir: "/tmp/alkemio-signin-subfail-test",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in signInSubFailClient }
+        )
+        await signInSubFailStore.signIn()
+        XCTAssertEqual(signInSubFailStore.sessionState, .signedOut)
+        XCTAssertEqual(signInSubFailClient.completeLoginCalls, 0, "Failed subscribeEvents must not call completeLogin()")
+        XCTAssertFalse(signInSubFailClient.startedSync)
+        XCTAssertNotNil(signInSubFailStore.errorBanner)
+
+        // (c) `startSync()` throwing after `restoreSession()` must retire the runtime before `.signedOut`.
+        let syncFailClient = MockAlkemioClient()
+        syncFailClient.restoreResult = true
+        syncFailClient.startSyncError = FfiError.Internal(message: "sync bootstrap failed")
+        let syncFailStore = MessengerStore(
+            dataDir: "/tmp/alkemio-syncfail-test",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in syncFailClient }
+        )
+        await syncFailStore.bootstrap()
+        XCTAssertEqual(syncFailStore.sessionState, .signedOut)
+        XCTAssertTrue(
+            syncFailClient.didShutdown || syncFailClient.didForceShutdown,
+            "Failed startSync after restoreSession must retire Rust runtime before showing .signedOut"
+        )
+        XCTAssertNotNil(syncFailStore.errorBanner)
 
         XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
             measuredPrependGeneration: genBeforeRefresh,
