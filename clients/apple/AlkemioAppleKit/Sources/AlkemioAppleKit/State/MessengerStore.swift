@@ -214,13 +214,11 @@ public final class MessengerStore {
     public var timeline: [FfiTimelineItem] = []
     public var historyNextBatch: String?
     public var isLoadingHistory: Bool = false
-    /// True only while an older-history pagination (`hydrateRoomHistory(paginateOlder: true)`) is
-    /// in flight for the selected room, so event-driven `refreshCachedTimeline` calls defer until
-    /// `hydrateRoomHistory` commits the full expanded older page once atomically.
-    private var isPaginatingOlderHistory: Bool = false
-    /// Set if a `refreshCachedTimeline` arrived while `isPaginatingOlderHistory` was true, so a
-    /// failed/aborted pagination flushes any concurrent live timeline updates immediately on exit.
-    private var deferredTimelineRefreshWhilePaginating: Bool = false
+    /// First message ID in `timeline` when an older-history pagination starts, so live
+    /// `refreshCachedTimeline` calls continue rendering new messages, edits, and redactions
+    /// immediately even if `/messages` stalls, while slicing off any partial older rows written
+    /// to SQLite ahead of the floor until `hydrateRoomHistory` commits the full expanded page.
+    private var paginationFloorEventId: String?
     /// Monotonic generation incremented ONLY when `hydrateRoomHistory(roomId:paginateOlder: true)`
     /// commits a full expanded older page ahead of `timeline.first`, so partial event-driven
     /// refreshes or live forward shifts can never consume a pending pagination anchor early.
@@ -601,6 +599,7 @@ public final class MessengerStore {
         authTransitionEpoch &+= 1
         let transitionEpoch = authTransitionEpoch
         let startSessionEpoch = sessionEpoch
+        var expectedEpoch = startSessionEpoch
         isAuthenticating = true
         sessionState = .restoring
         errorBanner = nil
@@ -625,7 +624,8 @@ public final class MessengerStore {
             if restored {
                 sessionEpoch &+= 1
                 let restoredEpoch = sessionEpoch
-                await attachAndStartSync(client: client, expectedSessionEpoch: restoredEpoch)
+                expectedEpoch = restoredEpoch
+                try await attachAndStartSync(client: client, expectedSessionEpoch: restoredEpoch)
                 if authTransitionEpoch == transitionEpoch, sessionEpoch == restoredEpoch {
                     sessionState = .signedIn
                     publishDockBadgeIfChanged()
@@ -634,7 +634,7 @@ public final class MessengerStore {
                 sessionState = .signedOut
             }
         } catch {
-            if authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch {
+            if authTransitionEpoch == transitionEpoch, sessionEpoch == expectedEpoch {
                 sessionState = .signedOut
                 errorBanner = describeError(error)
             }
@@ -705,7 +705,15 @@ public final class MessengerStore {
             sessionEpoch &+= 1
             let loginEpoch = sessionEpoch
             onConfigCommitted?(activeConfig)
-            await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
+            do {
+                try await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
+            } catch {
+                if authTransitionEpoch == transitionEpoch, sessionEpoch == loginEpoch {
+                    sessionState = .signedOut
+                    errorBanner = describeError(error)
+                }
+                return
+            }
             if authTransitionEpoch == transitionEpoch, sessionEpoch == loginEpoch {
                 sessionState = .signedIn
                 publishDockBadgeIfChanged()
@@ -779,7 +787,15 @@ public final class MessengerStore {
             sessionEpoch &+= 1
             let loginEpoch = sessionEpoch
             onConfigCommitted?(connectionConfig)
-            await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
+            do {
+                try await attachAndStartSync(client: client, expectedSessionEpoch: loginEpoch)
+            } catch {
+                if authTransitionEpoch == transitionEpoch, sessionEpoch == loginEpoch {
+                    sessionState = .signedOut
+                    errorBanner = describeError(error)
+                }
+                return
+            }
             if authTransitionEpoch == transitionEpoch, sessionEpoch == loginEpoch {
                 sessionState = .signedIn
                 publishDockBadgeIfChanged()
@@ -1073,8 +1089,7 @@ public final class MessengerStore {
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
         isLoadingHistory = false
-        isPaginatingOlderHistory = false
-        deferredTimelineRefreshWhilePaginating = false
+        paginationFloorEventId = nil
         scrollToMessageId = nil
         unreadDividerBeforeEventId = nil
         pendingUnreadOpenState = nil
@@ -1484,8 +1499,7 @@ public final class MessengerStore {
         scrollToMessageId = nil
         pinnedSearchMessage = nil
         isLoadingHistory = false
-        isPaginatingOlderHistory = false
-        deferredTimelineRefreshWhilePaginating = false
+        paginationFloorEventId = nil
         let cachedMembers = cachedMembersByRoom[roomId] ?? []
         roomMembers = cachedMembers
         roomMembersByActorId = Dictionary(
@@ -1673,13 +1687,6 @@ public final class MessengerStore {
         bypassPaginationDeferral: Bool = false
     ) {
         guard let client, selectedRoomId == roomId else { return }
-        if !bypassPaginationDeferral && isPaginatingOlderHistory {
-            // Defer event-driven refreshes while an older-history fetch is in flight so a partial
-            // `TimelineUpdated` page can never split a single pagination into two prepends and
-            // consume the view's scroll anchor before the expanded window arrives.
-            deferredTimelineRefreshWhilePaginating = true
-            return
-        }
         do {
             let loaded = try client.cachedTimeline(
                 roomUuid: roomId,
@@ -1687,7 +1694,18 @@ public final class MessengerStore {
                 limit: timelineWindowLimit
             )
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: loaded)
-            commitTimelineUpdate(updated, allowPrependSignal: false)
+            var visible = updated
+            if !bypassPaginationDeferral,
+               let floorId = paginationFloorEventId,
+               let floorIdx = updated.firstIndex(where: { $0.id == floorId }),
+               floorIdx > 0
+            {
+                // Keep live sync updates, edits, and redactions visible immediately even if
+                // `/messages` stalls, while hiding partial older rows written to SQLite ahead
+                // of the pagination floor until `hydrateRoomHistory` commits the full page once.
+                visible = Array(updated[floorIdx...])
+            }
+            commitTimelineUpdate(visible, allowPrependSignal: false)
         } catch {
             errorBanner = describeError(error)
         }
@@ -1740,8 +1758,7 @@ public final class MessengerStore {
         if paginateOlder && token == nil { return }
         isLoadingHistory = true
         if paginateOlder {
-            isPaginatingOlderHistory = true
-            deferredTimelineRefreshWhilePaginating = false
+            paginationFloorEventId = timeline.first?.id
         }
         defer {
             if self.sessionEpoch == capturedEpoch
@@ -1750,11 +1767,7 @@ public final class MessengerStore {
             {
                 self.isLoadingHistory = false
                 if paginateOlder {
-                    self.isPaginatingOlderHistory = false
-                    if self.deferredTimelineRefreshWhilePaginating {
-                        self.deferredTimelineRefreshWhilePaginating = false
-                        self.refreshCachedTimeline(for: roomId)
-                    }
+                    self.paginationFloorEventId = nil
                 }
             }
         }
@@ -1769,17 +1782,21 @@ public final class MessengerStore {
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
             else { return }
-            historyNextBatch = page.nextBatch
-            if paginateOlder {
-                let growth = max(Self.historyPageSize, UInt32(page.items.count))
-                timelineWindowLimit = timelineWindowLimit &+ growth
-                deferredTimelineRefreshWhilePaginating = false
-            }
+            let nextLimit: UInt32 = paginateOlder
+                ? (timelineWindowLimit &+ max(Self.historyPageSize, UInt32(page.items.count)))
+                : timelineWindowLimit
             let cached = try client.cachedTimeline(
                 roomUuid: roomId,
                 beforeTsMs: nil,
-                limit: timelineWindowLimit
+                limit: nextLimit
             )
+            // Commit cursor, window limit, and timeline ONLY after `cachedTimeline` succeeds so a
+            // cache-read error never advances `historyNextBatch` or drops the older page.
+            historyNextBatch = page.nextBatch
+            timelineWindowLimit = nextLimit
+            if paginateOlder {
+                paginationFloorEventId = nil
+            }
             let mainPageItems = page.items.filter { $0.threadRootId == nil }
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
@@ -4375,7 +4392,7 @@ public final class MessengerStore {
             if selectedRoomId == roomId {
                 roomSelectionEpoch &+= 1
                 isLoadingHistory = false
-                isPaginatingOlderHistory = false
+                paginationFloorEventId = nil
                 scrollToMessageId = nil
                 timeline = []
                 historyNextBatch = nil
@@ -5103,13 +5120,13 @@ public final class MessengerStore {
         return created
     }
 
-    private func attachAndStartSync(client: AlkemioClientProtocol, expectedSessionEpoch: UInt64) async {
+    private func attachAndStartSync(client: AlkemioClientProtocol, expectedSessionEpoch: UInt64) async throws {
         guard sessionEpoch == expectedSessionEpoch else { return }
         activeSubscriptionEpoch &+= 1
         let subscriptionEpoch = activeSubscriptionEpoch
         eventSubscription?.cancel()
         eventSubscription = nil
-        let subscription = await client.subscribeEvents(
+        let subscription = try await client.subscribeEvents(
             listener: EventListenerBridge(store: self, subscriptionEpoch: subscriptionEpoch)
         )
         guard sessionEpoch == expectedSessionEpoch,

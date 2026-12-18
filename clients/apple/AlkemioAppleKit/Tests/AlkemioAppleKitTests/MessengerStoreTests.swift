@@ -204,7 +204,11 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func cachedThread(roomUuid: String, threadRootUuid: String, limit: UInt32) throws -> [FfiTimelineItem] {
         threads[threadRootUuid] ?? []
     }
+    var cachedTimelineError: Error?
     func cachedTimeline(roomUuid: String, beforeTsMs: Int64?, limit: UInt32) throws -> [FfiTimelineItem] {
+        if let cachedTimelineError {
+            throw cachedTimelineError
+        }
         let all = (timelines[roomUuid] ?? [])
             .filter { item in
                 item.threadRootId == nil && (beforeTsMs == nil || item.timestampMs < beforeTsMs!)
@@ -702,15 +706,19 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         startedSync = false
         didForceShutdown = true
     }
-    func subscribeEvents(listener: FfiEventListener) async -> FfiSubscription {
-        let sub = FakeSubscription()
-        issuedSubscriptions.append(sub)
+    var subscribeEventsError: Error?
+    func subscribeEvents(listener: FfiEventListener) async throws -> FfiSubscription {
         if !subscribeDelaysNs.isEmpty {
             let delay = subscribeDelaysNs.removeFirst()
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: delay)
             }
         }
+        if let subscribeEventsError {
+            throw subscribeEventsError
+        }
+        let sub = FakeSubscription()
+        issuedSubscriptions.append(sub)
         self.listener = listener
         return sub
     }
@@ -7717,28 +7725,93 @@ final class MessengerStoreTests: XCTestCase {
         defer { Task { await histGate.release() } }
         let histTask = Task { await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true) }
         await histGate.waitUntilEntered()
-        // Simulate Rust persisting `olderItem2` and emitting `TimelineUpdated` before `fetchRoomHistory` returns:
-        mockClient.timelines["room-a"] = [olderItem2] + store.timeline
+        // Simulate Rust persisting `olderItem2` ahead of the floor AND a concurrent live message
+        // arriving while `/messages` is in flight:
+        let concurrentLiveMsg = FfiTimelineItem(
+            id: "msg-3-live-during-pagination",
+            matrixEventId: "$msg-3-live-during-pagination",
+            roomId: "room-a",
+            senderId: "@bob:alkem.io",
+            senderName: "Bob",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "B",
+            senderAvatarColorIndex: 1,
+            timestampMs: 3_000,
+            bodyPlain: "Live message while /messages is stalled",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.timelines["room-a"] = [olderItem2] + store.timeline + [concurrentLiveMsg]
         store.refreshCachedTimeline(for: "room-a")
         XCTAssertEqual(
             store.timeline.first?.id,
             "msg-0-older",
-            "Event-driven refresh during in-flight pagination must defer instead of partially prepending"
+            "Partial older rows ahead of pagination floor must stay hidden until fetchRoomHistory returns"
+        )
+        XCTAssertEqual(
+            store.timeline.last?.id,
+            "msg-3-live-during-pagination",
+            "Live sync updates/redactions must render immediately even while /messages is stalled"
         )
         XCTAssertEqual(
             store.paginationPrependGeneration,
             genBeforeEventFirst,
-            "Deferred refresh must not consume scroll anchor before full expanded page arrives"
+            "Floor-sliced live refresh must not consume scroll anchor before full expanded page arrives"
         )
         await histGate.release()
         await histTask.value
         mockClient.fetchHistoryGate = nil
         XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
+        XCTAssertEqual(store.timeline.last?.id, "msg-3-live-during-pagination")
         XCTAssertEqual(
             store.paginationPrependGeneration,
             genBeforeEventFirst + 1,
             "Returning from fetchRoomHistory must commit full expanded page and advance generation once"
         )
+
+        // Round 22 Finding #3: If `cachedTimeline` throws inside `hydrateRoomHistory`, `historyNextBatch`
+        // MUST NOT advance so the next pagination retry starts from the original cursor.
+        store.historyNextBatch = "tok-older-r22-err"
+        mockClient.historyPages["room-a"] = [
+            "tok-older-r22-err": FfiTimelinePage(items: [], nextBatch: "tok-advanced-bad")
+        ]
+        mockClient.cachedTimelineError = FfiError.Storage(message: "sqlite busy")
+        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        mockClient.cachedTimelineError = nil
+        XCTAssertEqual(
+            store.historyNextBatch,
+            "tok-older-r22-err",
+            "cachedTimeline failure must not advance historyNextBatch"
+        )
+
+        // Round 22 Finding #2: If `subscribeEvents` throws during bootstrap, store must NOT call
+        // `startSync()` and must stay `.signedOut` with an error banner.
+        let subFailClient = MockAlkemioClient()
+        subFailClient.restoreResult = true
+        subFailClient.subscribeEventsError = FfiError.Internal(message: "wake thread spawn failed")
+        let subFailStore = MessengerStore(
+            dataDir: "/tmp/alkemio-subfail-test",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in subFailClient }
+        )
+        await subFailStore.bootstrap()
+        XCTAssertEqual(subFailStore.sessionState, .signedOut, "Failed subscribeEvents must not enter .signedIn")
+        XCTAssertFalse(subFailClient.startedSync, "Failed subscribeEvents must not call startSync()")
+        XCTAssertNotNil(subFailStore.errorBanner, "Failed subscribeEvents must surface error")
 
         XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
             measuredPrependGeneration: genBeforeRefresh,
