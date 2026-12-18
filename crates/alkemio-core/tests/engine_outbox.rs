@@ -19965,3 +19965,492 @@ async fn wp_m3b_round6_batch_gen_fence_and_authoritative_mark_room_as_read() {
     engine.shutdown().await.unwrap();
     srv.abort();
 }
+
+#[tokio::test]
+async fn wp_m3b_round7_mark_room_as_read_clock_skew_pagination_cold_cache_and_repeat_unread() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server_name = "alkem.io".to_string();
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+    let actor_id = ActorId(Uuid::new_v4());
+    let peer_id = ActorId(Uuid::new_v4());
+
+    let room_clock = RoomId(Uuid::new_v4());
+    let ev_clock_old = MessageId(Uuid::new_v4());
+    let ev_clock_outbox = MessageId(Uuid::new_v4());
+    let ev_clock_newer = MessageId(Uuid::new_v4());
+
+    let room_paged = RoomId(Uuid::new_v4());
+    let ev_paged_msg = MessageId(Uuid::new_v4());
+
+    let room_cold = RoomId(Uuid::new_v4());
+    let ev_cold_msg = MessageId(Uuid::new_v4());
+
+    let room_repeat_empty = RoomId(Uuid::new_v4());
+
+    let read_markers_sent: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let repeat_hist_entered = Arc::new(tokio::sync::Notify::new());
+    let repeat_hist_release = Arc::new(tokio::sync::Notify::new());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+    let peer_mxid = codec.format_user(peer_id);
+    let actor_mxid = codec.format_user(actor_id);
+    let clock_room_key = room_clock.0.to_string();
+    let paged_room_key = room_paged.0.to_string();
+    let cold_room_key = room_cold.0.to_string();
+    let repeat_room_key = room_repeat_empty.0.to_string();
+
+    let clock_chunk_json = serde_json::json!({
+        "chunk": [
+            {
+                "type": "m.room.message",
+                "event_id": codec.format_event(ev_clock_newer),
+                "sender": peer_mxid,
+                "origin_server_ts": 2_500,
+                "content": { "msgtype": "m.text", "body": "newer server msg" }
+            },
+            {
+                "type": "m.room.message",
+                "event_id": codec.format_event(ev_clock_outbox),
+                "sender": actor_mxid,
+                "origin_server_ts": 1_500,
+                "content": { "msgtype": "m.text", "body": "my outbox msg" }
+            }
+        ]
+    })
+    .to_string();
+
+    // 20 reaction events (decoded into 0 TimelineItems) followed by `end: "page2"`.
+    let reactions_page1: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            serde_json::json!({
+                "type": "m.reaction",
+                "event_id": codec.format_event(MessageId(Uuid::new_v4())),
+                "sender": peer_mxid,
+                "origin_server_ts": 4_100 + i,
+                "content": {
+                    "m.relates_to": {
+                        "rel_type": "m.annotation",
+                        "event_id": codec.format_event(ev_paged_msg),
+                        "key": "👍"
+                    }
+                }
+            })
+        })
+        .collect();
+    let paged_page1_json = serde_json::json!({
+        "chunk": reactions_page1,
+        "end": "page2"
+    })
+    .to_string();
+    let paged_page2_json = serde_json::json!({
+        "chunk": [
+            {
+                "type": "m.room.message",
+                "event_id": codec.format_event(ev_paged_msg),
+                "sender": peer_mxid,
+                "origin_server_ts": 4_000,
+                "content": { "msgtype": "m.text", "body": "message on page 2" }
+            }
+        ]
+    })
+    .to_string();
+    let cold_chunk_json = serde_json::json!({
+        "chunk": [
+            {
+                "type": "m.room.message",
+                "event_id": codec.format_event(ev_cold_msg),
+                "sender": peer_mxid,
+                "origin_server_ts": 5_000,
+                "content": { "msgtype": "m.text", "body": "cold tail msg" }
+            }
+        ]
+    })
+    .to_string();
+
+    let rm_sent_s = read_markers_sent.clone();
+    let rh_in = repeat_hist_entered.clone();
+    let rh_rel = repeat_hist_release.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rm_sent = rm_sent_s.clone();
+            let rh_in = rh_in.clone();
+            let rh_rel = rh_rel.clone();
+            let clock_room_key = clock_room_key.clone();
+            let paged_room_key = paged_room_key.clone();
+            let cold_room_key = cold_room_key.clone();
+            let repeat_room_key = repeat_room_key.clone();
+            let clock_chunk_json = clock_chunk_json.clone();
+            let paged_page1_json = paged_page1_json.clone();
+            let paged_page2_json = paged_page2_json.clone();
+            let cold_chunk_json = cold_chunk_json.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len().saturating_sub(header_end) < content_len {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let req_body = String::from_utf8_lossy(&raw[header_end..]).to_string();
+
+                let (status, resp_body) = if path.contains("/read_markers") {
+                    rm_sent.lock().unwrap().push((path.to_string(), req_body));
+                    ("200 OK", "{}".to_string())
+                } else if path.contains("/account_data/m.fully_read") {
+                    ("404 Not Found", "{}".to_string())
+                } else if path.contains("/messages") && path.contains(&clock_room_key) {
+                    ("200 OK", clock_chunk_json)
+                } else if path.contains("/messages") && path.contains(&paged_room_key) {
+                    if path.contains("from=page2") {
+                        ("200 OK", paged_page2_json)
+                    } else {
+                        ("200 OK", paged_page1_json)
+                    }
+                } else if path.contains("/messages") && path.contains(&cold_room_key) {
+                    ("200 OK", cold_chunk_json)
+                } else if path.contains("/messages") && path.contains(&repeat_room_key) {
+                    rh_in.notify_one();
+                    rh_rel.notified().await;
+                    ("200 OK", r#"{"chunk":[]}"#.to_string())
+                } else {
+                    ("200 OK", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id,
+            matrix_user_id: codec.format_user(actor_id),
+            device_id: DeviceId("DEV-R7".into()),
+            access_token: "tok-r7".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        actor_id,
+    );
+    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+
+    let make_summary = |id: RoomId,
+                        title: &str,
+                        unread_count: u32,
+                        highlight_count: u32,
+                        last_message_ts_ms: Option<i64>,
+                        is_marked_unread: bool| {
+        alkemio_domain::RoomSummary {
+            id,
+            matrix_room_id: codec.format_room(id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: title.into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "R7".into(),
+            avatar_color_index: 0,
+            unread_count,
+            highlight_count,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        }
+    };
+
+    // Finding #1: Outbox-confirmed message with fast client clock (`99_999`, `server_ts_observed=0`)
+    // MUST NOT outrank genuinely newer server event (`ev_clock_newer`, `2_500`) or inflate
+    // `local_read_receipt_ts_ms`!
+    store
+        .upsert_room(&make_summary(
+            room_clock,
+            "Clock Skew",
+            1,
+            0,
+            Some(2_500),
+            true,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&alkemio_domain::TimelineItem {
+            id: ev_clock_old,
+            matrix_event_id: codec.format_event(ev_clock_old),
+            room_id: room_clock,
+            sender_id: peer_id,
+            sender_name: Some("Peer".into()),
+            sender_avatar_mxc: None,
+            sender_avatar_monogram: "P".into(),
+            sender_avatar_color_index: 0,
+            timestamp_ms: 1_000,
+            content: alkemio_domain::MessageContent::Text(MessageBody {
+                plain: "old server msg".into(),
+                html: None,
+                mentions: Mentions::default(),
+            }),
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: alkemio_domain::SendState::Sent,
+        })
+        .unwrap();
+    let txn_clock = Uuid::new_v4();
+    let echo_clock = MessageId(txn_clock);
+    let outbox_clock = alkemio_domain::OutboxItem {
+        txn_id: txn_clock,
+        room_id: room_clock,
+        local_echo_id: echo_clock,
+        state: alkemio_domain::OutboxState::Pending,
+        attempts: 0,
+        last_error: None,
+        payload: alkemio_domain::OutboxPayload::Text {
+            body: MessageBody {
+                plain: "my outbox msg".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            reply_to: None,
+            thread_root: None,
+        },
+        created_at_ms: 99_999,
+    };
+    let echo_item = alkemio_domain::TimelineItem {
+        id: echo_clock,
+        matrix_event_id: codec.format_event(echo_clock),
+        room_id: room_clock,
+        sender_id: actor_id,
+        sender_name: None,
+        sender_avatar_mxc: None,
+        sender_avatar_monogram: "M".into(),
+        sender_avatar_color_index: 0,
+        timestamp_ms: 99_999,
+        content: alkemio_domain::MessageContent::Text(MessageBody {
+            plain: "my outbox msg".into(),
+            html: None,
+            mentions: Mentions::default(),
+        }),
+        is_edited: false,
+        reply_to: None,
+        thread_root_id: None,
+        thread_summary: None,
+        reactions: vec![],
+        send_state: alkemio_domain::SendState::LocalEcho,
+    };
+    store
+        .enqueue_outbox_with_echo(&outbox_clock, &echo_item, false)
+        .unwrap();
+    let claimed_attempt = store.claim_outbox_item(txn_clock).unwrap().unwrap();
+    let confirmed_clock = alkemio_domain::TimelineItem {
+        id: ev_clock_outbox,
+        matrix_event_id: codec.format_event(ev_clock_outbox),
+        send_state: alkemio_domain::SendState::Sent,
+        ..echo_item
+    };
+    assert!(
+        store
+            .complete_outbox_with_confirmed(
+                txn_clock,
+                claimed_attempt,
+                echo_clock,
+                &confirmed_clock,
+            )
+            .unwrap()
+    );
+
+    assert!(engine.mark_room_as_read(room_clock).await.unwrap());
+    let rm_clock_body = read_markers_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p.contains(&room_clock.0.to_string()))
+        .map(|(_, b)| b.clone())
+        .expect("read marker posted for clock room");
+    let rm_clock_json: serde_json::Value = serde_json::from_str(&rm_clock_body).unwrap();
+    assert_eq!(
+        rm_clock_json["m.read"],
+        codec.format_event(ev_clock_newer),
+        "mark_room_as_read must ignore client-clock outbox row and target ev_clock_newer (2500)"
+    );
+    // Future sync at ts=3000 MUST surface unread_count = 1 (receipt watermark is 2500, NOT 99_999).
+    store
+        .sync_rooms(&[make_summary(
+            room_clock,
+            "Clock Skew",
+            1,
+            0,
+            Some(3_000),
+            false,
+        )])
+        .unwrap();
+    assert_eq!(store.get_room(room_clock).unwrap().unwrap().unread_count, 1);
+
+    // Finding #2: Page 1 of `/messages` contains 20 reactions (`page.items` empty) + `end = page2`,
+    // page 2 contains `ev_paged_msg`. `mark_room_as_read` MUST paginate and post receipt for
+    // `ev_paged_msg` instead of mistaking the room for empty!
+    store
+        .upsert_room(&make_summary(
+            room_paged,
+            "Paged Reactions",
+            1,
+            0,
+            Some(4_000),
+            true,
+        ))
+        .unwrap();
+    assert!(engine.mark_room_as_read(room_paged).await.unwrap());
+    let rm_paged_body = read_markers_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p.contains(&room_paged.0.to_string()))
+        .map(|(_, b)| b.clone())
+        .expect("mark_room_as_read must paginate past reactions and send receipt for page 2 msg");
+    let rm_paged_json: serde_json::Value = serde_json::from_str(&rm_paged_body).unwrap();
+    assert_eq!(rm_paged_json["m.read"], codec.format_event(ev_paged_msg));
+    let paged_after = store.get_room(room_paged).unwrap().unwrap();
+    assert_eq!(paged_after.unread_count, 0);
+    assert!(!paged_after.is_marked_unread);
+
+    // Finding #3: Cold-cache room (`messages` empty, `unread_count = 2`, `highlight_count = 1`,
+    // `last_message_ts_ms = Some(5_000)`) MUST use the fetched server timestamp (`5_000`) to clear
+    // unread immediately and return `Ok(true)`.
+    store
+        .upsert_room(&make_summary(
+            room_cold,
+            "Cold Cache",
+            2,
+            1,
+            Some(5_000),
+            true,
+        ))
+        .unwrap();
+    assert!(
+        engine.mark_room_as_read(room_cold).await.unwrap(),
+        "cold-cache mark_room_as_read must retain fetched origin_server_ts and return true"
+    );
+    let cold_after = store.get_room(room_cold).unwrap().unwrap();
+    assert_eq!(cold_after.unread_count, 0);
+    assert_eq!(cold_after.highlight_count, 0);
+    assert!(!cold_after.is_marked_unread);
+    assert_eq!(cold_after.fully_read_up_to_ts_ms, Some(5_000));
+
+    // Finding #4: Empty room ALREADY `is_marked_unread = true` (NO room reset, SAME `membership_gen`):
+    // `mark_room_as_read` pauses on `/messages`, user explicitly calls `set_room_marked_unread(true)`
+    // again -> revision bumps -> older `mark_room_as_read` returns `Ok(false)` and preserves unread!
+    store
+        .upsert_room(&make_summary(
+            room_repeat_empty,
+            "Repeat Unread",
+            0,
+            0,
+            None,
+            true,
+        ))
+        .unwrap();
+    let gen_before = engine.room_membership_gen(room_repeat_empty).unwrap();
+    let eng_repeat = engine.clone();
+    let repeat_task =
+        tokio::spawn(async move { eng_repeat.mark_room_as_read(room_repeat_empty).await });
+    repeat_hist_entered.notified().await;
+    engine
+        .set_room_marked_unread(room_repeat_empty, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.room_membership_gen(room_repeat_empty).unwrap(),
+        gen_before,
+        "test must exercise same membership_gen without resetting the room"
+    );
+    repeat_hist_release.notify_one();
+    let repeat_cleared = repeat_task.await.unwrap().unwrap();
+    assert!(
+        !repeat_cleared,
+        "explicit repeat set_room_marked_unread(true) must invalidate older in-flight mark_room_as_read"
+    );
+    assert!(
+        store
+            .get_room(room_repeat_empty)
+            .unwrap()
+            .unwrap()
+            .is_marked_unread
+    );
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}

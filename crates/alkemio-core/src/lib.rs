@@ -3961,13 +3961,17 @@ impl MessengerEngine {
 
     /// Authoritative "Mark Room as Read" operation fenced on `(membership_gen, marked_unread_rev)`
     /// captured BEFORE any network call:
-    /// 1. Resolves the latest `.sent` event using each event's OWN verified timestamp (never
-    ///    conflating `room.last_message_id` with unrelated SDK activity `room.last_message_ts_ms`,
-    ///    and fetching 1 page `/messages` when local timestamps are incomplete or cache is cold).
+    /// 1. Resolves the latest `.sent` event using each event's OWN verified server
+    ///    `origin_server_ts` (never trusting client-clock outbox echoes `server_ts_observed = 0`
+    ///    or conflating `room.last_message_id` with unrelated SDK activity `room.last_message_ts_ms`,
+    ///    and paginating `/messages` when local timestamps are incomplete or cache is cold so a
+    ///    page of reactions/edits/state events cannot mask an older `.sent` message).
     /// 2. If a `.sent` target exists, posts Matrix read receipt + `m.fully_read` and commits via
-    ///    `set_room_fully_read_fenced(..., Some(fence))`.
-    /// 3. If the room is genuinely empty (no local or server `.sent` events), clears
-    ///    `is_marked_unread` via SQLite-fenced `set_room_marked_unread_fenced(..., fence)`.
+    ///    `set_room_fully_read_fenced_with_timestamps(..., Some(fence))` carrying the verified
+    ///    server `origin_server_ts` so cold-cache rooms clear `unread_count` immediately.
+    /// 3. If the room is genuinely empty (all `/messages` pages exhausted with no local or server
+    ///    `.sent` events), clears `is_marked_unread` via SQLite-fenced
+    ///    `set_room_marked_unread_fenced(..., fence)`.
     /// 4. Broadcasts `CoreEvent::RoomsUpdated` (fenced on `Arc::ptr_eq`) and returns `Ok(true)`
     ///    ONLY when the refreshed room row is confirmed `unread_count == 0 && !is_marked_unread`.
     pub async fn mark_room_as_read(&self, room_id: RoomId) -> DomainResult<bool> {
@@ -3976,30 +3980,63 @@ impl MessengerEngine {
             return Ok(false);
         };
 
-        let target_event = match rt.store.resolve_latest_sent_receipt_target(room_id)? {
-            ReceiptTargetLookup::Resolved(id) => Some(id),
-            ReceiptTargetLookup::NeedsServerTail(local_fallback) => {
-                // Fetch a small page (20, not 1) so trailing reactions, edits, or state events
-                // cannot mask the newest `.sent` message at the room tail.
-                let page = rt.matrix.fetch_messages(room_id, None, 20).await?;
-                let server_latest = page
-                    .items
-                    .into_iter()
-                    .filter(|item| item.send_state == SendState::Sent)
-                    .max_by_key(|item| item.timestamp_ms)
-                    .map(|item| (item.id, item.timestamp_ms));
-                match (server_latest, local_fallback) {
-                    (Some((sid, sts)), Some((lid, lts))) => {
-                        Some(if sts >= lts { sid } else { lid })
+        let mut page_server_timestamps: Vec<(MessageId, i64)> = Vec::new();
+        let target_event: Option<(MessageId, Option<i64>)> =
+            match rt.store.resolve_latest_sent_receipt_target(room_id)? {
+                ReceiptTargetLookup::Resolved(id) => Some((id, None)),
+                ReceiptTargetLookup::NeedsServerTail(local_fallback) => {
+                    // Paginate `/messages` backwards until a decoded `.sent` timeline message is found
+                    // or history is exhausted (guarding against empty/repeated pagination tokens and
+                    // cancelling promptly on session change or shutdown), so a leading page of
+                    // reactions, edits, or state events is never mistaken for an empty room.
+                    let mut cursor: Option<String> = None;
+                    let mut seen_tokens: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    let mut server_latest: Option<(MessageId, i64)> = None;
+                    loop {
+                        if *rt.cancel_tx.borrow() || *self.shutdown_tx.borrow() {
+                            return Err(DomainError::Unavailable(
+                                "mark_room_as_read cancelled by session change or shutdown".into(),
+                            ));
+                        }
+                        let page = rt
+                            .matrix
+                            .fetch_messages(room_id, cursor.as_deref(), 50)
+                            .await?;
+                        let sent_items: Vec<(MessageId, i64)> = page
+                            .items
+                            .into_iter()
+                            .filter(|item| item.send_state == SendState::Sent)
+                            .map(|item| (item.id, item.timestamp_ms))
+                            .collect();
+                        if let Some(latest) = sent_items.iter().copied().max_by_key(|&(_, ts)| ts) {
+                            page_server_timestamps = sent_items;
+                            server_latest = Some(latest);
+                            break;
+                        }
+                        match page.next_batch.filter(|t| !t.is_empty()) {
+                            Some(next) if seen_tokens.insert(next.clone()) => {
+                                cursor = Some(next);
+                            }
+                            _ => break,
+                        }
                     }
-                    (Some((sid, _)), None) => Some(sid),
-                    (None, Some((lid, _))) => Some(lid),
-                    (None, None) => None,
+                    match (server_latest, local_fallback) {
+                        (Some((sid, sts)), Some((lid, lts))) => {
+                            if sts >= lts {
+                                Some((sid, Some(sts)))
+                            } else {
+                                Some((lid, Some(lts)))
+                            }
+                        }
+                        (Some((sid, sts)), None) => Some((sid, Some(sts))),
+                        (None, Some((lid, lts))) => Some((lid, Some(lts))),
+                        (None, None) => None,
+                    }
                 }
-            }
-        };
+            };
 
-        let updated = if let Some(event_id) = target_event {
+        let updated = if let Some((event_id, event_server_ts)) = target_event {
             rt.matrix.mark_read(room_id, event_id, false, None).await?;
             let confirmed_id = rt
                 .matrix
@@ -4008,10 +4045,22 @@ impl MessengerEngine {
                 .ok()
                 .flatten()
                 .unwrap_or(event_id);
-            rt.store.set_room_fully_read_fenced(
+            let mut verified_timestamps: Vec<(MessageId, i64)> = Vec::new();
+            if let Some(ts) = event_server_ts {
+                verified_timestamps.push((event_id, ts));
+            }
+            if confirmed_id != event_id
+                && let Some(&(_, cts)) = page_server_timestamps
+                    .iter()
+                    .find(|&&(id, _)| id == confirmed_id)
+            {
+                verified_timestamps.push((confirmed_id, cts));
+            }
+            rt.store.set_room_fully_read_fenced_with_timestamps(
                 room_id,
                 confirmed_id,
                 Some(event_id),
+                &verified_timestamps,
                 Some(Some(fence)),
             )?
         } else {

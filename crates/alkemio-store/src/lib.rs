@@ -3046,11 +3046,13 @@ impl LocalStore {
     }
 
     /// Resolves the latest `.sent` receipt target for `room_id` using each event's OWN verified
-    /// timestamp (`messages` / `room_event_timestamps`), NEVER comparing `room.last_message_id`
-    /// against an unrelated SDK activity `room.last_message_ts_ms`. Requests a 1-page server
-    /// `/messages` lookup whenever `last_message_id`'s own timestamp is unknown locally, when the
-    /// cache is empty, or when `unread_count > 0` and `last_message_ts_ms` indicates newer server
-    /// activity beyond the local cache.
+    /// server `origin_server_ts` (`messages` with `send_state = 'sent' AND server_ts_observed = 1`
+    /// or `room_event_timestamps`), NEVER trusting client-clock outbox echoes
+    /// (`server_ts_observed = 0`) and NEVER comparing `room.last_message_id` against an unrelated
+    /// SDK activity `room.last_message_ts_ms`. Requests a server `/messages` tail lookup whenever
+    /// any unhydrated outbox-confirmed row exists, when `last_message_id`'s own server timestamp is
+    /// unknown locally, when the cache has no server-observed `.sent` messages, or when
+    /// `unread_count > 0` and `last_message_ts_ms` indicates newer server activity beyond cache.
     pub fn resolve_latest_sent_receipt_target(
         &self,
         room_id: RoomId,
@@ -3059,13 +3061,23 @@ impl LocalStore {
         let room_key = room_id.0.to_string();
         let cached: Option<(MessageId, i64)> = conn
             .query_row(
-                "SELECT id, timestamp_ms FROM messages WHERE room_id = ?1 AND send_state = 'sent' ORDER BY timestamp_ms DESC, rowid DESC LIMIT 1",
+                "SELECT id, timestamp_ms FROM messages WHERE room_id = ?1 AND send_state = 'sent' AND server_ts_observed = 1 ORDER BY timestamp_ms DESC, rowid DESC LIMIT 1",
                 params![room_key],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()
             .map_err(sql_err)?
             .and_then(|(id_str, ts)| Uuid::parse_str(&id_str).ok().map(|u| (MessageId(u), ts)));
+
+        let has_unhydrated_sent: bool = conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE room_id = ?1 AND send_state = 'sent' AND server_ts_observed = 0 LIMIT 1",
+                params![room_key],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(false);
 
         let room: Option<RoomSummary> = conn
             .query_row(
@@ -3083,16 +3095,22 @@ impl LocalStore {
         };
 
         let mut best = cached;
+        let mut needs_server_tail = has_unhydrated_sent;
         if let Some(last_id) = room.last_message_id {
             if let Some(last_own_ts) = message_timestamp_on(&conn, &room_key, last_id)? {
                 if best.is_none_or(|(_, best_ts)| last_own_ts > best_ts) {
                     best = Some((last_id, last_own_ts));
                 }
             } else {
-                // `last_message_id`'s own timestamp is unknown locally -> fetch server tail to
-                // compare by real event timestamps without conflating with `last_message_ts_ms`.
-                return Ok(ReceiptTargetLookup::NeedsServerTail(best));
+                // `last_message_id`'s own verified server timestamp is unknown locally -> fetch
+                // server tail to compare by real event timestamps without conflating with
+                // `last_message_ts_ms` or client-clock outbox rows.
+                needs_server_tail = true;
             }
+        }
+
+        if needs_server_tail {
+            return Ok(ReceiptTargetLookup::NeedsServerTail(best));
         }
 
         if room.unread_count > 0
@@ -3110,8 +3128,10 @@ impl LocalStore {
 
     /// Updates local per-room "Mark as Unread" state atomically across both `is_marked_unread`
     /// and `summary_json` (preserved across Sliding Sync ticks until `server-go` supports
-    /// room-scoped `m.marked_unread` account data), bumping `marked_unread_rev`. Returns
-    /// `Ok(None)` when unchanged or absent.
+    /// room-scoped `m.marked_unread` account data), ALWAYS bumping `marked_unread_rev` when the
+    /// room row exists so even a repeat explicit "Mark as Unread" invalidates an older in-flight
+    /// `mark_room_as_read` / `mark_read` clear. Returns `Ok(None)` when the visible flag value is
+    /// unchanged or the room is absent.
     pub fn set_room_marked_unread(
         &self,
         room_id: RoomId,
@@ -3133,6 +3153,12 @@ impl LocalStore {
         };
         let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
         if room.is_marked_unread == marked_unread {
+            tx.execute(
+                "UPDATE rooms SET marked_unread_rev = marked_unread_rev + 1, updated_at_ms = ?1 WHERE id = ?2",
+                params![now_ms(), room_key],
+            )
+            .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
             return Ok(None);
         }
         room.is_marked_unread = marked_unread;
@@ -3176,6 +3202,27 @@ impl LocalStore {
         read_receipt_event_id: Option<MessageId>,
         expected_marked_unread_fence: Option<Option<(i64, i64)>>,
     ) -> DomainResult<Option<RoomSummary>> {
+        self.set_room_fully_read_fenced_with_timestamps(
+            room_id,
+            fully_read_event_id,
+            read_receipt_event_id,
+            &[],
+            expected_marked_unread_fence,
+        )
+    }
+
+    /// Generation- and revision-fenced variant of [`Self::set_room_fully_read`] that also seeds
+    /// any verified server `origin_server_ts` values (e.g. from `/messages` during a cold-cache
+    /// `mark_room_as_read`) into `room_event_timestamps` inside the same fenced SQLite transaction
+    /// AFTER verifying the room's `membership_gen` still matches.
+    pub fn set_room_fully_read_fenced_with_timestamps(
+        &self,
+        room_id: RoomId,
+        fully_read_event_id: MessageId,
+        read_receipt_event_id: Option<MessageId>,
+        verified_event_timestamps: &[(MessageId, i64)],
+        expected_marked_unread_fence: Option<Option<(i64, i64)>>,
+    ) -> DomainResult<Option<RoomSummary>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
@@ -3204,8 +3251,8 @@ impl LocalStore {
         };
         let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
         // Reject the entire acknowledgement when the room was absent at request start or its
-        // membership generation changed (leave+rejoin or reset), before touching `m.fully_read`,
-        // receipts, or unread/highlight counts.
+        // membership generation changed (leave+rejoin or reset), before touching
+        // `room_event_timestamps`, `m.fully_read`, receipts, or unread/highlight counts.
         let fence_allows_clear_marked_unread = match expected_marked_unread_fence {
             None => true,
             Some(None) => return Ok(None),
@@ -3216,6 +3263,15 @@ impl LocalStore {
                 current_marked_unread_rev == exp_rev
             }
         };
+        for &(ev_id, ts_ms) in verified_event_timestamps {
+            tx.execute(
+                "INSERT INTO room_event_timestamps (room_id, event_id, timestamp_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(room_id, event_id) DO UPDATE SET timestamp_ms = excluded.timestamp_ms",
+                params![room_key, ev_id.0.to_string(), ts_ms],
+            )
+            .map_err(sql_err)?;
+        }
         let new_ts = message_timestamp_on(&tx, &room_key, fully_read_event_id)?;
 
         // 1. Advance `m.fully_read` monotonically (completely independent of `m.read` receipts).
@@ -5615,7 +5671,7 @@ fn message_timestamp_on(
     let event_key = event_id.0.to_string();
     if let Some(ts) = conn
         .query_row(
-            "SELECT timestamp_ms FROM messages WHERE room_id = ?1 AND id = ?2",
+            "SELECT timestamp_ms FROM messages WHERE room_id = ?1 AND id = ?2 AND send_state = 'sent' AND server_ts_observed = 1",
             params![room_key, event_key],
             |r| r.get(0),
         )
@@ -7679,6 +7735,13 @@ mod tests {
         }
     }
 
+    fn sample_sent(room_id: RoomId, id: MessageId, text: &str) -> TimelineItem {
+        TimelineItem {
+            send_state: SendState::Sent,
+            ..sample_echo(room_id, id, text)
+        }
+    }
+
     #[test]
     fn conversations_sort_pinned_then_recency_and_attach_drafts() {
         let tmp = tempfile::tempdir().unwrap();
@@ -8182,11 +8245,11 @@ mod tests {
 
         let item1 = TimelineItem {
             timestamp_ms: 1000,
-            ..sample_echo(room_id, msg1, "first")
+            ..sample_sent(room_id, msg1, "first")
         };
         let item2 = TimelineItem {
             timestamp_ms: 2000,
-            ..sample_echo(room_id, msg2, "second")
+            ..sample_sent(room_id, msg2, "second")
         };
         let (_, summary_changed) = store.upsert_messages_batch(&[item1, item2]).unwrap();
         assert!(summary_changed);
@@ -8224,7 +8287,7 @@ mod tests {
         );
         let item3 = TimelineItem {
             timestamp_ms: 3000,
-            ..sample_echo(room_id, msg3, "third")
+            ..sample_sent(room_id, msg3, "third")
         };
         let (_, hydrated_msg3) = store.upsert_messages_batch(&[item3]).unwrap();
         assert!(hydrated_msg3);
@@ -8275,7 +8338,7 @@ mod tests {
         );
         let item0 = TimelineItem {
             timestamp_ms: 500,
-            ..sample_echo(room_id, msg0, "zero")
+            ..sample_sent(room_id, msg0, "zero")
         };
         let (_, _) = store.upsert_messages_batch(&[item0]).unwrap();
         assert_eq!(
@@ -8302,7 +8365,7 @@ mod tests {
         store.sync_rooms(&[ancient_room]).unwrap();
         let latest_item = TimelineItem {
             timestamp_ms: 5000,
-            ..sample_echo(room_ancient, latest_cached, "latest cached")
+            ..sample_sent(room_ancient, latest_cached, "latest cached")
         };
         let (_, _) = store.upsert_messages_batch(&[latest_item]).unwrap();
         let deferred = store
@@ -8323,7 +8386,7 @@ mod tests {
         // Once the uncached anchor hydrates as OLDER (ts=1000), `latest_cached` (ts=5000) wins!
         let old_anchor_item = TimelineItem {
             timestamp_ms: 1000,
-            ..sample_echo(room_ancient, uncached_anchor, "ancient anchor")
+            ..sample_sent(room_ancient, uncached_anchor, "ancient anchor")
         };
         let (_, resolved_on_hydrate) = store.upsert_messages_batch(&[old_anchor_item]).unwrap();
         assert!(resolved_on_hydrate);
@@ -8372,7 +8435,7 @@ mod tests {
         let _ = store
             .upsert_messages_batch(&[TimelineItem {
                 timestamp_ms: 1000,
-                ..sample_echo(legacy_room_id, legacy_old, "legacy old")
+                ..sample_sent(legacy_room_id, legacy_old, "legacy old")
             }])
             .unwrap();
         {
@@ -8387,7 +8450,7 @@ mod tests {
         let (_, legacy_resolved) = store
             .upsert_messages_batch(&[TimelineItem {
                 timestamp_ms: 5000,
-                ..sample_echo(legacy_room_id, legacy_new, "legacy new")
+                ..sample_sent(legacy_room_id, legacy_new, "legacy new")
             }])
             .unwrap();
         assert!(legacy_resolved);
@@ -8419,7 +8482,7 @@ mod tests {
         store.sync_rooms(&[r_room]).unwrap();
         let newer_item = TimelineItem {
             timestamp_ms: 5000,
-            ..sample_echo(room_redacted, newer_marker, "newer visible")
+            ..sample_sent(room_redacted, newer_marker, "newer visible")
         };
         let (_, _) = store.upsert_messages_batch(&[newer_item]).unwrap();
         // `m.fully_read` defers because `redacted_anchor` is uncached, while verified `m.read`
@@ -8587,7 +8650,7 @@ mod tests {
         let (_, _) = store
             .upsert_messages_batch(&[TimelineItem {
                 timestamp_ms: 4000,
-                ..sample_echo(room_nots, nots_receipt, "hydrated no-ts receipt")
+                ..sample_sent(room_nots, nots_receipt, "hydrated no-ts receipt")
             }])
             .unwrap();
         // Delayed sync snapshot at `ts=4000` with stale `unread_count = 2` MUST be suppressed!
@@ -8615,7 +8678,7 @@ mod tests {
         let (_, _) = store
             .upsert_messages_batch(&[TimelineItem {
                 timestamp_ms: 2000,
-                ..sample_echo(room_rmark, ev_b, "B")
+                ..sample_sent(room_rmark, ev_b, "B")
             }])
             .unwrap();
         assert_eq!(
@@ -8652,7 +8715,7 @@ mod tests {
         };
         let visible_d = TimelineItem {
             timestamp_ms: 4000,
-            ..sample_echo(room_rmark, ev_d, "D")
+            ..sample_sent(room_rmark, ev_d, "D")
         };
         let (_, rmark_resolved) = store
             .upsert_messages_batch(&[redacted_c, visible_d])
@@ -8685,7 +8748,7 @@ mod tests {
         let (_, _) = store
             .upsert_messages_batch(&[TimelineItem {
                 timestamp_ms: 9000,
-                ..sample_echo(cold_room_id, cold_recent_msg, "recent page item")
+                ..sample_sent(cold_room_id, cold_recent_msg, "recent page item")
             }])
             .unwrap();
         assert_eq!(
@@ -8700,7 +8763,7 @@ mod tests {
         let (_, cold_resolved) = store
             .upsert_messages_batch(&[TimelineItem {
                 timestamp_ms: 1500,
-                ..sample_echo(cold_room_id, cold_old_marker, "out-of-window marker")
+                ..sample_sent(cold_room_id, cold_old_marker, "out-of-window marker")
             }])
             .unwrap();
         assert!(cold_resolved);
@@ -8793,15 +8856,15 @@ mod tests {
             .upsert_messages_batch(&[
                 TimelineItem {
                     timestamp_ms: 2000,
-                    ..sample_echo(inv_id, older_b, "older B")
+                    ..sample_sent(inv_id, older_b, "older B")
                 },
                 TimelineItem {
                     timestamp_ms: 6000,
-                    ..sample_echo(inv_id, newer_c, "newer C")
+                    ..sample_sent(inv_id, newer_c, "newer C")
                 },
                 TimelineItem {
                     timestamp_ms: 7000,
-                    ..sample_echo(inv_id, concurrent_d, "concurrent D")
+                    ..sample_sent(inv_id, concurrent_d, "concurrent D")
                 },
             ])
             .unwrap();
@@ -12122,5 +12185,150 @@ mod tests {
             ),
             Err(DomainError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn round7_receipt_target_ignores_unhydrated_outbox_clock_and_repeat_mark_unread_bumps_rev() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_uuid = Uuid::new_v4();
+        let room_id = RoomId(room_uuid);
+        let ev_server = MessageId(Uuid::new_v4());
+        let ev_outbox = MessageId(Uuid::new_v4());
+        let txn_id = Uuid::new_v4();
+        let echo_id = MessageId(txn_id);
+
+        // Finding #1: Server-observed message (`ts = 2_000`) + outbox-confirmed message with fast
+        // client clock (`ts = 99_999`, `server_ts_observed = 0`).
+        store
+            .upsert_room(&sample_room(room_uuid, RoomKind::Direct, false, 2_000, 1))
+            .unwrap();
+        store
+            .upsert_message(&TimelineItem {
+                timestamp_ms: 2_000,
+                ..sample_sent(room_id, ev_server, "server observed")
+            })
+            .unwrap();
+        let outbox_item = OutboxItem {
+            txn_id,
+            room_id,
+            local_echo_id: echo_id,
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            payload: OutboxPayload::Text {
+                body: MessageBody {
+                    plain: "fast clock outbox".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                reply_to: None,
+                thread_root: None,
+            },
+            created_at_ms: 99_999,
+        };
+        let echo = TimelineItem {
+            timestamp_ms: 99_999,
+            ..sample_echo(room_id, echo_id, "fast clock outbox")
+        };
+        store
+            .enqueue_outbox_with_echo(&outbox_item, &echo, false)
+            .unwrap();
+        let claimed_attempt = store.claim_outbox_item(txn_id).unwrap().unwrap();
+        let confirmed = TimelineItem {
+            timestamp_ms: 99_999,
+            ..sample_sent(room_id, ev_outbox, "fast clock outbox")
+        };
+        assert!(
+            store
+                .complete_outbox_with_confirmed(txn_id, claimed_attempt, echo_id, &confirmed)
+                .unwrap()
+        );
+
+        // `resolve_latest_sent_receipt_target` MUST ignore `ev_outbox`'s `server_ts_observed = 0`
+        // row and request a server tail while carrying ONLY the verified `ev_server` fallback.
+        assert_eq!(
+            store.resolve_latest_sent_receipt_target(room_id).unwrap(),
+            ReceiptTargetLookup::NeedsServerTail(Some((ev_server, 2_000)))
+        );
+
+        // Direct `set_room_fully_read(ev_outbox)` MUST NOT read `99_999` into
+        // `local_read_receipt_ts_ms`: a newer sync snapshot at `3_000` must remain unread!
+        let _ = store
+            .set_room_fully_read(room_id, ev_outbox, Some(ev_outbox))
+            .unwrap();
+        store
+            .sync_rooms(&[sample_room(room_uuid, RoomKind::Direct, false, 3_000, 1)])
+            .unwrap();
+        assert_eq!(
+            store.get_room(room_id).unwrap().unwrap().unread_count,
+            1,
+            "unhydrated outbox client clock must never inflate local_read_receipt_ts_ms"
+        );
+
+        // Finding #3: Cold-cache `set_room_fully_read_fenced_with_timestamps` seeds the verified
+        // server timestamp atomically inside the fenced transaction and clears unread immediately.
+        let cold_uuid = Uuid::new_v4();
+        let cold_room_id = RoomId(cold_uuid);
+        let ev_cold = MessageId(Uuid::new_v4());
+        let mut cold_room = sample_room(cold_uuid, RoomKind::Direct, false, 5_000, 2);
+        cold_room.highlight_count = 1;
+        cold_room.is_marked_unread = true;
+        store.upsert_room(&cold_room).unwrap();
+        let cold_fence = store
+            .room_marked_unread_fence(cold_room_id)
+            .unwrap()
+            .unwrap();
+        let cleared_cold = store
+            .set_room_fully_read_fenced_with_timestamps(
+                cold_room_id,
+                ev_cold,
+                Some(ev_cold),
+                &[(ev_cold, 5_000)],
+                Some(Some(cold_fence)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared_cold.unread_count, 0);
+        assert_eq!(cleared_cold.highlight_count, 0);
+        assert!(!cleared_cold.is_marked_unread);
+        assert_eq!(cleared_cold.fully_read_up_to_ts_ms, Some(5_000));
+
+        // Finding #4: Explicit repeat `set_room_marked_unread(room, true)` when already `true`
+        // STILL bumps `marked_unread_rev` (same `membership_gen`), invalidating an older fence.
+        let repeat_uuid = Uuid::new_v4();
+        let repeat_room_id = RoomId(repeat_uuid);
+        let mut repeat_room = sample_room(repeat_uuid, RoomKind::Direct, false, 1_000, 0);
+        repeat_room.is_marked_unread = true;
+        store.upsert_room(&repeat_room).unwrap();
+        let fence_before = store
+            .room_marked_unread_fence(repeat_room_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .set_room_marked_unread(repeat_room_id, true)
+                .unwrap()
+                .is_none()
+        );
+        let fence_after = store
+            .room_marked_unread_fence(repeat_room_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fence_after.0, fence_before.0);
+        assert_eq!(fence_after.1, fence_before.1 + 1);
+        assert!(
+            store
+                .set_room_marked_unread_fenced(repeat_room_id, false, fence_before)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_room(repeat_room_id)
+                .unwrap()
+                .unwrap()
+                .is_marked_unread
+        );
     }
 }
