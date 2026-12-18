@@ -31,7 +31,10 @@ CREATE TABLE IF NOT EXISTS rooms (
     summary_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     membership_gen INTEGER NOT NULL DEFAULT 1,
-    local_read_receipt_ts_ms INTEGER
+    local_read_receipt_ts_ms INTEGER,
+    reset_cutoff_ts_ms INTEGER,
+    reset_cutoff_unverified INTEGER NOT NULL DEFAULT 0,
+    pending_unverified_sync_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_rooms_sort
@@ -450,6 +453,13 @@ impl LocalStore {
         ensure_column(&conn, "outbox", "next_retry_at_ms", "INTEGER")?;
         ensure_column(&conn, "actor_profiles", "actor_kind", "TEXT")?;
         ensure_column(&conn, "rooms", "reset_cutoff_ts_ms", "INTEGER")?;
+        ensure_column(
+            &conn,
+            "rooms",
+            "reset_cutoff_unverified",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "rooms", "pending_unverified_sync_json", "TEXT")?;
         // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
         // holding a pending probe (e.g. `recheck_rev = 1`, no `kv_meta` row yet) can never
         // reuse revision 1 if 403/404 cleanup deletes `room_sync_state` before the first allocation.
@@ -461,12 +471,14 @@ impl LocalStore {
         .map_err(sql_err)?;
         // One-time upgrade migration: pre-`server_ts_observed` databases could have copied
         // fast client-clock outbox timestamps into `rooms.last_message_ts_ms` and
-        // `rooms.reset_cutoff_ts_ms`. Scrub unverified room timestamps/cutoffs atomically once
-        // on upgrade so Sliding Sync re-establishes authoritative server `origin_server_ts`
-        // (without `a.max(inflated_b)`) and VC resets cannot suppress fresh post-reset replies.
+        // `rooms.reset_cutoff_ts_ms`. Scrub unverified `last_message_ts_ms` so Sliding Sync
+        // re-establishes authoritative server `origin_server_ts` (without `a.max(inflated_b)`),
+        // while RETAINING any existing `reset_cutoff_ts_ms` marked `reset_cutoff_unverified = 1`
+        // so pre-reset Sliding Sync replays remain rejected AND authoritative `/messages`
+        // reconciliation repairs any inflated cutoff once a post-reset message is observed.
         let migrated_provenance: bool = conn
             .query_row(
-                "SELECT 1 FROM kv_meta WHERE key = 'migrated_server_ts_provenance_v1'",
+                "SELECT 1 FROM kv_meta WHERE key = 'migrated_server_ts_provenance_v2'",
                 [],
                 |_| Ok(true),
             )
@@ -475,36 +487,54 @@ impl LocalStore {
             .unwrap_or(false);
         if !migrated_provenance {
             let tx = conn.transaction().map_err(sql_err)?;
-            let room_rows: Vec<(String, String)> = {
+            let room_rows: Vec<(String, String, Option<i64>)> = {
                 let mut stmt = tx
-                    .prepare("SELECT id, summary_json FROM rooms")
+                    .prepare("SELECT id, summary_json, reset_cutoff_ts_ms FROM rooms")
                     .map_err(sql_err)?;
                 let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    })
                     .map_err(sql_err)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
             };
-            for (room_id_key, raw_json) in room_rows {
+            for (room_id_key, raw_json, existing_cutoff) in room_rows {
+                let unverified_flag = i64::from(existing_cutoff.is_some());
                 if let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_json)
                     && room.last_message_ts_ms.is_some()
                 {
                     room.last_message_ts_ms = None;
                     let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
                     tx.execute(
-                        "UPDATE rooms SET last_message_ts_ms = NULL, reset_cutoff_ts_ms = NULL, summary_json = ?1 WHERE id = ?2",
-                        params![updated_json, room_id_key],
+                        "UPDATE rooms SET last_message_ts_ms = NULL, reset_cutoff_unverified = ?1, pending_unverified_sync_json = NULL, summary_json = ?2 WHERE id = ?3",
+                        params![unverified_flag, updated_json, room_id_key],
                     )
                     .map_err(sql_err)?;
                 } else {
                     tx.execute(
-                        "UPDATE rooms SET last_message_ts_ms = NULL, reset_cutoff_ts_ms = NULL WHERE id = ?1",
+                        "UPDATE rooms SET last_message_ts_ms = NULL, reset_cutoff_unverified = ?1, pending_unverified_sync_json = NULL WHERE id = ?2",
+                        params![unverified_flag, room_id_key],
+                    )
+                    .map_err(sql_err)?;
+                }
+                if existing_cutoff.is_some() {
+                    tx.execute(
+                        "INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev)
+                         VALUES (?1, 1, 1)
+                         ON CONFLICT(room_id) DO UPDATE SET
+                             needs_reconcile = 1,
+                             dirty_rev = room_sync_state.dirty_rev + 1",
                         params![room_id_key],
                     )
                     .map_err(sql_err)?;
                 }
             }
             tx.execute(
-                "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('migrated_server_ts_provenance_v1', '1')",
+                "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('migrated_server_ts_provenance_v2', '1')",
                 [],
             )
             .map_err(sql_err)?;
@@ -633,10 +663,24 @@ impl LocalStore {
 
         let joined_ids: HashSet<String> = joined_rooms.iter().map(|r| r.id.0.to_string()).collect();
 
-        let existing_rows: HashMap<String, (RoomSummary, Option<i64>, Option<i64>)> = {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct PendingUnverifiedSync {
+            event_id: MessageId,
+            timestamp_ms: Option<i64>,
+            unread_count: u32,
+            highlight_count: u32,
+        }
+        struct ExistingRoomRow {
+            summary: RoomSummary,
+            local_read_ts: Option<i64>,
+            reset_cutoff_ts: Option<i64>,
+            reset_cutoff_unverified: bool,
+        }
+
+        let existing_rows: HashMap<String, ExistingRoomRow> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id, summary_json, local_read_receipt_ts_ms, reset_cutoff_ts_ms FROM rooms",
+                    "SELECT id, summary_json, local_read_receipt_ts_ms, reset_cutoff_ts_ms, reset_cutoff_unverified FROM rooms",
                 )
                 .map_err(sql_err)?;
             let mut map = HashMap::new();
@@ -647,13 +691,23 @@ impl LocalStore {
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<i64>>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, i64>(4)? != 0,
                     ))
                 })
                 .map_err(sql_err)?;
             for row in rows {
-                let (id, raw_json, local_read_ts, reset_cutoff_ts) = row.map_err(sql_err)?;
+                let (id, raw_json, local_read_ts, reset_cutoff_ts, reset_cutoff_unverified) =
+                    row.map_err(sql_err)?;
                 if let Ok(parsed) = serde_json::from_str::<RoomSummary>(&raw_json) {
-                    map.insert(id, (parsed, local_read_ts, reset_cutoff_ts));
+                    map.insert(
+                        id,
+                        ExistingRoomRow {
+                            summary: parsed,
+                            local_read_ts,
+                            reset_cutoff_ts,
+                            reset_cutoff_unverified,
+                        },
+                    );
                 }
             }
             map
@@ -690,11 +744,40 @@ impl LocalStore {
             let mut merged = room.clone();
             let existing = existing_rows.get(&room_key);
             let is_reset_fenced = reset_fenced_rooms.contains(&room.id);
-            let reset_cutoff_ts = existing.and_then(|(_, _, cutoff)| *cutoff);
-            if is_reset_fenced
-                || reset_cutoff_ts
-                    .is_some_and(|cutoff| merged.last_message_ts_ms.is_some_and(|ts| ts <= cutoff))
-            {
+            let reset_cutoff_ts = existing.and_then(|e| e.reset_cutoff_ts);
+            let reset_cutoff_unverified = existing.is_some_and(|e| e.reset_cutoff_unverified);
+            let cutoff_suppressed = reset_cutoff_ts
+                .is_some_and(|cutoff| merged.last_message_ts_ms.is_some_and(|ts| ts <= cutoff));
+            let mut pending_unverified_sync_update: Option<Option<String>> = None;
+            let mut clear_unverified_flag = false;
+            if is_reset_fenced || cutoff_suppressed {
+                if !is_reset_fenced
+                    && cutoff_suppressed
+                    && reset_cutoff_unverified
+                    && let Some(event_id) = room.last_message_id
+                {
+                    // On an upgraded DB whose pre-migration `reset_cutoff_ts_ms` may have been
+                    // inflated by a fast client clock, hold the candidate suppressed until
+                    // authoritative `/messages` reconciliation confirms whether `event_id` is a
+                    // surviving post-reset message or a deleted pre-reset replay.
+                    let candidate = PendingUnverifiedSync {
+                        event_id,
+                        timestamp_ms: room.last_message_ts_ms,
+                        unread_count: room.unread_count,
+                        highlight_count: room.highlight_count,
+                    };
+                    pending_unverified_sync_update =
+                        Some(Some(serde_json::to_string(&candidate).map_err(ser_err)?));
+                    tx.execute(
+                        "INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev)
+                         VALUES (?1, 1, 1)
+                         ON CONFLICT(room_id) DO UPDATE SET
+                             needs_reconcile = 1,
+                             dirty_rev = room_sync_state.dirty_rev + 1",
+                        params![room_key],
+                    )
+                    .map_err(sql_err)?;
+                }
                 merged.last_message_id = None;
                 merged.last_message_preview = None;
                 merged.last_message_ts_ms = None;
@@ -706,8 +789,14 @@ impl LocalStore {
                     merged.peer_read_event_id = None;
                     merged.peer_read_up_to_ts_ms = None;
                 }
+            } else if reset_cutoff_unverified && merged.last_message_ts_ms.is_some() {
+                // Incoming server timestamp strictly exceeds the migrated cutoff -> no longer
+                // unverified.
+                clear_unverified_flag = true;
+                pending_unverified_sync_update = Some(None);
             }
-            if let Some((prev, _, _)) = existing {
+            if let Some(prev_row) = existing {
+                let prev = &prev_row.summary;
                 let incoming_is_same = merged.last_message_id.is_some()
                     && merged.last_message_id == prev.last_message_id;
                 let incoming_is_older = match (merged.last_message_ts_ms, prev.last_message_ts_ms) {
@@ -803,9 +892,9 @@ impl LocalStore {
             merged.fully_read_up_to_ts_ms = match merged.fully_read_event_id {
                 Some(fr_id) => {
                     let cached_ts = message_timestamp_on(&tx, &room_key, fr_id)?;
-                    let prev_ts = existing.and_then(|(prev, _, _)| {
-                        (prev.fully_read_event_id == Some(fr_id))
-                            .then_some(prev.fully_read_up_to_ts_ms)
+                    let prev_ts = existing.and_then(|e| {
+                        (e.summary.fully_read_event_id == Some(fr_id))
+                            .then_some(e.summary.fully_read_up_to_ts_ms)
                             .flatten()
                     });
                     let resolved = match (cached_ts, prev_ts, merged.fully_read_up_to_ts_ms) {
@@ -826,7 +915,7 @@ impl LocalStore {
             // covers `merged.last_message_ts_ms`. Never suppress from `m.fully_read` alone because
             // `server-go` computes unread counters from `m.read` / `m.read.private`.
             if let (Some(local_read_ts), Some(last_ts)) = (
-                existing.and_then(|(_, ts, _)| *ts),
+                existing.and_then(|e| e.local_read_ts),
                 merged.last_message_ts_ms,
             ) && local_read_ts >= last_ts
             {
@@ -873,6 +962,19 @@ impl LocalStore {
                 ],
             )
             .map_err(sql_err)?;
+            if clear_unverified_flag {
+                tx.execute(
+                    "UPDATE rooms SET reset_cutoff_unverified = 0, pending_unverified_sync_json = NULL WHERE id = ?1",
+                    params![room_key],
+                )
+                .map_err(sql_err)?;
+            } else if let Some(pending_json) = pending_unverified_sync_update {
+                tx.execute(
+                    "UPDATE rooms SET pending_unverified_sync_json = ?1 WHERE id = ?2",
+                    params![pending_json, room_key],
+                )
+                .map_err(sql_err)?;
+            }
         }
 
         tx.commit().map_err(sql_err)?;
@@ -2085,16 +2187,37 @@ impl LocalStore {
             }
         }
 
+        struct ReconcileRoomMeta {
+            raw_room: String,
+            local_read_ts: Option<i64>,
+            prev_cutoff: Option<i64>,
+            reset_cutoff_unverified: bool,
+            pending_unverified_json: Option<String>,
+        }
         let mut summary_updated = false;
-        let room_json: Option<String> = tx
+        let room_meta: Option<ReconcileRoomMeta> = tx
             .query_row(
-                "SELECT summary_json FROM rooms WHERE id = ?1",
+                "SELECT summary_json, local_read_receipt_ts_ms, reset_cutoff_ts_ms, reset_cutoff_unverified, pending_unverified_sync_json FROM rooms WHERE id = ?1",
                 params![room_key],
-                |r| r.get(0),
+                |r| {
+                    Ok(ReconcileRoomMeta {
+                        raw_room: r.get(0)?,
+                        local_read_ts: r.get(1)?,
+                        prev_cutoff: r.get(2)?,
+                        reset_cutoff_unverified: r.get::<_, i64>(3)? != 0,
+                        pending_unverified_json: r.get(4)?,
+                    })
+                },
             )
             .optional()
             .map_err(sql_err)?;
-        if let Some(raw_room) = room_json
+        if let Some(ReconcileRoomMeta {
+            raw_room,
+            local_read_ts,
+            prev_cutoff,
+            reset_cutoff_unverified,
+            pending_unverified_json,
+        }) = room_meta
             && let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_room)
         {
             let latest_sent: Option<TimelineItem> = tx
@@ -2110,10 +2233,61 @@ impl LocalStore {
             let prev_id = room.last_message_id;
             let prev_preview = room.last_message_preview.clone();
             let prev_ts = room.last_message_ts_ms;
+            let prev_unread = room.unread_count;
+            let prev_highlight = room.highlight_count;
             let prev_fully_read = room.fully_read_event_id;
             let prev_fully_read_ts = room.fully_read_up_to_ts_ms;
 
             apply_fully_read_recheck_to_room_on(&tx, &room_key, &mut room, rechecked_fully_read)?;
+
+            let mut repaired_cutoff: Option<Option<i64>> = None;
+            let mut clear_unverified = false;
+            let mut clear_pending_unverified = false;
+            if reset_cutoff_unverified {
+                if let Some(ref latest) = latest_sent {
+                    // Authoritative `/messages` returned a surviving server-stamped post-reset
+                    // message. Repair any inflated pre-migration cutoff strictly below `latest`
+                    // so subsequent Sliding Sync ticks are accepted directly, and restore any
+                    // stashed unread/highlight counts whose event exists on the server timeline.
+                    let ceiling = latest.timestamp_ms.saturating_sub(1);
+                    let next_cutoff = prev_cutoff.map_or(ceiling, |c| c.min(ceiling));
+                    repaired_cutoff = Some(Some(next_cutoff));
+                    clear_unverified = true;
+                    clear_pending_unverified = true;
+                    if let Some(ref pending_raw) = pending_unverified_json
+                        && let Ok(pending) = serde_json::from_str::<serde_json::Value>(pending_raw)
+                        && let Some(ev_str) = pending.get("event_id").and_then(|v| v.as_str())
+                    {
+                        let event_exists: bool = tx
+                            .query_row(
+                                "SELECT 1 FROM messages WHERE room_id = ?1 AND id = ?2 AND server_ts_observed = 1",
+                                params![room_key, ev_str],
+                                |_| Ok(true),
+                            )
+                            .optional()
+                            .map_err(sql_err)?
+                            .unwrap_or(false);
+                        let locally_read =
+                            local_read_ts.is_some_and(|rt| rt >= latest.timestamp_ms);
+                        if event_exists && !locally_read {
+                            let unread = pending
+                                .get("unread_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32;
+                            let highlight = pending
+                                .get("highlight_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32;
+                            room.unread_count = room.unread_count.max(unread);
+                            room.highlight_count = room.highlight_count.max(highlight);
+                        }
+                    }
+                } else if pending_unverified_json.is_some() {
+                    // Authoritative `/messages` is empty -> stashed candidate was a deleted
+                    // pre-reset replay; discard it while keeping `reset_cutoff_ts_ms` intact.
+                    clear_pending_unverified = true;
+                }
+            }
 
             if let Some(latest) = latest_sent {
                 let prev_id_purged = prev_id.is_some_and(|pid| {
@@ -2146,16 +2320,38 @@ impl LocalStore {
                 room.last_message_preview = None;
             }
 
+            if let Some(next_cutoff) = repaired_cutoff {
+                tx.execute(
+                    "UPDATE rooms SET reset_cutoff_ts_ms = ?1, reset_cutoff_unverified = 0, pending_unverified_sync_json = NULL WHERE id = ?2",
+                    params![next_cutoff, room_key],
+                )
+                .map_err(sql_err)?;
+            } else if clear_unverified || clear_pending_unverified {
+                tx.execute(
+                    "UPDATE rooms SET reset_cutoff_unverified = CASE WHEN ?1 = 1 THEN 0 ELSE reset_cutoff_unverified END, pending_unverified_sync_json = NULL WHERE id = ?2",
+                    params![i64::from(clear_unverified), room_key],
+                )
+                .map_err(sql_err)?;
+            }
+
             if room.last_message_id != prev_id
                 || room.last_message_preview != prev_preview
                 || room.last_message_ts_ms != prev_ts
+                || room.unread_count != prev_unread
+                || room.highlight_count != prev_highlight
                 || room.fully_read_event_id != prev_fully_read
                 || room.fully_read_up_to_ts_ms != prev_fully_read_ts
             {
                 let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
                 tx.execute(
-                    "UPDATE rooms SET last_message_ts_ms = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
-                    params![room.last_message_ts_ms, updated_json, now_ms(), room_key],
+                    "UPDATE rooms SET unread_count = ?1, last_message_ts_ms = ?2, summary_json = ?3, updated_at_ms = ?4 WHERE id = ?5",
+                    params![
+                        room.unread_count as i64,
+                        room.last_message_ts_ms,
+                        updated_json,
+                        now_ms(),
+                        room_key
+                    ],
                 )
                 .map_err(sql_err)?;
                 summary_updated = true;
@@ -2470,7 +2666,7 @@ impl LocalStore {
             .flatten();
         let prev_cutoff: Option<i64> = conn
             .query_row(
-                "SELECT reset_cutoff_ts_ms FROM rooms WHERE id = ?1",
+                "SELECT CASE WHEN reset_cutoff_unverified = 0 THEN reset_cutoff_ts_ms ELSE NULL END FROM rooms WHERE id = ?1",
                 params![room_key],
                 |r| r.get(0),
             )
@@ -2526,7 +2722,7 @@ impl LocalStore {
 
         if let Some((raw, prev_cutoff)) = tx
             .query_row(
-                "SELECT summary_json, reset_cutoff_ts_ms FROM rooms WHERE id = ?1",
+                "SELECT summary_json, CASE WHEN reset_cutoff_unverified = 0 THEN reset_cutoff_ts_ms ELSE NULL END FROM rooms WHERE id = ?1",
                 params![room_key],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
             )
@@ -2550,7 +2746,7 @@ impl LocalStore {
             let new_gen = allocate_membership_gen(&tx)?;
             let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
             tx.execute(
-                "UPDATE rooms SET unread_count = 0, last_message_ts_ms = NULL, local_read_receipt_ts_ms = NULL, reset_cutoff_ts_ms = ?1, summary_json = ?2, updated_at_ms = ?3, membership_gen = ?4 WHERE id = ?5",
+                "UPDATE rooms SET unread_count = 0, last_message_ts_ms = NULL, local_read_receipt_ts_ms = NULL, reset_cutoff_ts_ms = ?1, reset_cutoff_unverified = 0, pending_unverified_sync_json = NULL, summary_json = ?2, updated_at_ms = ?3, membership_gen = ?4 WHERE id = ?5",
                 params![reset_cutoff_ts, updated_json, now_ms(), new_gen, room_key],
             )
             .map_err(sql_err)?;
@@ -10384,87 +10580,198 @@ mod tests {
     #[test]
     fn upgraded_db_scrubs_inflated_room_ts_and_reset_cutoff() {
         let dir = tempfile::tempdir().unwrap();
-        let dm_id = RoomId(Uuid::new_v4());
-        let dm = sample_room(dm_id.0, RoomKind::Direct, false, 12_000_000, 0);
+        let valid_dm_id = RoomId(Uuid::new_v4());
+        let inflated_dm_id = RoomId(Uuid::new_v4());
+        let valid_dm = sample_room(valid_dm_id.0, RoomKind::Direct, false, 5_000, 0);
+        let inflated_dm = sample_room(inflated_dm_id.0, RoomKind::Direct, false, 12_000_000, 0);
 
         {
             let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
-            store.upsert_room(&dm).unwrap();
-            // Simulate a pre-migration database where an inflated client-clock outbox timestamp
-            // (`12_000_000`) had already been copied into `rooms.last_message_ts_ms`,
-            // `rooms.reset_cutoff_ts_ms`, and a `messages` row lacking `server_ts_observed`.
+            store.upsert_room(&valid_dm).unwrap();
+            store.upsert_room(&inflated_dm).unwrap();
+            // Simulate a pre-migration database with BOTH:
+            // (A) `valid_dm_id`: a valid VC reset cutoff (`5_000`) whose deleted pre-reset
+            //     preview/unread must STILL be rejected on launch after upgrade!
+            // (B) `inflated_dm_id`: an inflated client-clock outbox timestamp (`12_000_000`)
+            //     already persisted in `rooms.last_message_ts_ms`, `rooms.reset_cutoff_ts_ms`,
+            //     and a pre-provenance `messages` row (`server_ts_observed = 0`).
+            store
+                .reset_room_conversation_cache(valid_dm_id, Some(5_000))
+                .unwrap();
             let conn = store.lock().unwrap();
-            let mut inflated_msg = sample_echo(dm_id, MessageId(Uuid::new_v4()), "old outbox");
+            let mut inflated_msg =
+                sample_echo(inflated_dm_id, MessageId(Uuid::new_v4()), "old outbox");
             inflated_msg.timestamp_ms = 12_000_000;
             inflated_msg.send_state = SendState::Sent;
             let raw_msg = serde_json::to_string(&inflated_msg).unwrap();
             conn.execute(
                 "INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json, applied_edit_id, edit_body_suppressed, server_ts_observed)
                  VALUES (?1, ?2, NULL, 12000000, 'sent', ?3, NULL, 0, 0)",
-                params![inflated_msg.id.0.to_string(), dm_id.0.to_string(), raw_msg],
+                params![
+                    inflated_msg.id.0.to_string(),
+                    inflated_dm_id.0.to_string(),
+                    raw_msg
+                ],
             )
             .unwrap();
             conn.execute(
-                "UPDATE rooms SET last_message_ts_ms = 12000000, reset_cutoff_ts_ms = 12000000 WHERE id = ?1",
-                params![dm_id.0.to_string()],
+                "UPDATE rooms SET last_message_ts_ms = 12000000, reset_cutoff_ts_ms = 12000000, reset_cutoff_unverified = 0 WHERE id = ?1",
+                params![inflated_dm_id.0.to_string()],
             )
             .unwrap();
             conn.execute(
-                "DELETE FROM kv_meta WHERE key = 'migrated_server_ts_provenance_v1'",
+                "DELETE FROM kv_meta WHERE key = 'migrated_server_ts_provenance_v2'",
                 [],
             )
             .unwrap();
         }
 
-        // Reopening runs the one-time provenance migration and scrubs the inflated timestamps.
+        // Reopening runs the one-time provenance migration: scrubs unverified `last_message_ts_ms`
+        // while keeping `reset_cutoff_ts_ms` intact (marked unverified for reconcile repair).
         let reopened = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
-        assert_eq!(reopened.room_latest_cached_ts(dm_id).unwrap(), None);
+        assert_eq!(
+            reopened.room_latest_cached_ts(inflated_dm_id).unwrap(),
+            None
+        );
         assert_eq!(
             reopened
-                .get_room(dm_id)
+                .get_room(inflated_dm_id)
                 .unwrap()
                 .unwrap()
                 .last_message_ts_ms,
             None
         );
 
-        // Resetting the VC room after upgrade and receiving a fresh server reply at 6_000
-        // MUST preserve preview, timestamp, unread_count, and highlight_count!
-        let cutoff = reopened.room_latest_cached_ts(dm_id).unwrap();
-        reopened
-            .reset_room_conversation_cache(dm_id, cutoff)
-            .unwrap();
-        let mut fresh = dm.clone();
-        fresh.last_message_id = Some(MessageId(Uuid::new_v4()));
-        fresh.last_message_ts_ms = Some(6_000);
-        fresh.last_message_preview = Some("Fresh post-upgrade VC reply".into());
-        fresh.unread_count = 1;
-        fresh.highlight_count = 1;
-        reopened.sync_rooms(&[fresh]).unwrap();
+        // Scenario A: replaying a stale pre-reset Sliding Sync snapshot for `valid_dm_id`
+        // (`ts = 5_000 <= 5_000`) on first launch after upgrade MUST STILL BE REJECTED!
+        let mut stale_valid = valid_dm.clone();
+        stale_valid.last_message_id = Some(MessageId(Uuid::new_v4()));
+        stale_valid.last_message_ts_ms = Some(5_000);
+        stale_valid.last_message_preview = Some("deleted pre-reset preview".into());
+        stale_valid.unread_count = 2;
+        stale_valid.highlight_count = 1;
 
-        let after_sync = reopened.get_room(dm_id).unwrap().unwrap();
-        assert_eq!(after_sync.last_message_ts_ms, Some(6_000));
+        // Scenario B (part 1): stale pre-reset replay on `inflated_dm_id` (`ts = 4_000`) is ALSO
+        // rejected immediately!
+        let mut stale_inflated = inflated_dm.clone();
+        stale_inflated.last_message_id = Some(MessageId(Uuid::new_v4()));
+        stale_inflated.last_message_ts_ms = Some(4_000);
+        stale_inflated.last_message_preview = Some("deleted inflated pre-reset".into());
+        stale_inflated.unread_count = 3;
+        stale_inflated.highlight_count = 1;
+
+        reopened
+            .sync_rooms(&[stale_valid.clone(), stale_inflated])
+            .unwrap();
+        let after_valid_replay = reopened.get_room(valid_dm_id).unwrap().unwrap();
+        assert_eq!(after_valid_replay.last_message_preview, None);
+        assert_eq!(after_valid_replay.last_message_ts_ms, None);
+        assert_eq!(after_valid_replay.unread_count, 0);
+        assert_eq!(after_valid_replay.highlight_count, 0);
+
+        let after_inflated_replay = reopened.get_room(inflated_dm_id).unwrap().unwrap();
+        assert_eq!(after_inflated_replay.last_message_preview, None);
+        assert_eq!(after_inflated_replay.unread_count, 0);
+
+        // Authoritative empty `/messages` reconcile keeps deleted pre-reset replays rejected!
+        let snap_valid = reopened.snapshot_dirty_room(valid_dm_id).unwrap().unwrap();
+        reopened
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: valid_dm_id,
+                items: &[],
+                event_timestamps: &[],
+                missing_events: &[],
+                rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: None,
+                expected_fence: Some((snap_valid.membership_gen, snap_valid.dirty_rev)),
+                max_event_write_seq: Some(snap_valid.event_write_seq),
+                cleared_targets: &snap_valid.dirty_targets,
+            })
+            .unwrap();
+        // A second pre-reset replay at `ts == 5_000` is STILL rejected.
+        reopened
+            .sync_rooms(&[stale_valid, inflated_dm.clone()])
+            .unwrap();
+        let after_second_replay = reopened.get_room(valid_dm_id).unwrap().unwrap();
+        assert_eq!(after_second_replay.last_message_preview, None);
+        assert_eq!(after_second_replay.unread_count, 0);
+
+        // Scenario B (part 2): a genuinely fresh post-reset VC reply at `ts = 6_000` arrives on
+        // `inflated_dm_id` (below the inflated `12_000_000` cutoff). `sync_rooms` stashes the
+        // candidate and marks the room dirty; authoritative `/messages` reconciliation confirms
+        // `fresh_ev` exists on the server, repairs `reset_cutoff_ts_ms` (`5_999`), and restores
+        // preview, timestamp, `unread_count = 1`, and `highlight_count = 1`!
+        let fresh_ev = MessageId(Uuid::new_v4());
+        let mut fresh_sync = inflated_dm.clone();
+        fresh_sync.last_message_id = Some(fresh_ev);
+        fresh_sync.last_message_ts_ms = Some(6_000);
+        fresh_sync.last_message_preview = Some("Fresh post-upgrade VC reply".into());
+        fresh_sync.unread_count = 1;
+        fresh_sync.highlight_count = 1;
+        reopened
+            .sync_rooms(&[valid_dm.clone(), fresh_sync])
+            .unwrap();
+
+        let snap_inflated = reopened
+            .snapshot_dirty_room(inflated_dm_id)
+            .unwrap()
+            .unwrap();
+        let mut fresh_item = sample_echo(inflated_dm_id, fresh_ev, "Fresh post-upgrade VC reply");
+        fresh_item.timestamp_ms = 6_000;
+        fresh_item.send_state = SendState::Sent;
+        let outcome = reopened
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: inflated_dm_id,
+                items: &[fresh_item],
+                event_timestamps: &[(fresh_ev, 6_000)],
+                missing_events: &[],
+                rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: Some(fresh_ev),
+                expected_fence: Some((snap_inflated.membership_gen, snap_inflated.dirty_rev)),
+                max_event_write_seq: Some(snap_inflated.event_write_seq),
+                cleared_targets: &snap_inflated.dirty_targets,
+            })
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ReconcileCommitOutcome::Committed {
+                summary_updated: true
+            }
+        ));
+
+        let after_repair = reopened.get_room(inflated_dm_id).unwrap().unwrap();
+        assert_eq!(after_repair.last_message_ts_ms, Some(6_000));
         assert_eq!(
-            after_sync.last_message_preview.as_deref(),
+            after_repair.last_message_preview.as_deref(),
             Some("Fresh post-upgrade VC reply")
         );
-        assert_eq!(after_sync.unread_count, 1);
-        assert_eq!(after_sync.highlight_count, 1);
+        assert_eq!(after_repair.unread_count, 1);
+        assert_eq!(after_repair.highlight_count, 1);
 
-        // Subsequent restarts MUST NOT re-scrub post-migration server-observed timestamps.
+        // Subsequent fresh post-reset reply at `ts = 7_000` is accepted directly by `sync_rooms`
+        // (because the inflated cutoff was repaired to `5_999`), AND restarts preserve it!
+        let mut next_fresh = inflated_dm;
+        next_fresh.last_message_id = Some(MessageId(Uuid::new_v4()));
+        next_fresh.last_message_ts_ms = Some(7_000);
+        next_fresh.last_message_preview = Some("Second post-upgrade reply".into());
+        next_fresh.unread_count = 2;
+        next_fresh.highlight_count = 1;
+        reopened.sync_rooms(&[valid_dm, next_fresh]).unwrap();
+
         drop(reopened);
         let reopened_again = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let after_restart = reopened_again.get_room(inflated_dm_id).unwrap().unwrap();
+        assert_eq!(after_restart.last_message_ts_ms, Some(7_000));
+        assert_eq!(after_restart.unread_count, 2);
         assert_eq!(
             reopened_again
-                .get_room(dm_id)
-                .unwrap()
-                .unwrap()
-                .last_message_ts_ms,
-            Some(6_000)
-        );
-        assert_eq!(
-            reopened_again.room_latest_cached_ts(dm_id).unwrap(),
-            Some(6_000)
+                .room_latest_cached_ts(inflated_dm_id)
+                .unwrap(),
+            Some(7_000)
         );
     }
 }
