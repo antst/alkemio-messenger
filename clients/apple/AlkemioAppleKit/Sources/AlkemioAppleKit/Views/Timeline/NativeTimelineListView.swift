@@ -376,7 +376,10 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+        let scrollView = TimelineNSScrollView()
+        scrollView.onDidMoveToWindow = { [weak coordinator = context.coordinator] in
+            coordinator?.flushDeferredReadReceiptIfActive()
+        }
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
@@ -416,6 +419,17 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.applyUpdate(from: self, forceReset: false)
+    }
+
+    private final class TimelineNSScrollView: NSScrollView {
+        var onDidMoveToWindow: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                onDidMoveToWindow?()
+            }
+        }
     }
 
     private final class TimelineNSTableView: NSTableView {
@@ -529,11 +543,10 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             )
         }
 
-        private func flushDeferredReadReceiptIfActive() {
+        func flushDeferredReadReceiptIfActive() {
             guard hasDeferredReadReceiptWhileInactive,
                   hasCompletedInitialPositioning,
                   programmaticAnimationCount == 0,
-                  parent.unreadDividerBeforeEventId == nil,
                   isCurrentlyAtBottom(),
                   canAcknowledgeReadReceiptNow()
             else { return }
@@ -883,6 +896,9 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         private func handleViewportDidScroll() {
             guard programmaticScrollDepth == 0 && programmaticAnimationCount == 0 else { return }
             let atBottom = isCurrentlyAtBottom()
+            if !atBottom {
+                hasDeferredReadReceiptWhileInactive = false
+            }
             reportViewportStateIfChanged()
             if atBottom && hasCompletedInitialPositioning {
                 notifyReachedBottom()
@@ -1544,7 +1560,10 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         section.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
         let layout = UICollectionViewCompositionalLayout(section: section)
 
-        let collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        let collectionView = TimelineUICollectionView(frame: .zero, collectionViewLayout: layout)
+        collectionView.onDidMoveToWindow = { [weak coordinator = context.coordinator] in
+            coordinator?.flushDeferredReadReceiptIfActive()
+        }
         collectionView.backgroundColor = .clear
         collectionView.alwaysBounceVertical = true
         collectionView.keyboardDismissMode = .interactive
@@ -1557,6 +1576,17 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
 
     func updateUIView(_ uiView: UICollectionView, context: Context) {
         context.coordinator.applyUpdate(from: self, forceReset: false)
+    }
+
+    private final class TimelineUICollectionView: UICollectionView {
+        var onDidMoveToWindow: (() -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                onDidMoveToWindow?()
+            }
+        }
     }
 
     @MainActor
@@ -1609,11 +1639,10 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             )
         }
 
-        private func flushDeferredReadReceiptIfActive() {
+        func flushDeferredReadReceiptIfActive() {
             guard hasDeferredReadReceiptWhileInactive,
                   hasCompletedInitialPositioning,
                   programmaticAnimationCount == 0,
-                  parent.unreadDividerBeforeEventId == nil,
                   isCurrentlyAtBottom(),
                   canAcknowledgeReadReceiptNow()
             else { return }
@@ -2320,6 +2349,9 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard programmaticScrollDepth == 0 && programmaticAnimationCount == 0 else { return }
             let atBottom = isCurrentlyAtBottom()
+            if !atBottom {
+                hasDeferredReadReceiptWhileInactive = false
+            }
             reportViewportStateIfChanged()
             if atBottom && hasCompletedInitialPositioning {
                 notifyReachedBottom()
