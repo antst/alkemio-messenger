@@ -371,22 +371,28 @@ public final class CallTrackMuteSerializer {
             pairs.append((target: target, runner: runner, task: task))
         }
 
-        var firstError: Error?
+        var targetErrors: [(target: any CallTrackMuteTarget, runner: TargetRunner, error: Error)] = []
         for pair in pairs {
             await pair.task.value
-            if firstError == nil,
-               self.generation == callerGen,
+            if self.generation == callerGen,
                pair.runner.desiredMuted == desiredMuted,
                let err = pair.runner.lastStepError
             {
-                if let check = pair.runner.isEligible, !check(pair.target) {
-                    continue
-                }
-                firstError = err
+                targetErrors.append((target: pair.target, runner: pair.runner, error: err))
             }
         }
-        if let firstError {
-            throw firstError
+        guard self.generation == callerGen else { return }
+        if let liveError = targetErrors.first(where: { entry in
+            guard entry.runner.desiredMuted == desiredMuted else { return false }
+            if let check = entry.runner.isEligible, !check(entry.target) {
+                return false
+            }
+            if let isEligible, !isEligible(entry.target) {
+                return false
+            }
+            return true
+        })?.error {
+            throw liveError
         }
     }
 }

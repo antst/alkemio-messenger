@@ -5936,6 +5936,45 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertTrue(pubA.isMuted, "Retired pubA must be skipped by isEligible and stay muted")
         XCTAssertFalse(pubB.isMuted, "Eligible pubB must unmute cleanly")
 
+        // Round 25 Finding #1: If `retiringFailPub.mute()` fails while `liveSiblingPub.mute()` is
+        // still held on an `AsyncGate`, and `retiringFailPub` becomes ineligible before `liveSiblingPub`
+        // completes cleanly, `reconcile(...)` MUST NOT throw the stale retired target's error!
+        let retiringFailPub = MockMutablePublication()
+        let liveSiblingPub = MockMutablePublication()
+        let retiringFailGate = AsyncGate()
+        let liveSiblingGate = AsyncGate()
+        retiringFailPub.muteGate = retiringFailGate
+        retiringFailPub.muteErrorAfterGate = FfiError.Network(message: "retiring duplicate mute failed")
+        liveSiblingPub.muteGate = liveSiblingGate
+        var retiredErrorIds = Set<ObjectIdentifier>()
+        var multiReconcileThrew = false
+        let errorFilterTask = Task {
+            do {
+                try await muteSerializer.reconcile(
+                    targets: [retiringFailPub, liveSiblingPub],
+                    desiredMuted: true,
+                    isEligible: { !retiredErrorIds.contains(ObjectIdentifier($0)) }
+                )
+            } catch {
+                multiReconcileThrew = true
+            }
+        }
+        await retiringFailGate.waitUntilEntered()
+        await liveSiblingGate.waitUntilEntered()
+        // Release `retiringFailPub` so it fails while `liveSiblingPub` is still held:
+        retiringFailPub.muteGate = nil
+        await retiringFailGate.release()
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        // Retire `retiringFailPub` BEFORE releasing `liveSiblingPub` (which succeeds):
+        retiredErrorIds.insert(ObjectIdentifier(retiringFailPub))
+        liveSiblingPub.muteGate = nil
+        await liveSiblingGate.release()
+        await errorFilterTask.value
+        XCTAssertFalse(multiReconcileThrew, "Retired target's failure must not fail reconcile when live sibling succeeds")
+        XCTAssertTrue(liveSiblingPub.isMuted)
+
         // Round 16 & 17 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in
         // flight preserves `enableMic == true` AND passes `enableVideo == false` to `connect(...)`!
         let joinCameraGate = AsyncGate()
