@@ -338,6 +338,7 @@ public final class MessengerStore {
     private var typingResetTask: Task<Void, Never>?
     private var highlightClearTask: Task<Void, Never>?
     private var markedUnreadTaskByRoom: [String: Task<Void, Never>] = [:]
+    private var roomLifetimeEpochByRoom: [String: UInt64] = [:]
     private var inflightMediaTasks: [String: Task<URL?, Never>] = [:]
     private var urlPreviewCache: [String: FfiUrlPreview] = [:]
     private var inflightUrlPreviewTasks: [String: Task<FfiUrlPreview?, Never>] = [:]
@@ -1113,6 +1114,7 @@ public final class MessengerStore {
         highlightClearTask?.cancel()
         highlightClearTask = nil
         markedUnreadTaskByRoom.removeAll()
+        roomLifetimeEpochByRoom.removeAll()
         syncStatus = .disconnected
         sessionState = .signedOut
         rooms = []
@@ -1374,6 +1376,7 @@ public final class MessengerStore {
                 manualUnreadEpoch &+= 1
             }
             for departedId in previousJoinedIds where nextJoinedById[departedId] == nil {
+                bumpRoomLifetimeEpoch(for: departedId)
                 evictThreadDrafts(forRoomId: departedId)
             }
             processRoomNotificationsAndBadge(for: allNonArchivedRooms)
@@ -1685,6 +1688,7 @@ public final class MessengerStore {
             if allowEmptyRoomUnreadClear, isMarkedUnread {
                 let capturedEpoch = sessionEpoch
                 let capturedSelection = roomSelectionEpoch
+                let capturedRoomLifetime = roomLifetimeEpochByRoom[roomId] ?? 0
                 let expectedManualEpoch: UInt64?
                 if case .pinned(_, _, let epoch) = target {
                     expectedManualEpoch = epoch
@@ -1696,14 +1700,17 @@ public final class MessengerStore {
                           let client = self.client,
                           self.sessionEpoch == capturedEpoch,
                           self.roomSelectionEpoch == capturedSelection,
-                          self.selectedRoomId == roomId
+                          self.selectedRoomId == roomId,
+                          (self.roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime
                     else { return }
                     if let expectedManualEpoch, self.manualUnreadEpoch != expectedManualEpoch {
                         return
                     }
                     guard self.selectedRoom?.isMarkedUnread == true else { return }
                     try? await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
-                    guard self.sessionEpoch == capturedEpoch else { return }
+                    guard self.sessionEpoch == capturedEpoch,
+                          (self.roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime
+                    else { return }
                     self.refreshCachedRooms(reconcileActiveRoomReadState: false)
                 }
             }
@@ -3659,6 +3666,10 @@ public final class MessengerStore {
         }
     }
 
+    private func bumpRoomLifetimeEpoch(for roomId: String) {
+        roomLifetimeEpochByRoom[roomId] = (roomLifetimeEpochByRoom[roomId] ?? 0) &+ 1
+    }
+
     private func enqueueMarkedUnreadMutation(
         roomId: String,
         operation: @escaping @MainActor () async -> Void
@@ -3680,43 +3691,61 @@ public final class MessengerStore {
     public func setMarkedUnread(roomId: String, markedUnread: Bool) async {
         guard client != nil else { return }
         let capturedEpoch = sessionEpoch
+        let capturedRoomLifetime = roomLifetimeEpochByRoom[roomId] ?? 0
         if markedUnread {
             manualUnreadEpoch &+= 1
-        }
-        await enqueueMarkedUnreadMutation(roomId: roomId) { [weak self] in
-            guard let self,
-                  let client = self.client,
-                  self.sessionEpoch == capturedEpoch
-            else { return }
-            do {
-                if markedUnread {
+            await enqueueMarkedUnreadMutation(roomId: roomId) { [weak self] in
+                guard let self,
+                      let client = self.client,
+                      self.sessionEpoch == capturedEpoch,
+                      (self.roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime
+                else { return }
+                do {
                     try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: true)
-                    guard self.sessionEpoch == capturedEpoch else { return }
+                    guard self.sessionEpoch == capturedEpoch,
+                          (self.roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime
+                    else { return }
                     self.refreshCachedRooms(reconcileActiveRoomReadState: false)
-                    return
-                }
-
-                let confirmedRead = try await client.markRoomAsRead(roomUuid: roomId)
-                guard self.sessionEpoch == capturedEpoch else { return }
-                self.refreshCachedRooms(reconcileActiveRoomReadState: false)
-                let refreshedRoom = self.allJoinedRoomsById[roomId]
-                    ?? self.allNonArchivedRooms.first(where: { $0.id == roomId })
-                    ?? self.rooms.first(where: { $0.id == roomId })
-                if confirmedRead,
-                   let refreshedRoom,
-                   refreshedRoom.unreadCount == 0,
-                   !refreshedRoom.isMarkedUnread
-                {
-                    if roomId == self.selectedRoomId {
-                        self.unreadDividerBeforeEventId = nil
-                        self.pendingUnreadOpenState = nil
+                } catch {
+                    if self.sessionEpoch == capturedEpoch {
+                        self.errorBanner = self.describeError(error)
                     }
-                    self.onRoomMarkedRead?(roomId)
                 }
-            } catch {
-                if self.sessionEpoch == capturedEpoch {
-                    self.errorBanner = self.describeError(error)
+            }
+            return
+        }
+
+        // Wait for any in-flight local SQLite unread mutation without placing this network
+        // `markRoomAsRead` into `markedUnreadTaskByRoom`, so a stalled network call never blocks
+        // a subsequent local `Mark as Unread`.
+        await markedUnreadTaskByRoom[roomId]?.value
+        guard sessionEpoch == capturedEpoch,
+              (roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime,
+              let client = self.client
+        else { return }
+        do {
+            let confirmedRead = try await client.markRoomAsRead(roomUuid: roomId)
+            guard sessionEpoch == capturedEpoch,
+                  (roomLifetimeEpochByRoom[roomId] ?? 0) == capturedRoomLifetime
+            else { return }
+            refreshCachedRooms(reconcileActiveRoomReadState: false)
+            let refreshedRoom = allJoinedRoomsById[roomId]
+                ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+                ?? rooms.first(where: { $0.id == roomId })
+            if confirmedRead,
+               let refreshedRoom,
+               refreshedRoom.unreadCount == 0,
+               !refreshedRoom.isMarkedUnread
+            {
+                if roomId == selectedRoomId {
+                    unreadDividerBeforeEventId = nil
+                    pendingUnreadOpenState = nil
                 }
+                onRoomMarkedRead?(roomId)
+            }
+        } catch {
+            if sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
             }
         }
     }
@@ -3886,6 +3915,7 @@ public final class MessengerStore {
         }
         guard let client else { return }
         let capturedEpoch = sessionEpoch
+        bumpRoomLifetimeEpoch(for: roomId)
         if activeCall?.roomId == roomId {
             await leaveActiveCall()
             guard self.sessionEpoch == capturedEpoch else { return }
@@ -4531,6 +4561,7 @@ public final class MessengerStore {
         }
         guard let client else { return false }
         let capturedEpoch = sessionEpoch
+        bumpRoomLifetimeEpoch(for: roomId)
         isMutatingRoomInfo = true
         defer { isMutatingRoomInfo = false }
         do {

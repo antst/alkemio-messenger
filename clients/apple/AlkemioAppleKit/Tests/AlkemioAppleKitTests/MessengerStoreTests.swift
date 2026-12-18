@@ -523,7 +523,11 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         guard rooms.contains(where: { $0.id == roomUuid }) else { return nil }
         return membershipGenByRoomId[roomUuid] ?? 1
     }
+    var markRoomAsReadGate: AsyncGate?
     func markRoomAsRead(roomUuid: String) async throws -> Bool {
+        if let gate = markRoomAsReadGate {
+            await gate.enterAndWait()
+        }
         markRoomAsReadCalls.append(roomUuid)
         if let markReadError {
             throw markReadError
@@ -9162,6 +9166,86 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertTrue(
             store.selectedRoom?.isMarkedUnread == true,
             "Final persisted state must remain isMarkedUnread == true after serialized race"
+        )
+
+        // Round 68 Finding #1: Prepend finishing an active tail-follow animation preserves its
+        // carried pending read receipt so the bottom receipt is not dropped.
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldMarkReadAfterTailFollow(
+                carriedTailReadReceipt: true,
+                didAppendAtTail: false,
+                hasCompletedInitialPositioning: true,
+                tailIsSent: true
+            ),
+            "Carried tail-follow read receipt must be preserved when prepend snaps to bottom"
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldMarkReadAfterTailFollow(
+                carriedTailReadReceipt: false,
+                didAppendAtTail: false,
+                hasCompletedInitialPositioning: true,
+                tailIsSent: true
+            )
+        )
+
+        // Round 68 Finding #2: Stalled network `markRoomAsRead` (`setMarkedUnread(..., false)`)
+        // MUST NOT block a subsequent local `Mark as Unread` (`setMarkedUnread(..., true)`).
+        let readGate = AsyncGate()
+        mockClient.markRoomAsReadGate = readGate
+        mockClient.markedUnreadCalls.removeAll()
+
+        let stalledReadTask = Task {
+            await store.setMarkedUnread(roomId: "room-empty", markedUnread: false)
+        }
+        await readGate.waitUntilEntered()
+
+        await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+        XCTAssertEqual(
+            mockClient.markedUnreadCalls.map(\.1),
+            [true],
+            "Local Mark as Unread must complete immediately even while markRoomAsRead network call is stalled"
+        )
+        mockClient.markRoomAsReadGate = nil
+        await readGate.release()
+        await stalledReadTask.value
+
+        // Round 68 Finding #3: VC conversation reset bumps roomLifetimeEpoch and cancels any
+        // queued `setMarkedUnread` mutation so it cannot apply to the replacement conversation.
+        let resetGate = AsyncGate()
+        mockClient.setRoomMarkedUnreadFalseGate = resetGate
+        mockClient.markedUnreadCalls.removeAll()
+        await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+        let preResetEpoch = store.manualUnreadEpoch
+        mockClient.markedUnreadCalls.removeAll()
+
+        let preResetClear = Task {
+            await store.markCurrentRoomReadIfNeeded(
+                target: .pinned(
+                    eventId: nil,
+                    allowEmptyUnreadClear: true,
+                    expectedManualUnreadEpoch: preResetEpoch
+                )
+            )
+        }
+        await resetGate.waitUntilEntered()
+
+        // Queue a `setMarkedUnread(true)` behind the suspended local clear, then reset VC!
+        let queuedManualUnread = Task {
+            await store.setMarkedUnread(roomId: "room-empty", markedUnread: true)
+        }
+        await Task.yield()
+        let resetSucceeded = await store.resetVirtualContributorConversation(roomId: "room-empty")
+        XCTAssertTrue(resetSucceeded)
+
+        mockClient.setRoomMarkedUnreadFalseGate = nil
+        await resetGate.release()
+        await preResetClear.value
+        await queuedManualUnread.value
+
+        XCTAssertEqual(
+            mockClient.markedUnreadCalls.map(\.1),
+            [false],
+            "Queued setMarkedUnread(true) captured before VC reset must be cancelled and never write to the replacement conversation"
         )
 
         await store.signOut()

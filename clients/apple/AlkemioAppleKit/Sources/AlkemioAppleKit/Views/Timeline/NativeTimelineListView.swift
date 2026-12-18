@@ -273,6 +273,15 @@ public enum TimelineViewportPlanner {
         return !didPrepend && wasAtBottom && programmaticAnimationCount == 0
     }
 
+    public static func shouldMarkReadAfterTailFollow(
+        carriedTailReadReceipt: Bool,
+        didAppendAtTail: Bool,
+        hasCompletedInitialPositioning: Bool,
+        tailIsSent: Bool
+    ) -> Bool {
+        carriedTailReadReceipt || (didAppendAtTail && hasCompletedInitialPositioning && tailIsSent)
+    }
+
     public static func needsWidthRemeasurement(
         measuredWidth: CGFloat,
         currentWidth: CGFloat,
@@ -476,6 +485,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         private var programmaticScrollDepth: Int = 0
         private var programmaticAnimationCount: Int = 0
         private var isAnimatingTailFollow: Bool = false
+        private var tailFollowPendingReadReceipt: Bool = false
         private var animationEpoch: UInt64 = 0
         private var hasRequestedAutoPaginateForCurrentEntries: Bool = false
 
@@ -490,6 +500,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             animationEpoch &+= 1
             programmaticAnimationCount = 0
             isAnimatingTailFollow = false
+            tailFollowPendingReadReceipt = false
         }
 
         private func notifyLoadOlderHistory() {
@@ -613,7 +624,13 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             return anchors
         }
 
-        private func setOffsetY(_ targetY: CGFloat, animated: Bool, isTailFollow: Bool = false, onCompleted: (() -> Void)? = nil) {
+        private func setOffsetY(
+            _ targetY: CGFloat,
+            animated: Bool,
+            isTailFollow: Bool = false,
+            pendingReadReceipt: Bool = false,
+            onCompleted: (() -> Void)? = nil
+        ) {
             guard let sv = scrollView else {
                 onCompleted?()
                 return
@@ -632,6 +649,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             if animated {
                 invalidateInFlightAnimations()
                 isAnimatingTailFollow = isTailFollow
+                tailFollowPendingReadReceipt = isTailFollow && pendingReadReceipt
                 let capturedEpoch = animationEpoch
                 programmaticAnimationCount += 1
                 NSAnimationContext.runAnimationGroup({ ctx in
@@ -649,6 +667,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         self.programmaticAnimationCount = max(0, self.programmaticAnimationCount - 1)
                         if isTailFollow {
                             self.isAnimatingTailFollow = false
+                            self.tailFollowPendingReadReceipt = false
                         }
                         if let sv = self.scrollView {
                             sv.reflectScrolledClipView(sv.contentView)
@@ -1218,12 +1237,21 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     scrollToMessageId: newParent.scrollToMessageId,
                     unreadDividerBeforeEventId: newParent.unreadDividerBeforeEventId
                 )
-                let shouldMarkReadAfterScroll = didAppendAtTail
-                    && hasCompletedInitialPositioning
-                    && newItems.last?.sendState == .sent
+                let carriedTailReadReceipt = isAnimatingTailFollow && tailFollowPendingReadReceipt
+                let shouldMarkReadAfterScroll = TimelineViewportPlanner.shouldMarkReadAfterTailFollow(
+                    carriedTailReadReceipt: carriedTailReadReceipt,
+                    didAppendAtTail: didAppendAtTail,
+                    hasCompletedInitialPositioning: hasCompletedInitialPositioning,
+                    tailIsSent: newItems.last?.sendState == .sent
+                )
                 if shouldAnimate {
                     didStartTailAnimation = true
-                    setOffsetY(targetY, animated: true, isTailFollow: true) { [weak self] in
+                    setOffsetY(
+                        targetY,
+                        animated: true,
+                        isTailFollow: true,
+                        pendingReadReceipt: shouldMarkReadAfterScroll
+                    ) { [weak self] in
                         guard let self,
                               (shouldMarkReadAfterScroll || self.parent.unreadCount > 0),
                               self.isCurrentlyAtBottom()
@@ -1456,6 +1484,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         private var programmaticScrollDepth: Int = 0
         private var programmaticAnimationCount: Int = 0
         private var isAnimatingTailFollow: Bool = false
+        private var tailFollowPendingReadReceipt: Bool = false
         private var animationEpoch: UInt64 = 0
         private var hasRequestedAutoPaginateForCurrentEntries: Bool = false
 
@@ -1470,6 +1499,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             animationEpoch &+= 1
             programmaticAnimationCount = 0
             isAnimatingTailFollow = false
+            tailFollowPendingReadReceipt = false
         }
 
         private func notifyLoadOlderHistory() {
@@ -1596,7 +1626,13 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             return anchors
         }
 
-        private func setOffsetY(_ targetY: CGFloat, animated: Bool, isTailFollow: Bool = false, onCompleted: ((Bool) -> Void)? = nil) {
+        private func setOffsetY(
+            _ targetY: CGFloat,
+            animated: Bool,
+            isTailFollow: Bool = false,
+            pendingReadReceipt: Bool = false,
+            onCompleted: ((Bool) -> Void)? = nil
+        ) {
             guard let cv = collectionView else {
                 onCompleted?(false)
                 return
@@ -1614,6 +1650,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             if animated {
                 invalidateInFlightAnimations()
                 isAnimatingTailFollow = isTailFollow
+                tailFollowPendingReadReceipt = isTailFollow && pendingReadReceipt
                 let capturedEpoch = animationEpoch
                 programmaticAnimationCount += 1
                 UIView.animate(
@@ -1634,6 +1671,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                             self.programmaticAnimationCount = max(0, self.programmaticAnimationCount - 1)
                             if isTailFollow {
                                 self.isAnimatingTailFollow = false
+                                self.tailFollowPendingReadReceipt = false
                             }
                             onCompleted?(finished)
                             self.reportViewportStateIfChanged()
@@ -1648,7 +1686,12 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             }
         }
 
-        private func scrollToBottom(animated: Bool, isTailFollow: Bool = false, onCompleted: ((Bool) -> Void)? = nil) {
+        private func scrollToBottom(
+            animated: Bool,
+            isTailFollow: Bool = false,
+            pendingReadReceipt: Bool = false,
+            onCompleted: ((Bool) -> Void)? = nil
+        ) {
             guard let cv = collectionView else {
                 onCompleted?(false)
                 return
@@ -1675,7 +1718,12 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 minOffsetY: bounds.minOffsetY,
                 maxOffsetY: bounds.maxOffsetY
             )
-            setOffsetY(bottomY, animated: animated, isTailFollow: isTailFollow) { [weak self] finished in
+            setOffsetY(
+                bottomY,
+                animated: animated,
+                isTailFollow: isTailFollow,
+                pendingReadReceipt: pendingReadReceipt
+            ) { [weak self] finished in
                 guard let self, let cv = self.collectionView else { return }
                 if animated && finished && !cv.isTracking && !cv.isDragging {
                     cv.layoutIfNeeded()
@@ -1963,14 +2011,22 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                 scrollToMessageId: newParent.scrollToMessageId,
                                 unreadDividerBeforeEventId: newParent.unreadDividerBeforeEventId
                             )
-                            let shouldMarkReadAfterScroll = didAppendAtTail
-                                && hasCompletedInitialPositioning
-                                && newItems.last?.sendState == .sent
+                            let carriedTailReadReceipt = isAnimatingTailFollow && tailFollowPendingReadReceipt
+                            let shouldMarkReadAfterScroll = TimelineViewportPlanner.shouldMarkReadAfterTailFollow(
+                                carriedTailReadReceipt: carriedTailReadReceipt,
+                                didAppendAtTail: didAppendAtTail,
+                                hasCompletedInitialPositioning: hasCompletedInitialPositioning,
+                                tailIsSent: newItems.last?.sendState == .sent
+                            )
                             if shouldAnimate {
                                 didStartTailAnimation = true
                                 invalidateInFlightAnimations()
                                 pendingAnimatedAction = { [weak self] in
-                                    self?.scrollToBottom(animated: true, isTailFollow: true) { [weak self] settled in
+                                    self?.scrollToBottom(
+                                        animated: true,
+                                        isTailFollow: true,
+                                        pendingReadReceipt: shouldMarkReadAfterScroll
+                                    ) { [weak self] settled in
                                         guard let self,
                                               settled,
                                               (shouldMarkReadAfterScroll || self.parent.unreadCount > 0),
