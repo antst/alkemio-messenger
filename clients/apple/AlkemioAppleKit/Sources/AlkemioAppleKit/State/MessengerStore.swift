@@ -269,6 +269,9 @@ public final class MessengerStore {
     /// Unfiltered non-archived rooms snapshot used for Dock badge count & notification diffing
     /// so switching sidebar filter pills (e.g. `Groups` or `Unread`) never skews badge totals.
     private var allNonArchivedRooms: [FfiRoomSummary] = []
+    /// Unfiltered joined-room cache (all filters, including archived) used for authoritative
+    /// incoming-call ring validation independent of the active sidebar filter.
+    private var allJoinedRoomsById: [String: FfiRoomSummary] = [:]
     private var hasPrimedNotificationSnapshot: Bool = false
     private var lastRoomNotificationSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?)] = [:]
     private var lastPublishedDockBadge: String?
@@ -953,6 +956,7 @@ public final class MessengerStore {
         sessionState = .signedOut
         rooms = []
         allNonArchivedRooms = []
+        allJoinedRoomsById.removeAll()
         hasPrimedNotificationSnapshot = false
         lastRoomNotificationSnapshot.removeAll()
         notificationSessionToken = UUID().uuidString
@@ -1034,13 +1038,6 @@ public final class MessengerStore {
             syncStatus = status
         case .roomsUpdated:
             refreshCachedRooms()
-            if let ring = incomingCall,
-               let room = rooms.first(where: { $0.id == ring.roomId })
-                   ?? allNonArchivedRooms.first(where: { $0.id == ring.roomId }),
-               !Self.isIncomingCallActive(ring, in: room)
-            {
-                dismissIncomingCall()
-            }
         case .timelineUpdated(let roomId):
             if roomId == selectedRoomId {
                 refreshCachedTimeline(for: roomId)
@@ -1083,9 +1080,14 @@ public final class MessengerStore {
             if activeCall?.roomId == roomId && activeCall?.callId == callId {
                 return
             }
-            let knownRoom = rooms.first(where: { $0.id == roomId })
+            if allJoinedRoomsById[roomId] == nil, let client {
+                refreshUnfilteredJoinedRooms(client: client)
+            }
+            let knownRoom = allJoinedRoomsById[roomId]
                 ?? allNonArchivedRooms.first(where: { $0.id == roomId })
-            let roomTitle = knownRoom?.title ?? "Conversation"
+                ?? rooms.first(where: { $0.id == roomId })
+            guard let knownRoom else { return }
+            let roomTitle = knownRoom.title
             let resolvedCaller = (callerName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
                 ?? displayName(for: callerId)
             let ring = IncomingCallRing(
@@ -1100,9 +1102,8 @@ public final class MessengerStore {
                 timestampMs: timestampMs,
                 expiresAtMs: expiresAtMs
             )
-            // Drop stale rings if the room is known locally and the ring's membership/call is no
-            // longer active in that room.
-            if let knownRoom, !Self.isIncomingCallActive(ring, in: knownRoom) {
+            // Drop stale rings if the ring's membership/call is no longer active in that room.
+            guard Self.isIncomingCallActive(ring, in: knownRoom) else {
                 return
             }
             incomingCall = ring
@@ -1162,19 +1163,33 @@ public final class MessengerStore {
                     includeArchived: false
                 )) ?? loaded
             }
+            let joinedAll = (try? client.cachedConversations(
+                filter: .all,
+                includeArchived: true
+            )) ?? allNonArchivedRooms
+            allJoinedRoomsById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
             processRoomNotificationsAndBadge(for: allNonArchivedRooms)
             if reconcileActiveRoomReadState {
                 reconcileActiveRoomReadStateFromRoomsSnapshot()
             }
-            if let ring = incomingCall,
-               let ringRoom = allNonArchivedRooms.first(where: { $0.id == ring.roomId }),
-               !Self.isIncomingCallActive(ring, in: ringRoom)
-            {
-                // Auto-dismiss ring if the room's call/membership ended or was replaced while ringing.
-                dismissIncomingCall()
+            if let ring = incomingCall {
+                if let ringRoom = allJoinedRoomsById[ring.roomId] {
+                    if !Self.isIncomingCallActive(ring, in: ringRoom) {
+                        dismissIncomingCall()
+                    }
+                } else {
+                    // Room was departed or removed from joined rooms — dismiss ring immediately.
+                    dismissIncomingCall()
+                }
             }
         } catch {
             errorBanner = describeError(error)
+        }
+    }
+
+    private func refreshUnfilteredJoinedRooms(client: AlkemioClientProtocol) {
+        if let joinedAll = try? client.cachedConversations(filter: .all, includeArchived: true) {
+            allJoinedRoomsById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
         }
     }
 
@@ -2785,6 +2800,10 @@ public final class MessengerStore {
         do {
             try await client.leaveRoom(roomUuid: roomId)
             guard self.sessionEpoch == capturedEpoch else { return }
+            allJoinedRoomsById.removeValue(forKey: roomId)
+            if incomingCall?.roomId == roomId {
+                dismissIncomingCall()
+            }
             if selectedRoomId == roomId {
                 selectedRoomId = nil
                 timeline = []
@@ -2953,21 +2972,25 @@ public final class MessengerStore {
         }
     }
 
-    /// Matches Rust `alkemio-core`'s active-ring validation rules:
-    /// 1) `room.activeCallParticipants` must contain `ring.callerId`, AND
-    /// 2) if `ring.memberEventId` is non-empty, `room.activeCallMemberEventIds` must contain it,
-    ///    otherwise if `ring.callId` is non-empty, `room.activeCallId` must equal `ring.callId`.
+    /// Matches Rust `alkemio-core`'s single-record active-ring validation rules:
+    /// finds a single `FfiActiveCallMembership` in `room.activeCallMemberships` where:
+    /// 1) `m.actorId == ring.callerId`, AND
+    /// 2) if `ring.memberEventId` is non-empty, `m.eventId == ring.memberEventId`, AND
+    /// 3) if `ring.callId` is non-empty, `m.callId == ring.callId`.
+    public static func matchingActiveCallMembership(
+        for ring: IncomingCallRing,
+        in room: FfiRoomSummary
+    ) -> FfiActiveCallMembership? {
+        room.activeCallMemberships.first { m in
+            guard m.actorId == ring.callerId else { return false }
+            if let ev = ring.memberEventId, !ev.isEmpty, m.eventId != ev { return false }
+            if !ring.callId.isEmpty, m.callId != ring.callId { return false }
+            return true
+        }
+    }
+
     public static func isIncomingCallActive(_ ring: IncomingCallRing, in room: FfiRoomSummary) -> Bool {
-        guard room.activeCallParticipants.contains(ring.callerId) else {
-            return false
-        }
-        if let memberEv = ring.memberEventId, !memberEv.isEmpty {
-            return room.activeCallMemberEventIds.contains(memberEv)
-        }
-        if !ring.callId.isEmpty {
-            return room.activeCallId == ring.callId
-        }
-        return true
+        matchingActiveCallMembership(for: ring, in: room) != nil
     }
 
     public func acceptIncomingCall(asVideo: Bool) async {
@@ -2975,14 +2998,20 @@ public final class MessengerStore {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         dismissIncomingCall()
         guard nowMs < ring.expiresAtMs else { return }
-        if let room = rooms.first(where: { $0.id == ring.roomId })
-            ?? allNonArchivedRooms.first(where: { $0.id == ring.roomId }),
-           !Self.isIncomingCallActive(ring, in: room)
-        {
+        if let client {
+            refreshUnfilteredJoinedRooms(client: client)
+        }
+        guard let room = allJoinedRoomsById[ring.roomId],
+              let matched = Self.matchingActiveCallMembership(for: ring, in: room)
+        else {
             return
         }
+        let resolvedCallId: String? =
+            !ring.callId.isEmpty
+            ? ring.callId
+            : (!matched.callId.isEmpty ? matched.callId : room.activeCallId)
         selectRoom(ring.roomId)
-        await startOrJoinCall(roomId: ring.roomId, isVideo: asVideo, explicitCallId: ring.callId)
+        await startOrJoinCall(roomId: ring.roomId, isVideo: asVideo, explicitCallId: resolvedCallId)
     }
 
     public func declineIncomingCall() async {

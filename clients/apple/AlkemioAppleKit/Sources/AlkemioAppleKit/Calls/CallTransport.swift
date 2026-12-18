@@ -324,17 +324,23 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.connectionState = .connecting
         emitSnapshot()
 
-        for entry in pendingPubs {
-            try? await entry.room.localParticipant.unpublish(publication: entry.publication)
-        }
+        // Tear down any previous room IMMEDIATELY without blocking on a stalled screen-share
+        // `unpublish` so mic/camera never keep transmitting in the old room.
         if let oldRoom {
             if let oldPub {
-                try? await oldRoom.localParticipant.unpublish(publication: oldPub)
+                Task {
+                    try? await oldRoom.localParticipant.unpublish(publication: oldPub)
+                }
             }
             await oldRoom.disconnect()
         }
-        // Unconditionally re-check generation after awaiting any pending publication or old-room
-        // cleanup so a superseded `connect()` NEVER installs a stale room.
+        for entry in pendingPubs where entry.room !== oldRoom {
+            Task {
+                try? await entry.room.localParticipant.unpublish(publication: entry.publication)
+            }
+        }
+        // Unconditionally re-check generation after awaiting old-room cleanup so a superseded
+        // `connect()` NEVER installs a stale room.
         guard self.transportGeneration == gen else { return }
 
         let newRoom = Room(delegate: self)
@@ -408,14 +414,20 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.connectionState = .disconnected
         emitSnapshot()
 
-        for entry in pendingPubs {
-            try? await entry.room.localParticipant.unpublish(publication: entry.publication)
-        }
+        // Close the LiveKit `Room` IMMEDIATELY without awaiting screen-share `unpublish` so a
+        // stalled screen-share unpublish can NEVER leave mic/camera transmitting in the old room.
         if let oldRoom {
             if let oldPub {
-                try? await oldRoom.localParticipant.unpublish(publication: oldPub)
+                Task {
+                    try? await oldRoom.localParticipant.unpublish(publication: oldPub)
+                }
             }
             await oldRoom.disconnect()
+        }
+        for entry in pendingPubs where entry.room !== oldRoom {
+            Task {
+                try? await entry.room.localParticipant.unpublish(publication: entry.publication)
+            }
         }
     }
 

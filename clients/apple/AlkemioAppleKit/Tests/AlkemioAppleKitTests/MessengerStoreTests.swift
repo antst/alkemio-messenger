@@ -3632,7 +3632,7 @@ final class MessengerStoreTests: XCTestCase {
             canResetConversation: false,
             activeCallId: nil,
             activeCallParticipants: [],
-            activeCallMemberEventIds: []
+            activeCallMemberships: []
         )
         let msg1 = FfiTimelineItem(
             id: "evt-1", matrixEventId: "$1", roomId: "room-race",
@@ -4736,10 +4736,12 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertNil(store.incomingCall)
 
-        // Populate `activeCallParticipants` + `activeCallMemberEventIds` so `"actor-peer"` is an active caller in the room.
+        // Populate `activeCallParticipants` + `activeCallMemberships` so `"actor-peer"` is an active caller in the room.
         mockClient.rooms[0].activeCallId = "call-ring-1"
         mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
-        mockClient.rooms[0].activeCallMemberEventIds = ["$mem-ring-1"]
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-ring-1", callId: "call-ring-1")
+        ]
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
 
         // 1. Incoming call ring -> Decline sends `declineCall(notificationEventUuid:)` and clears banner.
@@ -4770,7 +4772,9 @@ final class MessengerStoreTests: XCTestCase {
         //    - Another invitee declining in a Group chat MUST NOT dismiss my incoming ring.
         //    - Caller cancelling (`declinerId == callerId`) DOES dismiss my incoming ring.
         mockClient.rooms[0].activeCallId = "call-ring-2"
-        mockClient.rooms[0].activeCallMemberEventIds = ["$mem-ring-2"]
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-ring-2", callId: "call-ring-2")
+        ]
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         store.handleCoreEvent(
             .incomingCall(
@@ -4820,7 +4824,7 @@ final class MessengerStoreTests: XCTestCase {
         // Clear existing call participants so step 3 starts a fresh call (firing `sendCallNotify`).
         mockClient.rooms[0].activeCallId = nil
         mockClient.rooms[0].activeCallParticipants = []
-        mockClient.rooms[0].activeCallMemberEventIds = []
+        mockClient.rooms[0].activeCallMemberships = []
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
 
         // 3. Starting a fresh call connects LiveKit, fires `sendCallNotify`, and opens Call Stage.
@@ -4907,7 +4911,7 @@ final class MessengerStoreTests: XCTestCase {
                 canResetConversation: false,
                 activeCallId: nil,
                 activeCallParticipants: [],
-            activeCallMemberEventIds: []
+            activeCallMemberships: []
             )
         ]
         mockClient.bannedMembersResult = [
@@ -5020,7 +5024,7 @@ final class MessengerStoreTests: XCTestCase {
                 canResetConversation: true,
                 activeCallId: nil,
                 activeCallParticipants: [],
-            activeCallMemberEventIds: []
+            activeCallMemberships: []
             )
         ]
 
@@ -5165,7 +5169,9 @@ final class MessengerStoreTests: XCTestCase {
         // Short-lived ring auto-dismisses after expiry.
         mockClient.rooms[0].activeCallId = "call-short"
         mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
-        mockClient.rooms[0].activeCallMemberEventIds = ["$mem-short"]
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-short", callId: "call-short")
+        ]
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         store.handleCoreEvent(
             .incomingCall(
@@ -5190,7 +5196,9 @@ final class MessengerStoreTests: XCTestCase {
         //   an existing or late ring for `$mem-1` is dismissed/rejected and NOT accepted with `call-1`.
         mockClient.rooms[0].activeCallId = "call-1"
         mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
-        mockClient.rooms[0].activeCallMemberEventIds = ["$mem-1"]
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-1", callId: "call-1")
+        ]
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         store.handleCoreEvent(
             .incomingCall(
@@ -5208,8 +5216,11 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.incomingCall?.eventId, "evt-call-1")
         // Caller hangs up `$mem-1` and immediately rejoins `$mem-2` (`call-2`):
         mockClient.rooms[0].activeCallId = "call-2"
-        mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
-        mockClient.rooms[0].activeCallMemberEventIds = ["$mem-2"]
+        mockClient.rooms[0].activeCallParticipants = ["actor-peer", "actor-other"]
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-2", callId: "call-2"),
+            FfiActiveCallMembership(actorId: "actor-other", eventId: "$mem-other", callId: "call-2"),
+        ]
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         XCTAssertNil(store.incomingCall)
         // A late `.incomingCall` for the superseded `$mem-1` is also rejected immediately:
@@ -5227,9 +5238,42 @@ final class MessengerStoreTests: XCTestCase {
             )
         )
         XCTAssertNil(store.incomingCall)
+        // Round 8 Finding #2a: Cross-actor membership reference (`$mem-other` belongs to `actor-other`, not `actor-peer`) is rejected:
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-a",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-2",
+                isVideo: false,
+                eventId: "evt-cross-actor",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: "$mem-other"
+            )
+        )
+        XCTAssertNil(store.incomingCall)
+        // Round 8 Finding #2b: Valid caller + `$mem-2` with mismatched `callId == "call-1"` is rejected:
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-a",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-1",
+                isVideo: false,
+                eventId: "evt-mismatched-callid",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: "$mem-2"
+            )
+        )
+        XCTAssertNil(store.incomingCall)
         // Even if a ring was captured before the room updated, `acceptIncomingCall` refuses to join `call-1`:
         mockClient.rooms[0].activeCallId = "call-1"
-        mockClient.rooms[0].activeCallMemberEventIds = ["$mem-1"]
+        mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-1", callId: "call-1")
+        ]
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         store.handleCoreEvent(
             .incomingCall(
@@ -5246,15 +5290,17 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertNotNil(store.incomingCall)
         let joinedBefore = mockClient.joinedCalls.count
-        store.rooms[0].activeCallId = "call-2"
-        store.rooms[0].activeCallMemberEventIds = ["$mem-2"]
+        mockClient.rooms[0].activeCallId = "call-2"
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-2", callId: "call-2")
+        ]
         await store.acceptIncomingCall(asVideo: false)
         XCTAssertNil(store.incomingCall)
         XCTAssertEqual(mockClient.joinedCalls.count, joinedBefore)
 
         mockClient.rooms[0].activeCallId = nil
         mockClient.rooms[0].activeCallParticipants = []
-        mockClient.rooms[0].activeCallMemberEventIds = []
+        mockClient.rooms[0].activeCallMemberships = []
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
 
         // Finding #8: Room actions with stale `expectedSessionEpoch` are rejected without touching the room.
@@ -5296,6 +5342,74 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertTrue(
             mockClient.leftCallAttempts.contains(where: { $0.roomId == "room-b" && $0.joinToken == activeToken })
         )
+
+        // Round 8 Finding #4:
+        // (a) A DM room hidden by `selectedFilter = .groups` still validates & accepts cleanly
+        //     against the unfiltered joined-room cache.
+        // (b) Removing the ringing room from `.roomsUpdated` (or `leaveRoom`) immediately dismisses
+        //     the ring, and `acceptIncomingCall` for an absent room never selects or joins it.
+        var dmRoom = FfiRoomSummary(
+            id: "room-dm-ring",
+            matrixRoomId: "!room-dm-ring:alkem.io",
+            kind: .direct,
+            title: "Polina DM",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        dmRoom.activeCallId = "call-dm-1"
+        dmRoom.activeCallParticipants = ["actor-peer"]
+        dmRoom.activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-dm-1", callId: "call-dm-1")
+        ]
+        mockClient.rooms.append(dmRoom)
+        store.selectFilter(.groups)
+        XCTAssertFalse(store.rooms.contains(where: { $0.id == "room-dm-ring" }))
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-dm-ring",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "",
+                isVideo: false,
+                eventId: "evt-dm-ring",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: "$mem-dm-1"
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.roomId, "room-dm-ring")
+        await store.acceptIncomingCall(asVideo: false)
+        XCTAssertEqual(store.activeCall?.roomId, "room-dm-ring")
+        XCTAssertEqual(store.activeCall?.callId, "call-dm-1")
+        await store.leaveActiveCall()
+
+        // Re-trigger ring on `room-dm-ring`, then omit `room-dm-ring` from `.roomsUpdated` -> ring auto-dismissed.
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-dm-ring",
+                callerId: "actor-peer",
+                callerName: "Polina",
+                callId: "call-dm-1",
+                isVideo: false,
+                eventId: "evt-dm-depart",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: "$mem-dm-1"
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.roomId, "room-dm-ring")
+        mockClient.rooms.removeAll { $0.id == "room-dm-ring" }
+        store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
+        XCTAssertNil(store.incomingCall)
+        store.selectFilter(.all)
 
         // Round 3 Finding #4: VC reset clears `pinnedSearchMessage`, `searchResults`, and
         // `isLoadingHistory` so a deleted search hit is never reinserted on `refreshCachedTimeline`.
@@ -5372,7 +5486,9 @@ final class MessengerStoreTests: XCTestCase {
         let myId = try XCTUnwrap(store.myActorId)
         mockClient.rooms[0].activeCallId = "call-own-decline"
         mockClient.rooms[0].activeCallParticipants = ["actor-peer"]
-        mockClient.rooms[0].activeCallMemberEventIds = ["$mem-own-decline"]
+        mockClient.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-peer", eventId: "$mem-own-decline", callId: "call-own-decline")
+        ]
         store.handleCoreEvent(.roomsUpdated(rooms: mockClient.rooms))
         store.handleCoreEvent(
             .incomingCall(
@@ -5603,7 +5719,7 @@ private extension FfiRoomSummary {
             canResetConversation: false,
             activeCallId: nil,
             activeCallParticipants: [],
-            activeCallMemberEventIds: []
+            activeCallMemberships: []
         )
     }
 
@@ -5659,7 +5775,7 @@ private extension FfiRoomSummary {
             canResetConversation: false,
             activeCallId: nil,
             activeCallParticipants: [],
-            activeCallMemberEventIds: []
+            activeCallMemberships: []
         )
     }
 }
