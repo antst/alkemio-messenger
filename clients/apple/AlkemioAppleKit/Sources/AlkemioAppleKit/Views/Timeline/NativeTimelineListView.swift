@@ -1,0 +1,1497 @@
+import AlkemioFFI
+import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+/// Pure row model passed into `NativeTimelineListView` for both macOS (`NSTableView`) and
+/// iOS (`UICollectionView`). Conforms to `Equatable` so unchanged surviving rows are skipped
+/// during in-place updates (preserving SwiftUI `@State` such as open popovers and media playback).
+public struct TimelineRowModel: Identifiable, Equatable {
+    public let item: FfiTimelineItem
+    public let senderDisplayName: String
+    public let senderAvatarMxc: String?
+    public let showSenderHeader: Bool
+    public let showDateDivider: Bool
+    public let showUnreadDividerBefore: Bool
+    public let isOutgoing: Bool
+    public let isReadByPeer: Bool
+    public let isHighlighted: Bool
+    public let replyTarget: FfiTimelineItem?
+    public let replyTargetSenderName: String?
+
+    public var id: String { item.id }
+
+    public init(
+        item: FfiTimelineItem,
+        senderDisplayName: String,
+        senderAvatarMxc: String?,
+        showSenderHeader: Bool,
+        showDateDivider: Bool,
+        showUnreadDividerBefore: Bool,
+        isOutgoing: Bool,
+        isReadByPeer: Bool,
+        isHighlighted: Bool,
+        replyTarget: FfiTimelineItem?,
+        replyTargetSenderName: String?
+    ) {
+        self.item = item
+        self.senderDisplayName = senderDisplayName
+        self.senderAvatarMxc = senderAvatarMxc
+        self.showSenderHeader = showSenderHeader
+        self.showDateDivider = showDateDivider
+        self.showUnreadDividerBefore = showUnreadDividerBefore
+        self.isOutgoing = isOutgoing
+        self.isReadByPeer = isReadByPeer
+        self.isHighlighted = isHighlighted
+        self.replyTarget = replyTarget
+        self.replyTargetSenderName = replyTargetSenderName
+    }
+}
+
+/// Captures a visible timeline row's top edge relative to the viewport top (`rowRect.minY - visibleRect.minY`)
+/// right before a synchronous native list update. Negative values (e.g. `-64.0`) represent rows
+/// whose top edge is scrolled above the viewport top.
+public struct VisibleTimelineAnchor: Equatable, Sendable {
+    public let messageId: String
+    public let offsetFromViewportTop: CGFloat
+
+    public init(messageId: String, offsetFromViewportTop: CGFloat) {
+        self.messageId = messageId
+        self.offsetFromViewportTop = offsetFromViewportTop
+    }
+}
+
+/// Pure, platform-shared viewport and anchor math for `NativeTimelineListView` (`NSTableView` on
+/// macOS, `UICollectionView` on iOS). Anchoring by top edge (`newRowMinY - offsetFromViewportTop`)
+/// makes prepend scroll preservation `0.0pt` exact and invariant to row height changes (e.g. an
+/// upload footer dropping from `620 -> 590pt`), reactions, edits, link previews, and dividers.
+public enum TimelineViewportPlanner {
+    public static let bottomThreshold: CGFloat = 24.0
+    public static let autoPaginateTopThreshold: CGFloat = 120.0
+    public static let loadEarlierHeaderId = "__alkemio_load_earlier_header__"
+
+    public static func clampOffsetY(
+        _ offsetY: CGFloat,
+        minOffsetY: CGFloat,
+        maxOffsetY: CGFloat
+    ) -> CGFloat {
+        min(max(offsetY, minOffsetY), max(minOffsetY, maxOffsetY))
+    }
+
+    public static func isAtBottom(
+        currentOffsetY: CGFloat,
+        viewportHeight: CGFloat,
+        contentHeight: CGFloat,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0,
+        threshold: CGFloat = bottomThreshold
+    ) -> Bool {
+        let minOffset = -topInset
+        let maxOffset = max(minOffset, contentHeight - viewportHeight + bottomInset)
+        return contentHeight <= viewportHeight || (maxOffset - currentOffsetY) <= threshold
+    }
+
+    public static func shouldAutoTriggerOlderHistory(
+        hasCompletedInitialPositioning: Bool,
+        hasMoreHistory: Bool,
+        isLoadingHistory: Bool,
+        currentOffsetY: CGFloat,
+        topInset: CGFloat = 0,
+        threshold: CGFloat = autoPaginateTopThreshold
+    ) -> Bool {
+        guard hasCompletedInitialPositioning, hasMoreHistory, !isLoadingHistory else {
+            return false
+        }
+        return (currentOffsetY + topInset) <= threshold
+    }
+
+    /// Walks visible anchor candidates captured synchronously right before a diff and returns the
+    /// first candidate that survives in `newItems` (matching either exact `item.id` or confirmed
+    /// `item.localEchoId`). Returns `nil` if all captured visible rows were removed/canceled.
+    public static func resolveSurvivingAnchor(
+        candidates: [VisibleTimelineAnchor],
+        in newItems: [FfiTimelineItem]
+    ) -> (candidate: VisibleTimelineAnchor, newIndex: Int)? {
+        guard !candidates.isEmpty, !newItems.isEmpty else { return nil }
+        var idToIndex: [String: Int] = Dictionary(minimumCapacity: newItems.count)
+        var echoToIndex: [String: Int] = [:]
+        for (idx, item) in newItems.enumerated() {
+            idToIndex[item.id] = idx
+            if let echoId = item.localEchoId, !echoId.isEmpty {
+                echoToIndex[echoId] = idx
+            }
+        }
+        for candidate in candidates {
+            if let idx = idToIndex[candidate.messageId] {
+                return (candidate, idx)
+            }
+            if let idx = echoToIndex[candidate.messageId] {
+                return (candidate, idx)
+            }
+        }
+        return nil
+    }
+
+    public static func prependRestoreOffsetY(
+        newRowMinY: CGFloat,
+        savedOffsetFromViewportTop: CGFloat,
+        minOffsetY: CGFloat,
+        maxOffsetY: CGFloat
+    ) -> CGFloat {
+        clampOffsetY(
+            newRowMinY - savedOffsetFromViewportTop,
+            minOffsetY: minOffsetY,
+            maxOffsetY: maxOffsetY
+        )
+    }
+
+    public static func unreadDividerOffsetY(
+        dividerRowMinY: CGFloat,
+        viewportHeight: CGFloat,
+        minOffsetY: CGFloat,
+        maxOffsetY: CGFloat
+    ) -> CGFloat {
+        clampOffsetY(
+            dividerRowMinY - viewportHeight * 0.25,
+            minOffsetY: minOffsetY,
+            maxOffsetY: maxOffsetY
+        )
+    }
+
+    public static func centeredMessageOffsetY(
+        targetRowMidY: CGFloat,
+        viewportHeight: CGFloat,
+        minOffsetY: CGFloat,
+        maxOffsetY: CGFloat
+    ) -> CGFloat {
+        clampOffsetY(
+            targetRowMidY - viewportHeight * 0.5,
+            minOffsetY: minOffsetY,
+            maxOffsetY: maxOffsetY
+        )
+    }
+
+    public static func bottomOffsetY(
+        minOffsetY: CGFloat,
+        maxOffsetY: CGFloat
+    ) -> CGFloat {
+        max(minOffsetY, maxOffsetY)
+    }
+}
+
+private enum TimelineListEntry: Equatable {
+    case loadEarlierHeader(isLoading: Bool)
+    case message(TimelineRowModel)
+
+    var id: String {
+        switch self {
+        case .loadEarlierHeader:
+            return TimelineViewportPlanner.loadEarlierHeaderId
+        case .message(let row):
+            return row.id
+        }
+    }
+}
+
+private struct LoadEarlierHeaderRowView: View {
+    let isLoading: Bool
+    let onLoadEarlier: () -> Void
+
+    var body: some View {
+        HStack {
+            Spacer()
+            Button(action: onLoadEarlier) {
+                if isLoading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text("Load earlier messages")
+                        .font(.caption)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isLoading)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+}
+
+#if os(macOS)
+/// Native macOS timeline container backed by `NSScrollView` + `NSTableView` hosting SwiftUI
+/// `MessageRowView` rows. Captures visible top-edge anchors synchronously right before applying
+/// diffs so older-history prepends, live edits, and upload confirmations preserve exact `0.0pt`
+/// reading position without SwiftUI `ScrollViewProxy` jitter.
+struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
+    let roomId: String
+    let roomSelectionEpoch: UInt64
+    let sessionEpoch: UInt64
+    let rows: [TimelineRowModel]
+    let hasMoreHistory: Bool
+    let isLoadingHistory: Bool
+    let unreadDividerBeforeEventId: String?
+    let scrollToMessageId: String?
+    let scrollToBottomTrigger: UInt64
+    let pinnedSearchMessageId: String?
+    let onLoadOlderHistory: () -> Void
+    let onAtBottomChanged: (Bool) -> Void
+    let onReachedBottom: () -> Void
+    let rowContent: (TimelineRowModel) -> RowContent
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.contentView.postsFrameChangedNotifications = true
+
+        let tableView = TimelineNSTableView()
+        tableView.style = .plain
+        tableView.headerView = nil
+        tableView.selectionHighlightStyle = .none
+        tableView.backgroundColor = .clear
+        tableView.intercellSpacing = .zero
+        tableView.gridStyleMask = []
+        tableView.usesAutomaticRowHeights = false
+        tableView.allowsColumnSelection = false
+        tableView.allowsEmptySelection = true
+        tableView.allowsMultipleSelection = false
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.postsFrameChangedNotifications = true
+
+        let column = NSTableColumn(identifier: Coordinator.columnId)
+        column.resizingMask = .autoresizingMask
+        tableView.addTableColumn(column)
+
+        tableView.delegate = context.coordinator
+        tableView.dataSource = context.coordinator
+        scrollView.documentView = tableView
+
+        context.coordinator.attach(scrollView: scrollView, tableView: tableView)
+        context.coordinator.applyUpdate(from: self, forceReset: true)
+        return scrollView
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        context.coordinator.applyUpdate(from: self, forceReset: false)
+    }
+
+    private final class TimelineNSTableView: NSTableView {
+        override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
+            // Allow interactive SwiftUI controls (buttons, text selection, links) inside cells
+            // to receive clicks/focus without NSTableView intercepting them as row selection.
+            true
+        }
+    }
+
+    private final class HostingTableCellView<Content: View>: NSTableCellView {
+        private let hostingView: NSHostingView<Content>
+        private var lastReportedHeight: CGFloat = 0
+        var onIntrinsicHeightChanged: ((HostingTableCellView<Content>, CGFloat) -> Void)?
+
+        init(rootView: Content) {
+            self.hostingView = NSHostingView(rootView: rootView)
+            super.init(frame: .zero)
+            hostingView.sizingOptions = [.intrinsicContentSize]
+            hostingView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(hostingView)
+            NSLayoutConstraint.activate([
+                hostingView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                hostingView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                hostingView.topAnchor.constraint(equalTo: topAnchor),
+                hostingView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        func update(rootView: Content, expectedHeight: CGFloat) {
+            lastReportedHeight = expectedHeight
+            hostingView.rootView = rootView
+        }
+
+        override func layout() {
+            super.layout()
+            let width = bounds.width
+            guard width > 1 else { return }
+            let fitting = hostingView.fittingSize.height
+            guard fitting > 1, abs(fitting - lastReportedHeight) > 1.0 else { return }
+            lastReportedHeight = fitting
+            onIntrinsicHeightChanged?(self, fitting)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        static var columnId: NSUserInterfaceItemIdentifier { NSUserInterfaceItemIdentifier("TimelineColumn") }
+        private static var messageCellId: NSUserInterfaceItemIdentifier { NSUserInterfaceItemIdentifier("TimelineMessageCell") }
+        private static var headerCellId: NSUserInterfaceItemIdentifier { NSUserInterfaceItemIdentifier("TimelineLoadEarlierCell") }
+
+        private var parent: NativeTimelineListView<RowContent>
+        private weak var scrollView: NSScrollView?
+        private weak var tableView: NSTableView?
+        private var observers: [NSObjectProtocol] = []
+
+        private var entries: [TimelineListEntry] = []
+        private var lastRoomId: String = ""
+        private var lastRoomSelectionEpoch: UInt64 = 0
+        private var lastSessionEpoch: UInt64 = 0
+        private var lastScrollToMessageId: String?
+        private var lastScrollToBottomTrigger: UInt64 = 0
+        private var snappedUnreadDividerForRoomId: String?
+        private var hasCompletedInitialPositioning: Bool = false
+        private var needsInitialPositioningOnLayout: Bool = false
+        private var lastReportedAtBottom: Bool?
+        private var isProgrammaticScroll: Bool = false
+
+        private var lastMeasuredWidth: CGFloat = 0
+        private var heightCache: [String: CGFloat] = [:]
+        private var heightMeasurementEntryById: [String: TimelineListEntry] = [:]
+        private var sizingHost: NSHostingView<AnyView>?
+        private var pendingHeightNoteIndices: IndexSet = []
+        private var isHeightNoteScheduled: Bool = false
+
+        init(parent: NativeTimelineListView<RowContent>) {
+            self.parent = parent
+        }
+
+        deinit {
+            for token in observers {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+
+        func attach(scrollView: NSScrollView, tableView: NSTableView) {
+            self.scrollView = scrollView
+            self.tableView = tableView
+            let boundsToken = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleViewportDidScroll()
+                }
+            }
+            let frameToken = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: scrollView.contentView,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleViewportDidResize()
+                }
+            }
+            observers = [boundsToken, frameToken]
+        }
+
+        private func buildEntries(from view: NativeTimelineListView<RowContent>) -> [TimelineListEntry] {
+            var result: [TimelineListEntry] = []
+            result.reserveCapacity(view.rows.count + (view.hasMoreHistory ? 1 : 0))
+            if view.hasMoreHistory {
+                result.append(.loadEarlierHeader(isLoading: view.isLoadingHistory))
+            }
+            for row in view.rows {
+                result.append(.message(row))
+            }
+            return result
+        }
+
+        private func currentWidth() -> CGFloat {
+            let w = scrollView?.contentView.bounds.width ?? tableView?.bounds.width ?? 0
+            return max(w, 320)
+        }
+
+        private func scrollBounds() -> (minOffsetY: CGFloat, maxOffsetY: CGFloat, viewportHeight: CGFloat, contentHeight: CGFloat, currentOffsetY: CGFloat) {
+            guard let sv = scrollView, let tv = tableView else {
+                return (0, 0, 0, 0, 0)
+            }
+            let topInset = sv.contentInsets.top
+            let bottomInset = sv.contentInsets.bottom
+            let viewportHeight = sv.contentView.bounds.height
+            let contentHeight = tv.bounds.height
+            let minOffset = -topInset
+            let maxOffset = max(minOffset, contentHeight - viewportHeight + bottomInset)
+            return (minOffset, maxOffset, viewportHeight, contentHeight, sv.contentView.bounds.origin.y)
+        }
+
+        private func isCurrentlyAtBottom() -> Bool {
+            guard let sv = scrollView, let tv = tableView else { return true }
+            return TimelineViewportPlanner.isAtBottom(
+                currentOffsetY: sv.contentView.bounds.origin.y,
+                viewportHeight: sv.contentView.bounds.height,
+                contentHeight: tv.bounds.height,
+                topInset: sv.contentInsets.top,
+                bottomInset: sv.contentInsets.bottom
+            )
+        }
+
+        private func captureVisibleAnchors() -> [VisibleTimelineAnchor] {
+            guard let sv = scrollView, let tv = tableView else { return [] }
+            let visibleRect = sv.contentView.bounds
+            let range = tv.rows(in: visibleRect)
+            guard range.length > 0 else { return [] }
+            var anchors: [VisibleTimelineAnchor] = []
+            anchors.reserveCapacity(range.length)
+            for rowIdx in range.location..<(range.location + range.length) {
+                guard rowIdx >= 0, rowIdx < entries.count else { continue }
+                if case .message(let row) = entries[rowIdx] {
+                    let rowRect = tv.rect(ofRow: rowIdx)
+                    if rowRect.maxY > visibleRect.minY && rowRect.minY < visibleRect.maxY {
+                        anchors.append(VisibleTimelineAnchor(
+                            messageId: row.id,
+                            offsetFromViewportTop: rowRect.minY - visibleRect.minY
+                        ))
+                    }
+                }
+            }
+            return anchors
+        }
+
+        private func setOffsetY(_ targetY: CGFloat, animated: Bool) {
+            guard let sv = scrollView else { return }
+            let bounds = scrollBounds()
+            let clamped = TimelineViewportPlanner.clampOffsetY(
+                targetY,
+                minOffsetY: bounds.minOffsetY,
+                maxOffsetY: bounds.maxOffsetY
+            )
+            let clipView = sv.contentView
+            if abs(clipView.bounds.origin.y - clamped) <= 0.25 {
+                return
+            }
+            isProgrammaticScroll = true
+            defer { isProgrammaticScroll = false }
+            if animated {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.18
+                    ctx.allowsImplicitAnimation = true
+                    clipView.animator().setBoundsOrigin(NSPoint(x: 0, y: clamped))
+                }
+                sv.reflectScrolledClipView(clipView)
+            } else {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0
+                    clipView.setBoundsOrigin(NSPoint(x: 0, y: clamped))
+                }
+                sv.reflectScrolledClipView(clipView)
+            }
+        }
+
+        private func entryIndex(forMessageId messageId: String) -> Int? {
+            entries.firstIndex { entry in
+                if case .message(let row) = entry {
+                    return row.id == messageId
+                }
+                return false
+            }
+        }
+
+        private func entryIndex(forMessageIndex messageIndex: Int) -> Int {
+            let headerOffset = entries.first.map {
+                if case .loadEarlierHeader = $0 { return 1 } else { return 0 }
+            } ?? 0
+            return messageIndex + headerOffset
+        }
+
+        private func makeHostedView(for entry: TimelineListEntry) -> AnyView {
+            switch entry {
+            case .loadEarlierHeader(let isLoading):
+                return AnyView(
+                    LoadEarlierHeaderRowView(isLoading: isLoading) { [weak self] in
+                        self?.parent.onLoadOlderHistory()
+                    }
+                )
+            case .message(let row):
+                return AnyView(
+                    parent.rowContent(row)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 2)
+                )
+            }
+        }
+
+        private func measureHeight(for entry: TimelineListEntry, width: CGFloat) -> CGFloat {
+            if abs(width - lastMeasuredWidth) > 0.5 {
+                heightCache.removeAll()
+                heightMeasurementEntryById.removeAll()
+                lastMeasuredWidth = width
+            }
+            if let cached = heightCache[entry.id],
+               heightMeasurementEntryById[entry.id] == entry
+            {
+                return cached
+            }
+            let view = makeHostedView(for: entry)
+            let host: NSHostingView<AnyView>
+            if let existing = sizingHost {
+                existing.rootView = view
+                host = existing
+            } else {
+                let created = NSHostingView(rootView: view)
+                created.sizingOptions = [.intrinsicContentSize]
+                sizingHost = created
+                host = created
+            }
+            host.frame = NSRect(x: 0, y: 0, width: width, height: 10_000)
+            host.layoutSubtreeIfNeeded()
+            let measured = max(24, ceil(host.fittingSize.height))
+            heightCache[entry.id] = measured
+            heightMeasurementEntryById[entry.id] = entry
+            return measured
+        }
+
+        private func reportAtBottomIfChanged() {
+            let atBottom = isCurrentlyAtBottom()
+            if lastReportedAtBottom != atBottom {
+                lastReportedAtBottom = atBottom
+                let callback = parent.onAtBottomChanged
+                DispatchQueue.main.async {
+                    callback(atBottom)
+                }
+            }
+        }
+
+        private func handleViewportDidScroll() {
+            guard !isProgrammaticScroll else { return }
+            let atBottom = isCurrentlyAtBottom()
+            if lastReportedAtBottom != atBottom {
+                lastReportedAtBottom = atBottom
+                let callback = parent.onAtBottomChanged
+                DispatchQueue.main.async {
+                    callback(atBottom)
+                }
+            }
+            if atBottom && hasCompletedInitialPositioning {
+                parent.onReachedBottom()
+            }
+            if let sv = scrollView,
+               TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
+                   hasCompletedInitialPositioning: hasCompletedInitialPositioning,
+                   hasMoreHistory: parent.hasMoreHistory,
+                   isLoadingHistory: parent.isLoadingHistory,
+                   currentOffsetY: sv.contentView.bounds.origin.y,
+                   topInset: sv.contentInsets.top
+               )
+            {
+                parent.onLoadOlderHistory()
+            }
+        }
+
+        private func handleViewportDidResize() {
+            guard let tv = tableView else { return }
+            if needsInitialPositioningOnLayout && scrollBounds().viewportHeight > 1 {
+                let width = currentWidth()
+                if abs(width - lastMeasuredWidth) > 0.5 && !entries.isEmpty {
+                    heightCache.removeAll()
+                    heightMeasurementEntryById.removeAll()
+                    lastMeasuredWidth = width
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0
+                        tv.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count))
+                    }
+                    tv.layoutSubtreeIfNeeded()
+                }
+                positionInitialViewport(animated: false)
+                return
+            }
+            let width = currentWidth()
+            guard abs(width - lastMeasuredWidth) > 0.5, !entries.isEmpty else {
+                reportAtBottomIfChanged()
+                return
+            }
+            let wasAtBottom = isCurrentlyAtBottom()
+            let anchors = captureVisibleAnchors()
+            heightCache.removeAll()
+            heightMeasurementEntryById.removeAll()
+            lastMeasuredWidth = width
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                tv.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count))
+            }
+            tv.layoutSubtreeIfNeeded()
+            if wasAtBottom {
+                let bounds = scrollBounds()
+                setOffsetY(TimelineViewportPlanner.bottomOffsetY(minOffsetY: bounds.minOffsetY, maxOffsetY: bounds.maxOffsetY), animated: false)
+            } else if let match = TimelineViewportPlanner.resolveSurvivingAnchor(candidates: anchors, in: parent.rows.map(\.item)) {
+                let rowIdx = entryIndex(forMessageIndex: match.newIndex)
+                if rowIdx < entries.count {
+                    let bounds = scrollBounds()
+                    let targetY = TimelineViewportPlanner.prependRestoreOffsetY(
+                        newRowMinY: tv.rect(ofRow: rowIdx).minY,
+                        savedOffsetFromViewportTop: match.candidate.offsetFromViewportTop,
+                        minOffsetY: bounds.minOffsetY,
+                        maxOffsetY: bounds.maxOffsetY
+                    )
+                    setOffsetY(targetY, animated: false)
+                }
+            }
+            reportAtBottomIfChanged()
+        }
+
+        private func scheduleAsyncHeightUpdate(for cell: HostingTableCellView<AnyView>, newHeight: CGFloat) {
+            guard let tv = tableView else { return }
+            let row = tv.row(for: cell)
+            guard row >= 0, row < entries.count else { return }
+            let entry = entries[row]
+            let rounded = max(24, ceil(newHeight))
+            if let existing = heightCache[entry.id], abs(existing - rounded) <= 1.0 {
+                return
+            }
+            heightCache[entry.id] = rounded
+            heightMeasurementEntryById[entry.id] = entry
+            pendingHeightNoteIndices.insert(row)
+            guard !isHeightNoteScheduled else { return }
+            isHeightNoteScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, let tv = self.tableView else { return }
+                    self.isHeightNoteScheduled = false
+                    let indices = self.pendingHeightNoteIndices.filteredIndexSet { $0 < self.entries.count }
+                    self.pendingHeightNoteIndices.removeAll()
+                    guard !indices.isEmpty else { return }
+                    let wasAtBottom = self.isCurrentlyAtBottom()
+                    let anchors = self.captureVisibleAnchors()
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0
+                        tv.noteHeightOfRows(withIndexesChanged: indices)
+                    }
+                    tv.layoutSubtreeIfNeeded()
+                    if wasAtBottom {
+                        let bounds = self.scrollBounds()
+                        self.setOffsetY(
+                            TimelineViewportPlanner.bottomOffsetY(
+                                minOffsetY: bounds.minOffsetY,
+                                maxOffsetY: bounds.maxOffsetY
+                            ),
+                            animated: false
+                        )
+                    } else if let match = TimelineViewportPlanner.resolveSurvivingAnchor(
+                        candidates: anchors,
+                        in: self.parent.rows.map(\.item)
+                    ) {
+                        let rowIdx = self.entryIndex(forMessageIndex: match.newIndex)
+                        if rowIdx < self.entries.count {
+                            let bounds = self.scrollBounds()
+                            let targetY = TimelineViewportPlanner.prependRestoreOffsetY(
+                                newRowMinY: tv.rect(ofRow: rowIdx).minY,
+                                savedOffsetFromViewportTop: match.candidate.offsetFromViewportTop,
+                                minOffsetY: bounds.minOffsetY,
+                                maxOffsetY: bounds.maxOffsetY
+                            )
+                            self.setOffsetY(targetY, animated: false)
+                        }
+                    }
+                    self.reportAtBottomIfChanged()
+                }
+            }
+        }
+
+        func applyUpdate(from newParent: NativeTimelineListView<RowContent>, forceReset: Bool) {
+            let oldParent = parent
+            let oldEntries = entries
+            let oldItems = oldParent.rows.map(\.item)
+            let newEntries = buildEntries(from: newParent)
+            let newItems = newParent.rows.map(\.item)
+
+            let roomOrSessionChanged = forceReset
+                || newParent.roomId != lastRoomId
+                || newParent.roomSelectionEpoch != lastRoomSelectionEpoch
+                || newParent.sessionEpoch != lastSessionEpoch
+
+            parent = newParent
+            lastRoomId = newParent.roomId
+            lastRoomSelectionEpoch = newParent.roomSelectionEpoch
+            lastSessionEpoch = newParent.sessionEpoch
+
+            guard let tv = tableView else {
+                entries = newEntries
+                return
+            }
+
+            if roomOrSessionChanged {
+                hasCompletedInitialPositioning = false
+                snappedUnreadDividerForRoomId = nil
+                lastScrollToMessageId = newParent.scrollToMessageId
+                lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                heightCache.removeAll()
+                heightMeasurementEntryById.removeAll()
+                pendingHeightNoteIndices.removeAll()
+                entries = newEntries
+                tv.reloadData()
+                tv.layoutSubtreeIfNeeded()
+                positionInitialViewport(animated: false)
+                return
+            }
+
+            // Capture reading position synchronously BEFORE applying any diff.
+            let wasAtBottom = isCurrentlyAtBottom()
+            let visibleAnchors = captureVisibleAnchors()
+
+            let oldIds = oldEntries.map(\.id)
+            let newIds = newEntries.map(\.id)
+            let didPrepend = !MessengerStore.prependedPrefixIds(
+                from: oldItems,
+                to: newItems,
+                pinnedId: newParent.pinnedSearchMessageId
+            ).isEmpty
+            let didAppendAtTail = newItems.last?.id != oldItems.last?.id && newItems.last != nil
+
+            entries = newEntries
+            let width = currentWidth()
+
+            if oldIds == newIds {
+                // Non-structural update: refresh changed cells in place without calling
+                // `reloadData()` so SwiftUI `@State` (open popovers, media playback) survives.
+                var changedHeightIndices = IndexSet()
+                for idx in newEntries.indices where oldEntries[idx] != newEntries[idx] {
+                    let entry = newEntries[idx]
+                    let oldHeight = heightCache[entry.id]
+                    heightMeasurementEntryById.removeValue(forKey: entry.id)
+                    let newHeight = measureHeight(for: entry, width: width)
+                    if let cell = tv.view(atColumn: 0, row: idx, makeIfNecessary: false) as? HostingTableCellView<AnyView> {
+                        cell.update(rootView: makeHostedView(for: entry), expectedHeight: newHeight)
+                    }
+                    if oldHeight == nil || abs((oldHeight ?? 0) - newHeight) > 0.5 {
+                        changedHeightIndices.insert(idx)
+                    }
+                }
+                if !changedHeightIndices.isEmpty {
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0
+                        tv.noteHeightOfRows(withIndexesChanged: changedHeightIndices)
+                    }
+                    tv.layoutSubtreeIfNeeded()
+                }
+            } else {
+                // Structural update: apply exact `removeRows` + `insertRows` when there are no
+                // moves (so surviving cells stay mounted and keep SwiftUI `@State`), falling back
+                // to `reloadData()` if moves are present or the diff is large so `NSTableView`
+                // never throws `NSInternalInconsistencyException` on mixed move/remove/insert indices.
+                let oldById = Dictionary(uniqueKeysWithValues: oldEntries.map { ($0.id, $0) })
+                let diff = newIds.difference(from: oldIds).inferringMoves()
+                let hasMoves = diff.contains { change in
+                    switch change {
+                    case .remove(_, _, let associated): return associated != nil
+                    case .insert(_, _, let associated): return associated != nil
+                    }
+                }
+                if oldIds.isEmpty || newIds.isEmpty || hasMoves || diff.count > 200 {
+                    tv.reloadData()
+                } else {
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0
+                        tv.beginUpdates()
+                        var removed = IndexSet()
+                        var inserted = IndexSet()
+                        for change in diff {
+                            switch change {
+                            case .remove(let offset, _, _):
+                                removed.insert(offset)
+                            case .insert(let offset, _, _):
+                                inserted.insert(offset)
+                            }
+                        }
+                        if !removed.isEmpty {
+                            tv.removeRows(at: removed, withAnimation: [])
+                        }
+                        if !inserted.isEmpty {
+                            tv.insertRows(at: inserted, withAnimation: [])
+                        }
+                        tv.endUpdates()
+                    }
+                    // Refresh any surviving visible cells whose content changed in place.
+                    var changedHeightIndices = IndexSet()
+                    for idx in newEntries.indices {
+                        let entry = newEntries[idx]
+                        if let prev = oldById[entry.id], prev != entry {
+                            let oldHeight = heightCache[entry.id]
+                            heightMeasurementEntryById.removeValue(forKey: entry.id)
+                            let newHeight = measureHeight(for: entry, width: width)
+                            if let cell = tv.view(atColumn: 0, row: idx, makeIfNecessary: false) as? HostingTableCellView<AnyView> {
+                                cell.update(rootView: makeHostedView(for: entry), expectedHeight: newHeight)
+                            }
+                            if oldHeight == nil || abs((oldHeight ?? 0) - newHeight) > 0.5 {
+                                changedHeightIndices.insert(idx)
+                            }
+                        }
+                    }
+                    if !changedHeightIndices.isEmpty {
+                        NSAnimationContext.runAnimationGroup { ctx in
+                            ctx.duration = 0
+                            tv.noteHeightOfRows(withIndexesChanged: changedHeightIndices)
+                        }
+                    }
+                }
+                tv.layoutSubtreeIfNeeded()
+            }
+
+            if needsInitialPositioningOnLayout && scrollBounds().viewportHeight > 1 {
+                positionInitialViewport(animated: false)
+                return
+            }
+
+            // 1. Explicit jump to bottom button
+            if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
+                lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                let bounds = scrollBounds()
+                setOffsetY(
+                    TimelineViewportPlanner.bottomOffsetY(
+                        minOffsetY: bounds.minOffsetY,
+                        maxOffsetY: bounds.maxOffsetY
+                    ),
+                    animated: true
+                )
+                reportAtBottomIfChanged()
+                newParent.onReachedBottom()
+                return
+            }
+
+            // 2. Explicit jump to message (search / reply jump)
+            if let targetId = newParent.scrollToMessageId, targetId != lastScrollToMessageId {
+                lastScrollToMessageId = targetId
+                if let idx = entryIndex(forMessageId: targetId) {
+                    let rect = tv.rect(ofRow: idx)
+                    let bounds = scrollBounds()
+                    let targetY = TimelineViewportPlanner.centeredMessageOffsetY(
+                        targetRowMidY: rect.midY,
+                        viewportHeight: bounds.viewportHeight,
+                        minOffsetY: bounds.minOffsetY,
+                        maxOffsetY: bounds.maxOffsetY
+                    )
+                    setOffsetY(targetY, animated: true)
+                    reportAtBottomIfChanged()
+                    return
+                }
+            } else if newParent.scrollToMessageId == nil {
+                lastScrollToMessageId = nil
+            }
+
+            // 3. Unread divider arrived for a room we haven't snapped yet
+            if let dividerId = newParent.unreadDividerBeforeEventId,
+               snappedUnreadDividerForRoomId != newParent.roomId,
+               let idx = entryIndex(forMessageId: dividerId)
+            {
+                snappedUnreadDividerForRoomId = newParent.roomId
+                let rect = tv.rect(ofRow: idx)
+                let bounds = scrollBounds()
+                let targetY = TimelineViewportPlanner.unreadDividerOffsetY(
+                    dividerRowMinY: rect.minY,
+                    viewportHeight: bounds.viewportHeight,
+                    minOffsetY: bounds.minOffsetY,
+                    maxOffsetY: bounds.maxOffsetY
+                )
+                setOffsetY(targetY, animated: false)
+                hasCompletedInitialPositioning = true
+                reportAtBottomIfChanged()
+                if isCurrentlyAtBottom() {
+                    newParent.onReachedBottom()
+                }
+                return
+            }
+
+            // 4. Synchronous prepend or scrolled-up anchor preservation (0.0pt exact)
+            if didPrepend || !wasAtBottom {
+                if let match = TimelineViewportPlanner.resolveSurvivingAnchor(
+                    candidates: visibleAnchors,
+                    in: newItems
+                ) {
+                    let rowIdx = entryIndex(forMessageIndex: match.newIndex)
+                    if rowIdx < entries.count {
+                        let bounds = scrollBounds()
+                        let targetY = TimelineViewportPlanner.prependRestoreOffsetY(
+                            newRowMinY: tv.rect(ofRow: rowIdx).minY,
+                            savedOffsetFromViewportTop: match.candidate.offsetFromViewportTop,
+                            minOffsetY: bounds.minOffsetY,
+                            maxOffsetY: bounds.maxOffsetY
+                        )
+                        setOffsetY(targetY, animated: false)
+                    }
+                }
+            } else if wasAtBottom {
+                // Reader is at bottom: stay pinned to tail (smoothly on new tail message,
+                // synchronously on height growth / initial hydration).
+                let bounds = scrollBounds()
+                let targetY = TimelineViewportPlanner.bottomOffsetY(
+                    minOffsetY: bounds.minOffsetY,
+                    maxOffsetY: bounds.maxOffsetY
+                )
+                let shouldAnimate = hasCompletedInitialPositioning
+                    && didAppendAtTail
+                    && newParent.scrollToMessageId == nil
+                    && newParent.unreadDividerBeforeEventId == nil
+                setOffsetY(targetY, animated: shouldAnimate)
+                if didAppendAtTail,
+                   hasCompletedInitialPositioning,
+                   newItems.last?.sendState == .sent
+                {
+                    newParent.onReachedBottom()
+                }
+            }
+
+            reportAtBottomIfChanged()
+        }
+
+        private func positionInitialViewport(animated: Bool) {
+            guard let tv = tableView else { return }
+            let bounds = scrollBounds()
+            guard bounds.viewportHeight > 1 else {
+                needsInitialPositioningOnLayout = true
+                return
+            }
+            needsInitialPositioningOnLayout = false
+            if let dividerId = parent.unreadDividerBeforeEventId,
+               let idx = entryIndex(forMessageId: dividerId)
+            {
+                snappedUnreadDividerForRoomId = parent.roomId
+                let rect = tv.rect(ofRow: idx)
+                let targetY = TimelineViewportPlanner.unreadDividerOffsetY(
+                    dividerRowMinY: rect.minY,
+                    viewportHeight: bounds.viewportHeight,
+                    minOffsetY: bounds.minOffsetY,
+                    maxOffsetY: bounds.maxOffsetY
+                )
+                setOffsetY(targetY, animated: animated)
+            } else {
+                setOffsetY(
+                    TimelineViewportPlanner.bottomOffsetY(
+                        minOffsetY: bounds.minOffsetY,
+                        maxOffsetY: bounds.maxOffsetY
+                    ),
+                    animated: animated
+                )
+            }
+            hasCompletedInitialPositioning = true
+            reportAtBottomIfChanged()
+            if isCurrentlyAtBottom() {
+                parent.onReachedBottom()
+            }
+        }
+
+        // MARK: - NSTableViewDataSource & NSTableViewDelegate
+
+        func numberOfRows(in tableView: NSTableView) -> Int {
+            entries.count
+        }
+
+        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+            guard row >= 0, row < entries.count else { return 44 }
+            return measureHeight(for: entries[row], width: currentWidth())
+        }
+
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            guard row >= 0, row < entries.count else { return nil }
+            let entry = entries[row]
+            let cellId: NSUserInterfaceItemIdentifier = {
+                switch entry {
+                case .loadEarlierHeader: return Self.headerCellId
+                case .message: return Self.messageCellId
+                }
+            }()
+            let hosted = makeHostedView(for: entry)
+            let expectedHeight = measureHeight(for: entry, width: currentWidth())
+            if let reused = tableView.makeView(withIdentifier: cellId, owner: self) as? HostingTableCellView<AnyView> {
+                reused.update(rootView: hosted, expectedHeight: expectedHeight)
+                reused.onIntrinsicHeightChanged = { [weak self] cell, newHeight in
+                    self?.scheduleAsyncHeightUpdate(for: cell, newHeight: newHeight)
+                }
+                return reused
+            }
+            let cell = HostingTableCellView(rootView: hosted)
+            cell.identifier = cellId
+            cell.update(rootView: hosted, expectedHeight: expectedHeight)
+            cell.onIntrinsicHeightChanged = { [weak self] cell, newHeight in
+                self?.scheduleAsyncHeightUpdate(for: cell, newHeight: newHeight)
+            }
+            return cell
+        }
+
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+            false
+        }
+    }
+}
+#else
+/// Native iOS timeline container backed by `UICollectionView` + `UICollectionViewDiffableDataSource`
+/// + `UIHostingConfiguration` hosting SwiftUI `MessageRowView` rows. Captures visible top-edge
+/// anchors synchronously right before applying snapshots so older-history prepends preserve exact
+/// `0.0pt` reading position and in-place `reconfigureItems` preserves SwiftUI `@State`.
+struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
+    let roomId: String
+    let roomSelectionEpoch: UInt64
+    let sessionEpoch: UInt64
+    let rows: [TimelineRowModel]
+    let hasMoreHistory: Bool
+    let isLoadingHistory: Bool
+    let unreadDividerBeforeEventId: String?
+    let scrollToMessageId: String?
+    let scrollToBottomTrigger: UInt64
+    let pinnedSearchMessageId: String?
+    let onLoadOlderHistory: () -> Void
+    let onAtBottomChanged: (Bool) -> Void
+    let onReachedBottom: () -> Void
+    let rowContent: (TimelineRowModel) -> RowContent
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UICollectionView {
+        let itemSize = NSCollectionLayoutSize(
+            widthDimension: .fractionalWidth(1.0),
+            heightDimension: .estimated(64)
+        )
+        let item = NSCollectionLayoutItem(layoutSize: itemSize)
+        let groupSize = NSCollectionLayoutSize(
+            widthDimension: .fractionalWidth(1.0),
+            heightDimension: .estimated(64)
+        )
+        let group = NSCollectionLayoutGroup.vertical(layoutSize: groupSize, subitems: [item])
+        let section = NSCollectionLayoutSection(group: group)
+        section.interGroupSpacing = 0
+        section.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
+        let layout = UICollectionViewCompositionalLayout(section: section)
+
+        let collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        collectionView.backgroundColor = .clear
+        collectionView.alwaysBounceVertical = true
+        collectionView.keyboardDismissMode = .interactive
+        collectionView.delegate = context.coordinator
+
+        context.coordinator.configure(collectionView: collectionView)
+        context.coordinator.applyUpdate(from: self, forceReset: true)
+        return collectionView
+    }
+
+    func updateUIView(_ uiView: UICollectionView, context: Context) {
+        context.coordinator.applyUpdate(from: self, forceReset: false)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UICollectionViewDelegate {
+        private var parent: NativeTimelineListView<RowContent>
+        private weak var collectionView: UICollectionView?
+        private var dataSource: UICollectionViewDiffableDataSource<Int, String>?
+
+        private var entries: [TimelineListEntry] = []
+        private var entryById: [String: TimelineListEntry] = [:]
+        private var lastRoomId: String = ""
+        private var lastRoomSelectionEpoch: UInt64 = 0
+        private var lastSessionEpoch: UInt64 = 0
+        private var lastScrollToMessageId: String?
+        private var lastScrollToBottomTrigger: UInt64 = 0
+        private var snappedUnreadDividerForRoomId: String?
+        private var hasCompletedInitialPositioning: Bool = false
+        private var needsInitialPositioningOnLayout: Bool = false
+        private var boundsObservation: NSKeyValueObservation?
+        private var lastReportedAtBottom: Bool?
+        private var isProgrammaticScroll: Bool = false
+
+        init(parent: NativeTimelineListView<RowContent>) {
+            self.parent = parent
+        }
+
+        deinit {
+            boundsObservation?.invalidate()
+        }
+
+        func configure(collectionView: UICollectionView) {
+            self.collectionView = collectionView
+            boundsObservation?.invalidate()
+            boundsObservation = collectionView.observe(\.bounds, options: [.new]) { [weak self] cv, _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.needsInitialPositioningOnLayout, cv.bounds.height > 1 else { return }
+                    self.positionInitialViewport()
+                }
+            }
+            let registration = UICollectionView.CellRegistration<UICollectionViewCell, String> { [weak self] cell, _, itemId in
+                guard let self, let entry = self.entryById[itemId] else { return }
+                cell.backgroundConfiguration = UIBackgroundConfiguration.clear()
+                cell.contentConfiguration = UIHostingConfiguration {
+                    self.makeHostedView(for: entry)
+                }
+                .margins(.all, 0)
+            }
+            dataSource = UICollectionViewDiffableDataSource<Int, String>(collectionView: collectionView) { cv, indexPath, itemId in
+                cv.dequeueConfiguredReusableCell(using: registration, for: indexPath, item: itemId)
+            }
+        }
+
+        private func buildEntries(from view: NativeTimelineListView<RowContent>) -> [TimelineListEntry] {
+            var result: [TimelineListEntry] = []
+            result.reserveCapacity(view.rows.count + (view.hasMoreHistory ? 1 : 0))
+            if view.hasMoreHistory {
+                result.append(.loadEarlierHeader(isLoading: view.isLoadingHistory))
+            }
+            for row in view.rows {
+                result.append(.message(row))
+            }
+            return result
+        }
+
+        private func makeHostedView(for entry: TimelineListEntry) -> AnyView {
+            switch entry {
+            case .loadEarlierHeader(let isLoading):
+                return AnyView(
+                    LoadEarlierHeaderRowView(isLoading: isLoading) { [weak self] in
+                        self?.parent.onLoadOlderHistory()
+                    }
+                )
+            case .message(let row):
+                return AnyView(
+                    parent.rowContent(row)
+                        .padding(.vertical, 2)
+                )
+            }
+        }
+
+        private func scrollBounds() -> (minOffsetY: CGFloat, maxOffsetY: CGFloat, viewportHeight: CGFloat, contentHeight: CGFloat, currentOffsetY: CGFloat) {
+            guard let cv = collectionView else { return (0, 0, 0, 0, 0) }
+            let topInset = cv.adjustedContentInset.top
+            let bottomInset = cv.adjustedContentInset.bottom
+            let viewportHeight = cv.bounds.height
+            let contentHeight = cv.contentSize.height
+            let minOffset = -topInset
+            let maxOffset = max(minOffset, contentHeight - viewportHeight + bottomInset)
+            return (minOffset, maxOffset, viewportHeight, contentHeight, cv.contentOffset.y)
+        }
+
+        private func isCurrentlyAtBottom() -> Bool {
+            guard let cv = collectionView else { return true }
+            return TimelineViewportPlanner.isAtBottom(
+                currentOffsetY: cv.contentOffset.y,
+                viewportHeight: cv.bounds.height,
+                contentHeight: cv.contentSize.height,
+                topInset: cv.adjustedContentInset.top,
+                bottomInset: cv.adjustedContentInset.bottom
+            )
+        }
+
+        private func captureVisibleAnchors() -> [VisibleTimelineAnchor] {
+            guard let cv = collectionView else { return [] }
+            let visibleTop = cv.contentOffset.y
+            let visibleBottom = visibleTop + cv.bounds.height
+            let sortedPaths = cv.indexPathsForVisibleItems.sorted { $0.item < $1.item }
+            var anchors: [VisibleTimelineAnchor] = []
+            anchors.reserveCapacity(sortedPaths.count)
+            for path in sortedPaths {
+                guard path.item >= 0, path.item < entries.count else { continue }
+                guard case .message(let row) = entries[path.item] else { continue }
+                if let frame = cv.layoutAttributesForItem(at: path)?.frame,
+                   frame.maxY > visibleTop && frame.minY < visibleBottom
+                {
+                    anchors.append(VisibleTimelineAnchor(
+                        messageId: row.id,
+                        offsetFromViewportTop: frame.minY - visibleTop
+                    ))
+                }
+            }
+            return anchors
+        }
+
+        private func setOffsetY(_ targetY: CGFloat, animated: Bool) {
+            guard let cv = collectionView else { return }
+            let bounds = scrollBounds()
+            let clamped = TimelineViewportPlanner.clampOffsetY(
+                targetY,
+                minOffsetY: bounds.minOffsetY,
+                maxOffsetY: bounds.maxOffsetY
+            )
+            if abs(cv.contentOffset.y - clamped) <= 0.25 {
+                return
+            }
+            isProgrammaticScroll = true
+            defer { isProgrammaticScroll = false }
+            cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: clamped), animated: animated)
+        }
+
+        private func entryIndex(forMessageId messageId: String) -> Int? {
+            entries.firstIndex { entry in
+                if case .message(let row) = entry {
+                    return row.id == messageId
+                }
+                return false
+            }
+        }
+
+        private func entryIndex(forMessageIndex messageIndex: Int) -> Int {
+            let headerOffset = entries.first.map {
+                if case .loadEarlierHeader = $0 { return 1 } else { return 0 }
+            } ?? 0
+            return messageIndex + headerOffset
+        }
+
+        private func reportAtBottomIfChanged() {
+            let atBottom = isCurrentlyAtBottom()
+            if lastReportedAtBottom != atBottom {
+                lastReportedAtBottom = atBottom
+                let callback = parent.onAtBottomChanged
+                DispatchQueue.main.async {
+                    callback(atBottom)
+                }
+            }
+        }
+
+        func applyUpdate(from newParent: NativeTimelineListView<RowContent>, forceReset: Bool) {
+            let oldParent = parent
+            let oldById = entryById
+            let oldItems = oldParent.rows.map(\.item)
+            let newEntries = buildEntries(from: newParent)
+            let newItems = newParent.rows.map(\.item)
+
+            let roomOrSessionChanged = forceReset
+                || newParent.roomId != lastRoomId
+                || newParent.roomSelectionEpoch != lastRoomSelectionEpoch
+                || newParent.sessionEpoch != lastSessionEpoch
+
+            parent = newParent
+            lastRoomId = newParent.roomId
+            lastRoomSelectionEpoch = newParent.roomSelectionEpoch
+            lastSessionEpoch = newParent.sessionEpoch
+
+            let wasAtBottom = roomOrSessionChanged ? true : isCurrentlyAtBottom()
+            let visibleAnchors = roomOrSessionChanged ? [] : captureVisibleAnchors()
+
+            entries = newEntries
+            entryById = Dictionary(uniqueKeysWithValues: newEntries.map { ($0.id, $0) })
+
+            guard let cv = collectionView, let dataSource else { return }
+
+            var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
+            snapshot.appendSections([0])
+            let newIds = newEntries.map(\.id)
+            snapshot.appendItems(newIds, toSection: 0)
+            if !roomOrSessionChanged {
+                let reconfigured = newEntries.compactMap { entry -> String? in
+                    guard let prev = oldById[entry.id], prev != entry else { return nil }
+                    return entry.id
+                }
+                if !reconfigured.isEmpty {
+                    snapshot.reconfigureItems(reconfigured)
+                }
+            }
+
+            let didPrepend = !roomOrSessionChanged && !MessengerStore.prependedPrefixIds(
+                from: oldItems,
+                to: newItems,
+                pinnedId: newParent.pinnedSearchMessageId
+            ).isEmpty
+            let didAppendAtTail = !roomOrSessionChanged && newItems.last?.id != oldItems.last?.id && newItems.last != nil
+
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                dataSource.apply(snapshot, animatingDifferences: false)
+                cv.layoutIfNeeded()
+                CATransaction.commit()
+            }
+
+            if roomOrSessionChanged {
+                hasCompletedInitialPositioning = false
+                snappedUnreadDividerForRoomId = nil
+                lastScrollToMessageId = newParent.scrollToMessageId
+                lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                positionInitialViewport()
+                return
+            }
+
+            if needsInitialPositioningOnLayout && scrollBounds().viewportHeight > 1 {
+                positionInitialViewport()
+                return
+            }
+
+            // 1. Explicit jump to bottom button
+            if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
+                lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                let bounds = scrollBounds()
+                setOffsetY(
+                    TimelineViewportPlanner.bottomOffsetY(
+                        minOffsetY: bounds.minOffsetY,
+                        maxOffsetY: bounds.maxOffsetY
+                    ),
+                    animated: true
+                )
+                reportAtBottomIfChanged()
+                newParent.onReachedBottom()
+                return
+            }
+
+            // 2. Explicit jump to message (search / reply jump)
+            if let targetId = newParent.scrollToMessageId, targetId != lastScrollToMessageId {
+                lastScrollToMessageId = targetId
+                if let idx = entryIndex(forMessageId: targetId) {
+                    let indexPath = IndexPath(item: idx, section: 0)
+                    isProgrammaticScroll = true
+                    cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: true)
+                    isProgrammaticScroll = false
+                    reportAtBottomIfChanged()
+                    return
+                }
+            } else if newParent.scrollToMessageId == nil {
+                lastScrollToMessageId = nil
+            }
+
+            // 3. Unread divider arrived for a room we haven't snapped yet
+            if let dividerId = newParent.unreadDividerBeforeEventId,
+               snappedUnreadDividerForRoomId != newParent.roomId,
+               let idx = entryIndex(forMessageId: dividerId)
+            {
+                snappedUnreadDividerForRoomId = newParent.roomId
+                snapToUnreadDivider(entryIndex: idx)
+                hasCompletedInitialPositioning = true
+                reportAtBottomIfChanged()
+                if isCurrentlyAtBottom() {
+                    newParent.onReachedBottom()
+                }
+                return
+            }
+
+            // 4. Synchronous prepend or scrolled-up anchor preservation (0.0pt exact)
+            if didPrepend || !wasAtBottom {
+                if let match = TimelineViewportPlanner.resolveSurvivingAnchor(
+                    candidates: visibleAnchors,
+                    in: newItems
+                ) {
+                    let targetIdx = entryIndex(forMessageIndex: match.newIndex)
+                    if targetIdx < entries.count {
+                        let targetPath = IndexPath(item: targetIdx, section: 0)
+                        UIView.performWithoutAnimation {
+                            CATransaction.begin()
+                            CATransaction.setDisableActions(true)
+                            isProgrammaticScroll = true
+                            cv.scrollToItem(at: targetPath, at: .top, animated: false)
+                            cv.layoutIfNeeded()
+                            if let attr = cv.layoutAttributesForItem(at: targetPath) {
+                                let bounds = scrollBounds()
+                                let targetY = TimelineViewportPlanner.prependRestoreOffsetY(
+                                    newRowMinY: attr.frame.minY,
+                                    savedOffsetFromViewportTop: match.candidate.offsetFromViewportTop,
+                                    minOffsetY: bounds.minOffsetY,
+                                    maxOffsetY: bounds.maxOffsetY
+                                )
+                                cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: targetY), animated: false)
+                            }
+                            isProgrammaticScroll = false
+                            CATransaction.commit()
+                        }
+                    }
+                }
+            } else if wasAtBottom {
+                let bounds = scrollBounds()
+                let targetY = TimelineViewportPlanner.bottomOffsetY(
+                    minOffsetY: bounds.minOffsetY,
+                    maxOffsetY: bounds.maxOffsetY
+                )
+                let shouldAnimate = hasCompletedInitialPositioning
+                    && didAppendAtTail
+                    && newParent.scrollToMessageId == nil
+                    && newParent.unreadDividerBeforeEventId == nil
+                setOffsetY(targetY, animated: shouldAnimate)
+                if didAppendAtTail,
+                   hasCompletedInitialPositioning,
+                   newItems.last?.sendState == .sent
+                {
+                    newParent.onReachedBottom()
+                }
+            }
+
+            reportAtBottomIfChanged()
+        }
+
+        private func snapToUnreadDivider(entryIndex idx: Int) {
+            guard let cv = collectionView else { return }
+            let path = IndexPath(item: idx, section: 0)
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                isProgrammaticScroll = true
+                cv.scrollToItem(at: path, at: .top, animated: false)
+                cv.layoutIfNeeded()
+                if let attr = cv.layoutAttributesForItem(at: path) {
+                    let bounds = scrollBounds()
+                    let targetY = TimelineViewportPlanner.unreadDividerOffsetY(
+                        dividerRowMinY: attr.frame.minY,
+                        viewportHeight: bounds.viewportHeight,
+                        minOffsetY: bounds.minOffsetY,
+                        maxOffsetY: bounds.maxOffsetY
+                    )
+                    cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: targetY), animated: false)
+                }
+                isProgrammaticScroll = false
+                CATransaction.commit()
+            }
+        }
+
+        private func positionInitialViewport() {
+            let bounds = scrollBounds()
+            guard bounds.viewportHeight > 1 else {
+                needsInitialPositioningOnLayout = true
+                return
+            }
+            needsInitialPositioningOnLayout = false
+            if let dividerId = parent.unreadDividerBeforeEventId,
+               let idx = entryIndex(forMessageId: dividerId)
+            {
+                snappedUnreadDividerForRoomId = parent.roomId
+                snapToUnreadDivider(entryIndex: idx)
+            } else {
+                let bounds = scrollBounds()
+                setOffsetY(
+                    TimelineViewportPlanner.bottomOffsetY(
+                        minOffsetY: bounds.minOffsetY,
+                        maxOffsetY: bounds.maxOffsetY
+                    ),
+                    animated: false
+                )
+            }
+            hasCompletedInitialPositioning = true
+            reportAtBottomIfChanged()
+            if isCurrentlyAtBottom() {
+                parent.onReachedBottom()
+            }
+        }
+
+        // MARK: - UIScrollViewDelegate
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard !isProgrammaticScroll else { return }
+            let atBottom = isCurrentlyAtBottom()
+            if lastReportedAtBottom != atBottom {
+                lastReportedAtBottom = atBottom
+                let callback = parent.onAtBottomChanged
+                DispatchQueue.main.async {
+                    callback(atBottom)
+                }
+            }
+            if atBottom && hasCompletedInitialPositioning {
+                parent.onReachedBottom()
+            }
+            if TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
+                hasCompletedInitialPositioning: hasCompletedInitialPositioning,
+                hasMoreHistory: parent.hasMoreHistory,
+                isLoadingHistory: parent.isLoadingHistory,
+                currentOffsetY: scrollView.contentOffset.y,
+                topInset: scrollView.adjustedContentInset.top
+            ) {
+                parent.onLoadOlderHistory()
+            }
+        }
+    }
+}
+#endif

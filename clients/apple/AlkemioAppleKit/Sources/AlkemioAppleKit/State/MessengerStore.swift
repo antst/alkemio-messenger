@@ -418,6 +418,7 @@ public final class MessengerStore {
     private var profileSaveCompletedEpoch: UInt64 = 0
     /// Search hit pinned into `timeline` so background refreshes do not erase an older jumped-to hit.
     private var pinnedSearchMessage: FfiTimelineItem?
+    public var pinnedSearchMessageId: String? { pinnedSearchMessage?.id }
     /// Current cached timeline window size for `selectedRoomId`; grows as the user paginates
     /// older history so older fetched pages actually display in the timeline.
     private var timelineWindowLimit: UInt32 = 100

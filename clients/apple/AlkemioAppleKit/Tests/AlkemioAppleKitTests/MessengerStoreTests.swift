@@ -7279,244 +7279,121 @@ final class MessengerStoreTests: XCTestCase {
             XCTAssertTrue(store.stagedAttachments(roomId: "room-a").isEmpty)
         }
 
-        // 1pt Edge-Anchor Theorem: single-call `proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: u))`
-        // always yields `u ∈ [0, 1]` and restores exact pixel `rowMinY` for every row height
-        // (normal, viewport-height partially clipped above top, giant spanning viewport, and exact
-        // full-viewport) without deferred native offset manipulation.
-        let simulatedMinY: (TimelineScrollAnchorTarget, String, CGFloat, CGFloat) -> CGFloat = { target, rowId, rowHeight, viewportHeight in
-            if target.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(rowId) {
-                return target.anchorUnitY * (viewportHeight - 1) + 1
-            } else if target.scrollTargetId == DeferredScrollAdjustmentGuard.rowBottomAnchorId(rowId) {
-                return target.anchorUnitY * (viewportHeight - 1) - rowHeight
-            } else {
-                return target.anchorUnitY * (viewportHeight - rowHeight)
-            }
-        }
-
-        // Case 1: Top edge visible inside [1, V] (e.g. normal row at minY = 120, H = 80, V = 600)
-        let normalTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "msg-1",
-            rowMinY: 120,
-            rowHeight: 80,
-            viewportHeight: 600
+        // Native timeline viewport & anchor math (`TimelineViewportPlanner`):
+        // 1. Prepend restore preserves exact 0.0pt top-edge offset for normal rows and clipped tall
+        // rows (e.g. `-64pt` row whose upload footer shrinks `620 -> 590pt` on confirmation!).
+        XCTAssertEqual(
+            TimelineViewportPlanner.prependRestoreOffsetY(
+                newRowMinY: 1420,
+                savedOffsetFromViewportTop: 120,
+                minOffsetY: -12,
+                maxOffsetY: 3000
+            ),
+            1300,
+            accuracy: 0.0001
         )
-        XCTAssertEqual(normalTarget.scrollTargetId, DeferredScrollAdjustmentGuard.rowTopAnchorId("msg-1"))
-        XCTAssertGreaterThanOrEqual(normalTarget.anchorUnitY, 0)
-        XCTAssertLessThanOrEqual(normalTarget.anchorUnitY, 1)
-        XCTAssertEqual(simulatedMinY(normalTarget, "msg-1", 80, 600), 120, accuracy: 0.001)
-
-        // Case 2: Viewport-height row partially scrolled above top (V = 600, H = 600, minY = -64)
-        let viewportHeightTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "msg-vh",
-            rowMinY: -64,
-            rowHeight: 600,
-            viewportHeight: 600
+        // Clipped tall row at `-64pt` (`rowRect.minY - visibleRect.minY == -64`): after prepending
+        // 900pt above it AND shrinking the row's height from 620 -> 590pt, its top edge is at 900,
+        // so `newRowMinY - (-64) == 964` places its top edge back at exact `-64.0pt`!
+        let restoredClippedOffset = TimelineViewportPlanner.prependRestoreOffsetY(
+            newRowMinY: 900,
+            savedOffsetFromViewportTop: -64,
+            minOffsetY: -12,
+            maxOffsetY: 3000
         )
-        XCTAssertEqual(viewportHeightTarget.scrollTargetId, DeferredScrollAdjustmentGuard.rowBottomAnchorId("msg-vh"))
-        XCTAssertGreaterThanOrEqual(viewportHeightTarget.anchorUnitY, 0)
-        XCTAssertLessThanOrEqual(viewportHeightTarget.anchorUnitY, 1)
-        XCTAssertEqual(simulatedMinY(viewportHeightTarget, "msg-vh", 600, 600), -64, accuracy: 0.001)
+        XCTAssertEqual(restoredClippedOffset, 964, accuracy: 0.0001)
+        XCTAssertEqual(900 - restoredClippedOffset, -64, accuracy: 0.0001)
 
-        // Case 3a: Giant row spanning the entire viewport (V = 600, H = 900, minY = -120)
-        let giantTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "msg-giant",
-            rowMinY: -120,
-            rowHeight: 900,
-            viewportHeight: 600
+        // Clamping when prepended content is shorter than the saved negative offset
+        XCTAssertEqual(
+            TimelineViewportPlanner.prependRestoreOffsetY(
+                newRowMinY: 10,
+                savedOffsetFromViewportTop: 200,
+                minOffsetY: -12,
+                maxOffsetY: 3000
+            ),
+            -12,
+            accuracy: 0.0001
         )
-        XCTAssertEqual(giantTarget.scrollTargetId, "msg-giant")
-        XCTAssertGreaterThanOrEqual(giantTarget.anchorUnitY, 0)
-        XCTAssertLessThanOrEqual(giantTarget.anchorUnitY, 1)
-        XCTAssertEqual(simulatedMinY(giantTarget, "msg-giant", 900, 600), -120, accuracy: 0.001)
 
-        // Case 3b: Exact full-viewport row at top (V = 600, H = 600, minY = 0)
-        let fullViewportTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "msg-full",
-            rowMinY: 0,
-            rowHeight: 600,
-            viewportHeight: 600
+        // 2. Unread divider snaps to Telegram upper-third (`0.25 * viewportHeight`) clamped to bounds
+        XCTAssertEqual(
+            TimelineViewportPlanner.unreadDividerOffsetY(
+                dividerRowMinY: 800,
+                viewportHeight: 600,
+                minOffsetY: -12,
+                maxOffsetY: 2000
+            ),
+            650,
+            accuracy: 0.0001
         )
-        XCTAssertEqual(fullViewportTarget.scrollTargetId, "msg-full")
-        XCTAssertEqual(fullViewportTarget.anchorUnitY, 0)
-        XCTAssertEqual(simulatedMinY(fullViewportTarget, "msg-full", 600, 600), 0, accuracy: 0.001)
-
-        // Round 32 Finding #1: Re-resolving at restore time after row growth (e.g. reaction/edit)
-        // or viewport resize keeps 0.0pt drift for a clipped viewport-height row (captured at minY=-64).
-        let grown632 = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "msg-vh",
-            rowMinY: -64,
-            rowHeight: 632,
-            viewportHeight: 600
+        // 3. Jump to message centers target vertically (`0.5 * viewportHeight`)
+        XCTAssertEqual(
+            TimelineViewportPlanner.centeredMessageOffsetY(
+                targetRowMidY: 1000,
+                viewportHeight: 600,
+                minOffsetY: -12,
+                maxOffsetY: 2000
+            ),
+            700,
+            accuracy: 0.0001
         )
-        XCTAssertEqual(grown632.scrollTargetId, DeferredScrollAdjustmentGuard.rowBottomAnchorId("msg-vh"))
-        XCTAssertGreaterThanOrEqual(grown632.anchorUnitY, 0)
-        XCTAssertLessThanOrEqual(grown632.anchorUnitY, 1)
-        XCTAssertEqual(simulatedMinY(grown632, "msg-vh", 632, 600), -64, accuracy: 0.001)
-
-        let grown700 = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "msg-vh",
-            rowMinY: -64,
-            rowHeight: 700,
-            viewportHeight: 600
+        // 4. Bottom pinning & threshold detection
+        XCTAssertEqual(
+            TimelineViewportPlanner.bottomOffsetY(minOffsetY: -12, maxOffsetY: 1800),
+            1800,
+            accuracy: 0.0001
         )
-        XCTAssertEqual(grown700.scrollTargetId, "msg-vh")
-        XCTAssertGreaterThanOrEqual(grown700.anchorUnitY, 0)
-        XCTAssertLessThanOrEqual(grown700.anchorUnitY, 1)
-        XCTAssertEqual(simulatedMinY(grown700, "msg-vh", 700, 600), -64, accuracy: 0.001)
-
-        let resizedViewport = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "msg-vh",
-            rowMinY: -64,
-            rowHeight: 600,
-            viewportHeight: 800
+        XCTAssertTrue(
+            TimelineViewportPlanner.isAtBottom(
+                currentOffsetY: 400,
+                viewportHeight: 600,
+                contentHeight: 500
+            ),
+            "Short room fitting inside viewport is always at bottom"
         )
-        XCTAssertEqual(resizedViewport.scrollTargetId, DeferredScrollAdjustmentGuard.rowBottomAnchorId("msg-vh"))
-        XCTAssertGreaterThanOrEqual(resizedViewport.anchorUnitY, 0)
-        XCTAssertLessThanOrEqual(resizedViewport.anchorUnitY, 1)
-        XCTAssertEqual(simulatedMinY(resizedViewport, "msg-vh", 600, 800), -64, accuracy: 0.001)
-
-        // Round 32 Finding #2: Missing/unmeasured frame (rowHeight == 0) MUST fall back to `.top`
-        // of the row itself (`rowId`, `0.0`), NEVER `rowBottomAnchorId`.
-        let unmeasuredTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "msg-unmeasured",
-            rowMinY: 0,
-            rowHeight: 0,
-            viewportHeight: 600
+        XCTAssertTrue(
+            TimelineViewportPlanner.isAtBottom(
+                currentOffsetY: 1380,
+                viewportHeight: 600,
+                contentHeight: 2000
+            ),
+            "Within 24pt of maxOffsetY counts as at bottom"
         )
-        XCTAssertEqual(unmeasuredTarget.scrollTargetId, "msg-unmeasured")
-        XCTAssertEqual(unmeasuredTarget.anchorUnitY, 0)
-
-        // Round 33/34 Finding #1: Same-frame height change on a height-sensitive anchor triggers
-        // pure `proxy.scrollTo` re-resolution; top-edge anchors ignore row-only growth but DO
-        // re-resolve on viewport height resize.
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-            isTopEdgeTarget: false,
-            usedRowHeight: 600,
-            measuredRowHeight: 632,
-            usedViewportHeight: 600,
-            currentViewportHeight: 600
-        ))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-            isTopEdgeTarget: false,
-            usedRowHeight: 600,
-            measuredRowHeight: 600,
-            usedViewportHeight: 600,
-            currentViewportHeight: 800
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-            isTopEdgeTarget: true,
-            usedRowHeight: 80,
-            measuredRowHeight: 112,
-            usedViewportHeight: 600,
-            currentViewportHeight: 600
-        ), "Top-edge anchor is invariant to row-only growth")
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-            isTopEdgeTarget: true,
-            usedRowHeight: 80,
-            measuredRowHeight: 80,
-            usedViewportHeight: 600,
-            currentViewportHeight: 800
-        ), "Top-edge anchor MUST re-resolve when viewport height resizes")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-            isTopEdgeTarget: false,
-            usedRowHeight: 600,
-            measuredRowHeight: 600,
-            usedViewportHeight: 600,
-            currentViewportHeight: 600
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-            isTopEdgeTarget: false,
-            usedRowHeight: 0,
-            measuredRowHeight: 600,
-            usedViewportHeight: 600,
-            currentViewportHeight: 600
-        ))
-
-        // Round 36/37 Finding #2: `hasHeightRestoreSettled` disarms `pendingHeightRestore` once the
-        // post-prepend restore settles within 4pt of its achievable `expectedMinY` (including when
-        // clamped by a shrunk viewport), while staying armed while displaced.
-        let clampedTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "r",
-            rowMinY: 450,
-            rowHeight: 80,
-            viewportHeight: 400
+        XCTAssertFalse(
+            TimelineViewportPlanner.isAtBottom(
+                currentOffsetY: 1200,
+                viewportHeight: 600,
+                contentHeight: 2000
+            )
         )
-        XCTAssertEqual(clampedTarget.scrollTargetId, "r")
-        XCTAssertEqual(clampedTarget.anchorUnitY, 1.0, accuracy: 0.001)
-        XCTAssertEqual(clampedTarget.expectedMinY, 320.0, accuracy: 0.001)
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
-            measuredMinY: 320.0,
-            expectedMinY: clampedTarget.expectedMinY
-        ), "Clamped restore must disarm when it reaches achievable expectedMinY=320")
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
-            measuredMinY: -64.0,
-            expectedMinY: -64.0
-        ))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
-            measuredMinY: -61.5,
-            expectedMinY: -64.0
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
-            measuredMinY: 180.0,
-            expectedMinY: -64.0
-        ), "Displaced post-prepend frame must keep pendingHeightRestore armed until settled")
-
-        // Round 38 Finding #2: Native scroll clamp settles restore when the row cannot travel
-        // further toward `expectedMinY` (e.g. 900pt doc, 700pt viewport, row at doc Y 500,
-        // expectedMinY=100, bottom-clamped at maxOffset=200 -> measuredMinY=300).
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
-            measuredMinY: 300.0,
-            expectedMinY: 100.0,
-            isAtTopScrollClamp: false,
-            isAtBottomScrollClamp: true
-        ), "Bottom scroll clamp must disarm restore when row cannot move higher")
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
-            measuredMinY: 40.0,
-            expectedMinY: 100.0,
-            isAtTopScrollClamp: true,
-            isAtBottomScrollClamp: false
-        ), "Top scroll clamp must disarm restore when row cannot move lower")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasHeightRestoreSettled(
-            measuredMinY: 300.0,
-            expectedMinY: 100.0,
-            isAtTopScrollClamp: false,
-            isAtBottomScrollClamp: false
-        ), "Unclamped displaced frame must stay armed until settled")
-
-        // Round 48/50: Scroll restores are driven strictly by `paginationRestoreGeneration`
-        // (owned by `hydrateRoomHistory(paginateOlder: true)`); `shouldRestoreForGeneration`
-        // matches ONLY the request's exact stamped `expectedRestoreGeneration` AND verifies at
-        // least one qualifying page row still survives in `currentTimelineIds`.
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
-            anchorExpectedRestoreGeneration: 3,
-            newRestoreGeneration: 3,
-            qualifyingRowIds: ["older-1", "older-2"],
-            currentTimelineIds: ["older-2", "anchor", "tail"]
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
-            anchorExpectedRestoreGeneration: 3,
-            newRestoreGeneration: 3,
-            qualifyingRowIds: ["older-1", "older-2"],
-            currentTimelineIds: ["anchor", "tail"]
-        ), "Must not scroll when all qualifying rows were trimmed out before .onChange ran")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
-            anchorExpectedRestoreGeneration: 3,
-            newRestoreGeneration: 3,
-            qualifyingRowIds: [],
-            currentTimelineIds: ["anchor", "tail"]
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
-            anchorExpectedRestoreGeneration: nil,
-            newRestoreGeneration: 3,
-            qualifyingRowIds: ["older-1"],
-            currentTimelineIds: ["older-1", "anchor"]
-        ), "Unstamped in-flight anchor must never match a prior restore generation")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
-            anchorExpectedRestoreGeneration: 2,
-            newRestoreGeneration: 3,
-            qualifyingRowIds: ["older-1"],
-            currentTimelineIds: ["older-1", "anchor"]
-        ), "Stale anchor must never match a newer restore generation")
+        // 5. Auto-pagination near top edge (only after initial positioning completes)
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
+                hasCompletedInitialPositioning: false,
+                hasMoreHistory: true,
+                isLoadingHistory: false,
+                currentOffsetY: 0
+            )
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
+                hasCompletedInitialPositioning: true,
+                hasMoreHistory: true,
+                isLoadingHistory: false,
+                currentOffsetY: 80,
+                topInset: 12
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldAutoTriggerOlderHistory(
+                hasCompletedInitialPositioning: true,
+                hasMoreHistory: true,
+                isLoadingHistory: false,
+                currentOffsetY: 250,
+                topInset: 12
+            )
+        )
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
@@ -8295,396 +8172,36 @@ final class MessengerStoreTests: XCTestCase {
             ["older"]
         )
 
-        // Round 53/54 Finding #1: Pagination anchors are restricted strictly to server-confirmed
-        // `.sent` rows with `serverTsObserved == true` (never `.localEcho`, `.failed`, or
-        // client-clock promoted `.sent` rows before server sync observes `origin_server_ts`).
-        let rowPromotedClientClock = makeRow("promoted-client-clock", 350, .sent, "echo-promoted", serverTsObserved: false)
-        let rowFailed = FfiTimelineItem(
-            id: "failed-row",
-            matrixEventId: "",
-            roomId: "room-a",
-            senderId: "actor-me",
-            senderName: "Me",
-            timestampMs: 400,
-            bodyPlain: "Failed",
-            bodyHtml: nil,
-            richBlocks: [],
-            mediaMxcUri: nil,
-            mediaMimeType: nil,
-            mediaFilename: nil,
-            isVoiceNote: false,
-            isRedacted: false,
-            isEdited: false,
-            replyToId: nil,
-            threadRootId: nil,
-            threadReplyCount: 0,
-            reactions: [],
-            sendState: .failed
+        // Native timeline synchronous anchor survival resolution (`TimelineViewportPlanner.resolveSurvivingAnchor`):
+        // - Follows confirmed local echoes via `localEchoId` (normal and sync-first confirmation)
+        // - Falls back to next visible candidate when primary candidate was canceled/deleted
+        // - Returns `nil` (no fabricated jump) when all captured visible rows disappeared
+        let confirmedMatch = TimelineViewportPlanner.resolveSurvivingAnchor(
+            candidates: [
+                VisibleTimelineAnchor(messageId: "canceled-upload", offsetFromViewportTop: -64),
+                VisibleTimelineAnchor(messageId: "localEcho", offsetFromViewportTop: 556),
+            ],
+            in: [rowOlder, rowA, rowConfirmedEcho, rowB]
         )
-        XCTAssertTrue(
-            DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowOlder),
-            "Server-confirmed .sent row with observed server timestamp must be eligible as a pagination anchor"
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowPromotedClientClock),
-            "Client-clock promoted .sent row (serverTsObserved == false) must NOT be eligible as a pagination anchor"
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowLocalEcho),
-            "Unconfirmed .localEcho row must NOT be eligible as a pagination anchor"
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.isEligiblePaginationAnchor(rowFailed),
-            ".failed row must NOT be eligible as a pagination anchor"
-        )
+        XCTAssertEqual(confirmedMatch?.candidate.messageId, "localEcho")
+        XCTAssertEqual(confirmedMatch?.candidate.offsetFromViewportTop ?? 0, 556, accuracy: 0.0001)
+        XCTAssertEqual(confirmedMatch?.newIndex, 2)
 
-        // Round 56 Finding #1: Clipped `-64pt` tall fallback row (620pt -> 590pt after upload
-        // footer removal in a 600pt viewport) triggers `shouldReResolveAnchorForHeightChange` and
-        // re-resolves to exact `-64.0pt` (instead of landing at `-34pt`).
-        let initialUploadTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "confirmedEcho",
-            rowMinY: -64,
-            rowHeight: 620,
-            viewportHeight: 600
+        let directMatch = TimelineViewportPlanner.resolveSurvivingAnchor(
+            candidates: [
+                VisibleTimelineAnchor(messageId: "A", offsetFromViewportTop: 24),
+                VisibleTimelineAnchor(messageId: "B", offsetFromViewportTop: 120),
+            ],
+            in: [rowOlder, rowA, rowB]
         )
-        let isTopTarget = initialUploadTarget.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId("confirmedEcho")
-        XCTAssertFalse(isTopTarget)
-        XCTAssertTrue(
-            DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
-                isTopEdgeTarget: isTopTarget,
-                usedRowHeight: 620,
-                measuredRowHeight: 590,
-                usedViewportHeight: 600,
-                currentViewportHeight: 600
-            ),
-            "Removing a 30pt upload footer on a clipped bottom-edge fallback row MUST re-resolve"
-        )
-        let reResolvedUploadTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "confirmedEcho",
-            rowMinY: -64,
-            rowHeight: 590,
-            viewportHeight: 600
-        )
-        XCTAssertEqual(reResolvedUploadTarget.expectedMinY, -64.0, accuracy: 0.0001)
-        XCTAssertEqual(
-            DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
-                "localEcho",
-                in: [rowOlder, rowConfirmedEcho]
-            ),
-            "confirmedEcho"
-        )
+        XCTAssertEqual(directMatch?.candidate.messageId, "A")
+        XCTAssertEqual(directMatch?.newIndex, 1)
 
-        // Round 56 Finding #2: Multi-candidate fallback resolution falls back to the next
-        // surviving visible row at its exact `capturedMinY` when the primary row is canceled,
-        // and returns `nil` (no clamped boundary jump) when all captured rows disappeared.
-        let fallbackCandidates: [(id: String, minY: CGFloat)] = [
-            ("canceled-upload", -64),
-            ("localEcho", 556),
-        ]
-        let survivingMatch = DeferredScrollAdjustmentGuard.resolveFirstSurvivingFallbackCandidate(
-            candidates: fallbackCandidates,
-            messageId: \.id,
-            in: [rowOlder, rowConfirmedEcho]
+        let noneSurviving = TimelineViewportPlanner.resolveSurvivingAnchor(
+            candidates: [VisibleTimelineAnchor(messageId: "deleted-only-row", offsetFromViewportTop: -64)],
+            in: [rowOlder, rowA]
         )
-        XCTAssertEqual(survivingMatch?.resolvedId, "confirmedEcho")
-        XCTAssertEqual(survivingMatch?.candidate.minY ?? 0, 556, accuracy: 0.0001)
-        let noSurvivingMatch = DeferredScrollAdjustmentGuard.resolveFirstSurvivingFallbackCandidate(
-            candidates: [(id: "canceled-upload", minY: CGFloat(-64))],
-            messageId: \.id,
-            in: [rowOlder]
-        )
-        XCTAssertNil(noSurvivingMatch, "When sole clipped fallback row is canceled, return nil with no clamped jump")
-
-        // Round 56 Finding #3 & #4: Observed native scroll offset changes ignore same-pass
-        // event-first prepends (`contentHeight` changed) AND resize clamps (`viewportHeight`
-        // changed), while detecting VoiceOver/accessibility scroll after a live append updates
-        // the layout baseline (`contentHeight` synced -> stable `(contentHeight, viewportHeight)`).
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
-                isObservingPaginationScroll: false,
-                previousOffsetY: 100,
-                currentOffsetY: 240,
-                previousContentHeight: 1000,
-                currentContentHeight: 1000,
-                previousViewportHeight: 600,
-                currentViewportHeight: 600
-            )
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
-                isObservingPaginationScroll: true,
-                previousOffsetY: 100,
-                currentOffsetY: 320,
-                previousContentHeight: 1000,
-                currentContentHeight: 1500,
-                previousViewportHeight: 600,
-                currentViewportHeight: 600
-            ),
-            "Event-first prepend changes content height and must NOT false-cancel pagination restore"
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
-                isObservingPaginationScroll: true,
-                previousOffsetY: 400,
-                currentOffsetY: 320,
-                previousContentHeight: 1000,
-                currentContentHeight: 1000,
-                previousViewportHeight: 600,
-                currentViewportHeight: 680
-            ),
-            "Viewport resize clamp changes viewportHeight and must NOT false-cancel pagination restore"
-        )
-        // After an offset-neutral live append syncs `previousContentHeight` from 1500 -> 1700,
-        // the next VoiceOver scroll at offset 320 -> 480 sees stable `(1700, 600)` and cancels.
-        XCTAssertTrue(
-            DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
-                isObservingPaginationScroll: true,
-                previousOffsetY: 320,
-                currentOffsetY: 480,
-                previousContentHeight: 1700,
-                currentContentHeight: 1700,
-                previousViewportHeight: 600,
-                currentViewportHeight: 600
-            ),
-            "VoiceOver/accessibility scroll after synced live append MUST cancel pagination restore"
-        )
-
-        // Round 56 Finding #4: Pre-prepend `.serverRow` displacement check ignores resize clamps
-        // (e.g. 80pt minY shift paired with 80pt viewportHeight change) and cancels on > 12pt
-        // displacement when viewportHeight is unchanged.
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.shouldCancelServerAnchorForPrePrependDisplacement(
-                capturedMinY: 200,
-                currentMinY: 280,
-                capturedViewportHeight: 600,
-                currentViewportHeight: 680
-            ),
-            "80pt minY move paired with 80pt viewport resize must NOT cancel .serverRow anchor"
-        )
-        XCTAssertTrue(
-            DeferredScrollAdjustmentGuard.shouldCancelServerAnchorForPrePrependDisplacement(
-                capturedMinY: 200,
-                currentMinY: 220,
-                capturedViewportHeight: 600,
-                currentViewportHeight: 600
-            ),
-            "> 12pt minY move at unchanged viewportHeight MUST cancel .serverRow anchor"
-        )
-
-        // Round 57 Finding #1: Confirmation handoff during `PendingHeightRestore` triggers
-        // unconditional re-issue even when row height is unchanged and the confirmed row is
-        // off-screen (`frames[activeMessageId] == nil`).
-        XCTAssertTrue(
-            DeferredScrollAdjustmentGuard.shouldReIssuePendingRestoreForConfirmationHandoff(
-                previousMessageId: "localEcho",
-                activeMessageId: "confirmedEcho"
-            )
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.shouldReIssuePendingRestoreForConfirmationHandoff(
-                previousMessageId: "confirmedEcho",
-                activeMessageId: "confirmedEcho"
-            )
-        )
-        let handoffTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "confirmedEcho",
-            rowMinY: 120,
-            rowHeight: 80,
-            viewportHeight: 600
-        )
-        XCTAssertEqual(
-            handoffTarget.scrollTargetId,
-            DeferredScrollAdjustmentGuard.rowTopAnchorId("confirmedEcho")
-        )
-        XCTAssertEqual(handoffTarget.expectedMinY, 120.0, accuracy: 0.0001)
-
-        // Round 57 Finding #2 & #3: `PaginationScrollOffsetTracker` handles multi-callback
-        // prepends, offset-neutral live appends, multi-callback viewport resize clamps, and
-        // programmatic `proxy.scrollTo` suppression cleanly across macOS and iOS.
-        var tracker = PaginationScrollOffsetTracker()
-        tracker.setObserving(true, offsetY: 100, contentHeight: 1000, viewportHeight: 600)
-        // 1. Multi-callback prepend: 1000 -> 1500 pt, 100 -> 220 -> 240 pt -> BOTH false, then
-        // post-commit sync -> VoiceOver 240 -> 340 pt -> true.
-        let prependStep1 = tracker.recordObservedOffsetChange(offsetY: 220, contentHeight: 1500, viewportHeight: 600)
-        XCTAssertFalse(prependStep1.isUserScroll)
-        XCTAssertTrue(prependStep1.needsLayoutDimensionSync)
-        let prependStep2 = tracker.recordObservedOffsetChange(offsetY: 240, contentHeight: 1500, viewportHeight: 600)
-        XCTAssertFalse(prependStep2.isUserScroll, "Second offset callback in same prepend pass must NOT false-cancel")
-        XCTAssertTrue(prependStep2.needsLayoutDimensionSync)
-        tracker.syncLayoutDimensions(offsetY: 240, contentHeight: 1500, viewportHeight: 600)
-        let voAfterPrepend = tracker.recordObservedOffsetChange(offsetY: 340, contentHeight: 1500, viewportHeight: 600)
-        XCTAssertTrue(voAfterPrepend.isUserScroll, "VoiceOver scroll after post-commit sync MUST cancel")
-        // 2. Offset-neutral live append: 1500 -> 1580 pt -> post-commit sync -> VoiceOver 340 -> 440 -> true.
-        tracker.syncLayoutDimensions(offsetY: 340, contentHeight: 1580, viewportHeight: 600)
-        let voAfterAppend = tracker.recordObservedOffsetChange(offsetY: 440, contentHeight: 1580, viewportHeight: 600)
-        XCTAssertTrue(voAfterAppend.isUserScroll)
-        // 3. Multi-callback viewport resize clamp: 600 -> 500 pt, 440 -> 490 -> 520 pt -> BOTH false,
-        // then post-commit sync -> VoiceOver 520 -> 420 -> true.
-        let resizeStep1 = tracker.recordObservedOffsetChange(offsetY: 490, contentHeight: 1580, viewportHeight: 500)
-        XCTAssertFalse(resizeStep1.isUserScroll)
-        XCTAssertTrue(resizeStep1.needsLayoutDimensionSync)
-        let resizeStep2 = tracker.recordObservedOffsetChange(offsetY: 520, contentHeight: 1580, viewportHeight: 500)
-        XCTAssertFalse(resizeStep2.isUserScroll)
-        XCTAssertTrue(resizeStep2.needsLayoutDimensionSync)
-        tracker.syncLayoutDimensions(offsetY: 520, contentHeight: 1580, viewportHeight: 500)
-        let voAfterResize = tracker.recordObservedOffsetChange(offsetY: 420, contentHeight: 1580, viewportHeight: 500)
-        XCTAssertTrue(voAfterResize.isUserScroll)
-        // 4. Programmatic `proxy.scrollTo` suppression: `syncLayoutDimensions` (run-loop observer)
-        // NEVER clears `isAwaitingProgrammaticScroll`, `didObserveOffsetChangeWhileAwaitingProgrammaticScroll`
-        // flips true on offset change, and `completeProgrammaticScroll` clears suppression and
-        // updates `settledOffsetY` so subsequent VoiceOver moves are detected.
-        tracker.beginProgrammaticScroll()
-        XCTAssertTrue(tracker.isAwaitingProgrammaticScroll)
-        XCTAssertFalse(tracker.didObserveOffsetChangeWhileAwaitingProgrammaticScroll)
-        tracker.syncLayoutDimensions(offsetY: 520, contentHeight: 1580, viewportHeight: 500)
-        XCTAssertTrue(
-            tracker.isAwaitingProgrammaticScroll,
-            "Run-loop layout dimension sync MUST NOT prematurely clear programmatic scroll suppression"
-        )
-        let progScroll = tracker.recordObservedOffsetChange(offsetY: 200, contentHeight: 1580, viewportHeight: 500)
-        XCTAssertFalse(progScroll.isUserScroll)
-        XCTAssertTrue(tracker.didObserveOffsetChangeWhileAwaitingProgrammaticScroll)
-        tracker.completeProgrammaticScroll(offsetY: 200, contentHeight: 1580, viewportHeight: 500)
-        XCTAssertFalse(tracker.isAwaitingProgrammaticScroll)
-        XCTAssertFalse(tracker.didObserveOffsetChangeWhileAwaitingProgrammaticScroll)
-        XCTAssertEqual(tracker.settledOffsetY ?? 0, 200, accuracy: 0.0001)
-        let voAfterProg = tracker.recordObservedOffsetChange(offsetY: 320, contentHeight: 1580, viewportHeight: 500)
-        XCTAssertTrue(voAfterProg.isUserScroll)
-
-        // Round 57 Finding #4: `isFrameIntersectingViewport` rejects off-screen rows retained by
-        // `LazyVStack` above or below the viewport and accepts clipped rows overlapping the viewport.
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.isFrameIntersectingViewport(
-                minY: -200,
-                height: 80,
-                viewportHeight: 600
-            ),
-            "Row completely above viewport must be rejected"
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.isFrameIntersectingViewport(
-                minY: 600,
-                height: 80,
-                viewportHeight: 600
-            ),
-            "Row completely below viewport must be rejected"
-        )
-        XCTAssertTrue(
-            DeferredScrollAdjustmentGuard.isFrameIntersectingViewport(
-                minY: -64,
-                height: 620,
-                viewportHeight: 600
-            ),
-            "Clipped row overlapping viewport must be accepted"
-        )
-
-        // Round 58 Finding #1: Sync-first confirmation advancing `paginationPrependGeneration`
-        // (G -> G + 1) while `paginationRestoreGeneration` stays `R` MUST keep `PendingHeightRestore`
-        // valid so outbox completion linking `localEchoId` still triggers confirmation handoff;
-        // a subsequent pagination restore (`R -> R + 1`) invalidates it.
-        XCTAssertTrue(
-            DeferredScrollAdjustmentGuard.isPendingHeightRestoreValidForGenerations(
-                expectedRestoreGeneration: 7,
-                currentRestoreGeneration: 7
-            ),
-            "Sync-first confirmation keeping restoreGeneration == 7 must keep PendingHeightRestore valid"
-        )
-        XCTAssertEqual(
-            DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
-                "localEcho",
-                in: [rowOlder, rowConfirmedEcho]
-            ),
-            "confirmedEcho"
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.isPendingHeightRestoreValidForGenerations(
-                expectedRestoreGeneration: 7,
-                currentRestoreGeneration: 8
-            ),
-            "Newer pagination restore generation must invalidate prior PendingHeightRestore"
-        )
-
-        // Round 59 Findings #2 & #3:
-        // 1. `predictedPostScrollMinY` + `didAnchorLandNearPredictedScrollTarget` accurately
-        // distinguish our own `proxy.scrollTo` landing (including a shrunk 620 -> 590pt bottom-edge
-        // row landing at -34.0pt) from a VoiceOver scroll moving the row away to -234.0pt.
-        let shrunkBottomTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
-            rowId: "upload-row",
-            rowMinY: -64,
-            rowHeight: 620,
-            viewportHeight: 600
-        )
-        let shrunkBottomKind = DeferredScrollAdjustmentGuard.anchorTargetKind(
-            for: shrunkBottomTarget.scrollTargetId,
-            rowId: "upload-row"
-        )
-        XCTAssertEqual(shrunkBottomKind, .bottomEdge)
-        let predictedShrunkMinY = DeferredScrollAdjustmentGuard.predictedPostScrollMinY(
-            targetKind: shrunkBottomKind,
-            anchorUnitY: shrunkBottomTarget.anchorUnitY,
-            measuredRowHeight: 590,
-            measuredViewportHeight: 600
-        )
-        XCTAssertEqual(predictedShrunkMinY, -34.0, accuracy: 0.0001)
-        XCTAssertTrue(
-            DeferredScrollAdjustmentGuard.didAnchorLandNearPredictedScrollTarget(
-                measuredMinY: -34.0,
-                predictedMinY: predictedShrunkMinY
-            )
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.didAnchorLandNearPredictedScrollTarget(
-                measuredMinY: -234.0,
-                predictedMinY: predictedShrunkMinY
-            ),
-            "VoiceOver scrolling anchor away to -234pt MUST NOT match predicted -34pt landing"
-        )
-        XCTAssertEqual(
-            DeferredScrollAdjustmentGuard.predictedPostScrollMinY(
-                targetKind: .topEdge,
-                anchorUnitY: 120.0 / 599.0,
-                measuredRowHeight: 80,
-                measuredViewportHeight: 600
-            ),
-            121.0,
-            accuracy: 0.0001
-        )
-        XCTAssertEqual(
-            DeferredScrollAdjustmentGuard.predictedPostScrollMinY(
-                targetKind: .directRow,
-                anchorUnitY: 0.5,
-                measuredRowHeight: 800,
-                measuredViewportHeight: 600
-            ),
-            -100.0,
-            accuracy: 0.0001
-        )
-
-        // 2. Stale frame (`measuredPrependGeneration < currentPrependGeneration`) or
-        // `allowFrameEvaluation == false` (timeline-ID callback) MUST be rejected so sync-first
-        // confirmation cannot settle against a stale frame before outbox links `localEchoId`.
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.shouldEvaluatePendingRestoreFrame(
-                allowFrameEvaluation: false,
-                measuredPrependGeneration: 10,
-                currentPrependGeneration: 10
-            )
-        )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.shouldEvaluatePendingRestoreFrame(
-                allowFrameEvaluation: true,
-                measuredPrependGeneration: 9,
-                currentPrependGeneration: 10
-            ),
-            "Stale cached frame from before sync-first prepend-generation bump MUST be rejected"
-        )
-        XCTAssertTrue(
-            DeferredScrollAdjustmentGuard.shouldEvaluatePendingRestoreFrame(
-                allowFrameEvaluation: true,
-                measuredPrependGeneration: 10,
-                currentPrependGeneration: 10
-            )
-        )
+        XCTAssertNil(noneSurviving, "When all captured visible rows disappeared, return nil without fabricating a jump")
 
         // Round 46/47/48: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
         // where `TimelineUpdated` publishes `extraOlderId` at gen N, and then a later unrelated
@@ -9150,35 +8667,6 @@ final class MessengerStoreTests: XCTestCase {
             "FfiError.Unauthenticated from startSync must stay .signedOut even when shutdown throws"
         )
         XCTAssertNotNil(unauthSyncFailStore.errorBanner)
-
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
-            startViewportIntentGeneration: 3,
-            currentViewportIntentGeneration: 3,
-            startUserScrollGeneration: 5,
-            currentUserScrollGeneration: 5,
-            isUserActivelyScrolling: false
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
-            startViewportIntentGeneration: 3,
-            currentViewportIntentGeneration: 3,
-            startUserScrollGeneration: 5,
-            currentUserScrollGeneration: 6,
-            isUserActivelyScrolling: false
-        ), "Wheel scroll during pagination fetch must cancel initial scrollTo restoration")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
-            startViewportIntentGeneration: 3,
-            currentViewportIntentGeneration: 4,
-            startUserScrollGeneration: 5,
-            currentUserScrollGeneration: 5,
-            isUserActivelyScrolling: false
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
-            startViewportIntentGeneration: 3,
-            currentViewportIntentGeneration: 3,
-            startUserScrollGeneration: 5,
-            currentUserScrollGeneration: 5,
-            isUserActivelyScrolling: true
-        ))
 
         await store.signOut()
     }
