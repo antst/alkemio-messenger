@@ -1238,13 +1238,17 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     scrollToMessageId: newParent.scrollToMessageId,
                     unreadDividerBeforeEventId: newParent.unreadDividerBeforeEventId
                 )
-                let carriedTailReadReceipt = isAnimatingTailFollow && tailFollowPendingReadReceipt
+                let wasAnimatingTailFollow = isAnimatingTailFollow
+                let carriedTailReadReceipt = wasAnimatingTailFollow && tailFollowPendingReadReceipt
+                let hasLiveUnreadAtBottom = (wasAnimatingTailFollow || newParent.unreadCount > oldParent.unreadCount)
+                    && newParent.unreadCount > 0
+                    && newParent.unreadDividerBeforeEventId == nil
                 let shouldMarkReadAfterScroll = TimelineViewportPlanner.shouldMarkReadAfterTailFollow(
                     carriedTailReadReceipt: carriedTailReadReceipt,
                     didAppendAtTail: didAppendAtTail,
                     hasCompletedInitialPositioning: hasCompletedInitialPositioning,
                     tailIsSent: newItems.last?.sendState == .sent,
-                    hasLiveUnreadAtBottom: newParent.unreadCount > 0 && newParent.unreadDividerBeforeEventId == nil
+                    hasLiveUnreadAtBottom: hasLiveUnreadAtBottom
                 )
                 if shouldAnimate {
                     didStartTailAnimation = true
@@ -1253,9 +1257,11 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         animated: true,
                         isTailFollow: true,
                         pendingReadReceipt: shouldMarkReadAfterScroll
+                            || (newParent.unreadCount > 0 && newParent.unreadDividerBeforeEventId == nil)
                     ) { [weak self] in
                         guard let self,
-                              (shouldMarkReadAfterScroll || self.parent.unreadCount > 0),
+                              (shouldMarkReadAfterScroll
+                                || (self.parent.unreadCount > 0 && self.parent.unreadDividerBeforeEventId == nil)),
                               self.isCurrentlyAtBottom()
                         else { return }
                         self.notifyReachedBottom()
@@ -2012,13 +2018,17 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                 scrollToMessageId: newParent.scrollToMessageId,
                                 unreadDividerBeforeEventId: newParent.unreadDividerBeforeEventId
                             )
-                            let carriedTailReadReceipt = isAnimatingTailFollow && tailFollowPendingReadReceipt
+                            let wasAnimatingTailFollow = isAnimatingTailFollow
+                            let carriedTailReadReceipt = wasAnimatingTailFollow && tailFollowPendingReadReceipt
+                            let hasLiveUnreadAtBottom = (wasAnimatingTailFollow || newParent.unreadCount > oldParent.unreadCount)
+                                && newParent.unreadCount > 0
+                                && newParent.unreadDividerBeforeEventId == nil
                             let shouldMarkReadAfterScroll = TimelineViewportPlanner.shouldMarkReadAfterTailFollow(
                                 carriedTailReadReceipt: carriedTailReadReceipt,
                                 didAppendAtTail: didAppendAtTail,
                                 hasCompletedInitialPositioning: hasCompletedInitialPositioning,
                                 tailIsSent: newItems.last?.sendState == .sent,
-                                hasLiveUnreadAtBottom: newParent.unreadCount > 0 && newParent.unreadDividerBeforeEventId == nil
+                                hasLiveUnreadAtBottom: hasLiveUnreadAtBottom
                             )
                             if shouldAnimate {
                                 didStartTailAnimation = true
@@ -2028,10 +2038,12 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                         animated: true,
                                         isTailFollow: true,
                                         pendingReadReceipt: shouldMarkReadAfterScroll
+                                            || (newParent.unreadCount > 0 && newParent.unreadDividerBeforeEventId == nil)
                                     ) { [weak self] settled in
                                         guard let self,
                                               settled,
-                                              (shouldMarkReadAfterScroll || self.parent.unreadCount > 0),
+                                              (shouldMarkReadAfterScroll
+                                                || (self.parent.unreadCount > 0 && self.parent.unreadDividerBeforeEventId == nil)),
                                               self.isCurrentlyAtBottom()
                                         else { return }
                                         self.notifyReachedBottom()

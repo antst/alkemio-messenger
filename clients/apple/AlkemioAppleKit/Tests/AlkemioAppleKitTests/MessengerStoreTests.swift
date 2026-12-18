@@ -668,8 +668,11 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         }
     }
     var setRoomMarkedUnreadFalseGate: AsyncGate?
+    var setRoomMarkedUnreadTrueGate: AsyncGate?
     func setRoomMarkedUnread(roomUuid: String, markedUnread: Bool) async throws {
         if !markedUnread, let gate = setRoomMarkedUnreadFalseGate {
+            await gate.enterAndWait()
+        } else if markedUnread, let gate = setRoomMarkedUnreadTrueGate {
             await gate.enterAndWait()
         }
         markedUnreadCalls.append((roomUuid, markedUnread))
@@ -9383,6 +9386,187 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertFalse(store.rooms.first(where: { $0.id == "room-empty" })?.isMarkedUnread == true)
         XCTAssertTrue(store.rooms.first(where: { $0.id == "room-b" })?.isMarkedUnread == true)
+
+        // Round 71 Finding #1: Completing an older `setMarkedUnread(roomB, true)` MUST NOT
+        // double-bump `manualUnreadEpoch(for: roomB)` and cancel a newer `setMarkedUnread(roomB, false)`.
+        await store.setMarkedUnread(roomId: "room-b", markedUnread: false)
+        XCTAssertFalse(store.rooms.first(where: { $0.id == "room-b" })?.isMarkedUnread == true)
+
+        let trueGate = AsyncGate()
+        mockClient.setRoomMarkedUnreadTrueGate = trueGate
+        mockClient.markRoomAsReadCalls.removeAll()
+        markedReadCallbackRooms.removeAll()
+
+        let olderMarkUnreadTask = Task {
+            await store.setMarkedUnread(roomId: "room-b", markedUnread: true)
+        }
+        await trueGate.waitUntilEntered()
+
+        let newerMarkReadTask = Task {
+            await store.setMarkedUnread(roomId: "room-b", markedUnread: false)
+        }
+        await Task.yield()
+
+        mockClient.setRoomMarkedUnreadTrueGate = nil
+        await trueGate.release()
+        await olderMarkUnreadTask.value
+        await newerMarkReadTask.value
+
+        XCTAssertEqual(
+            mockClient.markRoomAsReadCalls,
+            ["room-b"],
+            "Newer Mark as Read waiting behind older Mark as Unread must not be cancelled by refreshCachedRooms double-bump"
+        )
+        XCTAssertEqual(markedReadCallbackRooms, ["room-b"])
+        XCTAssertFalse(store.rooms.first(where: { $0.id == "room-b" })?.isMarkedUnread == true)
+
+        // Round 71 Finding #2a & #2b & #3: Sent-message pinned receipts respect manualUnreadEpoch,
+        // roomLifecycleInFlightCountByRoom, and deduplicate overlapping non-forced markRead calls.
+        mockClient.timelines["room-b"] = [
+            FfiTimelineItem(
+                id: "evt-b-1",
+                matrixEventId: "$evt-b-1",
+                roomId: "room-b",
+                senderId: "peer-1",
+                senderName: "Peer",
+                timestampMs: 3_000,
+                bodyPlain: "Sent message in room B",
+                bodyHtml: nil,
+                richBlocks: [],
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            )
+        ]
+        if let idx = mockClient.rooms.firstIndex(where: { $0.id == "room-b" }) {
+            mockClient.rooms[idx].unreadCount = 1
+        }
+        store.refreshCachedRooms()
+        store.selectRoom("room-b")
+        await Task.yield()
+
+        // (2a) Stale manualUnreadEpoch after newer Mark as Unread aborts sent-message pinned markRead
+        let staleEpochForRoomB = store.manualUnreadEpoch(for: "room-b")
+        await store.setMarkedUnread(roomId: "room-b", markedUnread: true)
+        mockClient.markedReadCalls.removeAll()
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(
+                eventId: "evt-b-1",
+                allowEmptyUnreadClear: false,
+                expectedManualUnreadEpoch: staleEpochForRoomB
+            )
+        )
+        XCTAssertTrue(
+            mockClient.markedReadCalls.isEmpty,
+            "Stale pinned sent-message receipt after newer Mark as Unread must not call markRead"
+        )
+
+        // (2b) Sent-message pinned markRead during in-flight VC reset is rejected immediately
+        let lifecycleGate = AsyncGate()
+        mockClient.setRoomMarkedUnreadTrueGate = lifecycleGate
+        let drainBlocker = Task {
+            await store.setMarkedUnread(roomId: "room-b", markedUnread: true)
+        }
+        await lifecycleGate.waitUntilEntered()
+        let vcResetInFlight = Task {
+            await store.resetVirtualContributorConversation(roomId: "room-b")
+        }
+        await Task.yield()
+        let currentEpochDuringReset = store.manualUnreadEpoch(for: "room-b")
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(
+                eventId: "evt-b-1",
+                allowEmptyUnreadClear: false,
+                expectedManualUnreadEpoch: currentEpochDuringReset
+            )
+        )
+        XCTAssertTrue(
+            mockClient.markedReadCalls.isEmpty,
+            "Sent-message markRead during in-flight VC reset must be rejected"
+        )
+        mockClient.setRoomMarkedUnreadTrueGate = nil
+        await lifecycleGate.release()
+        await drainBlocker.value
+        _ = await vcResetInFlight.value
+
+        // (3) Overlapping non-forced markCurrentRoomReadIfNeeded for the same (roomId, eventId)
+        // deduplicates to a single client.markRead call while the first is in flight.
+        mockClient.timelines["room-b"] = [
+            FfiTimelineItem(
+                id: "evt-b-2",
+                matrixEventId: "$evt-b-2",
+                roomId: "room-b",
+                senderId: "peer-1",
+                senderName: "Peer",
+                timestampMs: 4_000,
+                bodyPlain: "Post-reset message",
+                bodyHtml: nil,
+                richBlocks: [],
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            )
+        ]
+        if let idx = mockClient.rooms.firstIndex(where: { $0.id == "room-b" }) {
+            mockClient.rooms[idx].unreadCount = 1
+        }
+        store.refreshCachedRooms()
+        store.selectRoom("room-empty")
+        store.selectRoom("room-b")
+        await Task.yield()
+
+        mockClient.markedReadCalls.removeAll()
+        let dedupeGate = AsyncGate()
+        mockClient.markReadGate = dedupeGate
+        let freshEpochB = store.manualUnreadEpoch(for: "room-b")
+
+        let firstMarkRead = Task {
+            await store.markCurrentRoomReadIfNeeded(
+                target: .pinned(
+                    eventId: "evt-b-2",
+                    allowEmptyUnreadClear: false,
+                    expectedManualUnreadEpoch: freshEpochB
+                )
+            )
+        }
+        await dedupeGate.waitUntilEntered()
+
+        let duplicateMarkRead = Task {
+            await store.markCurrentRoomReadIfNeeded(
+                target: .pinned(
+                    eventId: "evt-b-2",
+                    allowEmptyUnreadClear: false,
+                    expectedManualUnreadEpoch: freshEpochB
+                )
+            )
+        }
+        await duplicateMarkRead.value
+
+        mockClient.markReadGate = nil
+        await dedupeGate.release()
+        await firstMarkRead.value
+
+        XCTAssertEqual(
+            mockClient.markedReadCalls.count,
+            1,
+            "Overlapping non-forced markRead calls for the same (roomId, eventId) must deduplicate to 1 dispatch"
+        )
 
         await store.signOut()
     }
