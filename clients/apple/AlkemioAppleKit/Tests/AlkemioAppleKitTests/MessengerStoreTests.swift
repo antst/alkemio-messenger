@@ -7675,9 +7675,11 @@ final class MessengerStoreTests: XCTestCase {
             "Older-history prepend must advance paginationPrependGeneration"
         )
 
-        // Round 20 Finding #4: If Rust's `TimelineUpdated` event triggers `refreshCachedTimeline`
-        // BEFORE `fetchRoomHistory` returns (and the cache window has room for the older rows),
-        // `paginationPrependGeneration` MUST still advance exactly once (never missed or doubled)!
+        // Round 21 Finding #3: If Rust's `TimelineUpdated` event triggers `refreshCachedTimeline`
+        // BEFORE `fetchRoomHistory` returns (e.g. a partial slice fitting in the pre-expansion
+        // window), `refreshCachedTimeline` MUST defer so it neither mutates `timeline` partially
+        // nor consumes the scroll anchor early; when `fetchRoomHistory` returns, the full expanded
+        // page commits ONCE and advances `paginationPrependGeneration` exactly once!
         let genBeforeEventFirst = store.paginationPrependGeneration
         let olderItem2 = FfiTimelineItem(
             id: "msg-00-oldest",
@@ -7715,23 +7717,27 @@ final class MessengerStoreTests: XCTestCase {
         defer { Task { await histGate.release() } }
         let histTask = Task { await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true) }
         await histGate.waitUntilEntered()
-        // Simulate Rust persisting both `msg-0-older` (from page 1) and `olderItem2` (from page 2)
-        // into SQLite and emitting `TimelineUpdated` before `fetchRoomHistory` returns:
+        // Simulate Rust persisting `olderItem2` and emitting `TimelineUpdated` before `fetchRoomHistory` returns:
         mockClient.timelines["room-a"] = [olderItem2] + store.timeline
         store.refreshCachedTimeline(for: "room-a")
-        XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
+        XCTAssertEqual(
+            store.timeline.first?.id,
+            "msg-0-older",
+            "Event-driven refresh during in-flight pagination must defer instead of partially prepending"
+        )
         XCTAssertEqual(
             store.paginationPrependGeneration,
-            genBeforeEventFirst + 1,
-            "TimelineUpdated prepending older rows during in-flight pagination must advance generation"
+            genBeforeEventFirst,
+            "Deferred refresh must not consume scroll anchor before full expanded page arrives"
         )
         await histGate.release()
         await histTask.value
         mockClient.fetchHistoryGate = nil
+        XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
         XCTAssertEqual(
             store.paginationPrependGeneration,
             genBeforeEventFirst + 1,
-            "Returning from fetchRoomHistory after TimelineUpdated already prepended must not double-increment"
+            "Returning from fetchRoomHistory must commit full expanded page and advance generation once"
         )
 
         XCTAssertFalse(DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(

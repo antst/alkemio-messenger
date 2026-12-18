@@ -215,13 +215,15 @@ public final class MessengerStore {
     public var historyNextBatch: String?
     public var isLoadingHistory: Bool = false
     /// True only while an older-history pagination (`hydrateRoomHistory(paginateOlder: true)`) is
-    /// in flight for the selected room, so a `TimelineUpdated` event emitted by Rust before
-    /// `fetchRoomHistory` returns still signals `paginationPrependGeneration`.
+    /// in flight for the selected room, so event-driven `refreshCachedTimeline` calls defer until
+    /// `hydrateRoomHistory` commits the full expanded older page once atomically.
     private var isPaginatingOlderHistory: Bool = false
-    /// Monotonic generation incremented ONLY when older messages are prepended ahead of the
-    /// current `timeline.first` during older-history pagination (whether delivered first via
-    /// `TimelineUpdated` -> `refreshCachedTimeline` or via `hydrateRoomHistory`), so live forward
-    /// shifts of the bounded cache window can never falsely consume a pending pagination anchor.
+    /// Set if a `refreshCachedTimeline` arrived while `isPaginatingOlderHistory` was true, so a
+    /// failed/aborted pagination flushes any concurrent live timeline updates immediately on exit.
+    private var deferredTimelineRefreshWhilePaginating: Bool = false
+    /// Monotonic generation incremented ONLY when `hydrateRoomHistory(roomId:paginateOlder: true)`
+    /// commits a full expanded older page ahead of `timeline.first`, so partial event-driven
+    /// refreshes or live forward shifts can never consume a pending pagination anchor early.
     public private(set) var paginationPrependGeneration: UInt64 = 0
     public var scrollToMessageId: String?
     /// Event ID before which the Telegram-style `"Unread Messages"` divider is rendered when
@@ -1072,6 +1074,7 @@ public final class MessengerStore {
         historyNextBatch = nil
         isLoadingHistory = false
         isPaginatingOlderHistory = false
+        deferredTimelineRefreshWhilePaginating = false
         scrollToMessageId = nil
         unreadDividerBeforeEventId = nil
         pendingUnreadOpenState = nil
@@ -1482,6 +1485,7 @@ public final class MessengerStore {
         pinnedSearchMessage = nil
         isLoadingHistory = false
         isPaginatingOlderHistory = false
+        deferredTimelineRefreshWhilePaginating = false
         let cachedMembers = cachedMembersByRoom[roomId] ?? []
         roomMembers = cachedMembers
         roomMembersByActorId = Dictionary(
@@ -1655,7 +1659,7 @@ public final class MessengerStore {
             selectRoom(hit.roomId)
         }
         pinnedSearchMessage = hit.message
-        refreshCachedTimeline(for: hit.roomId)
+        refreshCachedTimeline(for: hit.roomId, bypassPaginationDeferral: true)
         scrollToMessageId = hit.message.id
     }
 
@@ -1664,8 +1668,18 @@ public final class MessengerStore {
         pinnedSearchMessage = nil
     }
 
-    public func refreshCachedTimeline(for roomId: String) {
+    public func refreshCachedTimeline(
+        for roomId: String,
+        bypassPaginationDeferral: Bool = false
+    ) {
         guard let client, selectedRoomId == roomId else { return }
+        if !bypassPaginationDeferral && isPaginatingOlderHistory {
+            // Defer event-driven refreshes while an older-history fetch is in flight so a partial
+            // `TimelineUpdated` page can never split a single pagination into two prepends and
+            // consume the view's scroll anchor before the expanded window arrives.
+            deferredTimelineRefreshWhilePaginating = true
+            return
+        }
         do {
             let loaded = try client.cachedTimeline(
                 roomUuid: roomId,
@@ -1673,7 +1687,7 @@ public final class MessengerStore {
                 limit: timelineWindowLimit
             )
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: loaded)
-            commitTimelineUpdate(updated, allowPrependSignal: isPaginatingOlderHistory)
+            commitTimelineUpdate(updated, allowPrependSignal: false)
         } catch {
             errorBanner = describeError(error)
         }
@@ -1727,6 +1741,7 @@ public final class MessengerStore {
         isLoadingHistory = true
         if paginateOlder {
             isPaginatingOlderHistory = true
+            deferredTimelineRefreshWhilePaginating = false
         }
         defer {
             if self.sessionEpoch == capturedEpoch
@@ -1736,6 +1751,10 @@ public final class MessengerStore {
                 self.isLoadingHistory = false
                 if paginateOlder {
                     self.isPaginatingOlderHistory = false
+                    if self.deferredTimelineRefreshWhilePaginating {
+                        self.deferredTimelineRefreshWhilePaginating = false
+                        self.refreshCachedTimeline(for: roomId)
+                    }
                 }
             }
         }
@@ -1754,6 +1773,7 @@ public final class MessengerStore {
             if paginateOlder {
                 let growth = max(Self.historyPageSize, UInt32(page.items.count))
                 timelineWindowLimit = timelineWindowLimit &+ growth
+                deferredTimelineRefreshWhilePaginating = false
             }
             let cached = try client.cachedTimeline(
                 roomUuid: roomId,
