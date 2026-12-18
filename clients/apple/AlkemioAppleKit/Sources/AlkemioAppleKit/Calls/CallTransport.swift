@@ -396,6 +396,9 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     private var isCameraDesired: Bool = false
     private var activeMicPublication: LocalTrackPublication?
     private var activeCameraPublication: LocalTrackPublication?
+    /// Orphaned duplicate publications currently being torn down; synchronously excluded from
+    /// reuse/adoption in `enableMicrophoneTrack` / `enableCameraTrack`.
+    private var retiringPublications: Set<ObjectIdentifier> = []
     private let micMuteSerializer = CallTrackMuteSerializer()
     private let cameraMuteSerializer = CallTrackMuteSerializer()
     private var connectionState: CallConnectionState = .disconnected
@@ -457,6 +460,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.activeScreenShareSource = nil
         self.activeMicPublication = nil
         self.activeCameraPublication = nil
+        self.retiringPublications.removeAll()
         self.pendingStopScreenSharePublications = []
         self.pendingLocalTracks.removeAll()
         self.activePublishTasks.removeAll()
@@ -585,6 +589,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.activeScreenShareSource = nil
         self.activeMicPublication = nil
         self.activeCameraPublication = nil
+        self.retiringPublications.removeAll()
         self.pendingStopScreenSharePublications = []
         self.pendingLocalTracks.removeAll()
         self.activePublishTasks.removeAll()
@@ -691,8 +696,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         if let track = pendingMicTrack {
             pendingMicTrack = nil
             pendingLocalTracks.removeValue(forKey: ObjectIdentifier(track))
-            Task {
-                try? await track.stop()
+            let alreadyPublished = self.room?.localParticipant.trackPublications.values.contains { $0.track === track } ?? false
+            if !alreadyPublished {
+                Task {
+                    try? await track.stop()
+                }
             }
         }
     }
@@ -705,8 +713,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         if let track = pendingCameraTrack {
             pendingCameraTrack = nil
             pendingLocalTracks.removeValue(forKey: ObjectIdentifier(track))
-            Task {
-                try? await track.stop()
+            let alreadyPublished = self.room?.localParticipant.trackPublications.values.contains { $0.track === track } ?? false
+            if !alreadyPublished {
+                Task {
+                    try? await track.stop()
+                }
             }
         }
     }
@@ -896,6 +907,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         let serializer = isMic ? self.micMuteSerializer : self.cameraMuteSerializer
         let isOrphanedDuplicate = activeOwned != nil && activeOwned !== pub && activeOwned?.sid != pub.sid
         if isOrphanedDuplicate {
+            retiringPublications.insert(ObjectIdentifier(pub))
             try? await pub.track?.stop()
             try? await pub.mute()
         } else if !isDesired {
@@ -917,7 +929,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
               self.micEpoch == myMicEpoch,
               self.isMicDesired
         else { return nil }
-        if let existing = room.localParticipant.localAudioTracks.first(where: { $0.source == .microphone }) {
+        if let existing = room.localParticipant.localAudioTracks.first(where: {
+            $0.source == .microphone && !self.retiringPublications.contains(ObjectIdentifier($0))
+        }) {
+            activeMicPublication = existing
             let trackId = existing.track.map { ObjectIdentifier($0) }
             if let track = existing.track, let trackId {
                 pendingLocalTracks[trackId] = track
@@ -954,7 +969,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
               self.cameraEpoch == myCameraEpoch,
               self.isCameraDesired
         else { return nil }
-        if let existing = room.localParticipant.localVideoTracks.first(where: { $0.source == .camera }) {
+        if let existing = room.localParticipant.localVideoTracks.first(where: {
+            $0.source == .camera && !self.retiringPublications.contains(ObjectIdentifier($0))
+        }) {
+            activeCameraPublication = existing
             let trackId = existing.track.map { ObjectIdentifier($0) }
             if let track = existing.track, let trackId {
                 pendingLocalTracks[trackId] = track
