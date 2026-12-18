@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS messages (
     send_state TEXT NOT NULL,
     item_json TEXT NOT NULL,
     applied_edit_id TEXT,
-    edit_body_suppressed INTEGER NOT NULL DEFAULT 0
+    edit_body_suppressed INTEGER NOT NULL DEFAULT 0,
+    server_ts_observed INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_room_ts
@@ -425,6 +426,12 @@ impl LocalStore {
             &conn,
             "messages",
             "edit_body_suppressed",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "messages",
+            "server_ts_observed",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(
@@ -2041,7 +2048,7 @@ impl LocalStore {
         {
             let latest_sent: Option<TimelineItem> = tx
                 .query_row(
-                    "SELECT item_json FROM messages WHERE room_id = ?1 AND send_state = 'sent' ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
+                    "SELECT item_json FROM messages WHERE room_id = ?1 AND send_state = 'sent' AND server_ts_observed = 1 ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
                     params![room_key],
                     |r| r.get::<_, String>(0),
                 )
@@ -2374,10 +2381,11 @@ impl LocalStore {
         Ok(staged_paths)
     }
 
-    /// Returns the highest server-acknowledged cached timestamp (ms) known locally for `room_id`
-    /// across `rooms.last_message_ts_ms`, sent `messages.timestamp_ms` (`send_state = 'sent'`),
-    /// and any prior `reset_cutoff_ts_ms`. Unsent/failed local echoes (`send_state != 'sent'`)
-    /// carry client-clock timestamps and MUST be excluded so a fast local clock cannot push
+    /// Returns the highest server-observed cached timestamp (ms) known locally for `room_id`
+    /// across `rooms.last_message_ts_ms`, server-observed `messages.timestamp_ms`
+    /// (`send_state = 'sent' AND server_ts_observed = 1`), `room_event_timestamps`, and any
+    /// prior `reset_cutoff_ts_ms`. Both unsent/failed echoes AND client-clock outbox-promoted
+    /// `Sent` rows (`server_ts_observed = 0`) are excluded so a fast local clock can never push
     /// `reset_cutoff_ts_ms` past genuinely fresh server-stamped post-reset messages.
     pub fn room_latest_cached_ts(&self, room_id: RoomId) -> DomainResult<Option<i64>> {
         let conn = self.lock()?;
@@ -2393,7 +2401,16 @@ impl LocalStore {
             .flatten();
         let max_msg_ts: Option<i64> = conn
             .query_row(
-                "SELECT MAX(timestamp_ms) FROM messages WHERE room_id = ?1 AND send_state = 'sent'",
+                "SELECT MAX(timestamp_ms) FROM messages WHERE room_id = ?1 AND send_state = 'sent' AND server_ts_observed = 1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .flatten();
+        let max_ev_ts: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(timestamp_ms) FROM room_event_timestamps WHERE room_id = ?1",
                 params![room_key],
                 |r| r.get(0),
             )
@@ -2409,7 +2426,7 @@ impl LocalStore {
             .optional()
             .map_err(sql_err)?
             .flatten();
-        Ok([room_ts, max_msg_ts, prev_cutoff]
+        Ok([room_ts, max_msg_ts, max_ev_ts, prev_cutoff]
             .into_iter()
             .flatten()
             .max())
@@ -3977,7 +3994,7 @@ impl LocalStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
 
-        upsert_message_on(&tx, echo)?;
+        upsert_message_with_edit_and_source_on(&tx, echo, None, false)?;
         let payload_json = serde_json::to_string(&item.payload).map_err(ser_err)?;
         tx.execute(
             r#"
@@ -4183,7 +4200,23 @@ impl LocalStore {
             params![local_echo_id.0.to_string()],
         )
         .map_err(sql_err)?;
-        upsert_message_on(&tx, confirmed)?;
+        // If server sync/reconciliation ALREADY inserted `confirmed.id` with a real
+        // `origin_server_ts` (`server_ts_observed = 1`), preserve that authoritative server row
+        // and only remove the local echo + outbox entry. Otherwise insert `confirmed` with
+        // `server_ts_observed = 0` so its client-clock `timestamp_ms` can NEVER inflate
+        // `reset_cutoff_ts_ms` or `rooms.last_message_ts_ms`.
+        let already_server_observed: bool = tx
+            .query_row(
+                "SELECT server_ts_observed FROM messages WHERE id = ?1",
+                params![confirmed.id.0.to_string()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .is_some_and(|v| v != 0);
+        if !already_server_observed {
+            upsert_message_with_edit_and_source_on(&tx, confirmed, None, false)?;
+        }
         tx.commit().map_err(sql_err)?;
         Ok(true)
     }
@@ -5052,13 +5085,27 @@ fn upsert_message_on(
     conn: &Connection,
     item: &TimelineItem,
 ) -> DomainResult<(Option<TimelineItem>, bool)> {
-    upsert_message_with_edit_on(conn, item, None)
+    upsert_message_with_edit_and_source_on(conn, item, None, item.send_state == SendState::Sent)
 }
 
 fn upsert_message_with_edit_on(
     conn: &Connection,
     item: &TimelineItem,
     applied_edit_id: Option<MessageId>,
+) -> DomainResult<(Option<TimelineItem>, bool)> {
+    upsert_message_with_edit_and_source_on(
+        conn,
+        item,
+        applied_edit_id,
+        item.send_state == SendState::Sent,
+    )
+}
+
+fn upsert_message_with_edit_and_source_on(
+    conn: &Connection,
+    item: &TimelineItem,
+    applied_edit_id: Option<MessageId>,
+    server_ts_observed: bool,
 ) -> DomainResult<(Option<TimelineItem>, bool)> {
     let room_key = item.room_id.0.to_string();
     let event_key = item.id.0.to_string();
@@ -5197,17 +5244,26 @@ fn upsert_message_with_edit_on(
             None
         };
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
+    let observed_flag =
+        i64::from(server_ts_observed && effective_item.send_state == SendState::Sent);
     conn.execute(
         r#"
-        INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json, applied_edit_id, edit_body_suppressed)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+        INSERT INTO messages (id, room_id, thread_root_id, timestamp_ms, send_state, item_json, applied_edit_id, edit_body_suppressed, server_ts_observed)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)
         ON CONFLICT(id) DO UPDATE SET
             thread_root_id = COALESCE(excluded.thread_root_id, messages.thread_root_id),
-            timestamp_ms = excluded.timestamp_ms,
+            timestamp_ms = CASE
+                WHEN excluded.server_ts_observed = 1 OR messages.server_ts_observed = 0 THEN excluded.timestamp_ms
+                ELSE messages.timestamp_ms
+            END,
             send_state = excluded.send_state,
             item_json = excluded.item_json,
             applied_edit_id = excluded.applied_edit_id,
-            edit_body_suppressed = 0
+            edit_body_suppressed = 0,
+            server_ts_observed = CASE
+                WHEN excluded.server_ts_observed = 1 THEN 1
+                ELSE messages.server_ts_observed
+            END
         "#,
         params![
             event_key,
@@ -5217,6 +5273,7 @@ fn upsert_message_with_edit_on(
             send_state_key(effective_item.send_state),
             json,
             stored_edit_id,
+            observed_flag,
         ],
     )
     .map_err(sql_err)?;
@@ -5269,7 +5326,7 @@ fn update_message_send_state(
     };
     let mut item: TimelineItem = serde_json::from_str(&raw).map_err(ser_err)?;
     item.send_state = new_state;
-    let _ = upsert_message_on(conn, &item)?;
+    let _ = upsert_message_with_edit_and_source_on(conn, &item, None, false)?;
     Ok(())
 }
 
@@ -6626,7 +6683,7 @@ mod tests {
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: RoomCapabilities::default(),
         }
@@ -7016,7 +7073,7 @@ mod tests {
                 is_virtual_contributor: false,
                 active_call_id: None,
                 active_call_participants: vec![],
-                active_call_member_event_ids: vec![],
+                active_call_memberships: vec![],
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -10200,13 +10257,53 @@ mod tests {
         failed_echo.send_state = SendState::Failed;
         store.upsert_message(&failed_echo).unwrap();
 
-        // Cutoff MUST reflect only server-acknowledged messages (5_000), ignoring client-clock echoes.
+        // Simulate a SUCCESSFUL outbox send promoted to `SendState::Sent` with a skewed client
+        // clock (`12_000_000`), followed IMMEDIATELY by reset before sync echoes `origin_server_ts`.
+        let txn_id = Uuid::new_v4();
+        let echo_id = MessageId(Uuid::new_v4());
+        let confirmed_id = MessageId(Uuid::new_v4());
+        let mut echo = sample_echo(dm_id, echo_id, "just sent fast clock");
+        echo.timestamp_ms = 12_000_000;
+        let outbox_item = OutboxItem {
+            txn_id,
+            room_id: dm_id,
+            local_echo_id: echo_id,
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            payload: OutboxPayload::Text {
+                body: MessageBody {
+                    plain: "just sent fast clock".into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                reply_to: None,
+                thread_root: None,
+            },
+            created_at_ms: 12_000_000,
+        };
+        store
+            .enqueue_outbox_with_echo(&outbox_item, &echo, false)
+            .unwrap();
+        let claimed_attempt = store.claim_outbox_item(txn_id).unwrap().unwrap();
+        let mut confirmed = sample_echo(dm_id, confirmed_id, "just sent fast clock");
+        confirmed.timestamp_ms = 12_000_000;
+        confirmed.send_state = SendState::Sent;
+        assert!(
+            store
+                .complete_outbox_with_confirmed(txn_id, claimed_attempt, echo_id, &confirmed)
+                .unwrap()
+        );
+
+        // Cutoff MUST reflect ONLY server-observed timestamps (5_000), ignoring both unsent echoes
+        // AND the outbox-promoted `Sent` row whose timestamp came from the client clock!
         let cutoff = store.room_latest_cached_ts(dm_id).unwrap();
         assert_eq!(cutoff, Some(5_000));
 
+        // Reset immediately after successful send; a server-stamped post-reset reply at 6_000
+        // MUST preserve preview, unread_count, and highlight_count.
         store.reset_room_conversation_cache(dm_id, cutoff).unwrap();
 
-        // Fresh server-stamped post-reset reply at 6_000 MUST preserve preview, unread, and highlight.
         let mut fresh = dm.clone();
         fresh.last_message_id = Some(MessageId(Uuid::new_v4()));
         fresh.last_message_ts_ms = Some(6_000);
@@ -10223,5 +10320,13 @@ mod tests {
         assert_eq!(after.last_message_ts_ms, Some(6_000));
         assert_eq!(after.unread_count, 1);
         assert_eq!(after.highlight_count, 1);
+
+        // Once server sync/history DOES write a server-observed event at 7_500, `room_latest_cached_ts`
+        // observes it accurately.
+        let mut server_synced = sample_echo(dm_id, MessageId(Uuid::new_v4()), "server echoed");
+        server_synced.timestamp_ms = 7_500;
+        server_synced.send_state = SendState::Sent;
+        store.upsert_messages_batch(&[server_synced]).unwrap();
+        assert_eq!(store.room_latest_cached_ts(dm_id).unwrap(), Some(7_500));
     }
 }

@@ -39,6 +39,16 @@ pub struct RoomCapabilities {
     pub can_reset_conversation: bool,
 }
 
+/// One active `org.matrix.msc3401.call.member` entry in a room, tying the participating actor,
+/// the state event's Matrix `event_id` (`$...`), and its `call_id` together so incoming rings
+/// validate all three atomically against a single membership record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCallMembership {
+    pub actor_id: ActorId,
+    pub event_id: Option<String>,
+    pub call_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSummary {
     pub id: RoomId,
@@ -96,12 +106,10 @@ pub struct RoomSummary {
     /// Deduplicated actor IDs currently joined to an active call in this room.
     #[serde(default)]
     pub active_call_participants: Vec<ActorId>,
-    /// Deduplicated Matrix event IDs (`$...`) of active `org.matrix.msc3401.call.member` state
-    /// events in this room, used to match MSC4075 incoming ring `m.relates_to` references
-    /// strictly against the originating call membership (preventing stale rings from a
-    /// previous call session from matching a caller's replacement call).
+    /// Active `org.matrix.msc3401.call.member` records in this room, each binding its
+    /// `actor_id`, state `event_id`, and `call_id` together for strict incoming-ring validation.
     #[serde(default)]
-    pub active_call_member_event_ids: Vec<String>,
+    pub active_call_memberships: Vec<ActiveCallMembership>,
     pub context: Option<RoomContext>,
     pub capabilities: RoomCapabilities,
 }

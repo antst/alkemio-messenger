@@ -623,7 +623,7 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -1251,7 +1251,7 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -8849,7 +8849,7 @@ async fn reconcile_preserves_concurrent_dirty_room_and_target_revisions() {
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -9478,7 +9478,7 @@ async fn stale_reconcile_cannot_clear_or_overwrite_rejoined_room_membership_gene
         is_virtual_contributor: false,
         active_call_id: None,
         active_call_participants: vec![],
-        active_call_member_event_ids: vec![],
+        active_call_memberships: vec![],
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -9699,7 +9699,7 @@ async fn overlapping_reconcile_pending_rooms_passes_are_serialized() {
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10017,7 +10017,7 @@ async fn pre_redaction_messages_response_cannot_restore_redacted_preview_or_body
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10160,7 +10160,7 @@ async fn late_forbidden_cannot_erase_newer_dirty_target_in_same_membership_gener
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10333,7 +10333,7 @@ async fn manual_reconcile_cancels_on_same_actor_relogin_and_cannot_commit_stale_
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10788,7 +10788,7 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -11478,7 +11478,7 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -11962,7 +11962,7 @@ async fn stale_background_reconcile_does_not_overwrite_newer_reaction_toggle_agg
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12201,7 +12201,7 @@ async fn stalled_reaction_toggle_refresh_does_not_overwrite_newer_reconciliation
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12442,7 +12442,7 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12607,7 +12607,7 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12867,7 +12867,7 @@ async fn reconcile_resolves_non_message_reaction_fully_read_marker_timestamp_via
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -13118,7 +13118,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         is_virtual_contributor: false,
         active_call_id: None,
         active_call_participants: vec![],
-        active_call_member_event_ids: vec![],
+        active_call_memberships: vec![],
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -13253,7 +13253,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         is_virtual_contributor: false,
         active_call_id: None,
         active_call_participants: vec![],
-        active_call_member_event_ids: vec![],
+        active_call_memberships: vec![],
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -13457,7 +13457,7 @@ async fn dual_503_reconciler_and_recheck_workers_respect_backoff() {
         is_virtual_contributor: false,
         active_call_id: None,
         active_call_participants: vec![],
-        active_call_member_event_ids: vec![],
+        active_call_memberships: vec![],
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -13843,7 +13843,7 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -14125,7 +14125,7 @@ async fn failing_replace_lookup_does_not_block_timeline_commit_and_retries_out_o
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -14314,7 +14314,7 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -14556,7 +14556,7 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -16949,7 +16949,7 @@ async fn edit_message_updates_cache_and_list_message_reactions_hydrates_profiles
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -17705,7 +17705,7 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -17739,7 +17739,7 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities {
                 can_send_message: true,
@@ -18068,7 +18068,7 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
             is_virtual_contributor: true,
             active_call_id: None,
             active_call_participants: vec![],
-            active_call_member_event_ids: vec![],
+            active_call_memberships: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })

@@ -36,7 +36,7 @@ pub use profile::{
     ActorCapabilities, ActorKind, ActorLink, ActorLocation, ActorProfile, AgentKind,
     ObservedActorProfile, UpdateActorProfileInput,
 };
-pub use room::{PresenceState, RoomCapabilities, RoomKind, RoomSummary};
+pub use room::{ActiveCallMembership, PresenceState, RoomCapabilities, RoomKind, RoomSummary};
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};
 pub use url_preview::{
     extract_html_url_preview, is_public_unicast_ip, sanitize_external_preview_url,

@@ -898,6 +898,23 @@ pub struct FfiSearchResults {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiActiveCallMembership {
+    pub actor_id: String,
+    pub event_id: Option<String>,
+    pub call_id: String,
+}
+
+impl From<alkemio_domain::ActiveCallMembership> for FfiActiveCallMembership {
+    fn from(m: alkemio_domain::ActiveCallMembership) -> Self {
+        Self {
+            actor_id: m.actor_id.0.to_string(),
+            event_id: m.event_id,
+            call_id: m.call_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiRoomSummary {
     pub id: String,
     pub matrix_room_id: String,
@@ -929,7 +946,7 @@ pub struct FfiRoomSummary {
     pub can_reset_conversation: bool,
     pub active_call_id: Option<String>,
     pub active_call_participants: Vec<String>,
-    pub active_call_member_event_ids: Vec<String>,
+    pub active_call_memberships: Vec<FfiActiveCallMembership>,
 }
 
 impl From<RoomSummary> for FfiRoomSummary {
@@ -973,7 +990,11 @@ impl From<RoomSummary> for FfiRoomSummary {
                 .into_iter()
                 .map(|a| a.0.to_string())
                 .collect(),
-            active_call_member_event_ids: r.active_call_member_event_ids,
+            active_call_memberships: r
+                .active_call_memberships
+                .into_iter()
+                .map(Into::into)
+                .collect(),
         }
     }
 }

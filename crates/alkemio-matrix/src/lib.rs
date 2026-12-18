@@ -1225,7 +1225,7 @@ impl MatrixAdapter {
         };
 
         let capabilities = self.compute_room_capabilities(room, kind).await;
-        let (active_call_id, active_call_participants, active_call_member_event_ids) =
+        let (active_call_id, active_call_participants, active_call_memberships) =
             self.extract_active_call_state(room).await;
 
         Some((
@@ -1257,7 +1257,7 @@ impl MatrixAdapter {
                 is_virtual_contributor: false,
                 active_call_id,
                 active_call_participants,
-                active_call_member_event_ids,
+                active_call_memberships,
                 context: None,
                 capabilities,
             },
@@ -1329,7 +1329,11 @@ impl MatrixAdapter {
     async fn extract_active_call_state(
         &self,
         room: &Room,
-    ) -> (Option<String>, Vec<ActorId>, Vec<String>) {
+    ) -> (
+        Option<String>,
+        Vec<ActorId>,
+        Vec<alkemio_domain::ActiveCallMembership>,
+    ) {
         let Ok(raw_events) = room
             .get_state_events(StateEventType::from(calls::CALL_MEMBER_EVENT))
             .await
@@ -1339,8 +1343,7 @@ impl MatrixAdapter {
         let now_ms = unix_now_ms();
         let mut participants: Vec<ActorId> = Vec::new();
         let mut seen: HashSet<ActorId> = HashSet::new();
-        let mut member_event_ids: Vec<String> = Vec::new();
-        let mut seen_event_ids: HashSet<String> = HashSet::new();
+        let mut memberships: Vec<alkemio_domain::ActiveCallMembership> = Vec::new();
         let mut active_call_id: Option<String> = None;
         for raw in raw_events {
             let Some(val) = raw_state_value(&raw) else {
@@ -1350,24 +1353,33 @@ impl MatrixAdapter {
                 calls::parse_call_member_state(&self.codec, &val, now_ms)
             {
                 if active_call_id.as_deref().is_none_or(str::is_empty) {
-                    active_call_id = Some(call_id);
+                    active_call_id = Some(call_id.clone());
                 }
                 if seen.insert(actor_id) {
                     participants.push(actor_id);
                 }
-                if let Some(ev_id) = event_id
-                    && seen_event_ids.insert(ev_id.clone())
-                {
-                    member_event_ids.push(ev_id);
+                let entry = alkemio_domain::ActiveCallMembership {
+                    actor_id,
+                    event_id,
+                    call_id,
+                };
+                if !memberships.contains(&entry) {
+                    memberships.push(entry);
                 }
             }
         }
         participants.sort_by_key(|a| a.0);
-        member_event_ids.sort();
+        memberships.sort_by(|a, b| {
+            (a.actor_id.0, a.event_id.as_deref(), a.call_id.as_str()).cmp(&(
+                b.actor_id.0,
+                b.event_id.as_deref(),
+                b.call_id.as_str(),
+            ))
+        });
         if participants.is_empty() {
             (None, Vec::new(), Vec::new())
         } else {
-            (active_call_id, participants, member_event_ids)
+            (active_call_id, participants, memberships)
         }
     }
 
