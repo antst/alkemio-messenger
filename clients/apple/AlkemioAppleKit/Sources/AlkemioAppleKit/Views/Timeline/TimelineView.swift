@@ -43,6 +43,7 @@ public struct TimelineView: View {
         let startViewportIntentGeneration: UInt64
         let startUserScrollGeneration: UInt64
         var appliedIntermediatePrepend: Bool = false
+        var useScrollToTopOnly: Bool = false
     }
 
     private struct VisibleRowFramePreferenceKey: PreferenceKey {
@@ -57,7 +58,6 @@ public struct TimelineView: View {
         let anchorMessageId: String
         var expectedPrependGeneration: UInt64
         let desiredMinY: CGFloat
-        var didBringAnchorIntoViewForGen: UInt64? = nil
         let guardToken: DeferredScrollAdjustmentGuard
     }
 
@@ -641,11 +641,10 @@ public struct TimelineView: View {
                 } else {
                     paginationAnchor = nil
                 }
-                if anchor.needsPixelOffsetCorrection {
-                    // Do NOT issue `proxy.scrollTo(.top)` while the anchor is still rendered:
-                    // apply exact native offset directly once the post-prepend layout pass reports
-                    // `anchor.messageId` (and only use a single `scrollTo(.top)` fallback if the
-                    // prepend pushed the anchor completely off-screen).
+                if anchor.needsPixelOffsetCorrection && !anchor.useScrollToTopOnly {
+                    // Pure native offset adjustment path (never mixed with `proxy.scrollTo(.top)`):
+                    // applies exact residual offset once the post-prepend layout pass reports
+                    // `anchor.messageId`, or switches to pure `scrollTo(.top)` if off-screen.
                     pendingPixelCorrection = PendingPixelCorrection(
                         roomId: room.id,
                         anchorMessageId: anchor.messageId,
@@ -661,10 +660,14 @@ public struct TimelineView: View {
                     )
                     applyPendingPixelCorrectionIfReady(roomId: room.id, frames: visibleRowFrames, proxy: proxy)
                 } else {
+                    lastAppliedPrependGeneration = newPrependGen
                     var tx = Transaction()
                     tx.disablesAnimations = true
                     withTransaction(tx) {
-                        proxy.scrollTo(anchor.messageId, anchor: UnitPoint(x: 0.5, y: anchor.anchorUnitY))
+                        proxy.scrollTo(
+                            anchor.messageId,
+                            anchor: anchor.useScrollToTopOnly ? .top : UnitPoint(x: 0.5, y: anchor.anchorUnitY)
+                        )
                     }
                 }
             }
@@ -882,7 +885,7 @@ public struct TimelineView: View {
         frames: [String: RowFrameMetrics],
         proxy: ScrollViewProxy
     ) {
-        guard var pending = pendingPixelCorrection else { return }
+        guard let pending = pendingPixelCorrection else { return }
         let guardStillValid = store.scrollToMessageId == nil
             && pending.guardToken.shouldApply(
                 currentRoomId: store.selectedRoomId,
@@ -902,17 +905,10 @@ public struct TimelineView: View {
                   DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
                       measuredPrependGeneration: measured.prependGeneration,
                       expectedPrependGeneration: requiredGen
-                  ),
-                  DeferredScrollAdjustmentGuard.hasFallbackScrollSettled(
-                      didBringAnchorIntoView: pending.didBringAnchorIntoViewForGen != nil,
-                      currentAnchorMinY: measured.minY,
-                      isAtTopScrollClamp: nativeScrollViewRef.scrollClampState.isAtTop,
-                      isAtBottomScrollClamp: nativeScrollViewRef.scrollClampState.isAtBottom
                   )
         {
-            // Confirmed post-prepend layout measurement for the anchor row (and settled off-screen
-            // fallback scroll if one was issued): apply exact residual pixel delta once and record
-            // `lastAppliedPrependGeneration` + sync `paginationAnchor` so `.onChange` cannot double-apply.
+            // Pure native exact-pixel snap (zero `proxy.scrollTo` involved): apply residual delta
+            // once, record `lastAppliedPrependGeneration`, and sync `paginationAnchor`.
             pendingPixelCorrection = nil
             lastAppliedPrependGeneration = requiredGen
             if var existingAnchor = paginationAnchor, existingAnchor.roomId == roomId {
@@ -928,8 +924,7 @@ public struct TimelineView: View {
                 forDesiredMinY: pending.desiredMinY,
                 currentAnchorMinY: measured.minY
             )
-        } else if pending.didBringAnchorIntoViewForGen != requiredGen,
-                  frames[pending.anchorMessageId] == nil,
+        } else if frames[pending.anchorMessageId] == nil,
                   !visibleRowIds.contains(pending.anchorMessageId),
                   frames.values.contains(where: {
                       DeferredScrollAdjustmentGuard.hasMeasuredPostPrependFrame(
@@ -938,12 +933,21 @@ public struct TimelineView: View {
                       )
                   })
         {
-            // Anchor is truly absent from both `frames` and `visibleRowIds` after `requiredGen`:
-            // bring it back into `LazyVStack`'s rendered range once for this generation via
-            // non-animated `scrollTo(.top)` (immune to concurrent tail growth), then wait for
-            // geometric `.top` / clamp settlement before snapping to exact `desiredMinY`.
-            pending.didBringAnchorIntoViewForGen = requiredGen
-            pendingPixelCorrection = pending
+            // Anchor is off-screen after `requiredGen`: switch immediately to pure idempotent
+            // `proxy.scrollTo(anchor, anchor: .top)` and clear `pendingPixelCorrection` so
+            // `scrollTo(.top)` and `adjustVerticalOffset` are never mixed on the same restore.
+            pendingPixelCorrection = nil
+            lastAppliedPrependGeneration = requiredGen
+            if var existingAnchor = paginationAnchor, existingAnchor.roomId == roomId {
+                if store.isLoadingHistory {
+                    existingAnchor.startPrependGeneration = max(existingAnchor.startPrependGeneration, requiredGen)
+                    existingAnchor.appliedIntermediatePrepend = true
+                    existingAnchor.useScrollToTopOnly = true
+                    paginationAnchor = existingAnchor
+                } else {
+                    paginationAnchor = nil
+                }
+            }
             var tx = Transaction()
             tx.disablesAnimations = true
             withTransaction(tx) {
@@ -2393,28 +2397,6 @@ public struct DeferredScrollAdjustmentGuard {
     ) -> Bool {
         measuredPrependGeneration == expectedPrependGeneration
     }
-
-    /// Returns `true` when either no off-screen fallback `scrollTo(.top)` was issued, OR the
-    /// issued fallback scroll has geometrically settled at `.top` (`abs(minY) <= 4`) or at the
-    /// scroll view's top/bottom clamp (immune to unrelated offset shifts).
-    public static func hasFallbackScrollSettled(
-        didBringAnchorIntoView: Bool,
-        currentAnchorMinY: CGFloat,
-        isAtTopScrollClamp: Bool,
-        isAtBottomScrollClamp: Bool
-    ) -> Bool {
-        guard didBringAnchorIntoView else { return true }
-        if abs(currentAnchorMinY) <= 4.0 {
-            return true
-        }
-        if currentAnchorMinY > 4.0 && isAtBottomScrollClamp {
-            return true
-        }
-        if currentAnchorMinY < -4.0 && isAtTopScrollClamp {
-            return true
-        }
-        return false
-    }
 }
 
 /// Weakly holds the native backing scroll view (`NSScrollView` on macOS, `UIScrollView` on iOS)
@@ -2428,20 +2410,6 @@ private final class TimelineNativeScrollViewRef {
     private var liveScrollObservers: [NSObjectProtocol] = []
     private var wheelEventMonitor: Any?
     private var isLiveScrolling: Bool = false
-
-    var scrollClampState: (isAtTop: Bool, isAtBottom: Bool) {
-        guard let scrollView, let docView = scrollView.documentView else {
-            return (false, false)
-        }
-        let clipView = scrollView.contentView
-        let maxY = max(0, docView.bounds.height - clipView.bounds.height)
-        let y = clipView.bounds.origin.y
-        if docView.isFlipped {
-            return (isAtTop: y <= 1.0, isAtBottom: y >= maxY - 1.0)
-        } else {
-            return (isAtTop: y >= maxY - 1.0, isAtBottom: y <= 1.0)
-        }
-    }
 
     weak var scrollView: NSScrollView? {
         didSet {
@@ -2553,17 +2521,6 @@ private final class TimelineNativeScrollViewRef {
         obs.owner = self
         return obs
     }()
-
-    var scrollClampState: (isAtTop: Bool, isAtBottom: Bool) {
-        guard let scrollView else { return (false, false) }
-        let minY = -scrollView.adjustedContentInset.top
-        let maxY = max(
-            minY,
-            scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
-        )
-        let y = scrollView.contentOffset.y
-        return (isAtTop: y <= minY + 1.0, isAtBottom: y >= maxY - 1.0)
-    }
 
     weak var scrollView: UIScrollView? {
         didSet {
