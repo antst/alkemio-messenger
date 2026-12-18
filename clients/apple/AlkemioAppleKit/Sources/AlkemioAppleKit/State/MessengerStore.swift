@@ -2187,11 +2187,15 @@ public final class MessengerStore {
                 return
             }
             let retryInFlightKey = self.mainInFlightKey(roomId: roomId, roomGen: capturedRetryRoomGen)
-            let suppressRetryDraft = consumeRestoredDraft && retryOwnerClearDraftRev > 0
+            let maxOwnedRetryPersistedRev = max(
+                retryOwnerClearDraftRev,
+                failedBatch.compactMap(\.preservedRestoredPersistedDraftRev).max() ?? 0
+            )
+            let suppressRetryDraft = maxOwnedRetryPersistedRev > 0
             if suppressRetryDraft {
                 inFlightMainAttachmentCounts[retryInFlightKey, default: 0] += 1
                 let previousSuppressed = inFlightMainSuppressedDraftRevByKey[retryInFlightKey] ?? 0
-                inFlightMainSuppressedDraftRevByKey[retryInFlightKey] = max(previousSuppressed, retryOwnerClearDraftRev)
+                inFlightMainSuppressedDraftRevByKey[retryInFlightKey] = max(previousSuppressed, maxOwnedRetryPersistedRev)
             }
             defer {
                 if suppressRetryDraft,
@@ -2215,8 +2219,15 @@ public final class MessengerStore {
                     cleanupTempAttachments(remaining)
                     break
                 }
-                let attClearDraftRev: UInt64? =
-                    (att.id == draftOwnerId && retryOwnerClearDraftRev > 0) ? retryOwnerClearDraftRev : nil
+                let attClearDraftRev: UInt64? = {
+                    if att.id == draftOwnerId && retryOwnerClearDraftRev > 0 {
+                        return retryOwnerClearDraftRev
+                    }
+                    if let ownedPersistedRev = att.preservedRestoredPersistedDraftRev, ownedPersistedRev > 0 {
+                        return ownedPersistedRev
+                    }
+                    return nil
+                }()
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
                     targetRoomId: roomId,
@@ -2410,7 +2421,7 @@ public final class MessengerStore {
                                 isFailedRetry: true,
                                 membershipGen: batchMembershipGen,
                                 restoredDraftRev: restoredDraftRevForAtt,
-                                restoredPersistedDraftRev: restoredPersistedRevForAtt
+                                restoredPersistedDraftRev: restoredPersistedRevForAtt ?? (index == 0 && submittedMainDraftRev > 0 ? submittedMainDraftRev : nil)
                             )
                             if remaining.count > 1 {
                                 for j in 1..<remaining.count {
@@ -3003,8 +3014,15 @@ public final class MessengerStore {
                     cleanupTempAttachments(remaining)
                     break
                 }
-                let attClearDraftRev: UInt64? =
-                    (att.id == draftOwnerId && retryOwnerClearDraftRev > 0) ? retryOwnerClearDraftRev : nil
+                let attClearDraftRev: UInt64? = {
+                    if att.id == draftOwnerId && retryOwnerClearDraftRev > 0 {
+                        return retryOwnerClearDraftRev
+                    }
+                    if let ownedPersistedRev = att.preservedRestoredPersistedDraftRev, ownedPersistedRev > 0 {
+                        return ownedPersistedRev
+                    }
+                    return nil
+                }()
                 let ok = await sendAttachment(
                     fileURL: att.fileURL,
                     targetRoomId: roomId,
@@ -3195,7 +3213,7 @@ public final class MessengerStore {
                                 isFailedRetry: true,
                                 membershipGen: batchMembershipGen,
                                 restoredDraftRev: restoredDraftRevForAtt,
-                                restoredPersistedDraftRev: restoredPersistedRevForAtt
+                                restoredPersistedDraftRev: restoredPersistedRevForAtt ?? (index == 0 && submittedThreadDraftRev > 0 ? submittedThreadDraftRev : nil)
                             )
                             if remaining.count > 1 {
                                 for j in 1..<remaining.count {

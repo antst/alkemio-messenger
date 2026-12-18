@@ -7459,13 +7459,14 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockClient.sentMediaRequests[1].filename, fileB.lastPathComponent)
         XCTAssertEqual(mockClient.sentMediaRequests[1].clearDraftRev, expectedBDraftRev, "Only owning attachment B may consume its restored draft")
 
-        // Round 13 Finding #2: B fails & restores caption -> user stages C WITHOUT editing caption
-        // -> retrying sends ONLY B with B's `clearDraftRev`, clears editor & leaves C staged cleanly!
+        // Round 14 Finding #3: B fails & restores caption -> user stages C -> retry B fails a
+        // 2nd time -> retry B a 3rd time succeeds and STILL passes B's `clearDraftRev` (while
+        // leaving C staged with an empty composer)!
         mockClient.sentMediaRequests.removeAll()
         let fileB2 = FileManager.default.temporaryDirectory
-            .appendingPathComponent("wpm3b-r13-B-\(UUID().uuidString).txt")
+            .appendingPathComponent("wpm3b-r14-B-\(UUID().uuidString).txt")
         let fileC = FileManager.default.temporaryDirectory
-            .appendingPathComponent("wpm3b-r13-C-\(UUID().uuidString).txt")
+            .appendingPathComponent("wpm3b-r14-C-\(UUID().uuidString).txt")
         try Data("B2".utf8).write(to: fileB2)
         try Data("C".utf8).write(to: fileC)
         defer {
@@ -7474,30 +7475,41 @@ final class MessengerStoreTests: XCTestCase {
         }
         store.onComposerTextChanged("Caption for B only")
         store.stagePastedAttachments([PastedAttachment(url: fileB2, isTemporary: true)], targetRoomId: "room-a")
-        mockClient.sendMediaError = FfiError.Network(message: "offline")
+        mockClient.sendMediaError = FfiError.Network(message: "offline 1")
         await store.submitComposerMessage()
-        mockClient.sendMediaError = nil
         let expectedB2DraftRev = try XCTUnwrap(mockClient.savedDraftRevs["room-a"])
         XCTAssertEqual(store.composerText, "Caption for B only")
 
-        // Stage file C without editing the restored caption:
+        // Stage file C without editing the restored caption, then fail B's retry a 2nd time:
         store.stagePastedAttachments([PastedAttachment(url: fileC, isTemporary: true)], targetRoomId: "room-a")
+        mockClient.sendMediaError = FfiError.Network(message: "offline 2")
+        await store.submitComposerMessage()
+        XCTAssertEqual(store.composerText, "", "Editor stays cleared after 2nd failure with C staged")
+        XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 2)
+        XCTAssertEqual(
+            store.stagedAttachments(roomId: "room-a")[0].preservedRestoredPersistedDraftRev,
+            expectedB2DraftRev,
+            "2nd failure with C staged must preserve B's owned SQLite draft_rev"
+        )
+
+        // 3rd attempt succeeds: MUST send ONLY B with B's `clearDraftRev`, leaving C staged!
+        mockClient.sendMediaError = nil
         await store.submitComposerMessage()
         XCTAssertEqual(mockClient.sentMediaRequests.count, 1)
         XCTAssertEqual(mockClient.sentMediaRequests[0].filename, fileB2.lastPathComponent)
-        XCTAssertEqual(mockClient.sentMediaRequests[0].clearDraftRev, expectedB2DraftRev, "B must still consume its own restored caption even when C is staged")
-        XCTAssertEqual(store.composerText, "", "Editor must be cleared after B consumes its restored caption")
+        XCTAssertEqual(mockClient.sentMediaRequests[0].clearDraftRev, expectedB2DraftRev, "3rd attempt must still pass B's clearDraftRev")
+        XCTAssertEqual(store.composerText, "")
         XCTAssertEqual(store.stagedAttachments(roomId: "room-a").count, 1)
         XCTAssertEqual(store.stagedAttachments(roomId: "room-a")[0].filename, fileC.lastPathComponent)
 
-        // Round 13 Finding #3 & #4: `hasSettledAtTopAlignment` rejects pre-scrollTo frames AND
+        // Round 14 Finding #4 & #5: `hasSettledAtTopAlignment` rejects pre-alignment tokens AND
         // negative clipped rows (`-20`), and `shouldBeginPaginationRestore` cancels even the initial
-        // `scrollTo` if the user scrolled via wheel/trackpad during the pagination fetch.
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: false, currentAnchorMinY: 0.0))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: true, currentAnchorMinY: -20.0))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: true, currentAnchorMinY: 500.0))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: true, currentAnchorMinY: 0.0))
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(didIssueTopAlignmentScroll: true, currentAnchorMinY: 12.0))
+        // `scrollTo` if the user scrolled via wheel/trackpad/iOS pan during the pagination fetch.
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 1, requiredAlignmentToken: 2, currentAnchorMinY: 8.0))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 2, requiredAlignmentToken: 2, currentAnchorMinY: -20.0))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 2, requiredAlignmentToken: 2, currentAnchorMinY: 500.0))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 2, requiredAlignmentToken: 2, currentAnchorMinY: 0.0))
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.hasSettledAtTopAlignment(measuredAlignmentToken: 2, requiredAlignmentToken: 2, currentAnchorMinY: 12.0))
 
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
             startViewportIntentGeneration: 3,
