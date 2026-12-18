@@ -1990,6 +1990,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -2006,6 +2007,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -2310,6 +2312,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -2326,6 +2329,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -2399,6 +2403,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -2415,6 +2420,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -2660,6 +2666,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -2803,6 +2810,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -2915,6 +2923,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -3015,6 +3024,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -3132,6 +3142,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -3663,6 +3674,7 @@ final class MessengerStoreTests: XCTestCase {
             avatarColorIndex: 0,
             unreadCount: 1,
             highlightCount: 0,
+            lastMessageId: nil,
             lastMessagePreview: "Message 1",
             lastMessageTsMs: 1_000,
             typingActorIds: [],
@@ -4157,6 +4169,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -4245,6 +4258,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -4408,6 +4422,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -4751,6 +4766,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -4945,6 +4961,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarColorIndex: 1,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 typingActorIds: [],
@@ -5059,6 +5076,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarColorIndex: 4,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: "How can I help?",
                 lastMessageTsMs: 1_000,
                 typingActorIds: [],
@@ -5126,6 +5144,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -5142,6 +5161,7 @@ final class MessengerStoreTests: XCTestCase {
                 avatarMxc: nil,
                 unreadCount: 0,
                 highlightCount: 0,
+                lastMessageId: nil,
                 lastMessagePreview: nil,
                 lastMessageTsMs: nil,
                 isPinned: false,
@@ -6407,7 +6427,7 @@ final class MessengerStoreTests: XCTestCase {
         await restartedStore.signOut()
         mockClient.restoreResult = true
 
-        // 3. Mark chat as unread (6.5): included in Unread filter & Dock badge (unmuted only).
+        // 3. Mark chat as unread (6.5) + Finding #10 (Forward destination list stays unfiltered):
         XCTAssertEqual(store.totalUnmutedUnreadCount, 0)
         await store.setMarkedUnread(roomId: "room-a", markedUnread: true)
         await store.setMarkedUnread(roomId: "room-b", markedUnread: true) // muted
@@ -6418,7 +6438,50 @@ final class MessengerStoreTests: XCTestCase {
         await store.setMarkedUnread(roomId: "room-a", markedUnread: false)
         XCTAssertEqual(store.totalUnmutedUnreadCount, 0)
         XCTAssertNil(store.dockBadgeLabel)
+        // While filtered to `.unread`, `store.rooms` only has `room-b`, but `allForwardableRooms`
+        // MUST still include BOTH `room-a` and `room-b` (Finding #10):
+        XCTAssertEqual(store.rooms.map(\.id), ["room-b"])
+        XCTAssertEqual(Set(store.allForwardableRooms.map(\.id)), Set(["room-a", "room-b"]))
         store.selectFilter(.all)
+
+        // Finding #8: Sidebar "Mark as Read" on an INACTIVE room with `unreadCount > 0` and empty
+        // local cache resolves `room.lastMessageId`, checks `markRead` success, and invokes
+        // `onRoomMarkedRead` ONLY after refreshed state confirms `unreadCount == 0 && !isMarkedUnread`.
+        var clearedNotifRooms: [String] = []
+        store.onRoomMarkedRead = { clearedNotifRooms.append($0) }
+        mockClient.rooms[1].unreadCount = 3
+        mockClient.rooms[1].isMarkedUnread = false
+        mockClient.rooms[1].lastMessageId = "evt-b-latest"
+        mockClient.timelines["room-b"] = [] // empty local cache
+        store.refreshCachedRooms()
+        // Failure path: `markRead` fails -> `onRoomMarkedRead` MUST NOT fire!
+        mockClient.markReadError = FfiError.Network(message: "offline")
+        await store.setMarkedUnread(roomId: "room-b", markedUnread: false)
+        XCTAssertTrue(clearedNotifRooms.isEmpty, "Failed markRead must not clear delivered notifications")
+        // Success path: `markRead` succeeds and clears unread -> `onRoomMarkedRead` fires!
+        mockClient.markReadError = nil
+        mockClient.rooms[1].unreadCount = 0
+        await store.setMarkedUnread(roomId: "room-b", markedUnread: false)
+        XCTAssertTrue(mockClient.markedReadCalls.contains(where: { $0.roomId == "room-b" && $0.eventId == "evt-b-latest" }))
+        XCTAssertEqual(clearedNotifRooms, ["room-b"])
+
+        // Finding #5: Pending debounced thread draft flushes to SQLite on `shutdown()`!
+        store.openThread(rootMessageId: "evt-1")
+        store.onThreadComposerTextChanged("Unsaved debounced thread draft")
+        try? await store.shutdown()
+        XCTAssertEqual(mockClient.storedThreadDrafts["room-a|evt-1"], "Unsaved debounced thread draft")
+
+        // Finding #6: Media submit passes `clearDraftIfMatches` for caption, while preserved retry passes `nil`.
+        let tempMedia = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wpm3b-test-\(UUID().uuidString).txt")
+        try? Data("hello".utf8).write(to: tempMedia)
+        defer { try? FileManager.default.removeItem(at: tempMedia) }
+        store.toggleInspector(.none)
+        store.selectRoom("room-a")
+        store.stageAttachments(urls: [tempMedia], targetRoomId: "room-a")
+        store.onComposerTextChanged("Caption to clear atomically")
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMediaRequests.last?.clearDraftIfMatches, "Caption to clear atomically")
 
         // 4. Forward message (5.7): forwards sent messages and rejects redacted/unsent.
         let fwdOk = await store.forwardMessage(sentMsg, to: "room-b")
@@ -6628,6 +6691,7 @@ private extension FfiRoomSummary {
         avatarMxc: String?,
         unreadCount: UInt32,
         highlightCount: UInt32,
+        lastMessageId: String? = nil,
         lastMessagePreview: String?,
         lastMessageTsMs: Int64?,
         isPinned: Bool,
@@ -6646,6 +6710,7 @@ private extension FfiRoomSummary {
             avatarColorIndex: 0,
             unreadCount: unreadCount,
             highlightCount: highlightCount,
+            lastMessageId: lastMessageId,
             lastMessagePreview: lastMessagePreview,
             lastMessageTsMs: lastMessageTsMs,
             typingActorIds: [],
@@ -6703,6 +6768,7 @@ private extension FfiRoomSummary {
             avatarColorIndex: 0,
             unreadCount: unreadCount,
             highlightCount: highlightCount,
+            lastMessageId: nil,
             lastMessagePreview: lastMessagePreview,
             lastMessageTsMs: lastMessageTsMs,
             typingActorIds: typingActorIds,

@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import CryptoKit
 import Foundation
 import SwiftUI
 #if os(macOS)
@@ -20,15 +21,25 @@ enum AVPlayableFileResolver {
         let ext = inferredExtension(filename: filename, mimeType: mimeType)
         guard !ext.isEmpty else { return cachedURL }
 
+        let fullPath = cachedURL.standardizedFileURL.path
+        let digest = SHA256.hash(data: Data(fullPath.utf8))
+        let pathHash = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("alkemio-av-cache", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let linkURL = dir.appendingPathComponent("\(cachedURL.lastPathComponent).\(ext)")
-        if FileManager.default.fileExists(atPath: linkURL.path) {
-            return linkURL
+        let linkURL = dir.appendingPathComponent("\(pathHash).\(ext)")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: linkURL.path) {
+            if let existingDest = try? fm.destinationOfSymbolicLink(atPath: linkURL.path),
+               URL(fileURLWithPath: existingDest).standardizedFileURL.path == fullPath
+            {
+                return linkURL
+            }
+            try? fm.removeItem(at: linkURL)
         }
         do {
-            try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: cachedURL)
+            try fm.createSymbolicLink(at: linkURL, withDestinationURL: URL(fileURLWithPath: fullPath))
             return linkURL
         } catch {
             return cachedURL
@@ -74,6 +85,9 @@ public struct InlineVideoPlayerView: View {
     public let store: MessengerStore
 
     @State private var player: AVPlayer?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var loadGeneration: UInt64 = 0
+    @State private var isViewActive: Bool = true
     @State private var isLoading: Bool = false
     @State private var loadFailed: Bool = false
     @State private var resolvedLocalURL: URL?
@@ -102,7 +116,7 @@ public struct InlineVideoPlayerView: View {
                     )
             } else {
                 Button {
-                    Task { await loadAndPlay() }
+                    startLoadAndPlay()
                 } label: {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -126,10 +140,7 @@ public struct InlineVideoPlayerView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Button("Cancel") {
-                                    Task {
-                                        await store.cancelMediaDownload(mxcUri: mxcUri, thumbWidth: nil, thumbHeight: nil)
-                                        isLoading = false
-                                    }
+                                    cancelLoading()
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
@@ -161,47 +172,83 @@ public struct InlineVideoPlayerView: View {
                 }
             }
         }
+        .onAppear {
+            isViewActive = true
+        }
         .onDisappear {
+            isViewActive = false
             teardownPlayer()
         }
         .onChange(of: mxcUri) { _, _ in
             teardownPlayer()
         }
+        .onChange(of: store.sessionEpoch) { _, _ in
+            teardownPlayer()
+        }
     }
 
-    private func loadAndPlay() async {
+    private func startLoadAndPlay() {
         guard !isLoading else { return }
+        loadTask?.cancel()
+        loadGeneration &+= 1
+        let myGen = loadGeneration
+        let targetUri = mxcUri
+        let capturedEpoch = store.sessionEpoch
         isLoading = true
         loadFailed = false
-        let targetUri = mxcUri
-        let cached = store.cachedMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
-        let url: URL?
-        if let cached {
-            url = cached
-        } else {
-            url = await store.resolveMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
+        loadTask = Task { @MainActor in
+            defer {
+                if self.loadGeneration == myGen {
+                    self.isLoading = false
+                    self.loadTask = nil
+                }
+            }
+            let cached = store.cachedMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
+            let url: URL?
+            if let cached {
+                url = cached
+            } else {
+                url = await store.resolveMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
+            }
+            guard !Task.isCancelled,
+                  self.isViewActive,
+                  self.loadGeneration == myGen,
+                  self.mxcUri == targetUri,
+                  self.store.sessionEpoch == capturedEpoch
+            else {
+                return
+            }
+            guard let url else {
+                loadFailed = true
+                return
+            }
+            resolvedLocalURL = url
+            let playable = AVPlayableFileResolver.playableURL(
+                for: url,
+                filename: filename,
+                mimeType: mimeType
+            )
+            let newPlayer = AVPlayer(url: playable)
+            player = newPlayer
+            newPlayer.play()
         }
-        guard !Task.isCancelled, self.mxcUri == targetUri else {
-            isLoading = false
-            return
-        }
+    }
+
+    private func cancelLoading() {
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
         isLoading = false
-        guard let url else {
-            loadFailed = true
-            return
+        let uri = mxcUri
+        Task {
+            await store.cancelMediaDownload(mxcUri: uri, thumbWidth: nil, thumbHeight: nil)
         }
-        resolvedLocalURL = url
-        let playable = AVPlayableFileResolver.playableURL(
-            for: url,
-            filename: filename,
-            mimeType: mimeType
-        )
-        let newPlayer = AVPlayer(url: playable)
-        player = newPlayer
-        newPlayer.play()
     }
 
     private func teardownPlayer() {
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -218,6 +265,9 @@ public struct InlineAudioPlayerView: View {
     public let store: MessengerStore
 
     @State private var player: AVPlayer?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var loadGeneration: UInt64 = 0
+    @State private var isViewActive: Bool = true
     @State private var timeObserverToken: Any?
     @State private var endObserver: NSObjectProtocol?
     @State private var isLoading: Bool = false
@@ -245,12 +295,9 @@ public struct InlineAudioPlayerView: View {
         HStack(spacing: 10) {
             Button {
                 if isLoading {
-                    Task {
-                        await store.cancelMediaDownload(mxcUri: mxcUri, thumbWidth: nil, thumbHeight: nil)
-                        isLoading = false
-                    }
+                    cancelLoading()
                 } else {
-                    Task { await togglePlayback() }
+                    startTogglePlayback()
                 }
             } label: {
                 ZStack {
@@ -335,93 +382,141 @@ public struct InlineAudioPlayerView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onAppear {
+            isViewActive = true
+        }
         .onDisappear {
+            isViewActive = false
             teardownPlayer()
         }
         .onChange(of: mxcUri) { _, _ in
             teardownPlayer()
         }
+        .onChange(of: store.sessionEpoch) { _, _ in
+            teardownPlayer()
+        }
     }
 
-    private func togglePlayback() async {
+    private func cancelLoading() {
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+        isLoading = false
+        let uri = mxcUri
+        Task {
+            await store.cancelMediaDownload(mxcUri: uri, thumbWidth: nil, thumbHeight: nil)
+        }
+    }
+
+    private func startTogglePlayback() {
         if let player {
             if isPlaying {
                 player.pause()
                 isPlaying = false
             } else {
-                if duration > 0 && currentTime >= duration - 0.05 {
-                    await player.seek(to: .zero)
-                    currentTime = 0
+                Task { @MainActor in
+                    if duration > 0 && currentTime >= duration - 0.05 {
+                        await player.seek(to: .zero)
+                        currentTime = 0
+                    }
+                    guard self.player === player, self.isViewActive else { return }
+                    player.play()
+                    isPlaying = true
                 }
-                player.play()
-                isPlaying = true
             }
             return
         }
 
         guard !isLoading else { return }
+        loadTask?.cancel()
+        loadGeneration &+= 1
+        let myGen = loadGeneration
+        let targetUri = mxcUri
+        let capturedEpoch = store.sessionEpoch
         isLoading = true
         loadFailed = false
-        let targetUri = mxcUri
-        let cached = store.cachedMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
-        let url: URL?
-        if let cached {
-            url = cached
-        } else {
-            url = await store.resolveMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
-        }
-        guard !Task.isCancelled, self.mxcUri == targetUri else {
-            isLoading = false
-            return
-        }
-        isLoading = false
-        guard let url else {
-            loadFailed = true
-            return
-        }
-        let playable = AVPlayableFileResolver.playableURL(
-            for: url,
-            filename: filename,
-            mimeType: mimeType
-        )
-        let asset = AVURLAsset(url: playable)
-        let loadedDuration = try? await asset.load(.duration)
-        guard !Task.isCancelled, self.mxcUri == targetUri else { return }
-        if let loadedDuration, loadedDuration.seconds.isFinite && loadedDuration.seconds > 0 {
-            duration = loadedDuration.seconds
-        }
-        let item = AVPlayerItem(asset: asset)
-        let newPlayer = AVPlayer(playerItem: item)
-        let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
-        timeObserverToken = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
-            Task { @MainActor in
-                if !isScrubbing && time.seconds.isFinite {
-                    currentTime = time.seconds
-                }
-                if duration <= 0,
-                   let itemDur = newPlayer.currentItem?.duration.seconds,
-                   itemDur.isFinite && itemDur > 0
-                {
-                    duration = itemDur
+        loadTask = Task { @MainActor in
+            defer {
+                if self.loadGeneration == myGen {
+                    self.isLoading = false
+                    self.loadTask = nil
                 }
             }
-        }
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { _ in
-            Task { @MainActor in
-                isPlaying = false
-                currentTime = duration
+            let cached = store.cachedMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
+            let url: URL?
+            if let cached {
+                url = cached
+            } else {
+                url = await store.resolveMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
             }
+            guard !Task.isCancelled,
+                  self.isViewActive,
+                  self.loadGeneration == myGen,
+                  self.mxcUri == targetUri,
+                  self.store.sessionEpoch == capturedEpoch
+            else {
+                return
+            }
+            guard let url else {
+                loadFailed = true
+                return
+            }
+            let playable = AVPlayableFileResolver.playableURL(
+                for: url,
+                filename: filename,
+                mimeType: mimeType
+            )
+            let asset = AVURLAsset(url: playable)
+            let loadedDuration = try? await asset.load(.duration)
+            guard !Task.isCancelled,
+                  self.isViewActive,
+                  self.loadGeneration == myGen,
+                  self.mxcUri == targetUri,
+                  self.store.sessionEpoch == capturedEpoch
+            else {
+                return
+            }
+            if let loadedDuration, loadedDuration.seconds.isFinite && loadedDuration.seconds > 0 {
+                duration = loadedDuration.seconds
+            }
+            let item = AVPlayerItem(asset: asset)
+            let newPlayer = AVPlayer(playerItem: item)
+            let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
+            timeObserverToken = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+                Task { @MainActor in
+                    guard self.player === newPlayer, self.loadGeneration == myGen else { return }
+                    if !isScrubbing && time.seconds.isFinite {
+                        currentTime = time.seconds
+                    }
+                    if duration <= 0,
+                       let itemDur = newPlayer.currentItem?.duration.seconds,
+                       itemDur.isFinite && itemDur > 0
+                    {
+                        duration = itemDur
+                    }
+                }
+            }
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    guard self.player === newPlayer, self.loadGeneration == myGen else { return }
+                    isPlaying = false
+                    currentTime = duration
+                }
+            }
+            player = newPlayer
+            newPlayer.play()
+            isPlaying = true
         }
-        player = newPlayer
-        newPlayer.play()
-        isPlaying = true
     }
 
     private func teardownPlayer() {
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
         if let token = timeObserverToken, let player {
             player.removeTimeObserver(token)
         }

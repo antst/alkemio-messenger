@@ -24,8 +24,9 @@ public struct TimelineView: View {
     @State private var visibleTailMessageId: String?
     @State private var hasCompletedInitialPositioningForRoomId: String?
     @State private var snappedUnreadDividerForRoomId: String?
-    /// Captures the topmost visible message ID right before older-history pagination so prepending
-    /// earlier messages restores the reader's exact viewport anchor without any scroll jump.
+    /// Captures an actually visible topmost message ID right before older-history pagination so
+    /// prepending earlier messages restores the reader's viewport only if they haven't scrolled away.
+    @State private var visibleRowIds: Set<String> = []
     @State private var paginationAnchor: (roomId: String, messageId: String)?
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
     @State private var pendingResetTarget: (roomId: String, sessionEpoch: UInt64)?
@@ -387,6 +388,7 @@ public struct TimelineView: View {
                         )
                         .id(row.id)
                         .onAppear {
+                            visibleRowIds.insert(row.id)
                             if row.id == lastRowId {
                                 visibleTailRoomId = room.id
                                 visibleTailMessageId = row.id
@@ -396,6 +398,7 @@ public struct TimelineView: View {
                             }
                         }
                         .onDisappear {
+                            visibleRowIds.remove(row.id)
                             if visibleTailRoomId == room.id && visibleTailMessageId == row.id {
                                 visibleTailRoomId = nil
                                 visibleTailMessageId = nil
@@ -426,18 +429,24 @@ public struct TimelineView: View {
             .onChange(of: store.selectedRoomId) { _, _ in
                 pendingDeleteTarget = nil
                 paginationAnchor = nil
+                visibleRowIds.removeAll()
             }
             .onChange(of: store.sessionEpoch) { _, _ in
                 pendingDeleteTarget = nil
                 paginationAnchor = nil
+                visibleRowIds.removeAll()
             }
             .onChange(of: store.timeline.first?.id) { _, newFirstId in
                 guard let anchor = paginationAnchor,
                       anchor.roomId == room.id,
                       newFirstId != anchor.messageId,
+                      store.scrollToMessageId == nil,
                       store.timeline.contains(where: { $0.id == anchor.messageId })
                 else { return }
                 paginationAnchor = nil
+                // Only restore scroll position if the reader is still viewing the anchor row
+                // (never yank a user who scrolled elsewhere while the older page was loading).
+                guard visibleRowIds.contains(anchor.messageId) else { return }
                 var tx = Transaction()
                 tx.disablesAnimations = true
                 withTransaction(tx) {
@@ -477,6 +486,7 @@ public struct TimelineView: View {
                 let isAtBottom = isViewportAtBottom(roomId: room.id, lastRowId: rows.last?.id)
                 if !isAtBottom && hasCompletedInitialPositioningForRoomId == room.id {
                     scrollToBottomButton(unreadCount: room.unreadCount) {
+                        paginationAnchor = nil
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo(Self.bottomAnchorId, anchor: .bottom)
                         }
@@ -564,8 +574,10 @@ public struct TimelineView: View {
               store.historyNextBatch != nil,
               !store.isLoadingHistory
         else { return }
-        if let firstId = store.timeline.first?.id {
-            paginationAnchor = (roomId: roomId, messageId: firstId)
+        if let visibleFirstId = store.timeline.first(where: { visibleRowIds.contains($0.id) })?.id {
+            paginationAnchor = (roomId: roomId, messageId: visibleFirstId)
+        } else {
+            paginationAnchor = nil
         }
         Task {
             await store.hydrateRoomHistory(

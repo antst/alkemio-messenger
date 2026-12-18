@@ -290,8 +290,8 @@ public final class MessengerStore {
     private var profileCompletionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private let retireTimeoutMs: UInt64
     private var draftSaveTask: Task<Void, Never>?
-    private var threadDraftSaveTask: Task<Void, Never>?
-    private var pendingThreadDraftSave: (roomId: String, rootId: String, text: String)?
+    private var threadDraftSaveTasks: [String: Task<Void, Never>] = [:]
+    private var pendingThreadDraftSaves: [String: (roomId: String, rootId: String, text: String)] = [:]
     private var downloadTransferIdByCacheKey: [String: String] = [:]
     private var typingResetTask: Task<Void, Never>?
     private var highlightClearTask: Task<Void, Never>?
@@ -372,6 +372,15 @@ public final class MessengerStore {
         guard let selectedRoomId else { return nil }
         return rooms.first(where: { $0.id == selectedRoomId })
             ?? allNonArchivedRooms.first(where: { $0.id == selectedRoomId })
+    }
+
+    /// Unfiltered list of joined non-archived conversations for destination pickers (e.g. Forward),
+    /// independent of the sidebar's active `selectedFilter` pill.
+    public var allForwardableRooms: [FfiRoomSummary] {
+        if !allNonArchivedRooms.isEmpty {
+            return allNonArchivedRooms
+        }
+        return rooms
     }
 
     public var myActorId: String? {
@@ -936,6 +945,7 @@ public final class MessengerStore {
     /// user prompt (`Retry` / `Cancel` / `Quit Anyway`) rather than hanging macOS quit.
     public func shutdown(timeoutMs: UInt64? = 5_000) async throws {
         flushPendingDraftNow()
+        flushAllPendingThreadDraftsNow()
         try await client?.shutdown(timeoutMs: timeoutMs)
     }
 
@@ -943,6 +953,7 @@ public final class MessengerStore {
     /// OAuth calls or workers, allowing credential persistence loss.
     public func forceShutdown() async {
         flushPendingDraftNow()
+        flushAllPendingThreadDraftsNow()
         await client?.forceShutdown()
     }
 
@@ -1012,9 +1023,11 @@ public final class MessengerStore {
         pinnedSearchMessage = nil
         threadItems = []
         threadComposerText = ""
-        threadDraftSaveTask?.cancel()
-        threadDraftSaveTask = nil
-        pendingThreadDraftSave = nil
+        for task in threadDraftSaveTasks.values {
+            task.cancel()
+        }
+        threadDraftSaveTasks.removeAll()
+        pendingThreadDraftSaves.removeAll()
         threadDrafts.removeAll()
         threadDraftRevisions.removeAll()
         roomDraftRevisions.removeAll()
@@ -2092,7 +2105,8 @@ public final class MessengerStore {
                     replyToOverride: index == 0 ? replyTo : nil,
                     captionPlain: caption,
                     filenameOverride: att.filename,
-                    mentionOverrides: (index == 0 && !text.isEmpty) ? mentions : (userIds: [], mentionRoom: false)
+                    mentionOverrides: (index == 0 && !text.isEmpty) ? mentions : (userIds: [], mentionRoom: false),
+                    clearDraftIfMatches: (index == 0 && !rawComposerText.isEmpty) ? rawComposerText : nil
                 )
                 if ok {
                     remaining.removeFirst()
@@ -2223,7 +2237,8 @@ public final class MessengerStore {
         captionPlain: String? = nil,
         filenameOverride: String? = nil,
         inheritMainComposerMode: Bool = true,
-        mentionOverrides: (userIds: [String], mentionRoom: Bool)? = nil
+        mentionOverrides: (userIds: [String], mentionRoom: Bool)? = nil,
+        clearDraftIfMatches: String? = nil
     ) async -> Bool {
         if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
             return false
@@ -2260,7 +2275,8 @@ public final class MessengerStore {
                     replyToUuid: replyTo,
                     threadRootUuid: threadRootId,
                     mentionUserIds: captionMentions.userIds,
-                    mentionRoom: captionMentions.mentionRoom
+                    mentionRoom: captionMentions.mentionRoom,
+                    clearDraftIfMatches: clearDraftIfMatches
                 )
             )
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == roomId else {
@@ -2369,28 +2385,48 @@ public final class MessengerStore {
     }
 
     private func persistThreadDraft(roomId: String, rootId: String, text: String, immediate: Bool) {
-        threadDraftSaveTask?.cancel()
-        threadDraftSaveTask = nil
+        let key = threadDraftKey(roomId: roomId, rootId: rootId)
+        threadDraftSaveTasks.removeValue(forKey: key)?.cancel()
         if immediate {
-            pendingThreadDraftSave = nil
+            pendingThreadDraftSaves.removeValue(forKey: key)
             writeThreadDraftToStore(roomId: roomId, rootId: rootId, text: text)
             return
         }
-        pendingThreadDraftSave = (roomId: roomId, rootId: rootId, text: text)
+        pendingThreadDraftSaves[key] = (roomId: roomId, rootId: rootId, text: text)
         let capturedEpoch = sessionEpoch
-        threadDraftSaveTask = Task { @MainActor [weak self] in
+        threadDraftSaveTasks[key] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard let self, !Task.isCancelled, self.sessionEpoch == capturedEpoch else { return }
-            self.flushPendingThreadDraftNow()
+            self.flushPendingThreadDraft(forKey: key)
         }
     }
 
-    private func flushPendingThreadDraftNow() {
-        threadDraftSaveTask?.cancel()
-        threadDraftSaveTask = nil
-        guard let pending = pendingThreadDraftSave else { return }
-        pendingThreadDraftSave = nil
+    private func cancelPendingThreadDraft(roomId: String, rootId: String) {
+        let key = threadDraftKey(roomId: roomId, rootId: rootId)
+        threadDraftSaveTasks.removeValue(forKey: key)?.cancel()
+        pendingThreadDraftSaves.removeValue(forKey: key)
+    }
+
+    private func flushPendingThreadDraft(forKey key: String) {
+        threadDraftSaveTasks.removeValue(forKey: key)?.cancel()
+        guard let pending = pendingThreadDraftSaves.removeValue(forKey: key) else { return }
         writeThreadDraftToStore(roomId: pending.roomId, rootId: pending.rootId, text: pending.text)
+    }
+
+    private func flushPendingThreadDraftNow() {
+        flushAllPendingThreadDraftsNow()
+    }
+
+    private func flushAllPendingThreadDraftsNow() {
+        for task in threadDraftSaveTasks.values {
+            task.cancel()
+        }
+        threadDraftSaveTasks.removeAll()
+        let pendingAll = pendingThreadDraftSaves
+        pendingThreadDraftSaves.removeAll()
+        for pending in pendingAll.values {
+            writeThreadDraftToStore(roomId: pending.roomId, rootId: pending.rootId, text: pending.text)
+        }
     }
 
     private func writeThreadDraftToStore(roomId: String, rootId: String, text: String) {
@@ -2601,7 +2637,8 @@ public final class MessengerStore {
         let threadMentions = resolveMentions(in: text, roomId: roomId, selections: submittedSelections)
 
         threadComposerText = ""
-        saveThreadDraft(roomId: roomId, rootId: rootId, text: "")
+        cancelPendingThreadDraft(roomId: roomId, rootId: rootId)
+        saveThreadDraft(roomId: roomId, rootId: rootId, text: "", immediate: true)
         let postClearRevision = threadDraftRevisions[draftKey] ?? 0
 
         if !staged.isEmpty {
@@ -2616,7 +2653,8 @@ public final class MessengerStore {
                     replyToOverride: nil,
                     captionPlain: caption,
                     filenameOverride: att.filename,
-                    mentionOverrides: (index == 0 && !text.isEmpty) ? threadMentions : (userIds: [], mentionRoom: false)
+                    mentionOverrides: (index == 0 && !text.isEmpty) ? threadMentions : (userIds: [], mentionRoom: false),
+                    clearDraftIfMatches: (index == 0 && !rawThreadText.isEmpty) ? rawThreadText : nil
                 )
                 if ok {
                     remaining.removeFirst()
@@ -2824,24 +2862,54 @@ public final class MessengerStore {
         guard let client else { return }
         let capturedEpoch = sessionEpoch
         do {
-            try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: markedUnread)
-            guard sessionEpoch == capturedEpoch else { return }
-            if !markedUnread {
-                let targetRoom = allJoinedRoomsById[roomId]
-                    ?? allNonArchivedRooms.first(where: { $0.id == roomId })
-                    ?? rooms.first(where: { $0.id == roomId })
-                if let targetRoom, targetRoom.unreadCount > 0 {
-                    if roomId == selectedRoomId {
-                        await markCurrentRoomReadIfNeeded(force: true)
-                    } else if let items = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 1),
-                              let newestSent = items.last(where: { $0.sendState == .sent })
+            if markedUnread {
+                try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: true)
+                guard sessionEpoch == capturedEpoch else { return }
+                refreshCachedRooms(reconcileActiveRoomReadState: false)
+                return
+            }
+
+            let targetRoom = allJoinedRoomsById[roomId]
+                ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+                ?? rooms.first(where: { $0.id == roomId })
+
+            if let targetRoom, targetRoom.unreadCount > 0 {
+                if roomId == selectedRoomId {
+                    await markCurrentRoomReadIfNeeded(force: true)
+                } else {
+                    var targetEventId = targetRoom.lastMessageId
+                    if targetEventId == nil,
+                       let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 25)
                     {
-                        _ = await markLatestRead(roomId: roomId, eventId: newestSent.id, threadRootId: nil)
+                        targetEventId = cached.last(where: { $0.sendState == .sent })?.id
+                    }
+                    if targetEventId == nil,
+                       let page = try? await client.fetchRoomHistory(roomUuid: roomId, fromToken: nil, limit: 20)
+                    {
+                        targetEventId = page.items.last(where: { $0.sendState == .sent })?.id
+                    }
+                    guard sessionEpoch == capturedEpoch else { return }
+                    if let targetEventId {
+                        let marked = await markLatestRead(
+                            roomId: roomId,
+                            eventId: targetEventId,
+                            threadRootId: nil
+                        )
+                        guard marked, sessionEpoch == capturedEpoch else { return }
                     }
                 }
+            }
+
+            try await client.setRoomMarkedUnread(roomUuid: roomId, markedUnread: false)
+            guard sessionEpoch == capturedEpoch else { return }
+            refreshCachedRooms(reconcileActiveRoomReadState: false)
+
+            let refreshed = allJoinedRoomsById[roomId]
+                ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+                ?? rooms.first(where: { $0.id == roomId })
+            if let refreshed, refreshed.unreadCount == 0 && !refreshed.isMarkedUnread {
                 onRoomMarkedRead?(roomId)
             }
-            refreshCachedRooms(reconcileActiveRoomReadState: false)
         } catch {
             if sessionEpoch == capturedEpoch {
                 errorBanner = describeError(error)

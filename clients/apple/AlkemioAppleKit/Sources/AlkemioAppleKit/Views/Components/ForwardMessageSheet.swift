@@ -21,7 +21,7 @@ public struct ForwardMessageSheet: View {
     }
 
     private var candidateRooms: [FfiRoomSummary] {
-        let base = store.rooms
+        let base = store.allForwardableRooms
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return base }
         return base.filter { $0.title.lowercased().contains(q) }
