@@ -187,6 +187,10 @@ pub struct IncomingCall {
     pub timestamp_ms: i64,
     /// Absolute Unix epoch timestamp (ms) at which this ring expires (`base_ts + lifetime`).
     pub expires_at_ms: i64,
+    /// Matrix event ID (`$...`) referenced by `m.relates_to` (`rel_type: "m.reference"`)
+    /// pointing to the caller's `org.matrix.msc3401.call.member` state event, when present.
+    #[serde(default)]
+    pub member_event_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

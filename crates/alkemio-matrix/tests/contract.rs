@@ -1657,7 +1657,11 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
             "sender_ts": 10_000,
             "lifetime": 30_000,
             "m.call.intent": "video",
-            "call_id": "call-42"
+            "call_id": "call-42",
+            "m.relates_to": {
+                "rel_type": "m.reference",
+                "event_id": "$member-ev-1"
+            }
         }),
         20_000,
     )
@@ -1665,17 +1669,19 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
     assert!(valid_ring.is_video);
     assert_eq!(valid_ring.expires_at_ms, 40_000);
     assert_eq!(valid_ring.call_id, "call-42");
+    assert_eq!(valid_ring.member_event_id.as_deref(), Some("$member-ev-1"));
 
     // Verify `parse_call_member_state` across flat MSC4143, legacy memberships, empty leave, and expiry.
     let flat = json!({
         "type": "org.matrix.msc3401.call.member",
+        "event_id": "$member-ev-1",
         "sender": codec.format_user(peer),
         "state_key": format!("_{}_dev2_m.call", codec.format_user(peer)),
         "content": { "application": "m.call", "call_id": "call-42", "expires_ts": 20_000 }
     });
     assert_eq!(
         alkemio_matrix::calls::parse_call_member_state(&codec, &flat, 10_000),
-        Some((peer, "call-42".into()))
+        Some((peer, "call-42".into(), Some("$member-ev-1".into())))
     );
     assert_eq!(
         alkemio_matrix::calls::parse_call_member_state(&codec, &flat, 25_000),
@@ -1684,16 +1690,18 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
 
     let legacy = json!({
         "type": "org.matrix.msc3401.call.member",
+        "event_id": "$legacy-ev-1",
         "state_key": format!("_{}_dev2_m.call", codec.format_user(peer)),
         "content": { "memberships": [{ "application": "m.call", "call_id": "legacy-1" }] }
     });
     assert_eq!(
         alkemio_matrix::calls::parse_call_member_state(&codec, &legacy, 10_000),
-        Some((peer, "legacy-1".into()))
+        Some((peer, "legacy-1".into(), Some("$legacy-ev-1".into())))
     );
 
     let empty_leave = json!({
         "type": "org.matrix.msc3401.call.member",
+        "event_id": "$leave-ev-1",
         "sender": codec.format_user(peer),
         "content": {}
     });

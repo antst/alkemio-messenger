@@ -2374,10 +2374,11 @@ impl LocalStore {
         Ok(staged_paths)
     }
 
-    /// Returns the highest cached timestamp (ms) known locally for `room_id` across both
-    /// `rooms.last_message_ts_ms` and `messages.timestamp_ms`. Captured BEFORE issuing a
-    /// GraphQL `resetConversation` request so messages created AFTER the server commits
-    /// reset are never included in `reset_cutoff_ts_ms`.
+    /// Returns the highest server-acknowledged cached timestamp (ms) known locally for `room_id`
+    /// across `rooms.last_message_ts_ms`, sent `messages.timestamp_ms` (`send_state = 'sent'`),
+    /// and any prior `reset_cutoff_ts_ms`. Unsent/failed local echoes (`send_state != 'sent'`)
+    /// carry client-clock timestamps and MUST be excluded so a fast local clock cannot push
+    /// `reset_cutoff_ts_ms` past genuinely fresh server-stamped post-reset messages.
     pub fn room_latest_cached_ts(&self, room_id: RoomId) -> DomainResult<Option<i64>> {
         let conn = self.lock()?;
         let room_key = room_id.0.to_string();
@@ -2392,7 +2393,7 @@ impl LocalStore {
             .flatten();
         let max_msg_ts: Option<i64> = conn
             .query_row(
-                "SELECT MAX(timestamp_ms) FROM messages WHERE room_id = ?1",
+                "SELECT MAX(timestamp_ms) FROM messages WHERE room_id = ?1 AND send_state = 'sent'",
                 params![room_key],
                 |r| r.get(0),
             )
@@ -6625,6 +6626,7 @@ mod tests {
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
+            active_call_member_event_ids: vec![],
             context: None,
             capabilities: RoomCapabilities::default(),
         }
@@ -7014,6 +7016,7 @@ mod tests {
                 is_virtual_contributor: false,
                 active_call_id: None,
                 active_call_participants: vec![],
+                active_call_member_event_ids: vec![],
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -10170,5 +10173,55 @@ mod tests {
         assert!(staged.is_empty());
         assert!(store.get_room(room_id).unwrap().is_none());
         assert!(store.list_timeline(room_id, None, 20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reset_cutoff_ignores_unsent_local_echo_clock_skew() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let dm_id = RoomId(Uuid::new_v4());
+
+        let dm = sample_room(dm_id.0, RoomKind::Direct, false, 5_000, 0);
+        store.upsert_room(&dm).unwrap();
+
+        let mut sent_msg = sample_echo(dm_id, MessageId(Uuid::new_v4()), "server-stamped");
+        sent_msg.timestamp_ms = 5_000;
+        sent_msg.send_state = SendState::Sent;
+        store.upsert_message(&sent_msg).unwrap();
+
+        // Simulate a fast client clock writing unsent/failed local echoes far ahead of server time.
+        let mut pending_echo = sample_echo(dm_id, MessageId(Uuid::new_v4()), "queued fast clock");
+        pending_echo.timestamp_ms = 9_999_999;
+        pending_echo.send_state = SendState::LocalEcho;
+        store.upsert_message(&pending_echo).unwrap();
+
+        let mut failed_echo = sample_echo(dm_id, MessageId(Uuid::new_v4()), "failed fast clock");
+        failed_echo.timestamp_ms = 10_000_000;
+        failed_echo.send_state = SendState::Failed;
+        store.upsert_message(&failed_echo).unwrap();
+
+        // Cutoff MUST reflect only server-acknowledged messages (5_000), ignoring client-clock echoes.
+        let cutoff = store.room_latest_cached_ts(dm_id).unwrap();
+        assert_eq!(cutoff, Some(5_000));
+
+        store.reset_room_conversation_cache(dm_id, cutoff).unwrap();
+
+        // Fresh server-stamped post-reset reply at 6_000 MUST preserve preview, unread, and highlight.
+        let mut fresh = dm.clone();
+        fresh.last_message_id = Some(MessageId(Uuid::new_v4()));
+        fresh.last_message_ts_ms = Some(6_000);
+        fresh.last_message_preview = Some("Fresh post-reset VC reply".into());
+        fresh.unread_count = 1;
+        fresh.highlight_count = 1;
+        store.sync_rooms(&[fresh]).unwrap();
+
+        let after = store.get_room(dm_id).unwrap().unwrap();
+        assert_eq!(
+            after.last_message_preview.as_deref(),
+            Some("Fresh post-reset VC reply")
+        );
+        assert_eq!(after.last_message_ts_ms, Some(6_000));
+        assert_eq!(after.unread_count, 1);
+        assert_eq!(after.highlight_count, 1);
     }
 }

@@ -193,6 +193,7 @@ pub enum FfiCoreEvent {
         event_id: String,
         timestamp_ms: i64,
         expires_at_ms: i64,
+        member_event_id: Option<String>,
     },
     CallDeclined {
         room_id: String,
@@ -928,6 +929,7 @@ pub struct FfiRoomSummary {
     pub can_reset_conversation: bool,
     pub active_call_id: Option<String>,
     pub active_call_participants: Vec<String>,
+    pub active_call_member_event_ids: Vec<String>,
 }
 
 impl From<RoomSummary> for FfiRoomSummary {
@@ -971,6 +973,7 @@ impl From<RoomSummary> for FfiRoomSummary {
                 .into_iter()
                 .map(|a| a.0.to_string())
                 .collect(),
+            active_call_member_event_ids: r.active_call_member_event_ids,
         }
     }
 }
@@ -2042,6 +2045,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             event_id: c.event_id.0.to_string(),
             timestamp_ms: c.timestamp_ms,
             expires_at_ms: c.expires_at_ms,
+            member_event_id: c.member_event_id,
         }),
         CoreEvent::CallDeclined {
             room_id,

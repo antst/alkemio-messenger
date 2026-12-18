@@ -96,6 +96,12 @@ pub struct RoomSummary {
     /// Deduplicated actor IDs currently joined to an active call in this room.
     #[serde(default)]
     pub active_call_participants: Vec<ActorId>,
+    /// Deduplicated Matrix event IDs (`$...`) of active `org.matrix.msc3401.call.member` state
+    /// events in this room, used to match MSC4075 incoming ring `m.relates_to` references
+    /// strictly against the originating call membership (preventing stale rings from a
+    /// previous call session from matching a caller's replacement call).
+    #[serde(default)]
+    pub active_call_member_event_ids: Vec<String>,
     pub context: Option<RoomContext>,
     pub capabilities: RoomCapabilities,
 }

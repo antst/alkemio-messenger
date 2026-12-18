@@ -1225,7 +1225,8 @@ impl MatrixAdapter {
         };
 
         let capabilities = self.compute_room_capabilities(room, kind).await;
-        let (active_call_id, active_call_participants) = self.extract_active_call_state(room).await;
+        let (active_call_id, active_call_participants, active_call_member_event_ids) =
+            self.extract_active_call_state(room).await;
 
         Some((
             RoomSummary {
@@ -1256,6 +1257,7 @@ impl MatrixAdapter {
                 is_virtual_contributor: false,
                 active_call_id,
                 active_call_participants,
+                active_call_member_event_ids,
                 context: None,
                 capabilities,
             },
@@ -1324,22 +1326,27 @@ impl MatrixAdapter {
         }
     }
 
-    async fn extract_active_call_state(&self, room: &Room) -> (Option<String>, Vec<ActorId>) {
+    async fn extract_active_call_state(
+        &self,
+        room: &Room,
+    ) -> (Option<String>, Vec<ActorId>, Vec<String>) {
         let Ok(raw_events) = room
             .get_state_events(StateEventType::from(calls::CALL_MEMBER_EVENT))
             .await
         else {
-            return (None, Vec::new());
+            return (None, Vec::new(), Vec::new());
         };
         let now_ms = unix_now_ms();
         let mut participants: Vec<ActorId> = Vec::new();
         let mut seen: HashSet<ActorId> = HashSet::new();
+        let mut member_event_ids: Vec<String> = Vec::new();
+        let mut seen_event_ids: HashSet<String> = HashSet::new();
         let mut active_call_id: Option<String> = None;
         for raw in raw_events {
             let Some(val) = raw_state_value(&raw) else {
                 continue;
             };
-            if let Some((actor_id, call_id)) =
+            if let Some((actor_id, call_id, event_id)) =
                 calls::parse_call_member_state(&self.codec, &val, now_ms)
             {
                 if active_call_id.as_deref().is_none_or(str::is_empty) {
@@ -1348,13 +1355,19 @@ impl MatrixAdapter {
                 if seen.insert(actor_id) {
                     participants.push(actor_id);
                 }
+                if let Some(ev_id) = event_id
+                    && seen_event_ids.insert(ev_id.clone())
+                {
+                    member_event_ids.push(ev_id);
+                }
             }
         }
         participants.sort_by_key(|a| a.0);
+        member_event_ids.sort();
         if participants.is_empty() {
-            (None, Vec::new())
+            (None, Vec::new(), Vec::new())
         } else {
-            (active_call_id, participants)
+            (active_call_id, participants, member_event_ids)
         }
     }
 
@@ -1910,6 +1923,14 @@ pub fn parse_incoming_call_ring(
         .and_then(Value::as_str)
         .unwrap_or("audio");
     let is_video = intent.eq_ignore_ascii_case("video");
+    let member_event_id = content
+        .get("m.relates_to")
+        .and_then(Value::as_object)
+        .filter(|rel| rel.get("rel_type").and_then(Value::as_str) == Some("m.reference"))
+        .and_then(|rel| rel.get("event_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     Some(IncomingCall {
         room_id,
         caller_id,
@@ -1919,6 +1940,7 @@ pub fn parse_incoming_call_ring(
         event_id,
         timestamp_ms: base_ts,
         expires_at_ms,
+        member_event_id,
     })
 }
 

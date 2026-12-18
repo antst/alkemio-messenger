@@ -2257,16 +2257,15 @@ impl MessengerEngine {
                             }
                             for mut call in batch.incoming_calls {
                                 // Only emit an incoming ring when the caller still holds an
-                                // active `org.matrix.msc3401.call.member` entry in this same
-                                // sync batch; if the caller hung up before/within this batch,
-                                // drop the already-ended ring.
+                                // active `org.matrix.msc3401.call.member` entry matching THIS
+                                // ring's membership/call session in this same sync batch; if the
+                                // caller hung up (or already started a replacement call), drop
+                                // the stale ring.
                                 let caller_still_active = batch
                                     .rooms
                                     .iter()
                                     .find(|r| r.id == call.room_id)
-                                    .is_some_and(|r| {
-                                        r.active_call_participants.contains(&call.caller_id)
-                                    });
+                                    .is_some_and(|r| is_incoming_call_active_in_room(&call, r));
                                 if !caller_still_active {
                                     continue;
                                 }
@@ -7313,6 +7312,26 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Returns `true` iff `call` still corresponds to an active MatrixRTC membership in `room`:
+/// 1. The caller is in `room.active_call_participants`.
+/// 2. When `call.member_event_id` is present (`m.relates_to` `m.reference`), that exact
+///    `org.matrix.msc3401.call.member` event ID is still present in
+///    `room.active_call_member_event_ids`.
+/// 3. Otherwise (legacy ring without `m.relates_to`), when `call.call_id` is non-empty,
+///    `room.active_call_id` matches `call.call_id`.
+pub fn is_incoming_call_active_in_room(call: &IncomingCall, room: &RoomSummary) -> bool {
+    if !room.active_call_participants.contains(&call.caller_id) {
+        return false;
+    }
+    if let Some(ref member_ev) = call.member_event_id {
+        return room.active_call_member_event_ids.contains(member_ev);
+    }
+    if !call.call_id.is_empty() {
+        return room.active_call_id.as_deref() == Some(call.call_id.as_str());
+    }
+    true
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -7794,6 +7813,7 @@ mod tests {
                 is_virtual_contributor: false,
                 active_call_id: None,
                 active_call_participants: vec![],
+                active_call_member_event_ids: vec![],
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -8018,6 +8038,7 @@ mod tests {
             is_virtual_contributor: false,
             active_call_id: None,
             active_call_participants: vec![],
+            active_call_member_event_ids: vec![],
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -8061,5 +8082,92 @@ mod tests {
             &stored_b.content,
             MessageContent::Text(b) if b.plain == "room b edited"
         ));
+    }
+
+    #[test]
+    fn incoming_call_active_check_rejects_stale_ring_for_replacement_call() {
+        let room_id = RoomId(Uuid::new_v4());
+        let caller_id = ActorId(Uuid::new_v4());
+        let mut room = RoomSummary {
+            id: room_id,
+            matrix_room_id: format!("!{}:alkem.io", room_id.0),
+            kind: RoomKind::Direct,
+            title: "Peer".into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "P".into(),
+            avatar_color_index: 0,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: Some(caller_id),
+            is_virtual_contributor: false,
+            active_call_id: Some("call-2".into()),
+            active_call_participants: vec![caller_id],
+            active_call_member_event_ids: vec!["$mem-2".into()],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+
+        // 1. MSC4075 ring pointing to ended membership `$mem-1` MUST be rejected even though
+        // `caller_id` is active in replacement call `$mem-2`.
+        let stale_ref_ring = IncomingCall {
+            room_id,
+            caller_id,
+            caller_name: None,
+            call_id: "call-1".into(),
+            is_video: false,
+            event_id: MessageId(Uuid::new_v4()),
+            timestamp_ms: 10_000,
+            expires_at_ms: 70_000,
+            member_event_id: Some("$mem-1".into()),
+        };
+        assert!(!is_incoming_call_active_in_room(&stale_ref_ring, &room));
+
+        // 2. MSC4075 ring matching `$mem-2` IS accepted.
+        let matching_ref_ring = IncomingCall {
+            member_event_id: Some("$mem-2".into()),
+            call_id: "call-2".into(),
+            ..stale_ref_ring.clone()
+        };
+        assert!(is_incoming_call_active_in_room(&matching_ref_ring, &room));
+
+        // 3. Legacy ring without `m.relates_to` (`member_event_id == None`) pointing to old
+        // `call_id == "call-1"` MUST be rejected when room's `active_call_id == Some("call-2")`.
+        let stale_legacy_ring = IncomingCall {
+            member_event_id: None,
+            call_id: "call-1".into(),
+            ..stale_ref_ring.clone()
+        };
+        assert!(!is_incoming_call_active_in_room(&stale_legacy_ring, &room));
+
+        // 4. Legacy ring matching `call_id == "call-2"` IS accepted.
+        let matching_legacy_ring = IncomingCall {
+            member_event_id: None,
+            call_id: "call-2".into(),
+            ..stale_ref_ring.clone()
+        };
+        assert!(is_incoming_call_active_in_room(
+            &matching_legacy_ring,
+            &room
+        ));
+
+        // 5. Caller leaving the call invalidates even a previously matching ring.
+        room.active_call_participants.clear();
+        room.active_call_member_event_ids.clear();
+        room.active_call_id = None;
+        assert!(!is_incoming_call_active_in_room(&matching_ref_ring, &room));
     }
 }

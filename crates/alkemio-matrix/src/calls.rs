@@ -341,18 +341,25 @@ impl<'a> CallOps<'a> {
 
 /// Parses an `org.matrix.msc3401.call.member` state event JSON object (supporting both flat
 /// MSC4143 per-device content and legacy `memberships: [...]` array content).
-/// Returns `Some((actor_id, call_id))` when the membership is active and non-expired, or
+/// Returns `Some((actor_id, call_id, event_id))` when the membership is active and non-expired, or
 /// `None` when empty (left call) or expired.
 pub fn parse_call_member_state(
     codec: &MatrixIdCodec,
     raw_event: &Value,
     now_ms: i64,
-) -> Option<(ActorId, String)> {
+) -> Option<(ActorId, String, Option<String>)> {
     let content = raw_event.get("content")?;
     let obj = content.as_object()?;
     if obj.is_empty() {
         return None;
     }
+
+    let event_id = raw_event
+        .get("event_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let actor_id = raw_event
         .get("sender")
@@ -378,7 +385,7 @@ pub fn parse_call_member_state(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        return Some((actor_id, call_id));
+        return Some((actor_id, call_id, event_id));
     }
 
     // Legacy MSC3401 format: `{ "memberships": [ { "application": "m.call", ... } ] }`
@@ -397,7 +404,7 @@ pub fn parse_call_member_state(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            return Some((actor_id, call_id));
+            return Some((actor_id, call_id, event_id));
         }
     }
 
