@@ -1846,6 +1846,8 @@ public final class MessengerStore {
         }
 
         let preFetchGen = paginationPrependGeneration
+        let preFetchIds = Set(timeline.map(\.id))
+        let preFetchPinnedId = pinnedSearchMessage?.id
 
         do {
             let page = try await client.fetchRoomHistory(
@@ -1880,12 +1882,19 @@ public final class MessengerStore {
                 updatedIds.contains(id) && (prependGenerationByItemId[id] ?? 0) > preFetchGen
             })
             guard !qualifyingIds.isEmpty else { return nil }
-            let newestPrependedRowId = updated.last(where: { qualifyingIds.contains($0.id) })?.id
+            let pinnedId = preFetchPinnedId ?? pinnedSearchMessage?.id
+            let updatedBase = pinnedId == nil ? updated : updated.filter { $0.id != pinnedId }
+            let firstSurvivingIdx = updatedBase.firstIndex { item in
+                preFetchIds.contains(item.id)
+                    || (item.localEchoId.map { preFetchIds.contains($0) } ?? false)
+            }
+            let leadingPrefix = updatedBase.prefix(firstSurvivingIdx ?? updatedBase.count)
+            let newestLeadingPrependedRowId = leadingPrefix.last(where: { qualifyingIds.contains($0.id) })?.id
             paginationRestoreGeneration &+= 1
             return PaginationRestoreToken(
                 generation: paginationRestoreGeneration,
                 qualifyingRowIds: qualifyingIds,
-                newestPrependedRowId: newestPrependedRowId
+                newestPrependedRowId: newestLeadingPrependedRowId
             )
         } catch {
             guard self.sessionEpoch == capturedEpoch,

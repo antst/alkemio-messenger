@@ -35,7 +35,7 @@ public struct TimelineView: View {
 
     private enum AnchorReference: Equatable {
         case serverRow(messageId: String, capturedRowHeight: CGFloat)
-        case prependBoundary
+        case fallbackRow(messageId: String, capturedRowHeight: CGFloat)
     }
 
     private struct PaginationAnchor: Equatable {
@@ -798,18 +798,31 @@ public struct TimelineView: View {
                     } else {
                         pendingHeightRestore = nil
                     }
-                case .prependBoundary:
-                    guard let boundaryRowId = anchor.expectedNewestPrependedRowId,
-                          currentTimelineIds.contains(boundaryRowId)
-                    else {
+                case .fallbackRow(let messageId, let capturedRowHeight):
+                    if let resolvedId = DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
+                        messageId,
+                        in: store.timeline
+                    ) {
+                        let measuredHeight = visibleRowFrames[resolvedId]?.height
+                        let currentRowHeight = (measuredHeight ?? 0) > 0 ? measuredHeight! : capturedRowHeight
+                        target = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
+                            rowId: resolvedId,
+                            rowMinY: anchor.capturedMinY,
+                            rowHeight: currentRowHeight,
+                            viewportHeight: viewportHeight
+                        )
+                    } else if let boundaryRowId = anchor.expectedNewestPrependedRowId,
+                              currentTimelineIds.contains(boundaryRowId)
+                    {
+                        target = DeferredScrollAdjustmentGuard.resolvePrependBoundaryTarget(
+                            newestPrependedRowId: boundaryRowId,
+                            boundaryMinY: anchor.capturedMinY,
+                            viewportHeight: viewportHeight
+                        )
+                    } else {
                         pendingHeightRestore = nil
                         return
                     }
-                    target = DeferredScrollAdjustmentGuard.resolvePrependBoundaryTarget(
-                        newestPrependedRowId: boundaryRowId,
-                        boundaryMinY: anchor.capturedMinY,
-                        viewportHeight: viewportHeight
-                    )
                     pendingHeightRestore = nil
                 }
                 var tx = Transaction()
@@ -994,16 +1007,18 @@ public struct TimelineView: View {
             )
         }
         // Fallback when zero server-observed `.sent` rows are visible (e.g. only a tall local echo,
-        // failed send, or client-clock promoted row is in view): capture the viewport Y of the top
-        // of the existing timeline and restore against the newest prepended row's 1pt bottom edge.
-        if let firstRow = store.timeline.first,
-           let metrics = visibleRowFrames[firstRow.id],
+        // failed send, or client-clock promoted row is in view): capture the first visible measured
+        // row with its exact `minY` and height, falling back to the leading prepended row boundary
+        // only if that row disappears before restore.
+        if let fallbackCandidate = store.timeline.first(where: { hasTopEdgeInViewport($0) })
+            ?? store.timeline.first(where: { hasMeasuredFrame($0) }),
+           let metrics = visibleRowFrames[fallbackCandidate.id],
            isEligibleMeasuredFrame(metrics)
         {
             return PaginationAnchor(
                 requestId: requestId,
                 roomId: roomId,
-                reference: .prependBoundary,
+                reference: .fallbackRow(messageId: fallbackCandidate.id, capturedRowHeight: metrics.height),
                 startPrependGeneration: maxPrependGeneration ?? store.paginationPrependGeneration,
                 capturedMinY: metrics.minY,
                 startViewportIntentGeneration: startViewportIntentGeneration ?? viewportIntentGeneration,
@@ -2558,21 +2573,39 @@ public enum DeferredScrollAdjustmentGuard {
         )
     }
 
+    /// Resolves a fallback anchor ID against `timeline`: returns `anchorMessageId` if still
+    /// present, or the confirmed row's `id` if the fallback row was a local echo that confirmed
+    /// (`item.localEchoId == anchorMessageId`).
+    public static func resolveSurvivingAnchorMessageId(
+        _ anchorMessageId: String,
+        in timeline: [FfiTimelineItem]
+    ) -> String? {
+        if timeline.contains(where: { $0.id == anchorMessageId }) {
+            return anchorMessageId
+        }
+        return timeline.first(where: { $0.localEchoId == anchorMessageId })?.id
+    }
+
     /// Returns `true` iff an observed native scroll-offset change during in-flight pagination
-    /// should be counted as a user/accessibility scroll (content height unchanged while offset
-    /// moved by > 1pt; an event-first prepend changes content height and is therefore ignored).
+    /// should be counted as a user/accessibility scroll (both content height and viewport height
+    /// unchanged while offset moved by > 1pt; an event-first prepend changes content height and a
+    /// window/keyboard resize changes viewport height, so neither false-cancels).
     public static func shouldCountObservedOffsetChangeAsUserScroll(
         isObservingPaginationScroll: Bool,
         previousOffsetY: CGFloat?,
         currentOffsetY: CGFloat,
         previousContentHeight: CGFloat?,
-        currentContentHeight: CGFloat
+        currentContentHeight: CGFloat,
+        previousViewportHeight: CGFloat?,
+        currentViewportHeight: CGFloat
     ) -> Bool {
         guard isObservingPaginationScroll,
               let prevY = previousOffsetY,
-              let prevH = previousContentHeight
+              let prevH = previousContentHeight,
+              let prevVH = previousViewportHeight
         else { return false }
         return abs(currentContentHeight - prevH) <= 0.5
+            && abs(currentViewportHeight - prevVH) <= 0.5
             && abs(currentOffsetY - prevY) > 1.0
     }
 
@@ -2657,6 +2690,7 @@ private final class TimelineNativeScrollViewRef {
     var userScrollGeneration: UInt64 = 0
     private var lastObservedOffsetY: CGFloat?
     private var lastObservedContentHeight: CGFloat?
+    private var lastObservedViewportHeight: CGFloat?
 
     var isObservingPaginationScroll: Bool = false {
         didSet {
@@ -2666,6 +2700,7 @@ private final class TimelineNativeScrollViewRef {
             } else {
                 lastObservedOffsetY = nil
                 lastObservedContentHeight = nil
+                lastObservedViewportHeight = nil
             }
         }
     }
@@ -2679,10 +2714,12 @@ private final class TimelineNativeScrollViewRef {
         guard let sv = scrollView, let docView = sv.documentView else {
             lastObservedOffsetY = nil
             lastObservedContentHeight = nil
+            lastObservedViewportHeight = nil
             return
         }
         lastObservedOffsetY = sv.contentView.bounds.origin.y
         lastObservedContentHeight = docView.bounds.height
+        lastObservedViewportHeight = sv.contentView.bounds.height
     }
 
     weak var scrollView: NSScrollView? {
@@ -2699,6 +2736,7 @@ private final class TimelineNativeScrollViewRef {
             isLiveScrolling = false
             lastObservedOffsetY = nil
             lastObservedContentHeight = nil
+            lastObservedViewportHeight = nil
             guard let sv = scrollView else { return }
             sv.contentView.postsBoundsChangedNotifications = true
             if isObservingPaginationScroll {
@@ -2744,18 +2782,22 @@ private final class TimelineNativeScrollViewRef {
                     guard let self, let sv = self.scrollView, let docView = sv.documentView else { return }
                     let currentY = sv.contentView.bounds.origin.y
                     let currentH = docView.bounds.height
+                    let currentVH = sv.contentView.bounds.height
                     if DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
                         isObservingPaginationScroll: self.isObservingPaginationScroll,
                         previousOffsetY: self.lastObservedOffsetY,
                         currentOffsetY: currentY,
                         previousContentHeight: self.lastObservedContentHeight,
-                        currentContentHeight: currentH
+                        currentContentHeight: currentH,
+                        previousViewportHeight: self.lastObservedViewportHeight,
+                        currentViewportHeight: currentVH
                     ) {
                         self.userScrollGeneration &+= 1
                     }
                     if self.isObservingPaginationScroll {
                         self.lastObservedOffsetY = currentY
                         self.lastObservedContentHeight = currentH
+                        self.lastObservedViewportHeight = currentVH
                     }
                 }
             }
@@ -2813,11 +2855,9 @@ private final class TimelineNativeScrollViewRef {
     private final class PanGestureObserver: NSObject {
         weak var owner: TimelineNativeScrollViewRef?
 
-        @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        @MainActor @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
             if recognizer.state == .began || recognizer.state == .changed {
-                MainActor.assumeIsolated {
-                    owner?.userScrollGeneration &+= 1
-                }
+                owner?.userScrollGeneration &+= 1
             }
         }
     }
@@ -2829,16 +2869,17 @@ private final class TimelineNativeScrollViewRef {
     }()
 
     private var contentOffsetObservation: NSKeyValueObservation?
-    private var accessibilityScrollObserver: NSObjectProtocol?
 
     private func snapshotObservedScrollState() {
         guard let sv = scrollView else {
             lastObservedOffsetY = nil
             lastObservedContentHeight = nil
+            lastObservedViewportHeight = nil
             return
         }
         lastObservedOffsetY = sv.contentOffset.y
         lastObservedContentHeight = sv.contentSize.height
+        lastObservedViewportHeight = sv.bounds.height
     }
 
     weak var scrollView: UIScrollView? {
@@ -2850,12 +2891,9 @@ private final class TimelineNativeScrollViewRef {
             )
             contentOffsetObservation?.invalidate()
             contentOffsetObservation = nil
-            if let token = accessibilityScrollObserver {
-                NotificationCenter.default.removeObserver(token)
-                accessibilityScrollObserver = nil
-            }
             lastObservedOffsetY = nil
             lastObservedContentHeight = nil
+            lastObservedViewportHeight = nil
             guard let sv = scrollView else { return }
             sv.panGestureRecognizer.addTarget(
                 panObserver,
@@ -2869,29 +2907,23 @@ private final class TimelineNativeScrollViewRef {
                     guard let self else { return }
                     let currentY = scrollView.contentOffset.y
                     let currentH = scrollView.contentSize.height
+                    let currentVH = scrollView.bounds.height
                     if DeferredScrollAdjustmentGuard.shouldCountObservedOffsetChangeAsUserScroll(
                         isObservingPaginationScroll: self.isObservingPaginationScroll,
                         previousOffsetY: self.lastObservedOffsetY,
                         currentOffsetY: currentY,
                         previousContentHeight: self.lastObservedContentHeight,
-                        currentContentHeight: currentH
+                        currentContentHeight: currentH,
+                        previousViewportHeight: self.lastObservedViewportHeight,
+                        currentViewportHeight: currentVH
                     ) {
                         self.userScrollGeneration &+= 1
                     }
                     if self.isObservingPaginationScroll {
                         self.lastObservedOffsetY = currentY
                         self.lastObservedContentHeight = currentH
+                        self.lastObservedViewportHeight = currentVH
                     }
-                }
-            }
-            accessibilityScrollObserver = NotificationCenter.default.addObserver(
-                forName: UIAccessibility.pageScrolledNotification,
-                object: nil,
-                queue: nil
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, self.isObservingPaginationScroll else { return }
-                    self.userScrollGeneration &+= 1
                 }
             }
         }
@@ -2915,9 +2947,6 @@ private final class TimelineNativeScrollViewRef {
 
     deinit {
         contentOffsetObservation?.invalidate()
-        if let token = accessibilityScrollObserver {
-            NotificationCenter.default.removeObserver(token)
-        }
     }
     #endif
 }
