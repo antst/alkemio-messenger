@@ -114,8 +114,16 @@ impl MatrixHttp {
     }
 
     pub async fn get_bytes(&self, path: &str) -> DomainResult<(Vec<u8>, Option<String>)> {
+        self.get_bytes_with_progress(path, |_, _| {}).await
+    }
+
+    pub async fn get_bytes_with_progress(
+        &self,
+        path: &str,
+        mut on_progress: impl FnMut(u64, Option<u64>) + Send,
+    ) -> DomainResult<(Vec<u8>, Option<String>)> {
         let url = self.join(path)?;
-        let resp = self
+        let mut resp = self
             .send_authed(url, |client, url, token| client.get(url).bearer_auth(token))
             .await?;
         let content_type = resp
@@ -123,11 +131,31 @@ impl MatrixHttp {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let bytes = resp
-            .bytes()
+        let total = resp.content_length();
+        let mut buf = Vec::with_capacity(
+            total
+                .and_then(|n| usize::try_from(n).ok())
+                .map_or(0, |n| n.min(4 * 1024 * 1024)),
+        );
+        let mut downloaded: u64 = 0;
+        let mut last_reported: u64 = 0;
+        on_progress(0, total);
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| DomainError::Network(format!("read response bytes: {e}")))?;
-        Ok((bytes.to_vec(), content_type))
+            .map_err(|e| DomainError::Network(format!("read response bytes: {e}")))?
+        {
+            buf.extend_from_slice(&chunk);
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded.saturating_sub(last_reported) >= 32 * 1024 {
+                last_reported = downloaded;
+                on_progress(downloaded, total);
+            }
+        }
+        if downloaded != last_reported || downloaded == 0 {
+            on_progress(downloaded, total.or(Some(downloaded)));
+        }
+        Ok((buf, content_type))
     }
 
     pub async fn post_bytes<T: DeserializeOwned>(
@@ -136,14 +164,45 @@ impl MatrixHttp {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> DomainResult<T> {
+        self.post_bytes_with_progress(path, content_type, bytes, std::sync::Arc::new(|_, _| {}))
+            .await
+    }
+
+    pub async fn post_bytes_with_progress<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+        on_progress: std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> DomainResult<T> {
+        const CHUNK_SIZE: usize = 64 * 1024;
         let url = self.join(path)?;
+        let total = bytes.len() as u64;
+        let shared_bytes = std::sync::Arc::new(bytes);
         let resp = self
             .send_authed(url, |client, url, token| {
+                let data = shared_bytes.clone();
+                let progress = on_progress.clone();
+                let mut offset: usize = 0;
+                let mut sent: u64 = 0;
+                progress(0, total);
+                let chunk_stream = futures_util::stream::poll_fn(move |_cx| {
+                    if offset >= data.len() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    let end = (offset + CHUNK_SIZE).min(data.len());
+                    let slice = data[offset..end].to_vec();
+                    offset = end;
+                    sent = sent.saturating_add(slice.len() as u64);
+                    progress(sent, total);
+                    std::task::Poll::Ready(Some(Ok::<Vec<u8>, std::io::Error>(slice)))
+                });
                 client
                     .post(url)
                     .bearer_auth(token)
                     .header(reqwest::header::CONTENT_TYPE, content_type)
-                    .body(bytes.clone())
+                    .header(reqwest::header::CONTENT_LENGTH, total)
+                    .body(reqwest::Body::wrap_stream(chunk_stream))
             })
             .await?;
         parse_json_response(resp).await

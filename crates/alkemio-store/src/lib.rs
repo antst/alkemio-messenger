@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     is_pinned INTEGER NOT NULL DEFAULT 0,
     is_muted INTEGER NOT NULL DEFAULT 0,
     is_archived INTEGER NOT NULL DEFAULT 0,
+    is_marked_unread INTEGER NOT NULL DEFAULT 0,
     unread_count INTEGER NOT NULL DEFAULT 0,
     last_message_ts_ms INTEGER,
     summary_json TEXT NOT NULL,
@@ -64,6 +65,14 @@ CREATE TABLE IF NOT EXISTS drafts (
     room_id TEXT PRIMARY KEY,
     draft_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS thread_drafts (
+    room_id TEXT NOT NULL,
+    thread_root_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (room_id, thread_root_id)
 );
 
 CREATE TABLE IF NOT EXISTS outbox (
@@ -462,6 +471,12 @@ impl LocalStore {
         )?;
         ensure_column(&conn, "rooms", "pending_unverified_sync_json", "TEXT")?;
         ensure_column(&conn, "rooms", "verified_rejected_sync_key", "TEXT")?;
+        ensure_column(
+            &conn,
+            "rooms",
+            "is_marked_unread",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         // Seed `recheck_rev_seq` during open BEFORE any worker can run so an upgraded DB
         // holding a pending probe (e.g. `recheck_rev = 1`, no `kv_meta` row yet) can never
         // reuse revision 1 if 403/404 cleanup deletes `room_sync_state` before the first allocation.
@@ -741,6 +756,8 @@ impl LocalStore {
             if !joined_ids.contains(id) {
                 tx.execute("DELETE FROM rooms WHERE id = ?1", params![id])
                     .map_err(sql_err)?;
+                tx.execute("DELETE FROM thread_drafts WHERE room_id = ?1", params![id])
+                    .map_err(sql_err)?;
                 delete_room_sync_state_on(&tx, id)?;
                 tx.execute(
                     "DELETE FROM room_pending_receipts WHERE room_id = ?1",
@@ -854,9 +871,15 @@ impl LocalStore {
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
-                // Local per-room mute is owned by `alkemio-store` until `server-go` supports
-                // per-room push rules; preserve it across Sliding Sync ticks.
+                // Local per-room mute and mark-as-unread are owned by `alkemio-store` until
+                // `server-go` supports room-scoped notification/unread account data; preserve them
+                // across Sliding Sync ticks (clearing `is_marked_unread` on reset-fenced ticks).
                 merged.is_muted = prev.is_muted;
+                merged.is_marked_unread = if is_reset_fenced {
+                    false
+                } else {
+                    prev.is_marked_unread
+                };
                 if merged.direct_peer_id.is_none() && merged.kind == RoomKind::Direct {
                     merged.direct_peer_id = prev.direct_peer_id;
                 }
@@ -973,13 +996,14 @@ impl LocalStore {
             let json = serde_json::to_string(&merged).map_err(ser_err)?;
             tx.execute(
                 r#"
-                INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, is_marked_unread, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 ON CONFLICT(id) DO UPDATE SET
                     kind = excluded.kind,
                     is_pinned = excluded.is_pinned,
                     is_muted = excluded.is_muted,
                     is_archived = excluded.is_archived,
+                    is_marked_unread = excluded.is_marked_unread,
                     unread_count = excluded.unread_count,
                     last_message_ts_ms = excluded.last_message_ts_ms,
                     summary_json = excluded.summary_json,
@@ -991,6 +1015,7 @@ impl LocalStore {
                     merged.is_pinned as i64,
                     merged.is_muted as i64,
                     merged.is_archived as i64,
+                    merged.is_marked_unread as i64,
                     merged.unread_count as i64,
                     merged.last_message_ts_ms,
                     json,
@@ -2566,13 +2591,14 @@ impl LocalStore {
         let json = serde_json::to_string(&sanitized).map_err(ser_err)?;
         tx.execute(
             r#"
-            INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, is_marked_unread, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 is_pinned = excluded.is_pinned,
                 is_muted = excluded.is_muted,
                 is_archived = excluded.is_archived,
+                is_marked_unread = excluded.is_marked_unread,
                 unread_count = excluded.unread_count,
                 last_message_ts_ms = excluded.last_message_ts_ms,
                 summary_json = excluded.summary_json,
@@ -2584,6 +2610,7 @@ impl LocalStore {
                 sanitized.is_pinned as i64,
                 sanitized.is_muted as i64,
                 sanitized.is_archived as i64,
+                sanitized.is_marked_unread as i64,
                 sanitized.unread_count as i64,
                 sanitized.last_message_ts_ms,
                 json,
@@ -2683,6 +2710,11 @@ impl LocalStore {
             .map_err(sql_err)?;
         tx.execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
             .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM thread_drafts WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
         tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
             .map_err(sql_err)?;
         delete_room_sync_state_on(&tx, &room_key)?;
@@ -2778,6 +2810,11 @@ impl LocalStore {
         let staged_paths = collect_room_outbox_media_paths_on(&tx, &room_key)?;
         tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
             .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM thread_drafts WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
         tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
             .map_err(sql_err)?;
         delete_room_sync_state_on(&tx, &room_key)?;
@@ -2838,6 +2875,7 @@ impl LocalStore {
             };
             room.unread_count = 0;
             room.highlight_count = 0;
+            room.is_marked_unread = false;
             room.last_message_id = None;
             room.last_message_preview = None;
             room.last_message_ts_ms = None;
@@ -2848,7 +2886,7 @@ impl LocalStore {
             let new_gen = allocate_membership_gen(&tx)?;
             let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
             tx.execute(
-                "UPDATE rooms SET unread_count = 0, last_message_ts_ms = NULL, local_read_receipt_ts_ms = NULL, reset_cutoff_ts_ms = ?1, reset_cutoff_unverified = ?2, pending_unverified_sync_json = NULL, verified_rejected_sync_key = NULL, summary_json = ?3, updated_at_ms = ?4, membership_gen = ?5 WHERE id = ?6",
+                "UPDATE rooms SET unread_count = 0, is_marked_unread = 0, last_message_ts_ms = NULL, local_read_receipt_ts_ms = NULL, reset_cutoff_ts_ms = ?1, reset_cutoff_unverified = ?2, pending_unverified_sync_json = NULL, verified_rejected_sync_key = NULL, summary_json = ?3, updated_at_ms = ?4, membership_gen = ?5 WHERE id = ?6",
                 params![
                     reset_cutoff_ts,
                     next_unverified,
@@ -2892,6 +2930,43 @@ impl LocalStore {
         tx.execute(
             "UPDATE rooms SET is_muted = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
             params![muted as i64, updated_json, now_ms(), room_key],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(room))
+    }
+
+    /// Updates local per-room "Mark as Unread" state atomically across both `is_marked_unread`
+    /// and `summary_json` (preserved across Sliding Sync ticks until `server-go` supports
+    /// room-scoped `m.marked_unread` account data). Returns `Ok(None)` when unchanged or absent.
+    pub fn set_room_marked_unread(
+        &self,
+        room_id: RoomId,
+        marked_unread: bool,
+    ) -> DomainResult<Option<RoomSummary>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some(raw) = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        if room.is_marked_unread == marked_unread {
+            return Ok(None);
+        }
+        room.is_marked_unread = marked_unread;
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE rooms SET is_marked_unread = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![marked_unread as i64, updated_json, now_ms(), room_key],
         )
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
@@ -2953,6 +3028,7 @@ impl LocalStore {
         //    adoption so an unrelated uncached `m.fully_read` anchor can never delay or drop a
         //    verified local receipt.
         if let Some(receipt_id) = read_receipt_event_id {
+            room.is_marked_unread = false;
             let receipt_ts = if receipt_id == fully_read_event_id {
                 new_ts
             } else {
@@ -3001,9 +3077,10 @@ impl LocalStore {
         }
         let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
         tx.execute(
-            "UPDATE rooms SET unread_count = ?1, local_read_receipt_ts_ms = ?2, summary_json = ?3, updated_at_ms = ?4 WHERE id = ?5",
+            "UPDATE rooms SET unread_count = ?1, is_marked_unread = ?2, local_read_receipt_ts_ms = ?3, summary_json = ?4, updated_at_ms = ?5 WHERE id = ?6",
             params![
                 room.unread_count as i64,
+                room.is_marked_unread as i64,
                 local_read_receipt_ts_ms,
                 updated_json,
                 now_ms(),
@@ -3217,7 +3294,9 @@ impl LocalStore {
             apply_direct_peer_kind_on(&conn, &mut room)?;
             let keep = match filter {
                 ChatFilter::All => true,
-                ChatFilter::Unread => room.unread_count > 0 || room.highlight_count > 0,
+                ChatFilter::Unread => {
+                    room.unread_count > 0 || room.highlight_count > 0 || room.is_marked_unread
+                }
                 ChatFilter::Direct => room.kind == RoomKind::Direct,
                 ChatFilter::Groups => room.kind == RoomKind::Group,
                 ChatFilter::CustomFolder { .. } => true,
@@ -4202,6 +4281,11 @@ impl LocalStore {
     }
 
     /// Direct O(1) lookup of a cached message (top-level or thread reply) by `(room_id, message_id)`.
+    pub fn is_event_redacted(&self, room_id: RoomId, event_id: MessageId) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        is_event_redacted_on(&conn, &room_id.0.to_string(), &event_id.0.to_string())
+    }
+
     pub fn get_message(
         &self,
         room_id: RoomId,
@@ -4337,6 +4421,81 @@ impl LocalStore {
         Ok(deleted > 0)
     }
 
+    /// Saves or clears a per-thread draft keyed by `(room_id, thread_root_id)`.
+    /// Returns `Ok(true)` only when stored state actually changed.
+    pub fn save_thread_draft(
+        &self,
+        room_id: RoomId,
+        thread_root_id: MessageId,
+        text: &str,
+    ) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        let room_key = room_id.0.to_string();
+        let root_key = thread_root_id.0.to_string();
+        if text.trim().is_empty() {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
+                    params![room_key, root_key],
+                )
+                .map_err(sql_err)?;
+            return Ok(deleted > 0);
+        }
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT text FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
+                params![room_key, root_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if existing.as_deref() == Some(text) {
+            return Ok(false);
+        }
+        conn.execute(
+            r#"
+            INSERT INTO thread_drafts (room_id, thread_root_id, text, updated_at_ms)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(room_id, thread_root_id) DO UPDATE SET
+                text = excluded.text,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![room_key, root_key, text, now_ms()],
+        )
+        .map_err(sql_err)?;
+        Ok(true)
+    }
+
+    pub fn get_thread_draft(
+        &self,
+        room_id: RoomId,
+        thread_root_id: MessageId,
+    ) -> DomainResult<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT text FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
+            params![room_id.0.to_string(), thread_root_id.0.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)
+    }
+
+    pub fn clear_thread_draft(
+        &self,
+        room_id: RoomId,
+        thread_root_id: MessageId,
+    ) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
+                params![room_id.0.to_string(), thread_root_id.0.to_string()],
+            )
+            .map_err(sql_err)?;
+        Ok(deleted > 0)
+    }
+
     // ---- Atomic Persistent Optimistic Outbox ----
 
     /// Atomically inserts the local echo timeline item, enqueues the outbox row,
@@ -4371,11 +4530,19 @@ impl LocalStore {
         .map_err(sql_err)?;
 
         if clear_draft {
-            tx.execute(
-                "DELETE FROM drafts WHERE room_id = ?1",
-                params![item.room_id.0.to_string()],
-            )
-            .map_err(sql_err)?;
+            if let Some(root_id) = echo.thread_root_id {
+                tx.execute(
+                    "DELETE FROM thread_drafts WHERE room_id = ?1 AND thread_root_id = ?2",
+                    params![item.room_id.0.to_string(), root_id.0.to_string()],
+                )
+                .map_err(sql_err)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM drafts WHERE room_id = ?1",
+                    params![item.room_id.0.to_string()],
+                )
+                .map_err(sql_err)?;
+            }
         }
 
         tx.commit().map_err(sql_err)?;
@@ -4691,6 +4858,46 @@ impl LocalStore {
         tx.execute(
             "DELETE FROM outbox WHERE txn_id = ?1",
             params![item.txn_id.to_string()],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM messages WHERE id = ?1",
+            params![item.local_echo_id.0.to_string()],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(item))
+    }
+
+    /// Atomically cancels an active `sending` media upload whose HTTP upload was aborted BEFORE
+    /// `PUT /send/{txn}` began, fenced strictly by `(txn_id, claim_attempt)`. Removes both the
+    /// outbox row and its local timeline echo and returns the removed `OutboxItem` so the caller
+    /// can clean up the staged media file on disk.
+    pub fn cancel_sending_upload_with_echo(
+        &self,
+        txn_id: Uuid,
+        claim_attempt: u32,
+    ) -> DomainResult<Option<OutboxItem>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let existing = tx
+            .query_row(
+                r#"
+                SELECT txn_id, room_id, local_echo_id, state, attempts, last_error, payload_json, created_at_ms
+                FROM outbox WHERE txn_id = ?1 AND state = 'sending' AND attempts = ?2
+                "#,
+                params![txn_id.to_string(), claim_attempt as i64],
+                decode_outbox_row,
+            )
+            .optional()
+            .map_err(sql_err)?
+            .transpose()?;
+        let Some(item) = existing else {
+            return Ok(None);
+        };
+        tx.execute(
+            "DELETE FROM outbox WHERE txn_id = ?1 AND state = 'sending' AND attempts = ?2",
+            params![txn_id.to_string(), claim_attempt as i64],
         )
         .map_err(sql_err)?;
         tx.execute(
@@ -7029,6 +7236,7 @@ mod tests {
             is_pinned: pinned,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -7419,6 +7627,7 @@ mod tests {
                 is_pinned: false,
                 is_muted: false,
                 is_archived: false,
+                is_marked_unread: false,
                 draft_text: None,
                 peer_presence: None,
                 fully_read_event_id: None,
@@ -11000,5 +11209,228 @@ mod tests {
             "cleared highlight count must not regress"
         );
         assert_eq!(after.last_message_ts_ms, Some(6_000));
+    }
+
+    #[test]
+    fn thread_drafts_persist_independently_and_clear_only_matching_scope_on_enqueue() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let root_a = MessageId(Uuid::new_v4());
+        let root_b = MessageId(Uuid::new_v4());
+        store
+            .upsert_room(&sample_room(room_id.0, RoomKind::Group, false, 1_000, 0))
+            .unwrap();
+
+        // Save room draft + two thread drafts.
+        assert!(
+            store
+                .save_draft(&Draft {
+                    room_id,
+                    text: "main draft".into(),
+                    reply_to_message_id: None,
+                    thread_root_id: None,
+                    editing_message_id: None,
+                    updated_at_ms: 1_000,
+                })
+                .unwrap()
+        );
+        assert!(
+            store
+                .save_thread_draft(room_id, root_a, "thread A draft")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .save_thread_draft(room_id, root_a, "thread A draft")
+                .unwrap()
+        );
+        assert!(
+            store
+                .save_thread_draft(room_id, root_b, "thread B draft")
+                .unwrap()
+        );
+
+        assert_eq!(
+            store.get_thread_draft(room_id, root_a).unwrap().as_deref(),
+            Some("thread A draft")
+        );
+        assert_eq!(
+            store.get_thread_draft(room_id, root_b).unwrap().as_deref(),
+            Some("thread B draft")
+        );
+
+        // Sending a reply in `root_a` clears ONLY `root_a`'s draft, keeping main draft & `root_b`.
+        let txn_a = Uuid::new_v4();
+        let mut echo_a = sample_echo(room_id, MessageId(txn_a), "sent to thread A");
+        echo_a.thread_root_id = Some(root_a);
+        store
+            .enqueue_outbox_with_echo(
+                &OutboxItem {
+                    txn_id: txn_a,
+                    room_id,
+                    local_echo_id: MessageId(txn_a),
+                    state: OutboxState::Pending,
+                    attempts: 0,
+                    last_error: None,
+                    payload: OutboxPayload::Text {
+                        body: MessageBody {
+                            plain: "sent to thread A".into(),
+                            html: None,
+                            mentions: Mentions::default(),
+                        },
+                        reply_to: None,
+                        thread_root: Some(root_a),
+                    },
+                    created_at_ms: 2_000,
+                },
+                &echo_a,
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(store.get_thread_draft(room_id, root_a).unwrap(), None);
+        assert_eq!(
+            store.get_thread_draft(room_id, root_b).unwrap().as_deref(),
+            Some("thread B draft")
+        );
+        assert_eq!(
+            store.get_draft(room_id).unwrap().map(|d| d.text).as_deref(),
+            Some("main draft")
+        );
+
+        // Saving whitespace clears the draft.
+        assert!(store.save_thread_draft(room_id, root_b, "   ").unwrap());
+        assert!(!store.save_thread_draft(room_id, root_b, "").unwrap());
+        assert_eq!(store.get_thread_draft(room_id, root_b).unwrap(), None);
+
+        // Reset & remove clean up remaining thread drafts.
+        assert!(store.save_thread_draft(room_id, root_b, "after").unwrap());
+        store.reset_room_conversation_cache(room_id, None).unwrap();
+        assert_eq!(store.get_thread_draft(room_id, root_b).unwrap(), None);
+    }
+
+    #[test]
+    fn room_marked_unread_persists_across_sync_filters_unread_and_clears_on_read_or_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let msg_id = MessageId(Uuid::new_v4());
+        let mut room = sample_room(room_id.0, RoomKind::Direct, false, 1_000, 0);
+        room.last_message_id = Some(msg_id);
+        store.upsert_room(&room).unwrap();
+
+        // Not unread initially.
+        assert!(
+            store
+                .list_conversations(&ChatFilter::Unread, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Mark unread -> appears in ChatFilter::Unread; no-op repeat returns None.
+        let marked = store
+            .set_room_marked_unread(room_id, true)
+            .unwrap()
+            .unwrap();
+        assert!(marked.is_marked_unread);
+        assert!(
+            store
+                .set_room_marked_unread(room_id, true)
+                .unwrap()
+                .is_none()
+        );
+        let unread_rooms = store
+            .list_conversations(&ChatFilter::Unread, false)
+            .unwrap();
+        assert_eq!(unread_rooms.len(), 1);
+        assert_eq!(unread_rooms[0].id, room_id);
+        assert!(unread_rooms[0].is_marked_unread);
+
+        // Preserved across Sliding Sync tick.
+        store.sync_rooms(&[room.clone()]).unwrap();
+        assert!(store.get_room(room_id).unwrap().unwrap().is_marked_unread);
+
+        // Auto-cleared when confirmed read receipt is persisted.
+        let read = store
+            .set_room_fully_read(room_id, msg_id, Some(msg_id))
+            .unwrap()
+            .unwrap();
+        assert!(!read.is_marked_unread);
+        assert!(
+            store
+                .list_conversations(&ChatFilter::Unread, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Auto-cleared on conversation cache reset.
+        store.set_room_marked_unread(room_id, true).unwrap();
+        store.reset_room_conversation_cache(room_id, None).unwrap();
+        assert!(!store.get_room(room_id).unwrap().unwrap().is_marked_unread);
+    }
+
+    #[test]
+    fn cancel_sending_upload_with_echo_is_fenced_by_state_and_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let txn_id = Uuid::new_v4();
+        let echo_id = MessageId(txn_id);
+        store
+            .upsert_room(&sample_room(room_id.0, RoomKind::Direct, false, 1_000, 0))
+            .unwrap();
+
+        let item = OutboxItem {
+            txn_id,
+            room_id,
+            local_echo_id: echo_id,
+            state: OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            payload: OutboxPayload::Media {
+                local_path: "/tmp/staged.bin".into(),
+                filename: "staged.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                caption: None,
+                is_voice_note: false,
+                reply_to: None,
+                thread_root: None,
+                uploaded_mxc: None,
+                uploaded_size: None,
+            },
+            created_at_ms: 1_500,
+        };
+        let echo = sample_echo(room_id, echo_id, "staged.bin");
+        store.enqueue_outbox_with_echo(&item, &echo, false).unwrap();
+
+        // Pending row cannot be cancelled via `cancel_sending_upload_with_echo`.
+        assert!(
+            store
+                .cancel_sending_upload_with_echo(txn_id, 0)
+                .unwrap()
+                .is_none()
+        );
+
+        // Claim moves it to `sending` with `attempts == 1`.
+        let claim_attempt = store.claim_outbox_item(txn_id).unwrap().unwrap();
+        assert_eq!(claim_attempt, 1);
+
+        // Wrong attempt does not cancel.
+        assert!(
+            store
+                .cancel_sending_upload_with_echo(txn_id, 2)
+                .unwrap()
+                .is_none()
+        );
+
+        // Matching `(txn_id, 1)` removes both outbox row and local echo.
+        let removed = store
+            .cancel_sending_upload_with_echo(txn_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(removed.txn_id, txn_id);
+        assert!(store.list_outbox_for_room(room_id).unwrap().is_empty());
+        assert!(store.list_timeline(room_id, None, 10).unwrap().is_empty());
     }
 }

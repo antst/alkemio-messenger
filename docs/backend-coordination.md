@@ -66,3 +66,12 @@
   - On the wire, `alkemio-matrix` sends `not_room_types: ["m.space"]` on the `all_conversations` Sliding Sync list so `m.space` rooms are not synced.
   - Non-space content rooms that the deployment does not exclude via `matrix_excluded_content_room_categories` can still arrive on Sliding Sync; `snapshot_rooms_from(..., include_non_conversations: false)` filters out any room carrying `io.alkemio.room_context` before persisting to `alkemio-store` (`list_conversations` enforces `WHERE r.kind IN ('direct', 'group')`).
   - **Known limitation until `#283`:** If a deployment allows a content category AND the user is in a content room whose owning Space is hidden (so `server-go` omits `io.alkemio.room_context`), that room cannot be distinguished purely client-side and requires `#283`'s conversations-only Sliding Sync scope for a strict server-enforced guarantee.
+
+## 8. Room-Scoped `m.marked_unread` Account Data & Cross-Room Media Reuse (WP-M3b Notes)
+
+- **Room-scoped `m.marked_unread` (MSC2867):**
+  - **Verified against `server-go`:** `internal/adapter/matrixclient/send_account_data.go:89` currently rejects all room-scoped account data (`PathParam(r, "roomId") != ""`) with HTTP `404` (`unknown account data type`), so cross-device `m.marked_unread` sync is not yet supported server-side.
+  - **Behavior in `alkemio` today:** `alkemio-store` persists `rooms.is_marked_unread` locally (preserved across Sliding Sync ticks, included in `ChatFilter::Unread`, and auto-cleared on `mark_read` and conversation reset), mirroring local `rooms.is_muted`. If cross-device mark-unread sync is later desired, a small `server-go` addition supporting `m.marked_unread` room account data can upgrade `set_room_marked_unread` cleanly with zero FFI change.
+- **Cross-room media forwarding (`forward_message`):**
+  - **Verified against `server-go`:** `internal/adapter/postgres/matrix_media.go:40-85` (`MatrixMediaForSend`) enforces uploader/room media access checks on send rather than allowing arbitrary cross-room `mxc://` references.
+  - **Behavior in `alkemio` today:** `forward_message` for media resolves the attachment from the local LRU `media_cache` (or downloads via authenticated Matrix media fetch if uncached) and stages it through the standard `enqueue_media_message` outbox pipeline (re-uploading cleanly for the target room with full optimistic echo, progress, cancellation, and offline retry).

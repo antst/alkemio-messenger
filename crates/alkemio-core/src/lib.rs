@@ -14,7 +14,7 @@ use alkemio_auth::{
 use alkemio_domain::{
     ActorId, ActorKind, ActorProfile, AgentKind, AuthSession, ChatFilter, DeviceId, DomainError,
     DomainResult, Draft, HierarchyNode, HierarchyScope, IncomingCall, LiveKitJoinCredentials,
-    MatrixIdCodec, MediaAttachment, MediaVariant, MessageBody, MessageContent, MessageId,
+    MatrixIdCodec, MediaAttachment, MediaVariant, Mentions, MessageBody, MessageContent, MessageId,
     ObservedActorProfile, OutboxItem, OutboxPayload, OutboxState, PresenceState,
     PushSubscriptionInfo, PushTransport, ReactionSender, RoomId, RoomKind, RoomMember,
     RoomMemberRole, RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
@@ -74,6 +74,15 @@ pub enum CoreEvent {
         decliner_id: ActorId,
         notification_event_id: Option<MessageId>,
         call_id: String,
+    },
+    MediaTransferProgress {
+        transfer_id: String,
+        room_id: Option<RoomId>,
+        mxc_uri: Option<String>,
+        is_upload: bool,
+        bytes_transferred: u64,
+        total_bytes: Option<u64>,
+        done: bool,
     },
     Error {
         message: String,
@@ -186,6 +195,118 @@ pub fn account_storage_dir(
 
 type UrlPreviewWatchRx = watch::Receiver<Option<Option<UrlPreview>>>;
 type InflightUrlPreviews = Arc<StdMutex<HashMap<String, UrlPreviewWatchRx>>>;
+type ActiveTransfers = Arc<StdMutex<HashMap<String, Vec<(u64, watch::Sender<bool>)>>>>;
+
+struct TransferCancelGuard {
+    map: ActiveTransfers,
+    keys: Vec<String>,
+    attempt: u64,
+}
+
+impl Drop for TransferCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            for key in &self.keys {
+                if let Some(entries) = guard.get_mut(key) {
+                    entries.retain(|(att, _)| *att != self.attempt);
+                    if entries.is_empty() {
+                        guard.remove(key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn register_media_transfer(
+    rt: &ActiveRuntime,
+    keys: Vec<String>,
+) -> (watch::Receiver<bool>, TransferCancelGuard) {
+    let attempt = rt.next_transfer_attempt.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = watch::channel(false);
+    let mut guard = rt
+        .active_transfers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for key in &keys {
+        guard
+            .entry(key.clone())
+            .or_default()
+            .push((attempt, tx.clone()));
+    }
+    (
+        rx,
+        TransferCancelGuard {
+            map: rt.active_transfers.clone(),
+            keys,
+            attempt,
+        },
+    )
+}
+
+struct ProgressDoneGuard {
+    events: broadcast::Sender<CoreEvent>,
+    transfer_id: String,
+    room_id: Option<RoomId>,
+    mxc_uri: Option<String>,
+    is_upload: bool,
+    last_bytes: Arc<AtomicU64>,
+    last_total: Arc<AtomicU64>,
+    armed: bool,
+}
+
+impl ProgressDoneGuard {
+    fn new(
+        events: broadcast::Sender<CoreEvent>,
+        transfer_id: String,
+        room_id: Option<RoomId>,
+        mxc_uri: Option<String>,
+        is_upload: bool,
+        total_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            events,
+            transfer_id,
+            room_id,
+            mxc_uri,
+            is_upload,
+            last_bytes: Arc::new(AtomicU64::new(0)),
+            last_total: Arc::new(AtomicU64::new(total_bytes.unwrap_or(u64::MAX))),
+            armed: true,
+        }
+    }
+
+    fn finish(mut self, bytes_transferred: u64, total_bytes: Option<u64>) {
+        self.armed = false;
+        let _ = self.events.send(CoreEvent::MediaTransferProgress {
+            transfer_id: self.transfer_id.clone(),
+            room_id: self.room_id,
+            mxc_uri: self.mxc_uri.clone(),
+            is_upload: self.is_upload,
+            bytes_transferred,
+            total_bytes,
+            done: true,
+        });
+    }
+}
+
+impl Drop for ProgressDoneGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let total_raw = self.last_total.load(Ordering::Relaxed);
+            let total_bytes = (total_raw != u64::MAX).then_some(total_raw);
+            let _ = self.events.send(CoreEvent::MediaTransferProgress {
+                transfer_id: self.transfer_id.clone(),
+                room_id: self.room_id,
+                mxc_uri: self.mxc_uri.clone(),
+                is_upload: self.is_upload,
+                bytes_transferred: self.last_bytes.load(Ordering::Relaxed),
+                total_bytes,
+                done: true,
+            });
+        }
+    }
+}
 
 struct ActiveRuntime {
     session_id: Uuid,
@@ -202,6 +323,9 @@ struct ActiveRuntime {
     /// Serializes `reset_virtual_contributor_conversation`'s epoch bump + cache clear against
     /// Sliding Sync `sync_rooms_fenced` commits so a pre-reset preview can never slip back in.
     room_reset_lock: Arc<Mutex<()>>,
+    /// Active cancellable media uploads & downloads keyed by transfer ID.
+    active_transfers: ActiveTransfers,
+    next_transfer_attempt: Arc<AtomicU64>,
 }
 
 struct LoginCommitContext {
@@ -1743,6 +1867,8 @@ impl MessengerEngine {
                 cancel_tx: watch::channel(false).0,
                 inflight_url_previews: Arc::new(StdMutex::new(HashMap::new())),
                 room_reset_lock: Arc::new(Mutex::new(())),
+                active_transfers: Arc::new(StdMutex::new(HashMap::new())),
+                next_transfer_attempt: Arc::new(AtomicU64::new(1)),
             });
 
             // Atomically replace `runtime` + `active_store`, drain any previous session's
@@ -2745,16 +2871,58 @@ impl MessengerEngine {
         Ok(())
     }
 
-    // ---- Atomic Optimistic Outbox Send, Edit, React, Redact, Media ----
+    pub fn get_thread_draft(
+        &self,
+        room_id: RoomId,
+        thread_root_id: MessageId,
+    ) -> DomainResult<Option<String>> {
+        self.require_store()?
+            .get_thread_draft(room_id, thread_root_id)
+    }
+
+    pub fn save_thread_draft(
+        &self,
+        room_id: RoomId,
+        thread_root_id: MessageId,
+        text: &str,
+    ) -> DomainResult<()> {
+        let store = self.require_store()?;
+        let _ = store.save_thread_draft(room_id, thread_root_id, text)?;
+        Ok(())
+    }
+
+    pub fn clear_thread_draft(
+        &self,
+        room_id: RoomId,
+        thread_root_id: MessageId,
+    ) -> DomainResult<()> {
+        let store = self.require_store()?;
+        let _ = store.clear_thread_draft(room_id, thread_root_id)?;
+        Ok(())
+    }
+
+    // ---- Atomic Optimistic Outbox Send, Edit, React, Redact, Media, Forward ----
 
     pub async fn enqueue_text_message(
         &self,
         room_id: RoomId,
-        mut body: MessageBody,
+        body: MessageBody,
         reply_to: Option<MessageId>,
         thread_root: Option<MessageId>,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
+        self.enqueue_text_message_on(&rt, room_id, body, reply_to, thread_root, true)
+    }
+
+    fn enqueue_text_message_on(
+        &self,
+        rt: &ActiveRuntime,
+        room_id: RoomId,
+        mut body: MessageBody,
+        reply_to: Option<MessageId>,
+        thread_root: Option<MessageId>,
+        clear_draft: bool,
+    ) -> DomainResult<OutboxItem> {
         if body.html.is_none() {
             body.html = format_message_markdown(&body.plain);
         }
@@ -2802,7 +2970,8 @@ impl MessengerEngine {
             created_at_ms: now,
         };
 
-        rt.store.enqueue_outbox_with_echo(&item, &echo, true)?;
+        rt.store
+            .enqueue_outbox_with_echo(&item, &echo, clear_draft)?;
 
         let _ = self.events.send(CoreEvent::TimelineUpdated { room_id });
         let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
@@ -2816,6 +2985,14 @@ impl MessengerEngine {
         req: EnqueueMediaRequest,
     ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
+        self.enqueue_media_message_on(&rt, req).await
+    }
+
+    async fn enqueue_media_message_on(
+        &self,
+        rt: &ActiveRuntime,
+        req: EnqueueMediaRequest,
+    ) -> DomainResult<OutboxItem> {
         let now = now_ms();
         let txn_id = Uuid::new_v4();
         let echo_id = MessageId(Uuid::now_v7());
@@ -2906,6 +3083,126 @@ impl MessengerEngine {
         let _ = self.events.send(CoreEvent::OutboxUpdated { room_id });
         self.outbox_notify.notify_one();
         Ok(item)
+    }
+
+    /// Forwards an already-sent message (text/formatted or media) from `source_room_id` to
+    /// `target_room_id` via the persistent optimistic outbox, without clearing any unsent draft in
+    /// `target_room_id` and without re-triggering mentions from the original message.
+    pub async fn forward_message(
+        &self,
+        source_room_id: RoomId,
+        message_id: MessageId,
+        target_room_id: RoomId,
+    ) -> DomainResult<OutboxItem> {
+        let rt = self.require_runtime().await?;
+        if rt.store.is_event_redacted(source_room_id, message_id)? {
+            return Err(DomainError::InvalidConfig(
+                "cannot forward redacted or call events".into(),
+            ));
+        }
+        let source = match rt.store.get_message(source_room_id, message_id)? {
+            Some(item) => item,
+            None => rt
+                .matrix
+                .fetch_event(source_room_id, message_id)
+                .await?
+                .ok_or_else(|| {
+                    DomainError::NotFound(format!(
+                        "message {} not found in room {}",
+                        message_id.0, source_room_id.0
+                    ))
+                })?,
+        };
+        if source.send_state != SendState::Sent {
+            return Err(DomainError::InvalidConfig(
+                "cannot forward an unsent message".into(),
+            ));
+        }
+
+        match source.content {
+            MessageContent::Text(mut body) => {
+                body.mentions = Mentions::default();
+                self.ensure_same_runtime(&rt).await?;
+                self.enqueue_text_message_on(&rt, target_room_id, body, None, None, false)
+            }
+            MessageContent::Image { caption, media } => {
+                self.forward_media_on(&rt, target_room_id, media, caption, "image/png", false)
+                    .await
+            }
+            MessageContent::Video { caption, media } => {
+                self.forward_media_on(&rt, target_room_id, media, caption, "video/mp4", false)
+                    .await
+            }
+            MessageContent::Audio {
+                caption,
+                media,
+                is_voice_note,
+            } => {
+                self.forward_media_on(
+                    &rt,
+                    target_room_id,
+                    media,
+                    caption,
+                    "audio/ogg",
+                    is_voice_note,
+                )
+                .await
+            }
+            MessageContent::File { caption, media } => {
+                self.forward_media_on(
+                    &rt,
+                    target_room_id,
+                    media,
+                    caption,
+                    "application/octet-stream",
+                    false,
+                )
+                .await
+            }
+            MessageContent::Call(_) | MessageContent::Redacted => Err(DomainError::InvalidConfig(
+                "cannot forward redacted or call events".into(),
+            )),
+        }
+    }
+
+    async fn forward_media_on(
+        &self,
+        rt: &Arc<ActiveRuntime>,
+        target_room_id: RoomId,
+        media: MediaAttachment,
+        mut caption: Option<MessageBody>,
+        fallback_mime: &str,
+        is_voice_note: bool,
+    ) -> DomainResult<OutboxItem> {
+        if let Some(ref mut c) = caption {
+            c.mentions = Mentions::default();
+        }
+        let local_path = self
+            .fetch_media_path_on(rt, &media.mxc_uri, MediaVariant::Original, None, None)
+            .await?;
+        self.ensure_same_runtime(rt).await?;
+        let filename = media
+            .filename
+            .filter(|f| !f.trim().is_empty())
+            .unwrap_or_else(|| "attachment".into());
+        let mime_type = media
+            .mime_type
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| fallback_mime.into());
+        self.enqueue_media_message_on(
+            rt,
+            EnqueueMediaRequest {
+                room_id: target_room_id,
+                local_path: local_path.to_string_lossy().into_owned(),
+                filename,
+                mime_type,
+                caption,
+                is_voice_note,
+                reply_to: None,
+                thread_root: None,
+            },
+        )
+        .await
     }
 
     pub async fn retry_outbox_item(&self, txn_id: Uuid) -> DomainResult<()> {
@@ -3463,6 +3760,31 @@ impl MessengerEngine {
         Ok(())
     }
 
+    /// Toggles local per-room "Mark as Unread" state (persisted in SQLite and preserved across
+    /// Sliding Sync ticks until `server-go` supports room-scoped `m.marked_unread` account data).
+    pub async fn set_room_marked_unread(
+        &self,
+        room_id: RoomId,
+        marked_unread: bool,
+    ) -> DomainResult<()> {
+        let rt = self.require_runtime().await?;
+        if rt
+            .store
+            .set_room_marked_unread(room_id, marked_unread)?
+            .is_some()
+        {
+            let active_guard = self.runtime.read().await;
+            if active_guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+                && let Ok(cached) = rt.store.list_conversations(&ChatFilter::All, false)
+            {
+                let _ = self.events.send(CoreEvent::RoomsUpdated(cached));
+            }
+        }
+        Ok(())
+    }
+
     /// Fetches (or returns cached) SSRF-safe OpenGraph / HTML metadata preview (plus pinned local
     /// thumbnail) for a public `http://` or `https://` URL. Deduplicates concurrent in-flight
     /// requests inside a detached runtime-scoped task so cancelling one UI caller never cancels
@@ -3638,33 +3960,183 @@ impl MessengerEngine {
         Ok(results)
     }
 
-    // ---- Media Pipeline (Account-Scoped LRU Cache + Authenticated Fetch) ----
+    // ---- Media Pipeline (Account-Scoped LRU Cache + Authenticated Fetch + Streaming Progress) ----
 
     pub async fn fetch_media_path(
         &self,
         mxc_uri: &str,
         variant: MediaVariant,
     ) -> DomainResult<PathBuf> {
+        self.fetch_media_path_tracked(mxc_uri, variant, None, None)
+            .await
+    }
+
+    /// Fetches media from the LRU cache or streams it from the homeserver, emitting throttled
+    /// [`CoreEvent::MediaTransferProgress`] events when `transfer_id` is supplied and allowing
+    /// live abort via [`Self::cancel_media_transfer`]. Never writes partial bytes to the cache.
+    pub async fn fetch_media_path_tracked(
+        &self,
+        mxc_uri: &str,
+        variant: MediaVariant,
+        transfer_id: Option<String>,
+        room_id: Option<RoomId>,
+    ) -> DomainResult<PathBuf> {
         let rt = self.require_runtime().await?;
+        self.fetch_media_path_on(&rt, mxc_uri, variant, transfer_id, room_id)
+            .await
+    }
+
+    async fn fetch_media_path_on(
+        &self,
+        rt: &ActiveRuntime,
+        mxc_uri: &str,
+        variant: MediaVariant,
+        transfer_id: Option<String>,
+        room_id: Option<RoomId>,
+    ) -> DomainResult<PathBuf> {
         if let Some(cached) = rt.store.get_cached_media(mxc_uri, variant)? {
+            if let Some(tid) = transfer_id {
+                let sz = std::fs::metadata(&cached).map(|m| m.len()).unwrap_or(0);
+                let _ = self.events.send(CoreEvent::MediaTransferProgress {
+                    transfer_id: tid,
+                    room_id,
+                    mxc_uri: Some(mxc_uri.to_string()),
+                    is_upload: false,
+                    bytes_transferred: sz,
+                    total_bytes: Some(sz),
+                    done: true,
+                });
+            }
             return Ok(cached);
         }
+
         let mut rt_cancel = rt.cancel_tx.subscribe();
         let mut engine_cancel = self.shutdown_tx.subscribe();
-        let (bytes, _ct) = tokio::select! {
-            res = rt.matrix.download_media(mxc_uri, variant) => res?,
-            _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
-                return Err(DomainError::Unavailable(
-                    "media download cancelled by session change".into(),
-                ));
-            }
-            _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
-                return Err(DomainError::Unavailable(
-                    "media download cancelled by shutdown".into(),
-                ));
-            }
+        if *rt_cancel.borrow() || *engine_cancel.borrow() {
+            return Err(DomainError::Unavailable(
+                "media download cancelled by session change or shutdown".into(),
+            ));
+        }
+
+        let bytes = if let Some(tid) = transfer_id {
+            let (mut user_cancel, _transfer_guard) = register_media_transfer(rt, vec![tid.clone()]);
+            let done_guard = ProgressDoneGuard::new(
+                self.events.clone(),
+                tid.clone(),
+                room_id,
+                Some(mxc_uri.to_string()),
+                false,
+                None,
+            );
+            let events_cb = self.events.clone();
+            let tid_cb = tid.clone();
+            let mxc_cb = mxc_uri.to_string();
+            let last_bytes_cb = done_guard.last_bytes.clone();
+            let last_total_cb = done_guard.last_total.clone();
+            let (bytes, _ct) = tokio::select! {
+                res = rt.matrix.download_media_with_progress(mxc_uri, variant, move |done, total| {
+                    last_bytes_cb.store(done, Ordering::Relaxed);
+                    if let Some(t) = total {
+                        last_total_cb.store(t, Ordering::Relaxed);
+                    }
+                    let _ = events_cb.send(CoreEvent::MediaTransferProgress {
+                        transfer_id: tid_cb.clone(),
+                        room_id,
+                        mxc_uri: Some(mxc_cb.clone()),
+                        is_upload: false,
+                        bytes_transferred: done,
+                        total_bytes: total,
+                        done: false,
+                    });
+                }) => res?,
+                _ = user_cancel.wait_for(|&cancelled| cancelled) => {
+                    return Err(DomainError::Unavailable("media download cancelled".into()));
+                }
+                _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                    return Err(DomainError::Unavailable(
+                        "media download cancelled by session change".into(),
+                    ));
+                }
+                _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                    return Err(DomainError::Unavailable(
+                        "media download cancelled by shutdown".into(),
+                    ));
+                }
+            };
+            let path = rt.store.put_cached_media(mxc_uri, variant, &bytes)?;
+            let sz = bytes.len() as u64;
+            done_guard.finish(sz, Some(sz));
+            return Ok(path);
+        } else {
+            let (bytes, _ct) = tokio::select! {
+                res = rt.matrix.download_media(mxc_uri, variant) => res?,
+                _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                    return Err(DomainError::Unavailable(
+                        "media download cancelled by session change".into(),
+                    ));
+                }
+                _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                    return Err(DomainError::Unavailable(
+                        "media download cancelled by shutdown".into(),
+                    ));
+                }
+            };
+            bytes
         };
         rt.store.put_cached_media(mxc_uri, variant, &bytes)
+    }
+
+    /// Cancels an active media download (by caller `transfer_id`) or media upload (by
+    /// `local_echo_id` or `txn_id` UUID string, while still pending or during `POST /upload`
+    /// before `PUT /send/{txn}` begins). Returns `Ok(true)` if an active or queued transfer was
+    /// signalled/removed, `Ok(false)` if it already finished or entered the irreversible Matrix
+    /// event send phase.
+    pub async fn cancel_media_transfer(&self, transfer_id: &str) -> DomainResult<bool> {
+        let rt = self.require_runtime().await?;
+        let cancelled_active = {
+            let guard = rt
+                .active_transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entries) = guard.get(transfer_id) {
+                for (_, tx) in entries {
+                    let _ = tx.send_replace(true);
+                }
+                !entries.is_empty()
+            } else {
+                false
+            }
+        };
+        if cancelled_active {
+            return Ok(true);
+        }
+        // Fallback: if the upload is still queued (`Pending` or `Failed`) in SQLite outbox,
+        // cancel it atomically and clean up its staged media file.
+        if let Ok(uuid) = Uuid::parse_str(transfer_id)
+            && let Some(removed) = rt.store.cancel_outbox_with_echo(uuid)?
+        {
+            if let OutboxPayload::Media { ref local_path, .. } = removed.payload {
+                rt.store.remove_staged_outbox_media(local_path);
+            }
+            let _ = self.events.send(CoreEvent::MediaTransferProgress {
+                transfer_id: transfer_id.to_string(),
+                room_id: Some(removed.room_id),
+                mxc_uri: None,
+                is_upload: true,
+                bytes_transferred: 0,
+                total_bytes: None,
+                done: true,
+            });
+            let _ = self.events.send(CoreEvent::TimelineUpdated {
+                room_id: removed.room_id,
+            });
+            let _ = self.events.send(CoreEvent::OutboxUpdated {
+                room_id: removed.room_id,
+            });
+            self.outbox_notify.notify_one();
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     // ---- DM & Group Conversation Management ----
@@ -6187,12 +6659,16 @@ fn parse_retry_after_hint_ms(msg: &str) -> Option<u64> {
     Some(secs.saturating_mul(1000).min(30_000))
 }
 
-struct OutboxDispatchError {
-    error: DomainError,
-    /// Only `true` for Matrix `PUT .../{txn_id}` send phases where retrying with the exact
-    /// same `txn_id` is idempotent. Non-idempotent `POST /_matrix/media/v3/upload` failures
-    /// MUST NEVER be auto-retried.
-    idempotent_retryable: bool,
+enum OutboxDispatchFailure {
+    /// User explicitly cancelled a media upload before `PUT /send/{txn}` began.
+    Cancelled,
+    Error {
+        error: DomainError,
+        /// Only `true` for Matrix `PUT .../{txn_id}` send phases where retrying with the exact
+        /// same `txn_id` is idempotent. Non-idempotent `POST /_matrix/media/v3/upload` failures
+        /// MUST NEVER be auto-retried.
+        idempotent_retryable: bool,
+    },
 }
 
 async fn wait_until_retry_at(next_retry_at_ms: Option<i64>) {
@@ -6225,6 +6701,24 @@ async fn drain_outbox_once(
         if blocked_rooms.contains(&item.room_id) {
             continue;
         }
+        // Register upload cancellation BEFORE claiming the outbox row so there is zero race
+        // window between `claim_outbox_item` (transitioning `Pending` -> `Sending`) and starting
+        // `POST /_matrix/media/v3/upload`.
+        let upload_cancel = if matches!(
+            item.payload,
+            OutboxPayload::Media {
+                uploaded_mxc: None,
+                ..
+            }
+        ) {
+            Some(register_media_transfer(
+                rt,
+                vec![item.local_echo_id.0.to_string(), item.txn_id.to_string()],
+            ))
+        } else {
+            None
+        };
+
         let claim_attempt = match rt.store.claim_outbox_item(item.txn_id) {
             Ok(Some(attempt)) => attempt,
             Ok(None) => continue,
@@ -6234,7 +6728,8 @@ async fn drain_outbox_once(
             }
         };
 
-        let result = dispatch_outbox_item(rt, &mut item, claim_attempt).await;
+        let result =
+            dispatch_outbox_item(rt, &mut item, claim_attempt, events, upload_cancel).await;
         match result {
             Ok((confirmed_id, confirmed_content)) => {
                 if let Some(content) = confirmed_content {
@@ -6287,10 +6782,33 @@ async fn drain_outbox_once(
                     rt.store.remove_staged_outbox_media(local_path);
                 }
             }
-            Err(dispatch_err) => {
-                if dispatch_err.idempotent_retryable
+            Err(OutboxDispatchFailure::Cancelled) => {
+                match rt
+                    .store
+                    .cancel_sending_upload_with_echo(item.txn_id, claim_attempt)
+                {
+                    Ok(Some(removed)) => {
+                        if let OutboxPayload::Media { ref local_path, .. } = removed.payload {
+                            rt.store.remove_staged_outbox_media(local_path);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(store_err) => {
+                        warn!(
+                            txn_id = %item.txn_id,
+                            error = %store_err,
+                            "failed to remove cancelled upload from outbox"
+                        );
+                    }
+                }
+            }
+            Err(OutboxDispatchFailure::Error {
+                error,
+                idempotent_retryable,
+            }) => {
+                if idempotent_retryable
                     && let Some(delay_ms) = transient_outbox_retry_delay_ms(
-                        &dispatch_err.error,
+                        &error,
                         retry_count as usize,
                         retry_backoffs_ms,
                     )
@@ -6301,14 +6819,14 @@ async fn drain_outbox_once(
                         retry = retry_count + 1,
                         max_retries = retry_backoffs_ms.len(),
                         delay_ms,
-                        error = %dispatch_err.error,
+                        error = %error,
                         "transient outbox send error; scheduling non-blocking retry with same idempotent txn_id"
                     );
                     match rt.store.schedule_outbox_retry(
                         item.txn_id,
                         claim_attempt,
                         retry_at_ms,
-                        &dispatch_err.error.to_string(),
+                        &error.to_string(),
                     ) {
                         Ok(true) => {
                             blocked_rooms.insert(item.room_id);
@@ -6332,17 +6850,17 @@ async fn drain_outbox_once(
                     }
                 }
 
-                warn!(txn_id = %item.txn_id, error = %dispatch_err.error, "outbox send failed");
+                warn!(txn_id = %item.txn_id, error = %error, "outbox send failed");
                 if let Err(store_err) = rt.store.mark_outbox_failed_with_echo(
                     item.txn_id,
                     claim_attempt,
                     item.local_echo_id,
-                    &dispatch_err.error.to_string(),
+                    &error.to_string(),
                 ) {
                     warn!(txn_id = %item.txn_id, error = %store_err, "failed to persist outbox failure");
                 }
                 let _ = events.send(CoreEvent::Error {
-                    message: format!("Failed to send message: {}", dispatch_err.error),
+                    message: format!("Failed to send message: {}", error),
                 });
             }
         }
@@ -6362,12 +6880,14 @@ async fn dispatch_outbox_item(
     rt: &ActiveRuntime,
     item: &mut OutboxItem,
     claim_attempt: u32,
-) -> Result<(MessageId, Option<MessageContent>), OutboxDispatchError> {
-    let retryable = |error: DomainError| OutboxDispatchError {
+    events: &broadcast::Sender<CoreEvent>,
+    mut upload_cancel: Option<(watch::Receiver<bool>, TransferCancelGuard)>,
+) -> Result<(MessageId, Option<MessageContent>), OutboxDispatchFailure> {
+    let retryable = |error: DomainError| OutboxDispatchFailure::Error {
         error,
         idempotent_retryable: true,
     };
-    let non_retryable = |error: DomainError| OutboxDispatchError {
+    let non_retryable = |error: DomainError| OutboxDispatchFailure::Error {
         error,
         idempotent_retryable: false,
     };
@@ -6434,21 +6954,93 @@ async fn dispatch_outbox_item(
             uploaded_size,
         } => {
             let (mxc_uri, size) = match (uploaded_mxc.as_ref(), uploaded_size.as_ref()) {
-                (Some(uri), Some(sz)) => (uri.clone(), *sz),
+                (Some(uri), Some(sz)) => {
+                    drop(upload_cancel.take());
+                    (uri.clone(), *sz)
+                }
                 _ => {
+                    let transfer_id = item.local_echo_id.0.to_string();
+                    let room_id = item.room_id;
+                    let done_guard = ProgressDoneGuard::new(
+                        events.clone(),
+                        transfer_id.clone(),
+                        Some(room_id),
+                        None,
+                        true,
+                        None,
+                    );
+                    if let Some((ref cancel_rx, _)) = upload_cancel
+                        && *cancel_rx.borrow()
+                    {
+                        return Err(OutboxDispatchFailure::Cancelled);
+                    }
                     let bytes = tokio::fs::read(local_path.as_str()).await.map_err(|e| {
                         non_retryable(DomainError::Storage(format!(
                             "read upload file {local_path}: {e}"
                         )))
                     })?;
                     let sz = bytes.len() as u64;
+                    done_guard.last_total.store(sz, Ordering::Relaxed);
+                    let _ = events.send(CoreEvent::MediaTransferProgress {
+                        transfer_id: transfer_id.clone(),
+                        room_id: Some(room_id),
+                        mxc_uri: None,
+                        is_upload: true,
+                        bytes_transferred: 0,
+                        total_bytes: Some(sz),
+                        done: false,
+                    });
+                    if let Some((ref cancel_rx, _)) = upload_cancel
+                        && *cancel_rx.borrow()
+                    {
+                        return Err(OutboxDispatchFailure::Cancelled);
+                    }
+                    let events_cb = events.clone();
+                    let tid_cb = transfer_id.clone();
+                    let last_bytes_cb = done_guard.last_bytes.clone();
+                    let upload_fut = rt.matrix.upload_media_with_progress(
+                        filename,
+                        mime_type,
+                        bytes,
+                        Arc::new(move |sent, total| {
+                            last_bytes_cb.store(sent, Ordering::Relaxed);
+                            let _ = events_cb.send(CoreEvent::MediaTransferProgress {
+                                transfer_id: tid_cb.clone(),
+                                room_id: Some(room_id),
+                                mxc_uri: None,
+                                is_upload: true,
+                                bytes_transferred: sent,
+                                total_bytes: Some(total),
+                                done: false,
+                            });
+                        }),
+                    );
                     // `POST /_matrix/media/v3/upload` is NOT idempotent: never auto-retry
                     // upload failures (only the subsequent `txn_id`-protected send retries).
-                    let uri = rt
-                        .matrix
-                        .upload_media(filename, mime_type, bytes)
-                        .await
-                        .map_err(non_retryable)?;
+                    let uri = if let Some((ref mut cancel_rx, _)) = upload_cancel {
+                        tokio::select! {
+                            res = upload_fut => res.map_err(non_retryable)?,
+                            _ = cancel_rx.wait_for(|&cancelled| cancelled) => {
+                                return Err(OutboxDispatchFailure::Cancelled);
+                            }
+                        }
+                    } else {
+                        upload_fut.await.map_err(non_retryable)?
+                    };
+                    // Final cancel check BEFORE crossing into the irreversible `PUT /send/{txn}`
+                    // phase: if the user pressed Cancel right as the last upload byte completed,
+                    // abort cleanly without sending the Matrix event.
+                    if let Some((ref cancel_rx, _)) = upload_cancel
+                        && *cancel_rx.borrow()
+                    {
+                        return Err(OutboxDispatchFailure::Cancelled);
+                    }
+                    // Drop the cancellation registration BEFORE persisting `uploaded_mxc` and
+                    // entering `PUT /send/{txn}` so subsequent `cancel_media_transfer` returns
+                    // `Ok(false)` instead of racing an in-flight Matrix event send.
+                    drop(upload_cancel.take());
+                    done_guard.finish(sz, Some(sz));
+
                     let persisted_payload = OutboxPayload::Media {
                         local_path: local_path.clone(),
                         filename: filename.clone(),
@@ -7805,6 +8397,7 @@ mod tests {
                 is_pinned: false,
                 is_muted: false,
                 is_archived: false,
+                is_marked_unread: false,
                 draft_text: None,
                 peer_presence: None,
                 fully_read_event_id: None,
@@ -8030,6 +8623,7 @@ mod tests {
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -8109,6 +8703,7 @@ mod tests {
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,

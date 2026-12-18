@@ -613,6 +613,7 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -1241,6 +1242,7 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -8839,6 +8841,7 @@ async fn reconcile_preserves_concurrent_dirty_room_and_target_revisions() {
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -9468,6 +9471,7 @@ async fn stale_reconcile_cannot_clear_or_overwrite_rejoined_room_membership_gene
         is_pinned: false,
         is_muted: false,
         is_archived: false,
+        is_marked_unread: false,
         draft_text: None,
         peer_presence: None,
         fully_read_event_id: None,
@@ -9689,6 +9693,7 @@ async fn overlapping_reconcile_pending_rooms_passes_are_serialized() {
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -10007,6 +10012,7 @@ async fn pre_redaction_messages_response_cannot_restore_redacted_preview_or_body
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -10150,6 +10156,7 @@ async fn late_forbidden_cannot_erase_newer_dirty_target_in_same_membership_gener
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -10323,6 +10330,7 @@ async fn manual_reconcile_cancels_on_same_actor_relogin_and_cannot_commit_stale_
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -10778,6 +10786,7 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -11468,6 +11477,7 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -11952,6 +11962,7 @@ async fn stale_background_reconcile_does_not_overwrite_newer_reaction_toggle_agg
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -12191,6 +12202,7 @@ async fn stalled_reaction_toggle_refresh_does_not_overwrite_newer_reconciliation
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -12432,6 +12444,7 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -12597,6 +12610,7 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -12857,6 +12871,7 @@ async fn reconcile_resolves_non_message_reaction_fully_read_marker_timestamp_via
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: Some(rxn_marker_id),
@@ -13108,6 +13123,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         is_pinned: false,
         is_muted: false,
         is_archived: false,
+        is_marked_unread: false,
         draft_text: None,
         peer_presence: None,
         fully_read_event_id: marker,
@@ -13243,6 +13259,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         is_pinned: false,
         is_muted: false,
         is_archived: false,
+        is_marked_unread: false,
         draft_text: None,
         peer_presence: None,
         fully_read_event_id: None,
@@ -13447,6 +13464,7 @@ async fn dual_503_reconciler_and_recheck_workers_respect_backoff() {
         is_pinned: false,
         is_muted: false,
         is_archived: false,
+        is_marked_unread: false,
         draft_text: None,
         peer_presence: None,
         fully_read_event_id: Some(ev_a),
@@ -13833,6 +13851,7 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -14115,6 +14134,7 @@ async fn failing_replace_lookup_does_not_block_timeline_commit_and_retries_out_o
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -14304,6 +14324,7 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -14546,6 +14567,7 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -16939,6 +16961,7 @@ async fn edit_message_updates_cache_and_list_message_reactions_hydrates_profiles
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -17695,6 +17718,7 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -17729,6 +17753,7 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -18058,6 +18083,7 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
             is_pinned: false,
             is_muted: false,
             is_archived: false,
+            is_marked_unread: false,
             draft_text: None,
             peer_presence: None,
             fully_read_event_id: None,
@@ -18171,6 +18197,821 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
     assert!(
         join_res.is_err(),
         "join_call serialized after leave_room must fail cleanly, got {join_res:?}"
+    );
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn wp_m3b_media_transfer_progress_and_cancellation() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server_name = "alkem.io".to_string();
+    let actor_id = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+
+    let slow_upload_entered = Arc::new(tokio::sync::Notify::new());
+    let slow_upload_release = Arc::new(tokio::sync::Notify::new());
+    let slow_download_release = Arc::new(tokio::sync::Notify::new());
+    let send_hits = Arc::new(AtomicUsize::new(0));
+    let fast_payload: Arc<Vec<u8>> = Arc::new((0..(160 * 1024)).map(|i| (i % 251) as u8).collect());
+
+    let slow_dl_id = Uuid::new_v4();
+    let fast_dl_id = Uuid::new_v4();
+    let slow_dl_mxc = format!("mxc://alkem.io/{slow_dl_id}");
+    let fast_dl_mxc = format!("mxc://alkem.io/{fast_dl_id}");
+    let slow_dl_path = format!("/_matrix/client/v1/media/download/alkem.io/{slow_dl_id}");
+    let fast_dl_path = format!("/_matrix/client/v1/media/download/alkem.io/{fast_dl_id}");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+    let slow_up_in = slow_upload_entered.clone();
+    let slow_up_rel = slow_upload_release.clone();
+    let slow_dl_rel = slow_download_release.clone();
+    let send_hits_s = send_hits.clone();
+    let fast_payload_s = fast_payload.clone();
+    let slow_dl_path_s = slow_dl_path.clone();
+    let fast_dl_path_s = fast_dl_path.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let slow_up_in = slow_up_in.clone();
+            let slow_up_rel = slow_up_rel.clone();
+            let slow_dl_rel = slow_dl_rel.clone();
+            let send_hits = send_hits_s.clone();
+            let fast_payload = fast_payload_s.clone();
+            let slow_dl_path = slow_dl_path_s.clone();
+            let fast_dl_path = fast_dl_path_s.clone();
+            tokio::spawn(async move {
+                // Read HTTP headers first (headers always fit within 16 KiB).
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+
+                // Drain request body if Content-Length is set.
+                let mut body_received = raw.len().saturating_sub(header_end);
+                while body_received < content_len {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body_received += n;
+                }
+
+                if path.starts_with("/_matrix/media/v3/upload") && path.contains("stall.bin") {
+                    slow_up_in.notify_one();
+                    slow_up_rel.notified().await;
+                    let resp_body = r#"{"content_uri":"mxc://alkem.io/never-used"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.starts_with("/_matrix/media/v3/upload") {
+                    let resp_body = r#"{"content_uri":"mxc://alkem.io/uploaded-fast"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.contains("/send/m.room.message/") {
+                    send_hits.fetch_add(1, Ordering::SeqCst);
+                    let ev = format!("${}", Uuid::new_v4());
+                    let resp_body = format!(r#"{{"event_id":"{ev}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path == slow_dl_path {
+                    let total = 128 * 1024;
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let first_chunk = vec![0xABu8; 40 * 1024];
+                    let _ = socket.write_all(&first_chunk).await;
+                    let _ = socket.flush().await;
+                    slow_dl_rel.notified().await;
+                    let rest = vec![0xCDu8; total - first_chunk.len()];
+                    let _ = socket.write_all(&rest).await;
+                } else if path == fast_dl_path {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        fast_payload.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(&fast_payload).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id,
+            matrix_user_id: codec.format_user(actor_id),
+            device_id: DeviceId("DEV-M3B".into()),
+            access_token: "tok-m3b".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        actor_id,
+    );
+    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+    store
+        .upsert_room(&alkemio_domain::RoomSummary {
+            id: room_id,
+            matrix_room_id: codec.format_room(room_id),
+            kind: alkemio_domain::RoomKind::Direct,
+            title: "Media Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "MR".into(),
+            avatar_color_index: 0,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        })
+        .unwrap();
+
+    let mut events_rx = engine.subscribe();
+
+    // 1. Active upload cancel during `POST /upload` aborts BEFORE `PUT /send/{txn}` and cleans up
+    //    the outbox row, local echo, and staged media file on disk.
+    let stall_file = dir.path().join("stall.bin");
+    std::fs::write(&stall_file, vec![0x55u8; 96 * 1024]).unwrap();
+    let stalled_item = engine
+        .enqueue_media_message(EnqueueMediaRequest {
+            room_id,
+            local_path: stall_file.to_string_lossy().into_owned(),
+            filename: "stall.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            caption: None,
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: None,
+        })
+        .await
+        .unwrap();
+    let staged_path = match &stalled_item.payload {
+        alkemio_domain::OutboxPayload::Media { local_path, .. } => local_path.clone(),
+        other => panic!("expected media payload, got {other:?}"),
+    };
+    assert!(std::path::Path::new(&staged_path).is_file());
+
+    slow_upload_entered.notified().await;
+    let cancel_tid = stalled_item.local_echo_id.0.to_string();
+    assert!(
+        engine.cancel_media_transfer(&cancel_tid).await.unwrap(),
+        "cancelling active upload must return true"
+    );
+
+    // Wait for terminal `MediaTransferProgress { done: true }` + outbox removal.
+    let mut saw_cancel_done = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events_rx.recv()).await
+            && let CoreEvent::MediaTransferProgress {
+                transfer_id,
+                is_upload: true,
+                done: true,
+                ..
+            } = ev
+            && transfer_id == cancel_tid
+        {
+            saw_cancel_done = true;
+            break;
+        }
+    }
+    assert!(
+        saw_cancel_done,
+        "expected terminal done:true event on upload cancel"
+    );
+
+    // Allow outbox loop to finish `cancel_sending_upload_with_echo` + staged file cleanup.
+    for _ in 0..40 {
+        if store.list_outbox_for_room(room_id).unwrap().is_empty()
+            && !std::path::Path::new(&staged_path).exists()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(store.list_outbox_for_room(room_id).unwrap().is_empty());
+    assert!(
+        engine
+            .cached_timeline(room_id, None, 20)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !std::path::Path::new(&staged_path).exists(),
+        "staged file must be deleted on upload cancel"
+    );
+    assert_eq!(
+        send_hits.load(Ordering::SeqCst),
+        0,
+        "cancelled upload must never invoke PUT /send"
+    );
+    slow_upload_release.notify_one();
+
+    // 2. Non-cancelled 160 KiB media upload emits streaming progress and promotes to Sent.
+    let fast_file = dir.path().join("fast.bin");
+    std::fs::write(&fast_file, &*fast_payload).unwrap();
+    let fast_item = engine
+        .enqueue_media_message(EnqueueMediaRequest {
+            room_id,
+            local_path: fast_file.to_string_lossy().into_owned(),
+            filename: "fast.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            caption: None,
+            is_voice_note: false,
+            reply_to: None,
+            thread_root: None,
+        })
+        .await
+        .unwrap();
+    let fast_tid = fast_item.local_echo_id.0.to_string();
+    let mut upload_ticks = Vec::new();
+    let mut saw_upload_done = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events_rx.recv()).await
+            && let CoreEvent::MediaTransferProgress {
+                transfer_id,
+                is_upload: true,
+                bytes_transferred,
+                total_bytes,
+                done,
+                ..
+            } = ev
+            && transfer_id == fast_tid
+        {
+            upload_ticks.push((bytes_transferred, total_bytes, done));
+            if done {
+                saw_upload_done = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_upload_done,
+        "expected upload done:true event: {upload_ticks:?}"
+    );
+    assert!(
+        upload_ticks
+            .iter()
+            .any(|(b, t, d)| *b > 0 && *t == Some(fast_payload.len() as u64) && !*d),
+        "expected intermediate upload progress ticks: {upload_ticks:?}"
+    );
+    for _ in 0..40 {
+        if send_hits.load(Ordering::SeqCst) == 1
+            && store.list_outbox_for_room(room_id).unwrap().is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(send_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Active download cancel aborts mid-stream, emits done:true, and NEVER writes partial bytes
+    //    to `media_cache`.
+    let slow_dl_tid = "dl-slow-1".to_string();
+    let eng_dl = engine.clone();
+    let tid_clone = slow_dl_tid.clone();
+    let slow_mxc_clone = slow_dl_mxc.clone();
+    let slow_dl_task = tokio::spawn(async move {
+        eng_dl
+            .fetch_media_path_tracked(
+                &slow_mxc_clone,
+                alkemio_domain::MediaVariant::Original,
+                Some(tid_clone),
+                Some(room_id),
+            )
+            .await
+    });
+
+    // Wait for first non-zero download progress tick (after 40 KiB chunk arrives).
+    let mut saw_partial_dl = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events_rx.recv()).await
+            && let CoreEvent::MediaTransferProgress {
+                transfer_id,
+                is_upload: false,
+                bytes_transferred,
+                done: false,
+                ..
+            } = ev
+            && transfer_id == slow_dl_tid
+            && bytes_transferred >= 32 * 1024
+        {
+            saw_partial_dl = true;
+            break;
+        }
+    }
+    assert!(
+        saw_partial_dl,
+        "expected intermediate download progress tick"
+    );
+    assert!(engine.cancel_media_transfer(&slow_dl_tid).await.unwrap());
+    let dl_err = slow_dl_task.await.unwrap();
+    assert!(
+        matches!(dl_err, Err(alkemio_domain::DomainError::Unavailable(_))),
+        "cancelled download must return Unavailable, got {dl_err:?}"
+    );
+    assert_eq!(
+        store
+            .get_cached_media(&slow_dl_mxc, alkemio_domain::MediaVariant::Original)
+            .unwrap(),
+        None,
+        "cancelled download must never write partial bytes to media_cache"
+    );
+    slow_download_release.notify_one();
+
+    // 4. Completed tracked download emits progress + done:true and caches exact bytes.
+    let fast_dl_tid = "dl-fast-1".to_string();
+    let cached_path = engine
+        .fetch_media_path_tracked(
+            &fast_dl_mxc,
+            alkemio_domain::MediaVariant::Original,
+            Some(fast_dl_tid.clone()),
+            Some(room_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&cached_path).unwrap(), *fast_payload);
+
+    let mut saw_fast_dl_done = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let CoreEvent::MediaTransferProgress {
+            transfer_id,
+            is_upload: false,
+            bytes_transferred,
+            total_bytes,
+            done: true,
+            ..
+        } = ev
+            && transfer_id == fast_dl_tid
+        {
+            assert_eq!(bytes_transferred, fast_payload.len() as u64);
+            assert_eq!(total_bytes, Some(fast_payload.len() as u64));
+            saw_fast_dl_done = true;
+        }
+    }
+    assert!(saw_fast_dl_done, "expected download done:true event");
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn wp_m3b_forward_message_thread_drafts_and_mark_unread() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server_name = "alkem.io".to_string();
+    let actor_id = ActorId(Uuid::new_v4());
+    let peer_id = ActorId(Uuid::new_v4());
+    let room_a = RoomId(Uuid::new_v4());
+    let room_b = RoomId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+
+    let sent_bodies: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let img_bytes: Arc<Vec<u8>> = Arc::new(b"\x89PNG\r\n\x1a\nfake-png-payload".to_vec());
+    let src_img_id = Uuid::new_v4();
+    let reupload_img_id = Uuid::new_v4();
+    let src_img_mxc = format!("mxc://alkem.io/{src_img_id}");
+    let reupload_img_mxc = format!("mxc://alkem.io/{reupload_img_id}");
+    let src_img_path = format!("/_matrix/client/v1/media/download/alkem.io/{src_img_id}");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+    let sent_bodies_s = sent_bodies.clone();
+    let img_bytes_s = img_bytes.clone();
+    let src_img_path_s = src_img_path.clone();
+    let reupload_img_mxc_s = reupload_img_mxc.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let sent_bodies = sent_bodies_s.clone();
+            let img_bytes = img_bytes_s.clone();
+            let src_img_path = src_img_path_s.clone();
+            let reupload_img_mxc = reupload_img_mxc_s.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let content_len: usize = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len().saturating_sub(header_end) < content_len {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let req_body = String::from_utf8_lossy(&raw[header_end..]).to_string();
+
+                if path == src_img_path {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        img_bytes.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(&img_bytes).await;
+                } else if path.starts_with("/_matrix/media/v3/upload") {
+                    let resp_body = format!(r#"{{"content_uri":"{reupload_img_mxc}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.contains("/send/m.room.message/") {
+                    sent_bodies.lock().unwrap().push((path, req_body));
+                    let ev = format!("${}", Uuid::new_v4());
+                    let resp_body = format!(r#"{{"event_id":"{ev}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.contains("/account_data/m.fully_read") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id,
+            matrix_user_id: codec.format_user(actor_id),
+            device_id: DeviceId("DEV-FWD".into()),
+            access_token: "tok-fwd".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        actor_id,
+    );
+    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+    let make_room =
+        |id: RoomId, title: &str, last_id: Option<MessageId>| alkemio_domain::RoomSummary {
+            id,
+            matrix_room_id: codec.format_room(id),
+            kind: alkemio_domain::RoomKind::Group,
+            title: title.into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "R".into(),
+            avatar_color_index: 0,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: last_id,
+            last_message_preview: None,
+            last_message_ts_ms: Some(1_000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+
+    let text_msg_id = MessageId(Uuid::new_v4());
+    let img_msg_id = MessageId(Uuid::new_v4());
+    let redacted_msg_id = MessageId(Uuid::new_v4());
+    let room_b_tail = MessageId(Uuid::new_v4());
+    store
+        .upsert_room(&make_room(room_a, "Source Room", Some(img_msg_id)))
+        .unwrap();
+    store
+        .upsert_room(&make_room(room_b, "Target Room", Some(room_b_tail)))
+        .unwrap();
+
+    // Seed sent messages in room_a.
+    let mk_item = |id: MessageId, ts: i64, content: alkemio_domain::MessageContent| {
+        alkemio_domain::TimelineItem {
+            id,
+            matrix_event_id: codec.format_event(id),
+            room_id: room_a,
+            sender_id: peer_id,
+            sender_name: Some("Alice".into()),
+            sender_avatar_mxc: None,
+            sender_avatar_monogram: "A".into(),
+            sender_avatar_color_index: 1,
+            timestamp_ms: ts,
+            content,
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: vec![],
+            send_state: alkemio_domain::SendState::Sent,
+        }
+    };
+    for msg in [
+        mk_item(
+            text_msg_id,
+            1_000,
+            alkemio_domain::MessageContent::Text(MessageBody {
+                plain: "Hello @peer **bold**".into(),
+                html: Some("Hello @peer <strong>bold</strong>".into()),
+                mentions: Mentions {
+                    user_ids: vec![peer_id],
+                    room: true,
+                },
+            }),
+        ),
+        mk_item(
+            img_msg_id,
+            2_000,
+            alkemio_domain::MessageContent::Image {
+                caption: Some(MessageBody {
+                    plain: "Look at this".into(),
+                    html: None,
+                    mentions: Mentions {
+                        user_ids: vec![peer_id],
+                        room: false,
+                    },
+                }),
+                media: alkemio_domain::MediaAttachment {
+                    mxc_uri: src_img_mxc.clone(),
+                    filename: Some("photo.png".into()),
+                    mime_type: Some("image/png".into()),
+                    size_bytes: Some(img_bytes.len() as u64),
+                    width: None,
+                    height: None,
+                    duration_ms: None,
+                    thumbnail_mxc_uri: None,
+                },
+            },
+        ),
+        mk_item(
+            redacted_msg_id,
+            3_000,
+            alkemio_domain::MessageContent::Redacted,
+        ),
+    ] {
+        store.upsert_message(&msg).unwrap();
+    }
+
+    // Save main draft in room_b & thread draft in room_a.
+    engine
+        .save_draft(&alkemio_domain::Draft {
+            room_id: room_b,
+            text: "Keep my room B draft".into(),
+            reply_to_message_id: None,
+            thread_root_id: None,
+            editing_message_id: None,
+            updated_at_ms: 1_000,
+        })
+        .unwrap();
+    engine
+        .save_thread_draft(room_a, text_msg_id, "WIP thread reply")
+        .unwrap();
+    assert_eq!(
+        engine
+            .get_thread_draft(room_a, text_msg_id)
+            .unwrap()
+            .as_deref(),
+        Some("WIP thread reply")
+    );
+
+    // 1. Forward text + image to room_b; reject redacted message.
+    engine
+        .forward_message(room_a, text_msg_id, room_b)
+        .await
+        .unwrap();
+    engine
+        .forward_message(room_a, img_msg_id, room_b)
+        .await
+        .unwrap();
+    assert!(matches!(
+        engine
+            .forward_message(room_a, redacted_msg_id, room_b)
+            .await,
+        Err(alkemio_domain::DomainError::InvalidConfig(_))
+    ));
+
+    // Wait for both forwarded messages to dispatch via outbox.
+    for _ in 0..60 {
+        if sent_bodies.lock().unwrap().len() >= 2
+            && store.list_outbox_for_room(room_b).unwrap().is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let bodies = sent_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "expected text + image forwarded to room_b");
+    let fwd_text: serde_json::Value = serde_json::from_str(&bodies[0].1).unwrap();
+    assert_eq!(fwd_text["msgtype"], "m.text");
+    assert_eq!(fwd_text["body"], "Hello @peer **bold**");
+    assert_eq!(
+        fwd_text["formatted_body"],
+        "Hello @peer <strong>bold</strong>"
+    );
+    assert!(
+        fwd_text.get("m.mentions").is_none(),
+        "forwarded message must strip mentions: {fwd_text}"
+    );
+    let fwd_img: serde_json::Value = serde_json::from_str(&bodies[1].1).unwrap();
+    assert_eq!(fwd_img["msgtype"], "m.image");
+    assert_eq!(fwd_img["url"], reupload_img_mxc);
+    assert_eq!(fwd_img["body"], "Look at this");
+    assert!(
+        fwd_img.get("m.mentions").is_none(),
+        "forwarded media caption must strip mentions: {fwd_img}"
+    );
+
+    // Target room's main draft MUST remain untouched after forwarding!
+    assert_eq!(
+        engine.get_draft(room_b).unwrap().map(|d| d.text).as_deref(),
+        Some("Keep my room B draft")
+    );
+
+    // 2. Sending a thread reply clears ONLY that thread's draft.
+    engine
+        .enqueue_text_message(
+            room_a,
+            MessageBody {
+                plain: "Actual thread reply".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            Some(text_msg_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(engine.get_thread_draft(room_a, text_msg_id).unwrap(), None);
+
+    // 3. Mark chat as unread -> appears in ChatFilter::Unread -> auto-clears on mark_read.
+    engine.set_room_marked_unread(room_b, true).await.unwrap();
+    let unread = engine
+        .cached_conversations(&alkemio_domain::ChatFilter::Unread, false)
+        .unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].id, room_b);
+    assert!(unread[0].is_marked_unread);
+
+    engine
+        .mark_read(room_b, room_b_tail, false, None)
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .cached_conversations(&alkemio_domain::ChatFilter::Unread, false)
+            .unwrap()
+            .is_empty()
     );
 
     engine.shutdown().await.unwrap();

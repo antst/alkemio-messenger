@@ -1813,3 +1813,102 @@ async fn room_moderation_name_avatar_and_banned_members_contracts() {
     let av_clear_body: Value = serde_json::from_str(&reqs[2].body).unwrap();
     assert_eq!(av_clear_body, json!({ "url": "" }));
 }
+
+#[tokio::test]
+async fn media_streaming_upload_and_download_progress_contract() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let payload: Vec<u8> = (0..(160 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
+    let payload_for_srv = payload.clone();
+    let media_id = Uuid::new_v4();
+    let expected_mxc = format!("mxc://alkem.io/{media_id}");
+    let expected_dl_path = format!("/_matrix/client/v1/media/download/alkem.io/{media_id}");
+    let mxc_for_srv = expected_mxc.clone();
+    let dl_path_for_srv = expected_dl_path.clone();
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.method == "POST" && req.path.starts_with("/_matrix/media/v3/upload") {
+            assert_eq!(req.auth.as_deref(), Some("Bearer tok-stream"));
+            assert_eq!(req.body.len(), payload_for_srv.len());
+            (
+                200,
+                "application/json",
+                format!(r#"{{"content_uri":"{mxc_for_srv}"}}"#).into_bytes(),
+            )
+        } else if req.method == "GET" && req.path == dl_path_for_srv {
+            assert_eq!(req.auth.as_deref(), Some("Bearer tok-stream"));
+            assert!(!req.path.contains("access_token"));
+            (200, "application/octet-stream", payload_for_srv.clone())
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-stream".into())),
+    );
+    let media = alkemio_matrix::media::MediaOps {
+        http: &http,
+        codec: &codec,
+    };
+
+    let upload_ticks = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    let ticks_clone = upload_ticks.clone();
+    let uri = media
+        .upload_with_progress(
+            "clip.bin",
+            "application/octet-stream",
+            payload.clone(),
+            Arc::new(move |sent, total| {
+                ticks_clone.lock().unwrap().push((sent, total));
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uri, expected_mxc);
+
+    {
+        let u_ticks = upload_ticks.lock().unwrap();
+        assert!(
+            u_ticks.len() >= 3,
+            "expected multiple 64 KiB upload chunks: {:?}",
+            *u_ticks
+        );
+        assert_eq!(u_ticks.first().copied(), Some((0, payload.len() as u64)));
+        assert_eq!(
+            u_ticks.last().copied(),
+            Some((payload.len() as u64, payload.len() as u64))
+        );
+        for w in u_ticks.windows(2) {
+            assert!(w[1].0 >= w[0].0 && w[1].1 == payload.len() as u64);
+        }
+    }
+
+    let mut dl_ticks = Vec::<(u64, Option<u64>)>::new();
+    let (downloaded, ct) = media
+        .download_with_progress(&uri, MediaVariant::Original, |done, total| {
+            dl_ticks.push((done, total));
+        })
+        .await
+        .unwrap();
+    assert_eq!(downloaded, payload);
+    assert_eq!(ct.as_deref(), Some("application/octet-stream"));
+    assert!(
+        dl_ticks.len() >= 2,
+        "expected download progress ticks: {:?}",
+        dl_ticks
+    );
+    assert_eq!(
+        dl_ticks.first().copied(),
+        Some((0, Some(payload.len() as u64)))
+    );
+    assert_eq!(
+        dl_ticks.last().copied(),
+        Some((payload.len() as u64, Some(payload.len() as u64)))
+    );
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+}

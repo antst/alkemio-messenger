@@ -1247,6 +1247,7 @@ impl MatrixAdapter {
                 is_pinned: room.is_favourite(),
                 is_muted: false,
                 is_archived: room.is_low_priority(),
+                is_marked_unread: false,
                 draft_text: None,
                 peer_presence: None,
                 fully_read_event_id,
@@ -1695,12 +1696,35 @@ impl MatrixAdapter {
         self.media().upload(filename, content_type, bytes).await
     }
 
+    pub async fn upload_media_with_progress(
+        &self,
+        filename: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+        on_progress: std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> DomainResult<String> {
+        self.media()
+            .upload_with_progress(filename, content_type, bytes, on_progress)
+            .await
+    }
+
     pub async fn download_media(
         &self,
         mxc_uri: &str,
         variant: MediaVariant,
     ) -> DomainResult<(Vec<u8>, Option<String>)> {
         self.media().download(mxc_uri, variant).await
+    }
+
+    pub async fn download_media_with_progress(
+        &self,
+        mxc_uri: &str,
+        variant: MediaVariant,
+        on_progress: impl FnMut(u64, Option<u64>) + Send,
+    ) -> DomainResult<(Vec<u8>, Option<String>)> {
+        self.media()
+            .download_with_progress(mxc_uri, variant, on_progress)
+            .await
     }
 
     pub async fn search_messages(

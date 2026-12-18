@@ -73,6 +73,10 @@ pub struct RoomSummary {
     pub is_pinned: bool,
     pub is_muted: bool,
     pub is_archived: bool,
+    /// Local user-initiated "Mark as Unread" badge (persisted in `alkemio-store` until
+    /// `alkem-io/server-go` supports room-scoped `m.marked_unread` account data).
+    #[serde(default)]
+    pub is_marked_unread: bool,
     pub draft_text: Option<String>,
     pub peer_presence: Option<PresenceState>,
     /// My own `m.fully_read` marker event ID (drives Telegram-exact "Unread Messages" divider

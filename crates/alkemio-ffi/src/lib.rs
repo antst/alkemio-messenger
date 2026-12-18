@@ -201,6 +201,15 @@ pub enum FfiCoreEvent {
         notification_event_id: Option<String>,
         call_id: String,
     },
+    MediaTransferProgress {
+        transfer_id: String,
+        room_id: Option<String>,
+        mxc_uri: Option<String>,
+        is_upload: bool,
+        bytes_transferred: u64,
+        total_bytes: Option<u64>,
+        done: bool,
+    },
     Error {
         message: String,
     },
@@ -932,6 +941,7 @@ pub struct FfiRoomSummary {
     pub is_pinned: bool,
     pub is_muted: bool,
     pub is_archived: bool,
+    pub is_marked_unread: bool,
     pub draft_text: Option<String>,
     pub fully_read_event_id: Option<String>,
     pub fully_read_up_to_ts_ms: Option<i64>,
@@ -972,6 +982,7 @@ impl From<RoomSummary> for FfiRoomSummary {
             is_pinned: r.is_pinned,
             is_muted: r.is_muted,
             is_archived: r.is_archived,
+            is_marked_unread: r.is_marked_unread,
             draft_text: r.draft_text,
             fully_read_event_id: r.fully_read_event_id.map(|id| id.0.to_string()),
             fully_read_up_to_ts_ms: r.fully_read_up_to_ts_ms,
@@ -1433,6 +1444,40 @@ impl AlkemioClient {
         Ok(())
     }
 
+    pub fn get_thread_draft(
+        &self,
+        room_uuid: String,
+        thread_root_uuid: String,
+    ) -> Result<Option<String>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let thread_root_id = MessageId(parse_uuid(&thread_root_uuid, "thread_root_uuid")?);
+        Ok(self.engine.get_thread_draft(room_id, thread_root_id)?)
+    }
+
+    pub fn save_thread_draft(
+        &self,
+        room_uuid: String,
+        thread_root_uuid: String,
+        text: String,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let thread_root_id = MessageId(parse_uuid(&thread_root_uuid, "thread_root_uuid")?);
+        self.engine
+            .save_thread_draft(room_id, thread_root_id, &text)?;
+        Ok(())
+    }
+
+    pub fn clear_thread_draft(
+        &self,
+        room_uuid: String,
+        thread_root_uuid: String,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let thread_root_id = MessageId(parse_uuid(&thread_root_uuid, "thread_root_uuid")?);
+        self.engine.clear_thread_draft(room_id, thread_root_id)?;
+        Ok(())
+    }
+
     // ---- Messaging, Threads, Outbox & Ephemeral State ----
 
     #[allow(clippy::too_many_arguments)]
@@ -1517,6 +1562,22 @@ impl AlkemioClient {
         let txn_id = parse_uuid(&txn_uuid, "txn_uuid")?;
         self.engine.cancel_outbox_item(txn_id).await?;
         Ok(())
+    }
+
+    pub async fn forward_message(
+        &self,
+        source_room_uuid: String,
+        message_uuid: String,
+        target_room_uuid: String,
+    ) -> Result<FfiOutboxReceipt, FfiError> {
+        let source_room_id = RoomId(parse_uuid(&source_room_uuid, "source_room_uuid")?);
+        let message_id = MessageId(parse_uuid(&message_uuid, "message_uuid")?);
+        let target_room_id = RoomId(parse_uuid(&target_room_uuid, "target_room_uuid")?);
+        let item = self
+            .engine
+            .forward_message(source_room_id, message_id, target_room_id)
+            .await?;
+        Ok(item.into())
     }
 
     pub async fn edit_message(
@@ -1673,6 +1734,18 @@ impl AlkemioClient {
         Ok(())
     }
 
+    pub async fn set_room_marked_unread(
+        &self,
+        room_uuid: String,
+        marked_unread: bool,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine
+            .set_room_marked_unread(room_id, marked_unread)
+            .await?;
+        Ok(())
+    }
+
     pub async fn fetch_url_preview(&self, url: String) -> Result<Option<FfiUrlPreview>, FfiError> {
         let preview = self.engine.fetch_url_preview(&url).await?;
         Ok(preview.map(Into::into))
@@ -1703,6 +1776,33 @@ impl AlkemioClient {
         };
         let path = self.engine.fetch_media_path(&mxc_uri, variant).await?;
         Ok(path.to_string_lossy().to_string())
+    }
+
+    pub async fn fetch_media_path_tracked(
+        &self,
+        mxc_uri: String,
+        thumb_width: Option<u32>,
+        thumb_height: Option<u32>,
+        transfer_id: String,
+        room_uuid: Option<String>,
+    ) -> Result<String, FfiError> {
+        let variant = match (thumb_width, thumb_height) {
+            (Some(width), Some(height)) => MediaVariant::Thumbnail { width, height },
+            _ => MediaVariant::Original,
+        };
+        let room_id = room_uuid
+            .as_deref()
+            .map(|s| parse_uuid(s, "room_uuid").map(RoomId))
+            .transpose()?;
+        let path = self
+            .engine
+            .fetch_media_path_tracked(&mxc_uri, variant, Some(transfer_id), room_id)
+            .await?;
+        Ok(path.to_string_lossy().to_string())
+    }
+
+    pub async fn cancel_media_transfer(&self, transfer_id: String) -> Result<bool, FfiError> {
+        Ok(self.engine.cancel_media_transfer(&transfer_id).await?)
     }
 
     pub async fn search_messages(
@@ -2078,6 +2178,23 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             decliner_id: decliner_id.0.to_string(),
             notification_event_id: notification_event_id.map(|id| id.0.to_string()),
             call_id,
+        }),
+        CoreEvent::MediaTransferProgress {
+            transfer_id,
+            room_id,
+            mxc_uri,
+            is_upload,
+            bytes_transferred,
+            total_bytes,
+            done,
+        } => Some(FfiCoreEvent::MediaTransferProgress {
+            transfer_id,
+            room_id: room_id.map(|id| id.0.to_string()),
+            mxc_uri,
+            is_upload,
+            bytes_transferred,
+            total_bytes,
+            done,
         }),
         CoreEvent::Error { message } => Some(FfiCoreEvent::Error { message }),
         CoreEvent::HierarchyUpdated(_) => None,
