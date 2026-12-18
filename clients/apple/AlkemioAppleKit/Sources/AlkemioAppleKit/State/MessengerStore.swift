@@ -1586,6 +1586,7 @@ public final class MessengerStore {
         let initialUnreadCount = initialRoom?.unreadCount ?? 0
         let initialFullyReadEventId = initialRoom?.fullyReadEventId
         let initialFullyReadUpToTsMs = initialRoom?.fullyReadUpToTsMs
+        let initialManualUnreadEpoch = manualUnreadEpoch(for: roomId)
         pendingUnreadOpenState = (
             unreadCount: initialUnreadCount,
             fullyReadEventId: initialFullyReadEventId,
@@ -1654,7 +1655,7 @@ public final class MessengerStore {
                     target: .pinned(
                         eventId: newest.id,
                         allowEmptyUnreadClear: false,
-                        expectedManualUnreadEpoch: self.manualUnreadEpoch(for: roomId)
+                        expectedManualUnreadEpoch: initialManualUnreadEpoch
                     )
                 )
             }

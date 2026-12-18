@@ -130,6 +130,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var markedReadCalls: [(roomId: String, eventId: String, threadRootId: String?)] = []
     var markReadError: Error?
     var markReadGate: AsyncGate?
+    var markReadFinishedGate: AsyncGate?
     var markReadGatesByEventId: [String: AsyncGate] = [:]
     var preserveUnreadOnMarkReadForOlderTail: Bool = false
     var mutedCalls: [(roomId: String, muted: Bool)] = []
@@ -502,6 +503,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
                     rooms[idx].isMarkedUnread = false
                 }
             }
+        }
+        if let markReadFinishedGate {
+            await markReadFinishedGate.enterAndWait()
         }
     }
     func redactMessage(roomUuid: String, targetUuid: String, reason: String?) async throws -> String {
@@ -9790,7 +9794,9 @@ final class MessengerStoreTests: XCTestCase {
         store.refreshCachedRooms()
         mockClient.markedReadCalls.removeAll()
         let openDedupeGate = AsyncGate()
+        let openFinishedGate = AsyncGate()
         mockClient.markReadGatesByEventId["evt-open-tail"] = openDedupeGate
+        mockClient.markReadFinishedGate = openFinishedGate
 
         store.selectRoom("room-open-dedupe")
         await openDedupeGate.waitUntilEntered()
@@ -9806,15 +9812,90 @@ final class MessengerStoreTests: XCTestCase {
         )
 
         await openDedupeGate.release()
-        // Allow selectRoom's background Task to finish cleanly
-        for _ in 0..<5 {
-            await Task.yield()
-        }
+        await openFinishedGate.waitUntilEntered()
+        mockClient.markReadFinishedGate = nil
+        await openFinishedGate.release()
 
         XCTAssertEqual(
             mockClient.markedReadCalls.filter { $0.eventId == "evt-open-tail" }.count,
             1,
             "selectRoom trailing-marker receipt and concurrent initial-positioning onReachedBottom must deduplicate to 1 markRead call"
+        )
+
+        // Round 75 Finding #2: If the user clicks `Mark as Unread` while `selectRoom`'s history
+        // hydration is pending, `selectRoom`'s automatic receipt MUST use `initialManualUnreadEpoch`
+        // captured at entry and abort cleanly instead of erasing the newer manual unread mark!
+        mockClient.rooms.removeAll { $0.id == "room-open-manual-unread" }
+        mockClient.rooms.append(
+            FfiRoomSummary(
+                id: "room-open-manual-unread",
+                matrixRoomId: "!room-open-manual-unread:alkem.io",
+                kind: .group,
+                title: "Open Manual Unread Room",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: "evt-open-mu",
+                lastMessagePreview: "Hydrated message",
+                lastMessageTsMs: 7_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        )
+        mockClient.timelines["room-open-manual-unread"] = [
+            FfiTimelineItem(
+                id: "evt-open-mu",
+                matrixEventId: "$evt-open-mu",
+                roomId: "room-open-manual-unread",
+                senderId: "peer-1",
+                senderName: "Peer",
+                timestampMs: 7_000,
+                bodyPlain: "Hydrated message",
+                bodyHtml: nil,
+                richBlocks: [],
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            )
+        ]
+        store.refreshCachedRooms()
+        mockClient.markedReadCalls.removeAll()
+        let openHydrateGate = AsyncGate()
+        mockClient.fetchHistoryGate = openHydrateGate
+
+        store.selectRoom("room-open-manual-unread")
+        await openHydrateGate.waitUntilEntered()
+
+        // User marks the room unread while hydration is still in flight:
+        await store.setMarkedUnread(roomId: "room-open-manual-unread", markedUnread: true)
+        XCTAssertTrue(store.selectedRoom?.isMarkedUnread == true)
+
+        mockClient.fetchHistoryGate = nil
+        await openHydrateGate.release()
+        while store.isLoadingHistory {
+            await Task.yield()
+        }
+        // Let the post-hydration check in selectRoom's Task run to completion
+        await Task.yield()
+
+        XCTAssertTrue(
+            mockClient.markedReadCalls.isEmpty,
+            "selectRoom automatic receipt must abort when Mark as Unread happened during history hydration"
+        )
+        XCTAssertTrue(
+            store.selectedRoom?.isMarkedUnread == true,
+            "Newer Mark as Unread must survive selectRoom hydration completion"
         )
 
         await store.signOut()
