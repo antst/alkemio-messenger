@@ -8564,6 +8564,50 @@ final class MessengerStoreTests: XCTestCase {
             "Clipped row overlapping viewport must be accepted"
         )
 
+        // Round 58 Finding #1: Sync-first confirmation advancing `paginationPrependGeneration`
+        // (G -> G + 1) while `paginationRestoreGeneration` stays `R` MUST keep `PendingHeightRestore`
+        // valid so outbox completion linking `localEchoId` still triggers confirmation handoff;
+        // a subsequent pagination restore (`R -> R + 1`) invalidates it.
+        XCTAssertTrue(
+            DeferredScrollAdjustmentGuard.isPendingHeightRestoreValidForGenerations(
+                expectedRestoreGeneration: 7,
+                currentRestoreGeneration: 7
+            ),
+            "Sync-first confirmation keeping restoreGeneration == 7 must keep PendingHeightRestore valid"
+        )
+        XCTAssertEqual(
+            DeferredScrollAdjustmentGuard.resolveSurvivingAnchorMessageId(
+                "localEcho",
+                in: [rowOlder, rowConfirmedEcho]
+            ),
+            "confirmedEcho"
+        )
+        XCTAssertFalse(
+            DeferredScrollAdjustmentGuard.isPendingHeightRestoreValidForGenerations(
+                expectedRestoreGeneration: 7,
+                currentRestoreGeneration: 8
+            ),
+            "Newer pagination restore generation must invalidate prior PendingHeightRestore"
+        )
+
+        // Round 58 Findings #2 & #3: Persistent post-commit flush via `endAllProgrammaticScrolls`
+        // clears nested programmatic scroll suppression and snaps settled dimensions at the end
+        // of the same commit pass before any VoiceOver wakeup arrives.
+        var flushTracker = PaginationScrollOffsetTracker()
+        flushTracker.setObserving(true, offsetY: 100, contentHeight: 1000, viewportHeight: 600)
+        flushTracker.beginProgrammaticScroll()
+        flushTracker.beginProgrammaticScroll()
+        XCTAssertEqual(flushTracker.programmaticScrollSuppressionCount, 2)
+        XCTAssertFalse(
+            flushTracker.recordObservedOffsetChange(offsetY: 300, contentHeight: 1500, viewportHeight: 600).isUserScroll
+        )
+        flushTracker.endAllProgrammaticScrolls(offsetY: 300, contentHeight: 1500, viewportHeight: 600)
+        XCTAssertEqual(flushTracker.programmaticScrollSuppressionCount, 0)
+        XCTAssertTrue(
+            flushTracker.recordObservedOffsetChange(offsetY: 420, contentHeight: 1500, viewportHeight: 600).isUserScroll,
+            "VoiceOver move immediately after same-pass post-commit flush MUST count as user scroll"
+        )
+
         // Round 46/47/48: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
         // where `TimelineUpdated` publishes `extraOlderId` at gen N, and then a later unrelated
         // refresh advances `paginationPrependGeneration` to N+1 before `hydrateRoomHistory` completes,

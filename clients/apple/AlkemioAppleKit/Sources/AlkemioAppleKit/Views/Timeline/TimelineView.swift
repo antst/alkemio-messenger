@@ -72,7 +72,8 @@ public struct TimelineView: View {
         let roomId: String
         var messageId: String
         let qualifyingRowIds: Set<String>
-        let expectedPrependGeneration: UInt64
+        let expectedRestoreGeneration: UInt64
+        let minMeasuredPrependGeneration: UInt64
         var isTopEdgeTarget: Bool
         let desiredMinY: CGFloat
         var expectedMinY: CGFloat
@@ -805,7 +806,8 @@ public struct TimelineView: View {
                         roomId: room.id,
                         messageId: resolvedAnchor.id,
                         qualifyingRowIds: anchor.expectedQualifyingRowIds,
-                        expectedPrependGeneration: store.paginationPrependGeneration,
+                        expectedRestoreGeneration: store.paginationRestoreGeneration,
+                        minMeasuredPrependGeneration: store.paginationPrependGeneration,
                         isTopEdgeTarget: isTopEdgeTarget,
                         desiredMinY: resolvedAnchor.desiredMinY,
                         expectedMinY: target.expectedMinY,
@@ -974,7 +976,10 @@ public struct TimelineView: View {
             && store.selectedRoomId == roomId
             && store.sessionEpoch == restore.expectedSessionEpoch
             && store.scrollToMessageId == nil
-            && restore.expectedPrependGeneration == store.paginationPrependGeneration
+            && DeferredScrollAdjustmentGuard.isPendingHeightRestoreValidForGenerations(
+                expectedRestoreGeneration: restore.expectedRestoreGeneration,
+                currentRestoreGeneration: store.paginationRestoreGeneration
+            )
             && DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
                 startViewportIntentGeneration: restore.expectedViewportIntentGeneration,
                 currentViewportIntentGeneration: viewportIntentGeneration,
@@ -1026,7 +1031,7 @@ public struct TimelineView: View {
             return
         }
         guard let measured = frames[activeMessageId],
-              measured.prependGeneration == restore.expectedPrependGeneration,
+              measured.prependGeneration >= restore.minMeasuredPrependGeneration,
               measured.height > 0
         else { return }
         if DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
@@ -2691,6 +2696,18 @@ public enum DeferredScrollAdjustmentGuard {
         height > 0 && viewportHeight > 0 && (minY + height) > 0 && minY < viewportHeight
     }
 
+    /// Returns `true` iff `PendingHeightRestore` remains valid for the current pagination restore
+    /// generation. Keyed on `paginationRestoreGeneration` (NOT `paginationPrependGeneration`) so a
+    /// sync-first confirmation advancing `paginationPrependGeneration` does not discard the
+    /// restore before outbox completion links `localEchoId`, while a newer pagination prepend still
+    /// invalidates it.
+    public static func isPendingHeightRestoreValidForGenerations(
+        expectedRestoreGeneration: UInt64,
+        currentRestoreGeneration: UInt64
+    ) -> Bool {
+        expectedRestoreGeneration == currentRestoreGeneration
+    }
+
     /// Returns `true` iff `PendingHeightRestore` observed a local-echo confirmation handoff to a
     /// new confirmed server ID and must immediately re-issue `proxy.scrollTo` against
     /// `activeMessageId` (even when row height is unchanged or the row moved off-screen).
@@ -2893,6 +2910,18 @@ public struct PaginationScrollOffsetTracker: Equatable, Sendable {
         lastObservedViewportHeight = viewportHeight
     }
 
+    public mutating func endAllProgrammaticScrolls(
+        offsetY: CGFloat?,
+        contentHeight: CGFloat?,
+        viewportHeight: CGFloat?
+    ) {
+        programmaticScrollSuppressionCount = 0
+        guard isObserving else { return }
+        lastObservedOffsetY = offsetY
+        lastObservedContentHeight = contentHeight
+        lastObservedViewportHeight = viewportHeight
+    }
+
     public mutating func syncLayoutDimensions(
         offsetY: CGFloat?,
         contentHeight: CGFloat?,
@@ -2946,14 +2975,15 @@ public struct PaginationScrollOffsetTracker: Equatable, Sendable {
 private final class TimelineNativeScrollViewRef {
     var userScrollGeneration: UInt64 = 0
     private var offsetTracker = PaginationScrollOffsetTracker()
-    private var layoutSyncObserver: CFRunLoopObserver?
+    private var postCommitObserver: CFRunLoopObserver?
+    private var needsLayoutDimensionSync: Bool = false
 
     var isObservingPaginationScroll: Bool {
         get { offsetTracker.isObserving }
         set {
             guard offsetTracker.isObserving != newValue else { return }
             if !newValue {
-                invalidateLayoutSyncObserver()
+                needsLayoutDimensionSync = false
             }
             let metrics = currentScrollMetrics()
             offsetTracker.setObserving(
@@ -2966,33 +2996,19 @@ private final class TimelineNativeScrollViewRef {
     }
 
     /// Brackets our own pagination `proxy.scrollTo` calls so only the observed-offset heuristic
-    /// ignores our own programmatic scroll (wheel/trackpad/pan/keyboard events are never suppressed),
-    /// then snaps the post-commit baseline strictly after `CA::Transaction::commit()` (`order: CFIndex.max`)
-    /// and before the next runloop iteration processes any VoiceOver/user event.
+    /// ignores our own programmatic scroll (wheel/trackpad/pan/keyboard/accessibility events are
+    /// never suppressed). The pre-registered persistent `CFRunLoopObserver` (installed when
+    /// `scrollView` attaches, `order: CFIndex.max`) flushes suppression and snaps the settled
+    /// baseline immediately after `CA::Transaction::commit()` in the very same `.beforeWaiting`
+    /// pass (and across `.beforeTimers`/`.beforeSources`/`.afterWaiting`), before any VoiceOver
+    /// Mach port or next-turn input can be dispatched.
     func performProgrammaticScroll(_ body: () -> Void) {
         offsetTracker.beginProgrammaticScroll()
         body()
-        let observer = CFRunLoopObserverCreateWithHandler(
-            kCFAllocatorDefault,
-            CFRunLoopActivity.beforeWaiting.rawValue,
-            false,
-            CFIndex.max
-        ) { [weak self] _, _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let metrics = self.currentScrollMetrics()
-                self.offsetTracker.endProgrammaticScroll(
-                    offsetY: metrics?.offsetY,
-                    contentHeight: metrics?.contentHeight,
-                    viewportHeight: metrics?.viewportHeight
-                )
-            }
-        }
-        if let observer {
-            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
-        } else {
+        if postCommitObserver == nil {
             let metrics = currentScrollMetrics()
-            offsetTracker.endProgrammaticScroll(
+            needsLayoutDimensionSync = false
+            offsetTracker.endAllProgrammaticScrolls(
                 offsetY: metrics?.offsetY,
                 contentHeight: metrics?.contentHeight,
                 viewportHeight: metrics?.viewportHeight
@@ -3000,41 +3016,61 @@ private final class TimelineNativeScrollViewRef {
         }
     }
 
-    private func invalidateLayoutSyncObserver() {
-        if let observer = layoutSyncObserver {
-            CFRunLoopObserverInvalidate(observer)
-            layoutSyncObserver = nil
-        }
-    }
-
-    /// Schedules a single coalesced post-commit layout dimension sync (`beforeWaiting`,
-    /// `order: CFIndex.max`) so multi-callback prepend/resize layout passes keep pre-pass
-    /// dimensions throughout the entire pass, while offset-neutral live appends sync before the
-    /// next VoiceOver/accessibility scroll arrives.
-    private func scheduleLayoutDimensionSync() {
-        guard offsetTracker.isObserving, layoutSyncObserver == nil else { return }
+    private func installPostCommitObserver() {
+        invalidatePostCommitObserver()
+        let activities = CFRunLoopActivity.beforeTimers.rawValue
+            | CFRunLoopActivity.beforeSources.rawValue
+            | CFRunLoopActivity.beforeWaiting.rawValue
+            | CFRunLoopActivity.afterWaiting.rawValue
         let observer = CFRunLoopObserverCreateWithHandler(
             kCFAllocatorDefault,
-            CFRunLoopActivity.beforeWaiting.rawValue,
-            false,
+            activities,
+            true,
             CFIndex.max
         ) { [weak self] _, _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.layoutSyncObserver = nil
-                guard self.offsetTracker.isObserving else { return }
+                guard self.needsLayoutDimensionSync || self.offsetTracker.programmaticScrollSuppressionCount > 0 else {
+                    return
+                }
                 let metrics = self.currentScrollMetrics()
-                self.offsetTracker.syncLayoutDimensions(
-                    offsetY: metrics?.offsetY,
-                    contentHeight: metrics?.contentHeight,
-                    viewportHeight: metrics?.viewportHeight
-                )
+                if self.offsetTracker.programmaticScrollSuppressionCount > 0 {
+                    self.needsLayoutDimensionSync = false
+                    self.offsetTracker.endAllProgrammaticScrolls(
+                        offsetY: metrics?.offsetY,
+                        contentHeight: metrics?.contentHeight,
+                        viewportHeight: metrics?.viewportHeight
+                    )
+                } else if self.needsLayoutDimensionSync {
+                    self.needsLayoutDimensionSync = false
+                    self.offsetTracker.syncLayoutDimensions(
+                        offsetY: metrics?.offsetY,
+                        contentHeight: metrics?.contentHeight,
+                        viewportHeight: metrics?.viewportHeight
+                    )
+                }
             }
         }
         if let observer {
-            layoutSyncObserver = observer
+            postCommitObserver = observer
             CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         }
+    }
+
+    private func invalidatePostCommitObserver() {
+        if let observer = postCommitObserver {
+            CFRunLoopObserverInvalidate(observer)
+            postCommitObserver = nil
+        }
+    }
+
+    /// Marks layout dimensions dirty so the pre-registered persistent `CFRunLoopObserver` flushes
+    /// settled `(offsetY, contentHeight, viewportHeight)` at the end of the current commit pass
+    /// (keeping pre-pass dimensions intact across multi-callback prepend/resize passes while
+    /// syncing offset-neutral live appends before the next VoiceOver/accessibility scroll arrives).
+    private func scheduleLayoutDimensionSync() {
+        guard offsetTracker.isObserving else { return }
+        needsLayoutDimensionSync = true
     }
 
     private func handleObservedOffsetChange() {
@@ -3078,7 +3114,8 @@ private final class TimelineNativeScrollViewRef {
                 wheelEventMonitor = nil
             }
             isLiveScrolling = false
-            invalidateLayoutSyncObserver()
+            needsLayoutDimensionSync = false
+            invalidatePostCommitObserver()
             let wasObserving = offsetTracker.isObserving
             let metrics = currentScrollMetrics()
             offsetTracker.setObserving(
@@ -3088,6 +3125,7 @@ private final class TimelineNativeScrollViewRef {
                 viewportHeight: metrics?.viewportHeight
             )
             guard let sv = scrollView else { return }
+            installPostCommitObserver()
             sv.contentView.postsBoundsChangedNotifications = true
             sv.contentView.postsFrameChangedNotifications = true
             sv.documentView?.postsFrameChangedNotifications = true
@@ -3154,16 +3192,25 @@ private final class TimelineNativeScrollViewRef {
                 observers.append(docFrameToken)
             }
             liveScrollObservers = observers
-            // Install a local event monitor for genuinely NEW `.scrollWheel` events targeting
-            // this scroll view (plus scroll-navigation `.keyDown` keys when not editing text) so
-            // wheel and keyboard scrolls synchronously bump `userScrollGeneration`.
-            wheelEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
+            // Install a local event monitor for genuinely NEW `.scrollWheel` events, keyboard
+            // scroll-navigation `.keyDown` events, and vertical-scrollbar clicks/drags targeting
+            // this scroll view so real user input NEVER gets suppressed by layout/programmatic flags.
+            wheelEventMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.scrollWheel, .keyDown, .leftMouseDown, .leftMouseDragged]
+            ) { [weak self] event in
                 MainActor.assumeIsolated {
                     guard let self, let sv = self.scrollView, event.window === sv.window else { return }
                     if event.type == .scrollWheel {
                         let localPoint = sv.convert(event.locationInWindow, from: nil)
                         if sv.bounds.contains(localPoint) {
                             self.userScrollGeneration &+= 1
+                        }
+                    } else if event.type == .leftMouseDown || event.type == .leftMouseDragged {
+                        if let scroller = sv.verticalScroller, !scroller.isHidden {
+                            let scrollerPoint = scroller.convert(event.locationInWindow, from: nil)
+                            if scroller.bounds.contains(scrollerPoint) {
+                                self.userScrollGeneration &+= 1
+                            }
                         }
                     } else if event.type == .keyDown,
                               let responder = sv.window?.firstResponder as? NSView,
@@ -3196,7 +3243,7 @@ private final class TimelineNativeScrollViewRef {
     }
 
     deinit {
-        if let observer = layoutSyncObserver {
+        if let observer = postCommitObserver {
             CFRunLoopObserverInvalidate(observer)
         }
         for token in liveScrollObservers {
@@ -3226,6 +3273,7 @@ private final class TimelineNativeScrollViewRef {
     private var contentOffsetObservation: NSKeyValueObservation?
     private var contentSizeObservation: NSKeyValueObservation?
     private var boundsObservation: NSKeyValueObservation?
+    private var accessibilityFocusObserver: NSObjectProtocol?
 
     private func currentScrollMetrics() -> (offsetY: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat)? {
         guard let sv = scrollView else { return nil }
@@ -3249,7 +3297,12 @@ private final class TimelineNativeScrollViewRef {
             contentSizeObservation = nil
             boundsObservation?.invalidate()
             boundsObservation = nil
-            invalidateLayoutSyncObserver()
+            if let token = accessibilityFocusObserver {
+                NotificationCenter.default.removeObserver(token)
+                accessibilityFocusObserver = nil
+            }
+            needsLayoutDimensionSync = false
+            invalidatePostCommitObserver()
             let wasObserving = offsetTracker.isObserving
             let metrics = currentScrollMetrics()
             offsetTracker.setObserving(
@@ -3259,6 +3312,7 @@ private final class TimelineNativeScrollViewRef {
                 viewportHeight: metrics?.viewportHeight
             )
             guard let sv = scrollView else { return }
+            installPostCommitObserver()
             sv.panGestureRecognizer.addTarget(
                 panObserver,
                 action: #selector(PanGestureObserver.handlePan(_:))
@@ -3276,6 +3330,18 @@ private final class TimelineNativeScrollViewRef {
             boundsObservation = sv.observe(\.bounds, options: [.new]) { [weak self] _, _ in
                 MainActor.assumeIsolated {
                     self?.scheduleLayoutDimensionSync()
+                }
+            }
+            // Direct VoiceOver focus-change observer (never gated by programmatic scroll
+            // suppression or layout-dimension sync flags).
+            accessibilityFocusObserver = NotificationCenter.default.addObserver(
+                forName: UIAccessibility.elementFocusedNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isObservingPaginationScroll else { return }
+                    self.userScrollGeneration &+= 1
                 }
             }
         }
@@ -3298,12 +3364,15 @@ private final class TimelineNativeScrollViewRef {
     }
 
     deinit {
-        if let observer = layoutSyncObserver {
+        if let observer = postCommitObserver {
             CFRunLoopObserverInvalidate(observer)
         }
         contentOffsetObservation?.invalidate()
         contentSizeObservation?.invalidate()
         boundsObservation?.invalidate()
+        if let token = accessibilityFocusObserver {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
     #endif
 }
