@@ -296,7 +296,6 @@ public final class CallTrackMuteSerializer {
     )
     private var generation: UInt64 = 0
     private var stateWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    public var onBeforeWait: (() -> Void)?
 
     public init() {}
 
@@ -308,7 +307,7 @@ public final class CallTrackMuteSerializer {
         }
     }
 
-    private func waitForStateChange() async {
+    private func waitForStateChange(onBeforeWait: (() -> Void)? = nil) async {
         let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -335,7 +334,8 @@ public final class CallTrackMuteSerializer {
     public func reconcile(
         targets: [any CallTrackMuteTarget],
         desiredMuted: Bool,
-        isEligible: ((any CallTrackMuteTarget) -> Bool)? = nil
+        isEligible: ((any CallTrackMuteTarget) -> Bool)? = nil,
+        onBeforeWait: (() -> Void)? = nil
     ) async throws {
         guard !targets.isEmpty else { return }
         let callerGen = generation
@@ -416,7 +416,7 @@ public final class CallTrackMuteSerializer {
             if !hasEligiblePending {
                 break
             }
-            await waitForStateChange()
+            await waitForStateChange(onBeforeWait: onBeforeWait)
         }
         guard self.generation == callerGen else { return }
         for pair in pairs {
@@ -968,6 +968,9 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     private func isEligibleReusablePublication(_ pub: LocalTrackPublication) -> Bool {
+        guard let room = self.room,
+              room.localParticipant.trackPublications.values.contains(where: { $0 === pub })
+        else { return false }
         if retiringPublications.contains(pub) {
             return false
         }
@@ -1816,7 +1819,17 @@ extension LiveKitCallTransport: RoomDelegate {
 
     nonisolated public func room(_ room: Room, participant: LocalParticipant, didUnpublishTrack publication: LocalTrackPublication) {
         Task { @MainActor [weak self] in
-            guard let self, self.room === room else { return }
+            guard let self, self.room === room, participant === room.localParticipant else { return }
+            if let activeMic = self.activeMicPublication,
+               activeMic === publication || activeMic.sid == publication.sid
+            {
+                self.activeMicPublication = nil
+            }
+            if let activeCam = self.activeCameraPublication,
+               activeCam === publication || activeCam.sid == publication.sid
+            {
+                self.activeCameraPublication = nil
+            }
             if let activePub = self.activeScreenSharePublication,
                activePub === publication || activePub.sid == publication.sid
             {
@@ -1826,6 +1839,8 @@ extension LiveKitCallTransport: RoomDelegate {
             self.pendingStopScreenSharePublications.removeAll { entry in
                 entry.publication === publication || entry.publication.sid == publication.sid
             }
+            self.micMuteSerializer.notifyStateChanged()
+            self.cameraMuteSerializer.notifyStateChanged()
             self.emitSnapshot()
         }
     }

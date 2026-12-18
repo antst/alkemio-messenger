@@ -6080,7 +6080,6 @@ final class MessengerStoreTests: XCTestCase {
         let fpGateB = AsyncGate()
         let fpReenteredWaitAfterB = AsyncGate()
         defer {
-            muteSerializer.onBeforeWait = nil
             Task {
                 await fpGateA1.release()
                 await fpRetryGateA.release()
@@ -6095,7 +6094,15 @@ final class MessengerStoreTests: XCTestCase {
         var fpBatchError: String?
         let fpBatchTask = Task {
             do {
-                try await muteSerializer.reconcile(targets: [fpPubA, fpPubB], desiredMuted: true)
+                try await muteSerializer.reconcile(
+                    targets: [fpPubA, fpPubB],
+                    desiredMuted: true,
+                    onBeforeWait: {
+                        if fpPubB.isMuted {
+                            Task { await fpReenteredWaitAfterB.release() }
+                        }
+                    }
+                )
             } catch {
                 fpBatchError = "\(error)"
             }
@@ -6114,17 +6121,11 @@ final class MessengerStoreTests: XCTestCase {
             _ = try? await muteSerializer.reconcile(targets: [fpPubA], desiredMuted: true)
         }
         await fpRetryGateA.waitUntilEntered()
-        // Arm `onBeforeWait` to signal once `fpBatchTask` observes `fpPubB.isMuted == true` and
-        // re-enters `waitForStateChange()` waiting specifically for `fpPubA`'s held retry:
-        muteSerializer.onBeforeWait = {
-            if fpPubB.isMuted {
-                Task { await fpReenteredWaitAfterB.release() }
-            }
-        }
+        // Release `fpPubB` and wait until `fpBatchTask`'s own per-call `onBeforeWait` fires AFTER
+        // `fpPubB.isMuted == true` (proving `fpBatchTask` processed B's completion and re-entered wait):
         fpPubB.muteGate = nil
         await fpGateB.release()
         await fpReenteredWaitAfterB.waitUntilReleased()
-        muteSerializer.onBeforeWait = nil
         XCTAssertTrue(fpPubB.isMuted)
         XCTAssertFalse(fpBatchCompleted, "Original batch must wait for in-flight retry on fpPubA before returning")
         // Now release `fpRetryGateA` (failing): original batch finishes and throws the retry error!
