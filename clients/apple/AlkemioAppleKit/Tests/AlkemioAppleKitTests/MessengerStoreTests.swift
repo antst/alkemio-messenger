@@ -7955,7 +7955,8 @@ final class MessengerStoreTests: XCTestCase {
             "Event-first prepend ahead of surviving rows must immediately advance paginationPrependGeneration"
         )
         await histGate.release()
-        await histTask.value
+        let histPrependResult = await histTask.value
+        XCTAssertFalse(histPrependResult, "Returning with no additional older rows must return false")
         mockClient.fetchHistoryGate = nil
         XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
         XCTAssertEqual(store.timeline.last?.id, "msg-3-live-during-pagination")
@@ -8079,20 +8080,69 @@ final class MessengerStoreTests: XCTestCase {
             genBeforeEchoSwap + 1,
             "Prepending older row alongside local-echo confirmation must advance paginationPrependGeneration"
         )
-        // Simulate `cachedTimeline()` throwing on `hydrateRoomHistory`: `historyNextBatch` is preserved!
+        // Simulate `cachedTimeline()` throwing on `hydrateRoomHistory`: `historyNextBatch` is preserved
+        // and `hydrateRoomHistory` returns `false` even though the intervening live refresh bumped
+        // `paginationPrependGeneration`!
         mockClient.cachedTimelineError = FfiError.Storage(message: "sqlite busy")
         await echoHistGate.release()
-        await echoHistTask.value
+        let failedPrependResult = await echoHistTask.value
         mockClient.fetchHistoryGate = nil
         mockClient.cachedTimelineError = nil
+        XCTAssertFalse(
+            failedPrependResult,
+            "Failed hydrateRoomHistory must return false even when an intervening refresh prepended"
+        )
         XCTAssertEqual(
             store.historyNextBatch,
             "tok-older-r24-echo",
             "cachedTimeline failure must not advance historyNextBatch"
         )
-        // Retry succeeds and advances `historyNextBatch`:
-        await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        // Retry succeeds and advances `historyNextBatch` (returns `false` because `olderSameMsRow`
+        // was already exposed in `store.timeline` by the intervening `refreshCachedTimeline`):
+        let retryPrependResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertFalse(retryPrependResult)
         XCTAssertEqual(store.historyNextBatch, "tok-after-r24-echo")
+        // Brand-new older page that actually prepends returns `true`:
+        let brandNewOlderRow = FfiTimelineItem(
+            id: "msg-0000-r43-older",
+            matrixEventId: "$msg-0000-r43-older",
+            roomId: "room-a",
+            senderId: "@alice:alkem.io",
+            senderName: "Alice",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 10,
+            bodyPlain: "Brand new older row for R43",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mockClient.historyPages["room-a", default: [:]]["tok-after-r24-echo"] = FfiTimelinePage(
+            items: [brandNewOlderRow],
+            nextBatch: "tok-after-r43-older"
+        )
+        let brandNewPrependResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertTrue(brandNewPrependResult, "Prepending a brand-new older page must return true")
+        // Non-prepending fetch returns `false`:
+        mockClient.historyPages["room-a", default: [:]]["tok-after-r43-older"] = FfiTimelinePage(
+            items: [],
+            nextBatch: nil
+        )
+        let emptyPrependResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertFalse(emptyPrependResult)
 
         // Round 25 Finding #3: `[echo, A, B] -> [older, A, B, confirmed]` keeps `A` at index 1
         // (`newIdx == oldIdx`), yet the prefix ahead of `A` changed (`[echo] -> [older]`), so

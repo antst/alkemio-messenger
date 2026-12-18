@@ -740,16 +740,18 @@ public struct TimelineView: View {
                             currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
                             isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                         ) {
-                            resolvedAnchor = captureVisiblePaginationAnchor(
+                            if let captured = captureVisiblePaginationAnchor(
                                 roomId: room.id,
                                 viewportHeight: viewportHeight,
                                 requestId: activeReq.id,
                                 maxPrependGeneration: activeReq.startPrependGeneration,
                                 startViewportIntentGeneration: activeReq.startViewportIntentGeneration,
                                 startUserScrollGeneration: activeReq.startUserScrollGeneration
-                            )
-                            activeReq.awaitingInitialAnchor = false
-                            activePaginationRequest = activeReq
+                            ) {
+                                resolvedAnchor = captured
+                                activeReq.awaitingInitialAnchor = false
+                                activePaginationRequest = activeReq
+                            }
                         } else {
                             activeReq.wasCanceled = true
                             activeReq.awaitingInitialAnchor = false
@@ -1038,7 +1040,7 @@ public struct TimelineView: View {
                     activePaginationRequest = nil
                 }
             }
-            await store.hydrateRoomHistory(
+            let didPrepend = await store.hydrateRoomHistory(
                 roomId: roomId,
                 paginateOlder: true
             )
@@ -1051,13 +1053,12 @@ public struct TimelineView: View {
                         currentUserScrollGeneration: nativeScrollViewRef.userScrollGeneration,
                         isUserActivelyScrolling: nativeScrollViewRef.isUserActivelyScrolling
                     )
-                if !stillAllowed {
+                if !stillAllowed || !didPrepend {
                     if paginationAnchor?.requestId == requestId {
                         paginationAnchor = nil
                     }
                 } else if paginationAnchor == nil,
-                          req.awaitingInitialAnchor,
-                          store.paginationPrependGeneration > req.startPrependGeneration
+                          req.awaitingInitialAnchor
                 {
                     paginationAnchor = captureVisiblePaginationAnchor(
                         roomId: roomId,
@@ -1067,11 +1068,6 @@ public struct TimelineView: View {
                         startViewportIntentGeneration: req.startViewportIntentGeneration,
                         startUserScrollGeneration: req.startUserScrollGeneration
                     )
-                } else if paginationAnchor?.requestId == requestId,
-                          paginationAnchor?.roomId == roomId,
-                          paginationAnchor?.startPrependGeneration == store.paginationPrependGeneration
-                {
-                    paginationAnchor = nil
                 }
             }
         }

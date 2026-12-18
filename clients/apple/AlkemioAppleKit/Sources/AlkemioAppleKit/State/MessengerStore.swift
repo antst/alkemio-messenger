@@ -1777,14 +1777,15 @@ public final class MessengerStore {
         return mergeTimelineItems(existing: [pinned], incoming: window)
     }
 
-    public func hydrateRoomHistory(roomId: String, paginateOlder: Bool) async {
-        guard let client, !isLoadingHistory else { return }
+    @discardableResult
+    public func hydrateRoomHistory(roomId: String, paginateOlder: Bool) async -> Bool {
+        guard let client, !isLoadingHistory else { return false }
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
-        guard selectedRoomId == roomId else { return }
+        guard selectedRoomId == roomId else { return false }
 
         let token = paginateOlder ? historyNextBatch : nil
-        if paginateOlder && token == nil { return }
+        if paginateOlder && token == nil { return false }
         isLoadingHistory = true
         defer {
             if self.sessionEpoch == capturedEpoch
@@ -1804,7 +1805,7 @@ public final class MessengerStore {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
-            else { return }
+            else { return false }
             let nextLimit: UInt32 = paginateOlder
                 ? (timelineWindowLimit &+ max(Self.historyPageSize, UInt32(page.items.count)))
                 : timelineWindowLimit
@@ -1820,13 +1821,16 @@ public final class MessengerStore {
             let mainPageItems = page.items.filter { $0.threadRootId == nil }
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
+            let prevGen = paginationPrependGeneration
             commitTimelineUpdate(updated)
+            return paginationPrependGeneration != prevGen
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
-            else { return }
+            else { return false }
             errorBanner = describeError(error)
+            return false
         }
     }
 
