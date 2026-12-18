@@ -295,12 +295,41 @@ public final class CallTrackMuteSerializer {
         valueOptions: [.strongMemory]
     )
     private var generation: UInt64 = 0
+    private var stateWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    public var onBeforeWait: (() -> Void)?
 
     public init() {}
+
+    public func notifyStateChanged() {
+        let waiters = stateWaiters
+        stateWaiters.removeAll()
+        for (_, cont) in waiters {
+            cont.resume()
+        }
+    }
+
+    private func waitForStateChange() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    cont.resume()
+                    return
+                }
+                stateWaiters[id] = cont
+                onBeforeWait?()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.stateWaiters.removeValue(forKey: id)?.resume()
+            }
+        }
+    }
 
     public func reset() {
         generation &+= 1
         runners.removeAllObjects()
+        notifyStateChanged()
     }
 
     public func reconcile(
@@ -324,8 +353,12 @@ public final class CallTrackMuteSerializer {
                 runner = TargetRunner()
                 runners.setObject(runner, forKey: target)
             }
+            let previousDesired = runner.desiredMuted
             runner.desiredMuted = desiredMuted
             runner.isEligible = isEligible
+            if previousDesired != desiredMuted {
+                notifyStateChanged()
+            }
             let task: Task<Void, Never>
             if let existingTask = runner.drainTask {
                 task = existingTask
@@ -336,6 +369,7 @@ public final class CallTrackMuteSerializer {
                     defer {
                         if self.generation == myGen {
                             runner.drainTask = nil
+                            self.notifyStateChanged()
                         }
                     }
                     while self.generation == myGen,
@@ -372,16 +406,17 @@ public final class CallTrackMuteSerializer {
             pairs.append((target: target, runner: runner, task: task))
         }
 
-        while self.generation == callerGen {
-            guard let pending = pairs.first(where: { pair in
+        while self.generation == callerGen, !Task.isCancelled {
+            let hasEligiblePending = pairs.contains { pair in
                 pair.runner.desiredMuted == desiredMuted
                     && (pair.runner.isEligible?(pair.target) ?? true)
                     && (isEligible?(pair.target) ?? true)
                     && pair.runner.drainTask != nil
-            }), let task = pending.runner.drainTask else {
+            }
+            if !hasEligiblePending {
                 break
             }
-            await task.value
+            await waitForStateChange()
         }
         guard self.generation == callerGen else { return }
         for pair in pairs {
@@ -740,6 +775,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             let alreadyPublished = self.room?.localParticipant.trackPublications.values.contains { $0.track === track } ?? false
             if !alreadyPublished {
                 retiringTracks.add(track)
+                micMuteSerializer.notifyStateChanged()
                 Task {
                     try? await track.stop()
                 }
@@ -758,6 +794,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             let alreadyPublished = self.room?.localParticipant.trackPublications.values.contains { $0.track === track } ?? false
             if !alreadyPublished {
                 retiringTracks.add(track)
+                cameraMuteSerializer.notifyStateChanged()
                 Task {
                     try? await track.stop()
                 }
@@ -967,6 +1004,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         let isOrphanedDuplicate = activeOwned != nil && activeOwned !== pub && activeOwned?.sid != pub.sid
         if isOrphanedDuplicate || isRetiringTrack {
             retiringPublications.add(pub)
+            serializer.notifyStateChanged()
             try? await pub.track?.stop()
             try? await pub.mute()
         } else if !isDesired {

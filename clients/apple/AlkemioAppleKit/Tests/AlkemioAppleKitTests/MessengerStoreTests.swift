@@ -6067,18 +6067,20 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(failedRetryBatchError, "\(FfiError.Network(message: "second retry mute error"))")
         XCTAssertTrue(failRetryPubB.isMuted)
 
-        // Round 28 Finding #1: Fixpoint await — `pubA` fails its first mute, then while `pubB` is
-        // still held on `fixpointGateB`, a retry on `pubA` starts and is held on `fixpointRetryGateA`.
-        // Releasing `fixpointGateB` while `pubA`'s retry is STILL in flight MUST NOT let the
-        // original batch return early; once `fixpointRetryGateA` releases (failing), the original
-        // batch completes and throws the retry error!
+        // Round 28 & 29: Deterministic `onBeforeWait`-synchronized tests (zero `Task.yield()` spins!):
+        // (1) Late-retry test: after `fpGateB` is released, wait until `onBeforeWait` fires AFTER
+        //     `fpPubB.isMuted == true`, proving the batch processed B's completion and re-entered
+        //     `waitForStateChange()` specifically for A's held retry; then release `fpRetryGateA`
+        //     (failing) and assert the batch throws!
         let fpPubA = MockMutablePublication()
         let fpPubB = MockMutablePublication()
         let fpGateA1 = AsyncGate()
         let fpGateA1Finished = AsyncGate()
         let fpRetryGateA = AsyncGate()
         let fpGateB = AsyncGate()
+        let fpReenteredWaitAfterB = AsyncGate()
         defer {
+            muteSerializer.onBeforeWait = nil
             Task {
                 await fpGateA1.release()
                 await fpRetryGateA.release()
@@ -6112,12 +6114,17 @@ final class MessengerStoreTests: XCTestCase {
             _ = try? await muteSerializer.reconcile(targets: [fpPubA], desiredMuted: true)
         }
         await fpRetryGateA.waitUntilEntered()
-        // Release `fpPubB` while `fpPubA`'s retry is STILL held: original batch MUST NOT return yet!
+        // Arm `onBeforeWait` to signal once `fpBatchTask` observes `fpPubB.isMuted == true` and
+        // re-enters `waitForStateChange()` waiting specifically for `fpPubA`'s held retry:
+        muteSerializer.onBeforeWait = {
+            if fpPubB.isMuted {
+                Task { await fpReenteredWaitAfterB.release() }
+            }
+        }
         fpPubB.muteGate = nil
         await fpGateB.release()
-        for _ in 0..<10 {
-            await Task.yield()
-        }
+        await fpReenteredWaitAfterB.waitUntilReleased()
+        muteSerializer.onBeforeWait = nil
         XCTAssertTrue(fpPubB.isMuted)
         XCTAssertFalse(fpBatchCompleted, "Original batch must wait for in-flight retry on fpPubA before returning")
         // Now release `fpRetryGateA` (failing): original batch finishes and throws the retry error!
@@ -6127,6 +6134,53 @@ final class MessengerStoreTests: XCTestCase {
         await fpBatchTask.value
         XCTAssertTrue(fpBatchCompleted)
         XCTAssertEqual(fpBatchError, "\(FfiError.Network(message: "fixpoint retry error"))")
+
+        // (2) Stalled-retiring-A + failing-B test: `stalledA.mute()` is held on `stalledGateA`
+        //     (NEVER released during the assertion!), `failingB.mute()` fails -> retire `stalledA`
+        //     (`isEligible = false`) + `notifyStateChanged()` -> assert `reconcile(...)` IMMEDIATELY
+        //     throws `failingB`'s error even while `stalledGateA` is STILL closed!
+        let stalledA = MockMutablePublication()
+        let failingB = MockMutablePublication()
+        let stalledGateA = AsyncGate()
+        let failingGateB = AsyncGate()
+        let failingBFinished = AsyncGate()
+        defer {
+            Task {
+                await stalledGateA.release()
+                await failingGateB.release()
+            }
+        }
+        stalledA.muteGate = stalledGateA
+        failingB.muteGate = failingGateB
+        failingB.muteFinishedGate = failingBFinished
+        failingB.muteErrorAfterGate = FfiError.Network(message: "live sibling B mute failed")
+        var retiredStalledIds = Set<ObjectIdentifier>()
+        var stalledBatchError: String?
+        let stalledBatchTask = Task {
+            do {
+                try await muteSerializer.reconcile(
+                    targets: [stalledA, failingB],
+                    desiredMuted: true,
+                    isEligible: { !retiredStalledIds.contains(ObjectIdentifier($0)) }
+                )
+            } catch {
+                stalledBatchError = "\(error)"
+            }
+        }
+        await stalledGateA.waitUntilEntered()
+        await failingGateB.waitUntilEntered()
+        // Let `failingB` fail while `stalledA` remains stalled at `stalledGateA`:
+        failingB.muteGate = nil
+        await failingGateB.release()
+        await failingBFinished.waitUntilReleased()
+        failingB.muteFinishedGate = nil
+        // Retire `stalledA` and notify serializer while `stalledGateA` is STILL closed:
+        retiredStalledIds.insert(ObjectIdentifier(stalledA))
+        muteSerializer.notifyStateChanged()
+        // `stalledBatchTask` MUST wake immediately and surface `failingB`'s error without waiting for `stalledGateA`!
+        await stalledBatchTask.value
+        XCTAssertEqual(stalledBatchError, "\(FfiError.Network(message: "live sibling B mute failed"))")
+        XCTAssertFalse(stalledA.isMuted, "stalledGateA was still closed when failingB's error surfaced")
 
         // Round 16 & 17 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in
         // flight preserves `enableMic == true` AND passes `enableVideo == false` to `connect(...)`!
