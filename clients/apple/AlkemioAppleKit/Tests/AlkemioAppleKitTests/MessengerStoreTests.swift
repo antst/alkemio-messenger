@@ -5523,6 +5523,13 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockClient.joinedCalls.count, joinedCountBeforeR10)
         XCTAssertNil(store.activeCall)
         XCTAssertEqual(store.incomingCall?.eventId, "evt-ring-c")
+        // Round 11 Finding #4: A newer ring for a DIFFERENT `callId` in the same room survives a
+        // successful `startOrJoinCall` for another call in that room.
+        await store.startOrJoinCall(roomId: "room-a", isVideo: false, explicitCallId: "call-other-same-room")
+        XCTAssertEqual(store.activeCall?.roomId, "room-a")
+        XCTAssertEqual(store.activeCall?.callId, "call-other-same-room")
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-ring-c")
+        await store.leaveActiveCall()
         // Clean up `room-a`/`room-b` call state for remaining assertions.
         mockClient.rooms[0].activeCallId = nil
         mockClient.rooms[0].activeCallParticipants = []

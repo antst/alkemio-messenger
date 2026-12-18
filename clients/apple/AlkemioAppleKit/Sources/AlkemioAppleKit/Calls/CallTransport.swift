@@ -356,30 +356,30 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             }
             connectionState = .connected
             do {
-                _ = try await newRoom.localParticipant.setMicrophone(enabled: true)
+                let micPub = try await newRoom.localParticipant.setMicrophone(enabled: true)
                 guard self.transportGeneration == gen, self.room === newRoom else {
-                    await newRoom.disconnect()
+                    await Self.stopRetiredRoomCaptures(room: newRoom, extraPublication: micPub)
                     return
                 }
                 isMicEnabled = true
             } catch {
                 guard self.transportGeneration == gen, self.room === newRoom else {
-                    await newRoom.disconnect()
+                    await Self.stopRetiredRoomCaptures(room: newRoom)
                     return
                 }
                 isMicEnabled = false
             }
             if enableVideo {
                 do {
-                    _ = try await newRoom.localParticipant.setCamera(enabled: true)
+                    let camPub = try await newRoom.localParticipant.setCamera(enabled: true)
                     guard self.transportGeneration == gen, self.room === newRoom else {
-                        await newRoom.disconnect()
+                        await Self.stopRetiredRoomCaptures(room: newRoom, extraPublication: camPub)
                         return
                     }
                     isCameraEnabled = true
                 } catch {
                     guard self.transportGeneration == gen, self.room === newRoom else {
-                        await newRoom.disconnect()
+                        await Self.stopRetiredRoomCaptures(room: newRoom)
                         return
                     }
                     isCameraEnabled = false
@@ -461,22 +461,62 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         return tracks
     }
 
+    private static func stopRetiredRoomCaptures(
+        room: Room,
+        extraPublication: LocalTrackPublication? = nil
+    ) async {
+        for track in collectLocalTracksToStop(oldRoom: room, oldPub: extraPublication, pendingPubs: []) {
+            try? await track.stop()
+        }
+        await room.disconnect()
+    }
+
     public func setMicrophone(enabled: Bool) async throws {
         guard let room else { return }
         let gen = transportGeneration
-        _ = try await room.localParticipant.setMicrophone(enabled: enabled)
-        guard self.transportGeneration == gen, self.room === room else { return }
-        isMicEnabled = enabled
-        emitSnapshot()
+        do {
+            let pub = try await room.localParticipant.setMicrophone(enabled: enabled)
+            guard self.transportGeneration == gen, self.room === room else {
+                if enabled {
+                    await Self.stopRetiredRoomCaptures(room: room, extraPublication: pub)
+                }
+                return
+            }
+            isMicEnabled = enabled
+            emitSnapshot()
+        } catch {
+            if self.transportGeneration != gen || self.room !== room {
+                if enabled {
+                    await Self.stopRetiredRoomCaptures(room: room)
+                }
+                return
+            }
+            throw error
+        }
     }
 
     public func setCamera(enabled: Bool) async throws {
         guard let room else { return }
         let gen = transportGeneration
-        _ = try await room.localParticipant.setCamera(enabled: enabled)
-        guard self.transportGeneration == gen, self.room === room else { return }
-        isCameraEnabled = enabled
-        emitSnapshot()
+        do {
+            let pub = try await room.localParticipant.setCamera(enabled: enabled)
+            guard self.transportGeneration == gen, self.room === room else {
+                if enabled {
+                    await Self.stopRetiredRoomCaptures(room: room, extraPublication: pub)
+                }
+                return
+            }
+            isCameraEnabled = enabled
+            emitSnapshot()
+        } catch {
+            if self.transportGeneration != gen || self.room !== room {
+                if enabled {
+                    await Self.stopRetiredRoomCaptures(room: room)
+                }
+                return
+            }
+            throw error
+        }
     }
 
     public func startScreenShare(

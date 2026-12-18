@@ -2937,8 +2937,17 @@ public final class MessengerStore {
             isVideoInitial: isVideo
         )
         showCallStage = true
-        if incomingCall?.roomId == roomId {
-            dismissIncomingCall()
+        if let currentRing = incomingCall {
+            let matchesAcceptedEvent = acceptedRing != nil && currentRing.eventId == acceptedRing?.eventId
+            let matchesJoinedCall = currentRing.roomId == roomId
+                && !callId.isEmpty
+                && currentRing.callId == callId
+            let matchesManualLegacyRing = acceptedRing == nil
+                && currentRing.roomId == roomId
+                && currentRing.callId.isEmpty
+            if matchesAcceptedEvent || matchesJoinedCall || matchesManualLegacyRing {
+                dismissIncomingCall()
+            }
         }
 
         var acquiredJoinToken: String?
