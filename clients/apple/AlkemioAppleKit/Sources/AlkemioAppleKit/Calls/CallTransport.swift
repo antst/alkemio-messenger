@@ -398,10 +398,12 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     private var activeCameraPublication: LocalTrackPublication?
     /// Orphaned duplicate publications currently being torn down; synchronously excluded from
     /// reuse/adoption in `enableMicrophoneTrack` / `enableCameraTrack`.
-    private var retiringPublications: Set<ObjectIdentifier> = []
+    /// Uses zeroing weak pointer-identity storage so deallocated instances are automatically
+    /// cleared and memory address reuse can never match a fresh publication.
+    private let retiringPublications = NSHashTable<AnyObject>(options: [.weakMemory, .objectPointerPersonality])
     /// Tracks scheduled for direct `track.stop()` (e.g. cancelled before publish finished); excluded
     /// from reuse/adoption even if LiveKit finishes publishing them concurrently.
-    private var retiringTracks: Set<ObjectIdentifier> = []
+    private let retiringTracks = NSHashTable<AnyObject>(options: [.weakMemory, .objectPointerPersonality])
     private let micMuteSerializer = CallTrackMuteSerializer()
     private let cameraMuteSerializer = CallTrackMuteSerializer()
     private var connectionState: CallConnectionState = .disconnected
@@ -463,8 +465,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.activeScreenShareSource = nil
         self.activeMicPublication = nil
         self.activeCameraPublication = nil
-        self.retiringPublications.removeAll()
-        self.retiringTracks.removeAll()
+        self.retiringPublications.removeAllObjects()
+        self.retiringTracks.removeAllObjects()
         self.pendingStopScreenSharePublications = []
         self.pendingLocalTracks.removeAll()
         self.activePublishTasks.removeAll()
@@ -593,8 +595,8 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         self.activeScreenShareSource = nil
         self.activeMicPublication = nil
         self.activeCameraPublication = nil
-        self.retiringPublications.removeAll()
-        self.retiringTracks.removeAll()
+        self.retiringPublications.removeAllObjects()
+        self.retiringTracks.removeAllObjects()
         self.pendingStopScreenSharePublications = []
         self.pendingLocalTracks.removeAll()
         self.activePublishTasks.removeAll()
@@ -703,7 +705,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             pendingLocalTracks.removeValue(forKey: ObjectIdentifier(track))
             let alreadyPublished = self.room?.localParticipant.trackPublications.values.contains { $0.track === track } ?? false
             if !alreadyPublished {
-                retiringTracks.insert(ObjectIdentifier(track))
+                retiringTracks.add(track)
                 Task {
                     try? await track.stop()
                 }
@@ -721,7 +723,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             pendingLocalTracks.removeValue(forKey: ObjectIdentifier(track))
             let alreadyPublished = self.room?.localParticipant.trackPublications.values.contains { $0.track === track } ?? false
             if !alreadyPublished {
-                retiringTracks.insert(ObjectIdentifier(track))
+                retiringTracks.add(track)
                 Task {
                     try? await track.stop()
                 }
@@ -895,10 +897,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     private func isEligibleReusablePublication(_ pub: LocalTrackPublication) -> Bool {
-        if retiringPublications.contains(ObjectIdentifier(pub)) {
+        if retiringPublications.contains(pub) {
             return false
         }
-        if let track = pub.track, retiringTracks.contains(ObjectIdentifier(track)) {
+        if let track = pub.track, retiringTracks.contains(track) {
             return false
         }
         return true
@@ -922,10 +924,10 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         let activeOwned = isMic ? self.activeMicPublication : self.activeCameraPublication
         let isDesired = isMic ? self.isMicDesired : self.isCameraDesired
         let serializer = isMic ? self.micMuteSerializer : self.cameraMuteSerializer
-        let isRetiringTrack = pub.track.map { retiringTracks.contains(ObjectIdentifier($0)) } ?? false
+        let isRetiringTrack = pub.track.map { retiringTracks.contains($0) } ?? false
         let isOrphanedDuplicate = activeOwned != nil && activeOwned !== pub && activeOwned?.sid != pub.sid
         if isOrphanedDuplicate || isRetiringTrack {
-            retiringPublications.insert(ObjectIdentifier(pub))
+            retiringPublications.add(pub)
             try? await pub.track?.stop()
             try? await pub.mute()
         } else if !isDesired {
@@ -1028,7 +1030,9 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 emitSnapshot()
             }
             if let room {
-                let micPubs = room.localParticipant.localAudioTracks.filter { $0.source == .microphone }
+                let micPubs = room.localParticipant.localAudioTracks.filter {
+                    $0.source == .microphone && self.isEligibleReusablePublication($0)
+                }
                 if !micPubs.isEmpty {
                     try await micMuteSerializer.reconcile(targets: micPubs, desiredMuted: true)
                 }
@@ -1118,7 +1122,9 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 emitSnapshot()
             }
             if let room {
-                let camPubs = room.localParticipant.localVideoTracks.filter { $0.source == .camera }
+                let camPubs = room.localParticipant.localVideoTracks.filter {
+                    $0.source == .camera && self.isEligibleReusablePublication($0)
+                }
                 if !camPubs.isEmpty {
                     try await cameraMuteSerializer.reconcile(targets: camPubs, desiredMuted: true)
                 }
@@ -1620,9 +1626,11 @@ extension LiveKitCallTransport: RoomDelegate {
                 self.connectionState = .connected
                 // Reconcile BOTH ON and OFF desired mic/camera states after a reconnect.
                 if oldConnectionState == .reconnecting {
-                    let micPubs = room.localParticipant.localAudioTracks.filter { $0.source == .microphone }
+                    let micPubs = room.localParticipant.localAudioTracks.filter {
+                        $0.source == .microphone && self.isEligibleReusablePublication($0)
+                    }
                     if self.isMicDesired {
-                        let hasUsableUnmutedMic = micPubs.contains { self.isEligibleReusablePublication($0) && !$0.isMuted }
+                        let hasUsableUnmutedMic = micPubs.contains { !$0.isMuted }
                         if !hasUsableUnmutedMic {
                             Task { @MainActor [weak self] in
                                 guard let self, self.transportGeneration == gen, self.room === room, self.isMicDesired else { return }
@@ -1635,9 +1643,11 @@ extension LiveKitCallTransport: RoomDelegate {
                             try? await self.setMicrophone(enabled: false)
                         }
                     }
-                    let camPubs = room.localParticipant.localVideoTracks.filter { $0.source == .camera }
+                    let camPubs = room.localParticipant.localVideoTracks.filter {
+                        $0.source == .camera && self.isEligibleReusablePublication($0)
+                    }
                     if self.isCameraDesired {
-                        let hasUsableUnmutedCam = camPubs.contains { self.isEligibleReusablePublication($0) && !$0.isMuted }
+                        let hasUsableUnmutedCam = camPubs.contains { !$0.isMuted }
                         if !hasUsableUnmutedCam {
                             Task { @MainActor [weak self] in
                                 guard let self, self.transportGeneration == gen, self.room === room, self.isCameraDesired else { return }
