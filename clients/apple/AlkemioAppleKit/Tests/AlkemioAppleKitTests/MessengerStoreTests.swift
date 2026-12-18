@@ -7483,68 +7483,21 @@ final class MessengerStoreTests: XCTestCase {
             isAtBottomScrollClamp: false
         ), "Unclamped displaced frame must stay armed until settled")
 
-        // Round 42: Only synthesize an anchor while an explicit, non-canceled pagination request
-        // is actively awaiting its initial anchor and `newPrependGeneration > startGen` (never idle).
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
-            hasActiveRequestInRoom: true,
-            activeRequestAwaitingInitialAnchor: true,
-            activeRequestWasCanceled: false,
-            activeRequestStartPrependGeneration: 4,
-            newPrependGeneration: 5
+        // Round 48: Scroll restores are driven strictly by one-shot `paginationRestoreGeneration`
+        // (owned by `hydrateRoomHistory(paginateOlder: true)`); `shouldRestoreForGeneration`
+        // matches ONLY the request's exact stamped `expectedRestoreGeneration`.
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
+            anchorExpectedRestoreGeneration: 3,
+            newRestoreGeneration: 3
         ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
-            hasActiveRequestInRoom: true,
-            activeRequestAwaitingInitialAnchor: true,
-            activeRequestWasCanceled: false,
-            activeRequestStartPrependGeneration: 5,
-            newPrependGeneration: 5
-        ), "Delayed generation equal to active request's startPrependGeneration must not synthesize")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
-            hasActiveRequestInRoom: true,
-            activeRequestAwaitingInitialAnchor: true,
-            activeRequestWasCanceled: true,
-            activeRequestStartPrependGeneration: 4,
-            newPrependGeneration: 5
-        ), "Canceled active request must never synthesize a replacement anchor")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
-            hasActiveRequestInRoom: true,
-            activeRequestAwaitingInitialAnchor: false,
-            activeRequestWasCanceled: false,
-            activeRequestStartPrependGeneration: 4,
-            newPrependGeneration: 5
-        ), "Active request whose anchor was already captured/cleared must never revive a replacement")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldSynthesizePaginationAnchor(
-            hasActiveRequestInRoom: false,
-            activeRequestAwaitingInitialAnchor: false,
-            activeRequestWasCanceled: false,
-            activeRequestStartPrependGeneration: nil,
-            newPrependGeneration: 6
-        ), "Idle prepends with no active pagination request must never synthesize a scroll restore")
-
-        // Round 44/47 Finding #3: Completion guard retains/captures anchor iff `stillAllowed` and
-        // THIS request's own `publishedPrependGeneration > anchorStartPrependGeneration`, and
-        // disarms once `.onChange` consumed that exact generation (even if a later unrelated
-        // update advanced `paginationPrependGeneration`), or on failure (`nil`) / cancellation.
-        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
-            stillAllowed: true,
-            publishedPrependGeneration: 6,
-            anchorStartPrependGeneration: 5
-        ), "Event-first committed page with unconsumed publishedGen must retain/capture anchor")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
-            stillAllowed: true,
-            publishedPrependGeneration: 6,
-            anchorStartPrependGeneration: 6
-        ), "Already-consumed publishedGen=6 must disarm anchor even if store later reached gen 7")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
-            stillAllowed: true,
-            publishedPrependGeneration: nil,
-            anchorStartPrependGeneration: 5
-        ), "Failed or non-persisting fetch (nil) must disarm anchor")
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
-            stillAllowed: false,
-            publishedPrependGeneration: 6,
-            anchorStartPrependGeneration: 5
-        ), "Canceled fetch must disarm anchor")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
+            anchorExpectedRestoreGeneration: nil,
+            newRestoreGeneration: 3
+        ), "Unstamped in-flight anchor must never match a prior restore generation")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldRestoreForGeneration(
+            anchorExpectedRestoreGeneration: 2,
+            newRestoreGeneration: 3
+        ), "Stale anchor must never match a newer restore generation")
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
         // ownership & stale batch MUST be retained (never leaving an orphaned caption on disk),
@@ -7979,13 +7932,15 @@ final class MessengerStoreTests: XCTestCase {
             genBeforeEventFirst + 1,
             "Event-first prepend ahead of surviving rows must immediately advance paginationPrependGeneration"
         )
+        let restoreBeforeEventFirst = store.paginationRestoreGeneration
         await histGate.release()
-        let histCommitGen = await histTask.value
+        let histRestoreGen = await histTask.value
         XCTAssertEqual(
-            histCommitGen,
-            genBeforeEventFirst + 1,
-            "Event-first successful hydrateRoomHistory must return exact publishing generation"
+            histRestoreGen,
+            restoreBeforeEventFirst + 1,
+            "Event-first successful hydrateRoomHistory must increment and return paginationRestoreGeneration"
         )
+        XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEventFirst + 1)
         mockClient.fetchHistoryGate = nil
         XCTAssertEqual(store.timeline.first?.id, "msg-00-oldest")
         XCTAssertEqual(store.timeline.last?.id, "msg-3-live-during-pagination")
@@ -8163,11 +8118,13 @@ final class MessengerStoreTests: XCTestCase {
             items: [brandNewOlderRow],
             nextBatch: "tok-after-r43-older"
         )
-        let genBeforeBrandNew = store.paginationPrependGeneration
-        let brandNewCommitGen = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
-        XCTAssertEqual(brandNewCommitGen, genBeforeBrandNew + 1, "Committed older page must return exact publishing generation")
-        // Empty older page (`page.items = []`) returns `nil` even if an unrelated prepend
-        // occurred while awaiting, and subsequent call with `historyNextBatch == nil` returns `nil`:
+        let restoreBeforeBrandNew = store.paginationRestoreGeneration
+        let brandNewRestoreGen = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
+        XCTAssertEqual(brandNewRestoreGen, restoreBeforeBrandNew + 1, "Committed older page must increment and return paginationRestoreGeneration")
+        XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeBrandNew + 1)
+        // Empty older page (`page.items = []`) returns `nil` and NEVER increments `paginationRestoreGeneration`,
+        // even if an unrelated prepend (or sync-first confirmation) occurred while awaiting:
+        let restoreBeforeEmpty = store.paginationRestoreGeneration
         let emptyGate = AsyncGate()
         mockClient.fetchHistoryGate = emptyGate
         mockClient.historyPages["room-a", default: [:]]["tok-after-r43-older"] = FfiTimelinePage(
@@ -8207,6 +8164,11 @@ final class MessengerStoreTests: XCTestCase {
         )
         mockClient.timelines["room-a"] = [unrelatedOlder] + store.timeline
         store.refreshCachedTimeline(for: "room-a")
+        XCTAssertEqual(
+            store.paginationRestoreGeneration,
+            restoreBeforeEmpty,
+            "Unrelated refreshCachedTimeline prepend must NEVER increment paginationRestoreGeneration"
+        )
         await emptyGate.release()
         let emptyCommitResult = await emptyPageTask.value
         mockClient.fetchHistoryGate = nil
@@ -8214,6 +8176,7 @@ final class MessengerStoreTests: XCTestCase {
             emptyCommitResult,
             "Empty older page must return nil even when an unrelated prepend occurred mid-flight"
         )
+        XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEmpty)
         let noMorePagesResult = await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
         XCTAssertNil(noMorePagesResult)
 
@@ -8304,10 +8267,10 @@ final class MessengerStoreTests: XCTestCase {
             ["older"]
         )
 
-        // Round 46/47 Finding #3: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
+        // Round 46/47/48: Edits-only page (`items: []`, `persistedMainItemIds: [extraOlderId]`)
         // where `TimelineUpdated` publishes `extraOlderId` at gen N, and then a later unrelated
         // refresh advances `paginationPrependGeneration` to N+1 before `hydrateRoomHistory` completes,
-        // MUST return `N` (NOT `N+1`!).
+        // MUST increment `paginationRestoreGeneration` ONCE (never twice for N and N+1!).
         mockClient.historyPages["room-a", default: [:]][nil] = FfiTimelinePage(
             items: [],
             nextBatch: "tok-r46-edits-only",
@@ -8322,6 +8285,7 @@ final class MessengerStoreTests: XCTestCase {
             persistedMainItemIds: ["extra-older-r46"]
         )
         let genBeforeEditsOnly = store.paginationPrependGeneration
+        let restoreBeforeEditsOnly = store.paginationRestoreGeneration
         let editsOnlyTask = Task {
             await store.hydrateRoomHistory(roomId: "room-a", paginateOlder: true)
         }
@@ -8331,27 +8295,22 @@ final class MessengerStoreTests: XCTestCase {
         store.refreshCachedTimeline(for: "room-a")
         let genAfterEditsPublish = store.paginationPrependGeneration
         XCTAssertEqual(genAfterEditsPublish, genBeforeEditsOnly + 1)
+        XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEditsOnly)
         // Now an unrelated refresh advances generation again to genAfterEditsPublish + 1:
         let unrelatedAfterEdits = makeRow("unrelated-after-r47", 1, .sent, nil)
         mockClient.timelines["room-a"] = [unrelatedAfterEdits] + (mockClient.timelines["room-a"] ?? [])
         store.refreshCachedTimeline(for: "room-a")
         XCTAssertEqual(store.paginationPrependGeneration, genAfterEditsPublish + 1)
+        XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEditsOnly)
         await editsOnlyGate.release()
-        let editsOnlyGen = await editsOnlyTask.value
+        let editsOnlyRestoreGen = await editsOnlyTask.value
         mockClient.fetchHistoryGate = nil
         XCTAssertEqual(
-            editsOnlyGen,
-            genAfterEditsPublish,
-            "hydrateRoomHistory must return THIS request's exact publishing generation (N), not the later unrelated generation (N+1)"
+            editsOnlyRestoreGen,
+            restoreBeforeEditsOnly + 1,
+            "hydrateRoomHistory must increment paginationRestoreGeneration ONCE when THIS request's rows prepended"
         )
-        XCTAssertFalse(
-            DeferredScrollAdjustmentGuard.shouldRetainOrCaptureAnchorOnCompletion(
-                stillAllowed: true,
-                publishedPrependGeneration: editsOnlyGen,
-                anchorStartPrependGeneration: genAfterEditsPublish
-            ),
-            "Once .onChange consumed gen N, completion with publishedGen=N must disarm anchor even though store is at N+1"
-        )
+        XCTAssertEqual(store.paginationRestoreGeneration, restoreBeforeEditsOnly + 1)
 
         // Round 46/47 Finding #2: Page with displayable `page.items` but empty `persistedMainItemIds: []`
         // (e.g. stale/no-membership display fallback) when SQLite already holds older cached rows

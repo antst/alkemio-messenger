@@ -214,10 +214,14 @@ public final class MessengerStore {
     public var timeline: [FfiTimelineItem] = []
     public var historyNextBatch: String?
     public var isLoadingHistory: Bool = false
-    /// Monotonic generation incremented whenever older rows are prepended ahead of the current
-    /// visible timeline (detected via surviving-item index delta in `commitTimelineUpdate`), so
-    /// live forward trims and 1-for-1 local-echo swaps never trigger spurious scroll restores.
+    /// Monotonic generation incremented whenever older rows are prepended ahead of a surviving
+    /// row in `commitTimelineUpdate`; used to tag `RowFrameMetrics` and track which generation
+    /// published each item ID. Scroll restores are driven strictly by `paginationRestoreGeneration`.
     public private(set) var paginationPrependGeneration: UInt64 = 0
+    /// Monotonic one-shot generation incremented STRICTLY by `hydrateRoomHistory(paginateOlder: true)`
+    /// when THIS request's `persistedMainItemIds` actually prepended into the timeline (never
+    /// incremented by `refreshCachedTimeline`, sync-first confirmations, or unrelated live updates).
+    public private(set) var paginationRestoreGeneration: UInt64 = 0
     /// Maps each prepended main-timeline item ID to the `paginationPrependGeneration` that
     /// published it in the current room selection.
     private var prependGenerationByItemId: [String: UInt64] = [:]
@@ -1849,11 +1853,14 @@ public final class MessengerStore {
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
             commitTimelineUpdate(updated)
-            guard !persistedMainIds.isEmpty else { return nil }
-            return persistedMainIds
+            guard paginateOlder, !persistedMainIds.isEmpty else { return nil }
+            let publishedGen = persistedMainIds
                 .compactMap { prependGenerationByItemId[$0] }
                 .filter { $0 > preFetchGen }
                 .max()
+            guard publishedGen != nil else { return nil }
+            paginationRestoreGeneration &+= 1
+            return paginationRestoreGeneration
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
