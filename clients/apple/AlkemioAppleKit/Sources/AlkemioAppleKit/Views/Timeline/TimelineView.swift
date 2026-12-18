@@ -435,16 +435,6 @@ public struct TimelineView: View {
             if !isViewportAtBottom {
                 scrollToBottomButton(unreadCount: room.unreadCount) {
                     scrollToBottomTrigger &+= 1
-                    let expectedRoomId = room.id
-                    let expectedRoomSelectionEpoch = store.roomSelectionEpoch
-                    let expectedSessionEpoch = store.sessionEpoch
-                    Task {
-                        guard store.selectedRoomId == expectedRoomId,
-                              store.roomSelectionEpoch == expectedRoomSelectionEpoch,
-                              store.sessionEpoch == expectedSessionEpoch
-                        else { return }
-                        await store.markCurrentRoomReadIfNeeded(force: true)
-                    }
                 }
                 .padding(.trailing, 18)
                 .padding(.bottom, 14)

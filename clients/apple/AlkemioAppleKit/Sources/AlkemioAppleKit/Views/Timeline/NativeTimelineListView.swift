@@ -283,6 +283,13 @@ public enum TimelineViewportPlanner {
         carriedTailReadReceipt || (hasCompletedInitialPositioning && ((didAppendAtTail && tailIsSent) || hasLiveUnreadAtBottom))
     }
 
+    public static func canAcknowledgeViewportReadReceipt(
+        isAppActive: Bool,
+        isWindowVisible: Bool
+    ) -> Bool {
+        isAppActive && isWindowVisible
+    }
+
     public static func needsWidthRemeasurement(
         measuredWidth: CGFloat,
         currentWidth: CGFloat,
@@ -489,6 +496,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         private var tailFollowPendingReadReceipt: Bool = false
         private var animationEpoch: UInt64 = 0
         private var hasRequestedAutoPaginateForCurrentEntries: Bool = false
+        private var hasDeferredReadReceiptWhileInactive: Bool = false
 
         @discardableResult
         private func withProgrammaticScroll<T>(_ body: () -> T) -> T {
@@ -504,11 +512,44 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             tailFollowPendingReadReceipt = false
         }
 
+        private func canAcknowledgeReadReceiptNow() -> Bool {
+            let isAppActive = NSApp?.isActive ?? false
+            let isWindowVisible: Bool
+            if let window = scrollView?.window {
+                isWindowVisible = window.isVisible
+                    && !window.isMiniaturized
+                    && window.occlusionState.contains(.visible)
+                    && (window.isKeyWindow || window.isMainWindow)
+            } else {
+                isWindowVisible = false
+            }
+            return TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
+                isAppActive: isAppActive,
+                isWindowVisible: isWindowVisible
+            )
+        }
+
+        private func flushDeferredReadReceiptIfActive() {
+            guard hasDeferredReadReceiptWhileInactive,
+                  hasCompletedInitialPositioning,
+                  programmaticAnimationCount == 0,
+                  parent.unreadDividerBeforeEventId == nil,
+                  isCurrentlyAtBottom(),
+                  canAcknowledgeReadReceiptNow()
+            else { return }
+            notifyReachedBottom()
+        }
+
         private func notifyLoadOlderHistory() {
             parent.onLoadOlderHistory(parent.roomId, parent.roomSelectionEpoch, parent.sessionEpoch)
         }
 
         private func notifyReachedBottom() {
+            guard canAcknowledgeReadReceiptNow() else {
+                hasDeferredReadReceiptWhileInactive = true
+                return
+            }
+            hasDeferredReadReceiptWhileInactive = false
             let newestSentEventId = parent.rows.last(where: { $0.item.sendState == .sent })?.id
             parent.onReachedBottom(
                 parent.roomId,
@@ -559,7 +600,49 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     self?.handleViewportDidResize()
                 }
             }
-            observers = [boundsToken, frameToken]
+            let appActiveToken = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.flushDeferredReadReceiptIfActive()
+                }
+            }
+            let windowKeyToken = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let target = note.object as? NSWindow, target !== self.scrollView?.window { return }
+                    self.flushDeferredReadReceiptIfActive()
+                }
+            }
+            let windowMainToken = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeMainNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let target = note.object as? NSWindow, target !== self.scrollView?.window { return }
+                    self.flushDeferredReadReceiptIfActive()
+                }
+            }
+            let windowOcclusionToken = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let target = note.object as? NSWindow, target !== self.scrollView?.window { return }
+                    self.flushDeferredReadReceiptIfActive()
+                }
+            }
+            observers = [boundsToken, frameToken, appActiveToken, windowKeyToken, windowMainToken, windowOcclusionToken]
         }
 
         private func buildEntries(from view: NativeTimelineListView<RowContent>) -> [TimelineListEntry] {
@@ -961,6 +1044,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 needsInitialPositioningOnLayout = false
                 snappedUnreadDividerForRoomId = nil
                 hasRequestedAutoPaginateForCurrentEntries = false
+                hasDeferredReadReceiptWhileInactive = false
                 lastScrollToMessageId = newParent.scrollToMessageId
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                 heightCache.removeAll()
@@ -1130,7 +1214,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 return
             }
 
-            // 1. Explicit jump to bottom button (TimelineView already calls markCurrentRoomReadIfNeeded(force: true))
+            // 1. Explicit jump to bottom button (marks read ONLY once the viewport actually reaches bottom)
             if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                 invalidateInFlightAnimations()
@@ -1140,8 +1224,13 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         minOffsetY: bounds.minOffsetY,
                         maxOffsetY: bounds.maxOffsetY
                     ),
-                    animated: true
-                )
+                    animated: true,
+                    isTailFollow: true,
+                    pendingReadReceipt: true
+                ) { [weak self] in
+                    guard let self, self.isCurrentlyAtBottom() else { return }
+                    self.notifyReachedBottom()
+                }
                 reportViewportStateIfChanged()
                 return
             }
@@ -1494,6 +1583,8 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         private var tailFollowPendingReadReceipt: Bool = false
         private var animationEpoch: UInt64 = 0
         private var hasRequestedAutoPaginateForCurrentEntries: Bool = false
+        private var hasDeferredReadReceiptWhileInactive: Bool = false
+        private var observers: [NSObjectProtocol] = []
 
         @discardableResult
         private func withProgrammaticScroll<T>(_ body: () -> T) -> T {
@@ -1509,11 +1600,36 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             tailFollowPendingReadReceipt = false
         }
 
+        private func canAcknowledgeReadReceiptNow() -> Bool {
+            let sceneActive = collectionView?.window?.windowScene?.activationState == .foregroundActive
+            let isWindowVisible = (collectionView?.window != nil) && !(collectionView?.window?.isHidden ?? true)
+            return TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
+                isAppActive: sceneActive,
+                isWindowVisible: isWindowVisible
+            )
+        }
+
+        private func flushDeferredReadReceiptIfActive() {
+            guard hasDeferredReadReceiptWhileInactive,
+                  hasCompletedInitialPositioning,
+                  programmaticAnimationCount == 0,
+                  parent.unreadDividerBeforeEventId == nil,
+                  isCurrentlyAtBottom(),
+                  canAcknowledgeReadReceiptNow()
+            else { return }
+            notifyReachedBottom()
+        }
+
         private func notifyLoadOlderHistory() {
             parent.onLoadOlderHistory(parent.roomId, parent.roomSelectionEpoch, parent.sessionEpoch)
         }
 
         private func notifyReachedBottom() {
+            guard canAcknowledgeReadReceiptNow() else {
+                hasDeferredReadReceiptWhileInactive = true
+                return
+            }
+            hasDeferredReadReceiptWhileInactive = false
             let newestSentEventId = parent.rows.last(where: { $0.item.sendState == .sent })?.id
             parent.onReachedBottom(
                 parent.roomId,
@@ -1531,10 +1647,35 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
 
         deinit {
             boundsObservation?.invalidate()
+            for token in observers {
+                NotificationCenter.default.removeObserver(token)
+            }
         }
 
         func configure(collectionView: UICollectionView) {
             self.collectionView = collectionView
+            for token in observers {
+                NotificationCenter.default.removeObserver(token)
+            }
+            let appActiveToken = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.flushDeferredReadReceiptIfActive()
+                }
+            }
+            let sceneActiveToken = NotificationCenter.default.addObserver(
+                forName: UIScene.didActivateNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.flushDeferredReadReceiptIfActive()
+                }
+            }
+            observers = [appActiveToken, sceneActiveToken]
             boundsObservation?.invalidate()
             boundsObservation = collectionView.observe(\.bounds, options: [.new]) { [weak self] cv, _ in
                 MainActor.assumeIsolated {
@@ -1886,6 +2027,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 needsInitialPositioningOnLayout = false
                 snappedUnreadDividerForRoomId = nil
                 hasRequestedAutoPaginateForCurrentEntries = false
+                hasDeferredReadReceiptWhileInactive = false
                 lastScrollToMessageId = newParent.scrollToMessageId
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
             } else if TimelineViewportPlanner.shouldResetAutoPaginateLatch(
@@ -1945,11 +2087,18 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                         shouldNotifyReachedBottom = performInitialPositioningInTransaction()
                         didCompleteInitialPositioningNow = hasCompletedInitialPositioning
                     } else if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
-                        // 1. Explicit jump to bottom button (TimelineView already calls markCurrentRoomReadIfNeeded(force: true))
+                        // 1. Explicit jump to bottom button (marks read ONLY once the viewport actually reaches bottom)
                         lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                         invalidateInFlightAnimations()
                         pendingAnimatedAction = { [weak self] in
-                            self?.scrollToBottom(animated: true)
+                            self?.scrollToBottom(
+                                animated: true,
+                                isTailFollow: true,
+                                pendingReadReceipt: true
+                            ) { [weak self] settled in
+                                guard let self, settled, self.isCurrentlyAtBottom() else { return }
+                                self.notifyReachedBottom()
+                            }
                         }
                     } else if let targetId = newParent.scrollToMessageId, targetId != lastScrollToMessageId {
                         // 2. Explicit jump to message (search / reply jump)

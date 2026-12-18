@@ -9844,6 +9844,74 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertEqual(mockClient.markedReadCalls.map(\.eventId), ["evt-open-new"])
 
+        // Round 77 Finding #2: `AVPlayableFileResolver` must treat Rust `{key}.{uuid}` cache files
+        // as non-playable extensions and produce an extension-bearing symlink (`.mp4` / `.m4a`),
+        // while returning a real `.mp4` path directly.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r77-av-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let uuidCachedVideo = tempDir.appendingPathComponent("abc123.\(UUID().uuidString)")
+        try? Data("fake-mp4".utf8).write(to: uuidCachedVideo)
+        let resolvedVideo = AVPlayableFileResolver.playableURL(
+            for: uuidCachedVideo,
+            filename: "demo.mp4",
+            mimeType: "video/mp4"
+        )
+        XCTAssertEqual(resolvedVideo.pathExtension, "mp4")
+        XCTAssertNotEqual(resolvedVideo.path, uuidCachedVideo.path)
+        let resolvedVideoDest = try? FileManager.default.destinationOfSymbolicLink(atPath: resolvedVideo.path)
+        XCTAssertEqual(
+            resolvedVideoDest.map { URL(fileURLWithPath: $0).standardizedFileURL.path },
+            uuidCachedVideo.standardizedFileURL.path
+        )
+
+        let uuidCachedAudio = tempDir.appendingPathComponent("def456.\(UUID().uuidString)")
+        try? Data("fake-m4a".utf8).write(to: uuidCachedAudio)
+        let resolvedAudio = AVPlayableFileResolver.playableURL(
+            for: uuidCachedAudio,
+            filename: nil,
+            mimeType: "audio/mp4"
+        )
+        XCTAssertEqual(resolvedAudio.pathExtension, "m4a")
+        XCTAssertNotEqual(resolvedAudio.path, uuidCachedAudio.path)
+
+        let directMp4 = tempDir.appendingPathComponent("already-playable.mp4")
+        try? Data("fake-mp4".utf8).write(to: directMp4)
+        let resolvedDirect = AVPlayableFileResolver.playableURL(
+            for: directMp4,
+            filename: "already-playable.mp4",
+            mimeType: "video/mp4"
+        )
+        XCTAssertEqual(resolvedDirect.standardizedFileURL.path, directMp4.standardizedFileURL.path)
+
+        // Round 77 Finding #3: Viewport read receipts require BOTH active app and visible window.
+        XCTAssertTrue(
+            TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
+                isAppActive: true,
+                isWindowVisible: true
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
+                isAppActive: false,
+                isWindowVisible: true
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
+                isAppActive: true,
+                isWindowVisible: false
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
+                isAppActive: false,
+                isWindowVisible: false
+            )
+        )
+
         await store.signOut()
     }
 }

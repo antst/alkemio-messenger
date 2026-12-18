@@ -9,13 +9,19 @@ import AppKit
 
 /// Ensures an `AVPlayer`-compatible file extension on Rust-cached media files (which may be stored
 /// by content hash without an extension) by symlinking into a dedicated temp directory.
-enum AVPlayableFileResolver {
-    static func playableURL(
+public enum AVPlayableFileResolver {
+    private static let knownPlayableExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp",
+        "m4a", "mp3", "aac", "wav", "ogg", "opus", "flac", "caf", "aiff", "aif"
+    ]
+
+    public static func playableURL(
         for cachedURL: URL,
         filename: String?,
         mimeType: String?
     ) -> URL {
-        if !cachedURL.pathExtension.isEmpty {
+        let existingExt = cachedURL.pathExtension.lowercased()
+        if knownPlayableExtensions.contains(existingExt) {
             return cachedURL
         }
         let ext = inferredExtension(filename: filename, mimeType: mimeType)
