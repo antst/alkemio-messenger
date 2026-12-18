@@ -5777,6 +5777,29 @@ final class MessengerStoreTests: XCTestCase {
         await micEnableGate.release()
         await enableMicTask.value
         XCTAssertFalse(store.isCallMicEnabled)
+
+        // Round 15 Finding #1: 3-toggle `ON -> OFF -> ON` sequence — first ON held open, then OFF,
+        // then second ON completes, then first ON unwinds -> final state MUST stay ON!
+        mockTransport.setMicrophoneCalls.removeAll()
+        let firstOnGate = AsyncGate()
+        mockTransport.setMicrophoneEnableGate = firstOnGate
+        let firstOnTask = Task {
+            await store.toggleCallMic() // ON #1 (held open)
+        }
+        await firstOnGate.waitUntilEntered()
+        XCTAssertTrue(store.isCallMicEnabled)
+        await store.toggleCallMic() // OFF
+        XCTAssertFalse(store.isCallMicEnabled)
+        mockTransport.setMicrophoneEnableGate = nil
+        await store.toggleCallMic() // ON #2 (completes immediately)
+        XCTAssertTrue(store.isCallMicEnabled)
+        XCTAssertTrue(mockTransport.isMicEnabled)
+        // Now unwind stale ON #1 -> MUST NOT mute or turn OFF the active ON #2!
+        await firstOnGate.release()
+        await firstOnTask.value
+        XCTAssertTrue(store.isCallMicEnabled)
+        XCTAssertTrue(mockTransport.isMicEnabled)
+        XCTAssertEqual(mockTransport.setMicrophoneCalls, [true, false, true])
         await store.leaveActiveCall()
 
         await store.signOut()
