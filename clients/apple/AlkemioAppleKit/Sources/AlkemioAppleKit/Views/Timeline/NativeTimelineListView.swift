@@ -834,15 +834,16 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         if isTailFollow,
                            !self.isUserLiveScrolling,
                            self.programmaticAnimationCount == 0,
-                           !self.entries.isEmpty
+                           !self.entries.isEmpty,
+                           let sv = self.scrollView
                         {
                             self.tableView?.layoutSubtreeIfNeeded()
-                            if !self.isCurrentlyAtBottom() {
-                                let latestBounds = self.scrollBounds()
-                                let latestBottomY = TimelineViewportPlanner.bottomOffsetY(
-                                    minOffsetY: latestBounds.minOffsetY,
-                                    maxOffsetY: latestBounds.maxOffsetY
-                                )
+                            let latestBounds = self.scrollBounds()
+                            let latestBottomY = TimelineViewportPlanner.bottomOffsetY(
+                                minOffsetY: latestBounds.minOffsetY,
+                                maxOffsetY: latestBounds.maxOffsetY
+                            )
+                            if abs(sv.contentView.bounds.origin.y - latestBottomY) > 0.5 {
                                 self.setOffsetY(latestBottomY, animated: false)
                             }
                         }
@@ -1344,7 +1345,28 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         minOffsetY: bounds.minOffsetY,
                         maxOffsetY: bounds.maxOffsetY
                     )
-                    setOffsetY(targetY, animated: true)
+                    setOffsetY(targetY, animated: true) { [weak self] in
+                        guard let self,
+                              let sv = self.scrollView,
+                              let tv = self.tableView,
+                              !self.isUserLiveScrolling,
+                              self.programmaticAnimationCount == 0,
+                              let currentIdx = self.entryIndex(forMessageId: targetId)
+                        else { return }
+                        tv.layoutSubtreeIfNeeded()
+                        let latestRect = tv.rect(ofRow: currentIdx)
+                        let latestBounds = self.scrollBounds()
+                        let latestTargetY = TimelineViewportPlanner.centeredMessageOffsetY(
+                            targetRowMidY: latestRect.midY,
+                            viewportHeight: latestBounds.viewportHeight,
+                            minOffsetY: latestBounds.minOffsetY,
+                            maxOffsetY: latestBounds.maxOffsetY
+                        )
+                        if abs(sv.contentView.bounds.origin.y - latestTargetY) > 0.5 {
+                            self.setOffsetY(latestTargetY, animated: false)
+                            self.reportViewportStateIfChanged()
+                        }
+                    }
                     reportViewportStateIfChanged()
                     return
                 }
@@ -2013,9 +2035,14 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             ) { [weak self] finished in
                 guard let self, let cv = self.collectionView else { return }
                 let userInteracting = self.isUserInteractingWithScrollView()
-                if animated && finished && !userInteracting {
+                if animated && finished && !userInteracting && !self.entries.isEmpty {
                     cv.layoutIfNeeded()
-                    if !self.isCurrentlyAtBottom() && !self.entries.isEmpty {
+                    let latestBounds = self.scrollBounds()
+                    let latestBottomY = TimelineViewportPlanner.bottomOffsetY(
+                        minOffsetY: latestBounds.minOffsetY,
+                        maxOffsetY: latestBounds.maxOffsetY
+                    )
+                    if abs(cv.contentOffset.y - latestBottomY) > 0.5 {
                         UIView.performWithoutAnimation {
                             CATransaction.begin()
                             CATransaction.setDisableActions(true)
