@@ -786,13 +786,14 @@ impl LocalStore {
                     });
                     let already_pending =
                         existing.is_some_and(|e| e.pending_unverified_event_id == Some(event_id));
-                    if !already_verified_rejected && !already_pending {
+                    if !already_verified_rejected {
                         // On an upgraded DB whose pre-migration `reset_cutoff_ts_ms` may have been
                         // inflated by a fast client clock, hold the candidate suppressed until
                         // authoritative `/messages` reconciliation confirms whether `event_id` is a
-                        // surviving post-reset message or a deleted pre-reset replay. Deduplicated
-                        // by `(membership_gen, event_id)` so repeated unchanged snapshots never
-                        // re-trigger `/messages` on every Sliding Sync tick.
+                        // surviving post-reset message or a deleted pre-reset replay. Always refresh
+                        // the stashed counts so a newer sync tick clearing unread (e.g. read on
+                        // another device) overwrites stale counts, while deduplicating the
+                        // `/messages` trigger by `(membership_gen, event_id)` when already pending.
                         let candidate = PendingUnverifiedSync {
                             event_id,
                             timestamp_ms: room.last_message_ts_ms,
@@ -801,15 +802,17 @@ impl LocalStore {
                         };
                         pending_unverified_sync_update =
                             Some(Some(serde_json::to_string(&candidate).map_err(ser_err)?));
-                        tx.execute(
-                            "INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev)
-                             VALUES (?1, 1, 1)
-                             ON CONFLICT(room_id) DO UPDATE SET
-                                 needs_reconcile = 1,
-                                 dirty_rev = room_sync_state.dirty_rev + 1",
-                            params![room_key],
-                        )
-                        .map_err(sql_err)?;
+                        if !already_pending {
+                            tx.execute(
+                                "INSERT INTO room_sync_state (room_id, needs_reconcile, dirty_rev)
+                                 VALUES (?1, 1, 1)
+                                 ON CONFLICT(room_id) DO UPDATE SET
+                                     needs_reconcile = 1,
+                                     dirty_rev = room_sync_state.dirty_rev + 1",
+                                params![room_key],
+                            )
+                            .map_err(sql_err)?;
+                        }
                     }
                 }
                 merged.last_message_id = None;
@@ -2339,7 +2342,21 @@ impl LocalStore {
             }
 
             let effective_latest = if reset_cutoff_unverified {
-                reconciled_latest.cloned()
+                // Build the chat-list preview from the sanitized, tombstone- and freshness-checked
+                // SQLite row for the event confirmed in THIS reconciliation response (never from
+                // raw pre-sanitization `items` that could resurrect an in-flight redaction/edit).
+                if let Some(confirmed) = reconciled_latest {
+                    tx.query_row(
+                        "SELECT item_json FROM messages WHERE room_id = ?1 AND id = ?2 AND send_state = 'sent' AND server_ts_observed = 1",
+                        params![room_key, confirmed.id.0.to_string()],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+                    .and_then(|s| serde_json::from_str::<TimelineItem>(&s).ok())
+                } else {
+                    None
+                }
             } else {
                 latest_sent
             };
@@ -10897,5 +10914,91 @@ mod tests {
                 .unwrap(),
             Some(7_000)
         );
+    }
+
+    #[test]
+    fn upgraded_cutoff_repair_respects_redactions_and_refreshes_pending_unread_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm_id = RoomId(Uuid::new_v4());
+        let dm = sample_room(dm_id.0, RoomKind::Direct, false, 12_000_000, 0);
+        {
+            let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+            store.upsert_room(&dm).unwrap();
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE rooms SET last_message_ts_ms = 12000000, reset_cutoff_ts_ms = 12000000, reset_cutoff_unverified = 0 WHERE id = ?1",
+                params![dm_id.0.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM kv_meta WHERE key = 'migrated_server_ts_provenance_v2'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let reopened = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let fresh_ev = MessageId(Uuid::new_v4());
+
+        // Tick 1: fresh post-reset reply arrives with `unread_count = 2, highlight_count = 1`.
+        let mut tick1 = dm.clone();
+        tick1.last_message_id = Some(fresh_ev);
+        tick1.last_message_ts_ms = Some(6_000);
+        tick1.last_message_preview = Some("Secret before redaction".into());
+        tick1.unread_count = 2;
+        tick1.highlight_count = 1;
+        reopened.sync_rooms(&[tick1]).unwrap();
+        let snap1 = reopened.snapshot_dirty_room(dm_id).unwrap().unwrap();
+
+        // Tick 2 (while `/messages` is in flight): another device read the message (`unread = 0,
+        // highlight = 0`), AND a redaction landed for `fresh_ev`!
+        let mut tick2 = dm;
+        tick2.last_message_id = Some(fresh_ev);
+        tick2.last_message_ts_ms = Some(6_000);
+        tick2.last_message_preview = Some("Secret before redaction".into());
+        tick2.unread_count = 0;
+        tick2.highlight_count = 0;
+        reopened.sync_rooms(&[tick2]).unwrap();
+        let snap2 = reopened.snapshot_dirty_room(dm_id).unwrap().unwrap();
+        // Same pending event MUST NOT re-bump `dirty_rev`, while updating stashed counts to 0!
+        assert_eq!(snap2.dirty_rev, snap1.dirty_rev);
+        reopened.record_redactions(&[(dm_id, fresh_ev)]).unwrap();
+
+        // In-flight `/messages` response returns the pre-redaction text of `fresh_ev`.
+        // Reconcile MUST sanitize the preview via the tombstone (`None`) AND restore the updated
+        // `unread_count = 0, highlight_count = 0` (NOT stale `2` / `1`), while repairing cutoff!
+        let mut raw_item = sample_echo(dm_id, fresh_ev, "Secret before redaction");
+        raw_item.timestamp_ms = 6_000;
+        raw_item.send_state = SendState::Sent;
+        reopened
+            .complete_room_reconcile(RoomReconcileCommit {
+                room_id: dm_id,
+                items: &[raw_item],
+                event_timestamps: &[(fresh_ev, 6_000)],
+                missing_events: &[],
+                rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
+                relation_links: &[],
+                redacted_reactions: &[],
+                newest_event_id: Some(fresh_ev),
+                expected_fence: Some((snap1.membership_gen, snap1.dirty_rev)),
+                max_event_write_seq: Some(snap1.event_write_seq),
+                cleared_targets: &snap1.dirty_targets,
+            })
+            .unwrap();
+
+        let after = reopened.get_room(dm_id).unwrap().unwrap();
+        assert_eq!(
+            after.last_message_preview, None,
+            "tombstoned redaction must never resurrect deleted preview text"
+        );
+        assert_eq!(
+            after.unread_count, 0,
+            "cleared unread count must not regress"
+        );
+        assert_eq!(
+            after.highlight_count, 0,
+            "cleared highlight count must not regress"
+        );
+        assert_eq!(after.last_message_ts_ms, Some(6_000));
     }
 }
