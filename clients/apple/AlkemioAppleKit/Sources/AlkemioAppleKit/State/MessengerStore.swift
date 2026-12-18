@@ -340,6 +340,7 @@ public final class MessengerStore {
         let roomId: String
         let eventId: String
         let manualUnreadEpoch: UInt64
+        let roomLifetimeEpoch: UInt64
     }
 
     private var highlightClearTask: Task<Void, Never>?
@@ -1758,7 +1759,8 @@ public final class MessengerStore {
         let initialDedupeKey = InFlightMarkReadKey(
             roomId: roomId,
             eventId: capturedTailId,
-            manualUnreadEpoch: expectedManualEpoch ?? self.manualUnreadEpoch(for: roomId)
+            manualUnreadEpoch: expectedManualEpoch ?? self.manualUnreadEpoch(for: roomId),
+            roomLifetimeEpoch: capturedRoomLifetime
         )
         if !force, !(inFlightMarkReadTokens[initialDedupeKey]?.isEmpty ?? true) {
             return
@@ -1775,7 +1777,8 @@ public final class MessengerStore {
         let activeDedupeKey = InFlightMarkReadKey(
             roomId: roomId,
             eventId: capturedTailId,
-            manualUnreadEpoch: expectedManualEpoch ?? self.manualUnreadEpoch(for: roomId)
+            manualUnreadEpoch: expectedManualEpoch ?? self.manualUnreadEpoch(for: roomId),
+            roomLifetimeEpoch: capturedRoomLifetime
         )
         if !force, !(inFlightMarkReadTokens[activeDedupeKey]?.isEmpty ?? true) {
             return

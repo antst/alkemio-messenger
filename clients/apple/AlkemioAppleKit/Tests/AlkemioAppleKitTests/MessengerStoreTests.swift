@@ -477,7 +477,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         loggedOut = true
     }
     func markRead(roomUuid: String, eventUuid: String, `private`: Bool, threadRootUuid: String?) async throws {
-        if let eventGate = markReadGatesByEventId[eventUuid] {
+        if let eventGate = markReadGatesByEventId.removeValue(forKey: eventUuid) {
             await eventGate.enterAndWait()
         } else if let markReadGate {
             await markReadGate.enterAndWait()
@@ -9678,6 +9678,67 @@ final class MessengerStoreTests: XCTestCase {
         let evt3Dispatches = mockClient.markedReadCalls.filter { $0.eventId == "evt-b-3" }.count
         XCTAssertEqual(evt2Dispatches, 2, "evt-b-2 must dedupe duplicate at epoch0 and still dispatch fresh receipt at epoch1")
         XCTAssertEqual(evt3Dispatches, 1, "evt-b-3 must dispatch once")
+
+        // Round 73 Finding #3: Pre-leave in-flight receipt for evt-b-2 MUST NOT suppress a fresh
+        // post-rejoin receipt for evt-b-2 (distinct roomLifetimeEpoch in InFlightMarkReadKey).
+        if let idx = mockClient.rooms.firstIndex(where: { $0.id == "room-b" }) {
+            mockClient.rooms[idx].unreadCount = 1
+        }
+        store.refreshCachedRooms()
+        mockClient.markedReadCalls.removeAll()
+        let preLeaveGate = AsyncGate()
+        mockClient.markReadGatesByEventId["evt-b-2"] = preLeaveGate
+        let preLeaveEpoch = store.manualUnreadEpoch(for: "room-b")
+        let preLeaveReadTask = Task {
+            await store.markCurrentRoomReadIfNeeded(
+                target: .pinned(eventId: "evt-b-2", allowEmptyUnreadClear: false, expectedManualUnreadEpoch: preLeaveEpoch)
+            )
+        }
+        await preLeaveGate.waitUntilEntered()
+
+        // Leave room-b (bumps roomLifetimeEpoch), then rejoin room-b while pre-leave receipt is still suspended:
+        await store.leaveRoom(roomId: "room-b")
+        mockClient.rooms.removeAll { $0.id == "room-b" }
+        mockClient.rooms.append(
+            FfiRoomSummary(
+                id: "room-b",
+                matrixRoomId: "!room-b:alkem.io",
+                kind: .group,
+                title: "Room B",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 1,
+                highlightCount: 0,
+                lastMessageId: "evt-b-2",
+                lastMessagePreview: "Post-reset message 2",
+                lastMessageTsMs: 4_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        )
+        store.refreshCachedRooms()
+        store.selectRoom("room-b")
+        await Task.yield()
+
+        let postRejoinEpoch = store.manualUnreadEpoch(for: "room-b")
+        await store.markCurrentRoomReadIfNeeded(
+            target: .pinned(eventId: "evt-b-2", allowEmptyUnreadClear: false, expectedManualUnreadEpoch: postRejoinEpoch)
+        )
+        XCTAssertEqual(
+            mockClient.markedReadCalls.filter { $0.eventId == "evt-b-2" }.count,
+            1,
+            "Post-rejoin receipt for evt-b-2 must dispatch immediately while pre-leave receipt is still suspended"
+        )
+
+        await preLeaveGate.release()
+        await preLeaveReadTask.value
+        XCTAssertEqual(
+            mockClient.markedReadCalls.filter { $0.eventId == "evt-b-2" }.count,
+            2,
+            "Both post-rejoin and released pre-leave mock calls should now be recorded"
+        )
 
         await store.signOut()
     }
