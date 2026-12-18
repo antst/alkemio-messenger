@@ -144,7 +144,7 @@ fi
 
 echo "==> Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/AlkemioMac"
 cp -R "$RESOURCE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
 cp "$APPLE_DIR/AlkemioMac/Sources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
@@ -152,6 +152,31 @@ cp "$APPLE_DIR/AlkemioMac/Sources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 cp "$PROFILE_PATH" "$APP_BUNDLE/Contents/embedded.provisionprofile"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
+
+# Embed any dynamic frameworks produced alongside the SwiftPM release binary
+# (e.g., LiveKitWebRTC.framework, RustLiveKitFFI.framework) and add
+# `@executable_path/../Frameworks` to the executable's LC_RPATH.
+shopt -s nullglob
+EMBEDDED_FRAMEWORKS=("$BIN_DIR"/*.framework)
+shopt -u nullglob
+if [[ "${#EMBEDDED_FRAMEWORKS[@]}" -gt 0 ]]; then
+  echo "==> Embedding ${#EMBEDDED_FRAMEWORKS[@]} dynamic framework(s) into Contents/Frameworks..."
+  for fw in "${EMBEDDED_FRAMEWORKS[@]}"; do
+    cp -R "$fw" "$APP_BUNDLE/Contents/Frameworks/"
+  done
+  if ! otool -l "$APP_BUNDLE/Contents/MacOS/AlkemioMac" | grep -Fq "@executable_path/../Frameworks"; then
+    install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_BUNDLE/Contents/MacOS/AlkemioMac"
+  fi
+fi
+
+# Verify every `@rpath/*.framework` linked by the main binary is embedded in Contents/Frameworks.
+while IFS= read -r rpath_dep; do
+  fw_name="$(echo "$rpath_dep" | sed -E 's|.*@rpath/([^/]+\.framework)/.*|\1|')"
+  if [[ ! -d "$APP_BUNDLE/Contents/Frameworks/$fw_name" ]]; then
+    echo "error: linked @rpath framework '$fw_name' is missing from $APP_BUNDLE/Contents/Frameworks" >&2
+    exit 1
+  fi
+done < <(otool -L "$APP_BUNDLE/Contents/MacOS/AlkemioMac" | grep '@rpath/.*\.framework/' || true)
 
 echo "==> Generating AppIcon.icns from official Alkemio icon..."
 ICONSET_DIR="$WORK_TMP/AppIcon.iconset"
@@ -163,13 +188,19 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-echo "==> Signing $APP_BUNDLE with resolved entitlements ($EXPECTED_ACCESS_GROUP)..."
+echo "==> Signing embedded frameworks and $APP_BUNDLE with resolved entitlements ($EXPECTED_ACCESS_GROUP)..."
+shopt -s nullglob
+for fw in "$APP_BUNDLE/Contents/Frameworks"/*.framework; do
+  codesign --force --options runtime --sign "$SIGN_IDENTITY" "$fw"
+done
+shopt -u nullglob
 codesign --force --deep --options runtime \
   --entitlements "$RESOLVED_ENTITLEMENTS" \
   --sign "$SIGN_IDENTITY" \
   "$APP_BUNDLE"
 
-echo "==> Verifying signed keychain-access-groups entitlement..."
+echo "==> Verifying signed bundle and keychain-access-groups entitlement..."
+codesign --verify --deep --strict "$APP_BUNDLE"
 if ! codesign -d --entitlements :- "$APP_BUNDLE" 2>/dev/null | grep -Fq "$EXPECTED_ACCESS_GROUP"; then
   echo "error: signed bundle does not contain expected keychain-access-groups entry: $EXPECTED_ACCESS_GROUP" >&2
   exit 1
