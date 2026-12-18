@@ -280,6 +280,10 @@ pub struct RoomReadFence {
 #[derive(Debug, Clone)]
 pub struct FencedBatchOutcome {
     pub items: Vec<TimelineItem>,
+    /// Main-timeline (non-thread-reply) message IDs actually written to `messages` by this fenced
+    /// batch (excluding no-membership reads, stale read/write-rev fallbacks, and redacted-edit
+    /// display fallbacks).
+    pub persisted_main_item_ids: Vec<MessageId>,
     pub preview_cleared: bool,
     /// True when the caller captured `Some(expected_gen)` before a leave/rejoin or
     /// Virtual Contributor conversation reset bumped `rooms.membership_gen`.
@@ -4063,6 +4067,7 @@ impl LocalStore {
                     if !room_membership_gen_matches_on(&tx, &room_key, expected_gen)? {
                         return Ok(FencedBatchOutcome {
                             items: Vec::new(),
+                            persisted_main_item_ids: Vec::new(),
                             preview_cleared: false,
                             generation_stale: true,
                         });
@@ -4072,6 +4077,7 @@ impl LocalStore {
                     if items.is_empty() {
                         return Ok(FencedBatchOutcome {
                             items: Vec::new(),
+                            persisted_main_item_ids: Vec::new(),
                             preview_cleared: false,
                             generation_stale: false,
                         });
@@ -4096,6 +4102,7 @@ impl LocalStore {
                     hydrate_timeline_items_on(&tx, &mut sanitized)?;
                     return Ok(FencedBatchOutcome {
                         items: sanitized,
+                        persisted_main_item_ids: Vec::new(),
                         preview_cleared: false,
                         generation_stale: false,
                     });
@@ -4110,6 +4117,7 @@ impl LocalStore {
         {
             return Ok(FencedBatchOutcome {
                 items: Vec::new(),
+                persisted_main_item_ids: Vec::new(),
                 preview_cleared: false,
                 generation_stale: false,
             });
@@ -4145,6 +4153,7 @@ impl LocalStore {
         .collect();
         let failed_set: HashSet<MessageId> = failed_edit_targets.iter().copied().collect();
         let mut sanitized = Vec::with_capacity(items.len());
+        let mut persisted_main_item_ids = Vec::with_capacity(items.len());
         let (mut preview_cleared, prepass_rxn_mutated) = preapply_wire_redactions_on(
             &tx,
             &room_key,
@@ -4239,6 +4248,9 @@ impl LocalStore {
                     }
                     touched_rooms.insert(item.room_id);
                     if let Some(clean) = stored {
+                        if clean.thread_root_id.is_none() {
+                            persisted_main_item_ids.push(clean.id);
+                        }
                         sanitized.push(clean);
                     }
                     preview_cleared |= cleared;
@@ -4260,6 +4272,9 @@ impl LocalStore {
             }
             touched_rooms.insert(item.room_id);
             if let Some(clean) = stored {
+                if clean.thread_root_id.is_none() {
+                    persisted_main_item_ids.push(clean.id);
+                }
                 sanitized.push(clean);
             }
             preview_cleared |= cleared;
@@ -4282,6 +4297,7 @@ impl LocalStore {
         tx.commit().map_err(sql_err)?;
         Ok(FencedBatchOutcome {
             items: sanitized,
+            persisted_main_item_ids,
             preview_cleared,
             generation_stale: false,
         })
@@ -6703,19 +6719,33 @@ fn upsert_message_with_edit_and_source_on(
         } else {
             None
         };
-    if effective_item.local_echo_id.is_none()
-        && effective_item.send_state == SendState::Sent
-        && let Some(existing_json) = conn
-            .query_row(
-                "SELECT item_json FROM messages WHERE id = ?1",
-                params![event_key],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sql_err)?
-        && let Ok(existing_item) = serde_json::from_str::<TimelineItem>(&existing_json)
-    {
-        effective_item.local_echo_id = existing_item.local_echo_id;
+    if effective_item.local_echo_id.is_none() && effective_item.send_state == SendState::Sent {
+        if let Some(txn_id) = effective_item.transaction_id {
+            let matched_echo: Option<String> = conn
+                .query_row(
+                    "SELECT local_echo_id FROM outbox WHERE room_id = ?1 AND txn_id = ?2",
+                    params![room_key, txn_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if let Some(echo_uuid) = matched_echo.and_then(|s| Uuid::parse_str(&s).ok()) {
+                effective_item.local_echo_id = Some(MessageId(echo_uuid));
+            }
+        }
+        if effective_item.local_echo_id.is_none()
+            && let Some(existing_json) = conn
+                .query_row(
+                    "SELECT item_json FROM messages WHERE id = ?1",
+                    params![event_key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql_err)?
+            && let Ok(existing_item) = serde_json::from_str::<TimelineItem>(&existing_json)
+        {
+            effective_item.local_echo_id = existing_item.local_echo_id;
+        }
     }
     let json = serde_json::to_string(&effective_item).map_err(ser_err)?;
     let observed_flag =
@@ -8216,6 +8246,7 @@ mod tests {
             reactions: vec![],
             send_state: SendState::LocalEcho,
             local_echo_id: None,
+            transaction_id: None,
         }
     }
 
@@ -8403,9 +8434,18 @@ mod tests {
         server_first.matrix_event_id = format!("${}", server_id2.0);
         server_first.send_state = SendState::Sent;
         server_first.local_echo_id = None;
+        server_first.transaction_id = Some(txn_id2);
         store
             .upsert_messages_batch(&[server_first.clone()])
             .unwrap();
+        // BEFORE `complete_outbox_with_confirmed` runs, the sync-first snapshot MUST ALREADY
+        // carry `local_echo_id == Some(echo_id2)` resolved via `unsigned.transaction_id`!
+        let tl_before_complete = store.list_timeline(room_id, None, 10).unwrap();
+        let synced_before_complete = tl_before_complete
+            .iter()
+            .find(|it| it.id == server_id2)
+            .unwrap();
+        assert_eq!(synced_before_complete.local_echo_id, Some(echo_id2));
         assert!(
             store
                 .complete_outbox_with_confirmed(txn_id2, claim_sync_first, echo_id2, &server_first)
@@ -8677,6 +8717,7 @@ mod tests {
                     reactions: vec![],
                     send_state: SendState::Sent,
                     local_echo_id: None,
+                    transaction_id: None,
                 },
                 None,
                 reservation,
@@ -8727,6 +8768,7 @@ mod tests {
                         reactions: vec![],
                         send_state: SendState::Sent,
                         local_echo_id: None,
+                        transaction_id: None,
                     },
                     None,
                     res1,
@@ -9055,6 +9097,7 @@ mod tests {
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
+            transaction_id: None,
         };
         let (_, resolved) = store.upsert_messages_batch(&[redacted_item]).unwrap();
         assert!(resolved);
@@ -9161,6 +9204,7 @@ mod tests {
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
+            transaction_id: None,
         };
         let (_, rcpt_resolved) = store.upsert_messages_batch(&[redacted_rcpt_item]).unwrap();
         assert!(rcpt_resolved);
@@ -9257,6 +9301,7 @@ mod tests {
             reactions: vec![],
             send_state: SendState::Sent,
             local_echo_id: None,
+            transaction_id: None,
         };
         let visible_d = TimelineItem {
             timestamp_ms: 4000,
@@ -9841,7 +9886,9 @@ mod tests {
         let empty_checked = HashSet::new();
         let cold_item = sample_echo(room_id, MessageId(Uuid::new_v4()), "cold absent read");
         let FencedBatchOutcome {
-            items: cold_out, ..
+            items: cold_out,
+            persisted_main_item_ids: cold_persisted,
+            ..
         } = store
             .upsert_messages_batch_fenced(
                 room_id,
@@ -9854,6 +9901,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cold_out.len(), 1);
+        assert!(
+            cold_persisted.is_empty(),
+            "no-membership read writes no rows so persisted_main_item_ids must stay empty"
+        );
         assert!(
             store.get_message(room_id, cold_item.id).unwrap().is_none(),
             "cold read captured with membership_gen=None must never write into SQLite after room joins"
@@ -9872,7 +9923,11 @@ mod tests {
         let edit2_id = MessageId(Uuid::new_v4());
         let read2_edits = HashMap::from([(msg_id, edit2_id)]);
         let checked_msg = HashSet::from([msg_id]);
-        let FencedBatchOutcome { items: r2_out, .. } = store
+        let FencedBatchOutcome {
+            items: r2_out,
+            persisted_main_item_ids: r2_persisted,
+            ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 fence2,
@@ -9884,12 +9939,17 @@ mod tests {
             )
             .unwrap();
         assert!(r2_out[0].is_edited);
+        assert_eq!(r2_persisted, vec![msg_id]);
         assert_eq!(
             store.resolve_relation_target(room_id, edit2_id).unwrap(),
             Some(msg_id),
             "cold thread/history write with edit_id must persist E -> M relation link"
         );
-        let FencedBatchOutcome { items: r1_out, .. } = store
+        let FencedBatchOutcome {
+            items: r1_out,
+            persisted_main_item_ids: r1_persisted,
+            ..
+        } = store
             .upsert_messages_batch_fenced(
                 room_id,
                 fence1,
@@ -9901,6 +9961,10 @@ mod tests {
             )
             .unwrap();
         assert!(r1_out[0].is_edited);
+        assert!(
+            r1_persisted.is_empty(),
+            "stale read-ticket fallback writes no rows so persisted_main_item_ids must stay empty"
+        );
         assert!(matches!(
             &r1_out[0].content,
             MessageContent::Text(b) if b.plain == "newer read 2 edit"

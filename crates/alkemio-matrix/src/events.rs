@@ -4,6 +4,7 @@ use alkemio_domain::{
     compute_avatar_color_index, compute_avatar_monogram,
 };
 use serde_json::Value;
+use uuid::Uuid;
 
 /// Translates a raw Matrix room event JSON object from `alkem-io/server-go`
 /// (sync, `/messages`, `/threads`, `/relations`, `/search`) into an Alkemio `TimelineItem`.
@@ -100,6 +101,10 @@ pub fn decode_timeline_event(
 
     let thread_summary = decode_thread_summary(codec, unsigned);
     let reactions = decode_reactions(codec, my_actor_id, unsigned);
+    let transaction_id = unsigned
+        .and_then(|u| u.get("transaction_id"))
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok());
 
     let sender_seed = sender_id.0.to_string();
     Some(TimelineItem {
@@ -120,6 +125,7 @@ pub fn decode_timeline_event(
         reactions,
         send_state: SendState::Sent,
         local_echo_id: None,
+        transaction_id,
     })
 }
 
@@ -590,5 +596,18 @@ mod tests {
             extract_redaction_target_event(&codec, &redaction_raw),
             Some(edit_id)
         );
+
+        let txn_uuid = Uuid::new_v4();
+        let synced_own = json!({
+            "type": "m.room.message",
+            "event_id": codec.format_event(msg_id),
+            "sender": codec.format_user(alice),
+            "origin_server_ts": 6000,
+            "content": { "msgtype": "m.text", "body": "own echo" },
+            "unsigned": { "transaction_id": txn_uuid.to_string() }
+        });
+        let decoded = decode_timeline_event(&codec, RoomId(Uuid::new_v4()), alice, &synced_own)
+            .expect("decodes synced own message");
+        assert_eq!(decoded.transaction_id, Some(txn_uuid));
     }
 }
