@@ -2851,8 +2851,13 @@ public final class MessengerStore {
     private func applyCallTransportSnapshot(_ snapshot: CallTransportSnapshot) {
         callConnectionState = snapshot.connectionState
         callParticipants = snapshot.participants
-        isCallMicEnabled = snapshot.isMicEnabled
-        isCallCameraEnabled = snapshot.isCameraEnabled
+        // While joining/connecting an active call, preserve each source's independent pre-join
+        // `isCallMicEnabled` / `isCallCameraEnabled` toggles instead of letting an idle/connecting
+        // transport snapshot overwrite them.
+        if activeCall == nil || snapshot.connectionState == .connected {
+            isCallMicEnabled = snapshot.isMicEnabled
+            isCallCameraEnabled = snapshot.isCameraEnabled
+        }
         activeScreenShareSource = snapshot.activeScreenShareSource
         callAudioInputDevices = snapshot.audioInputDevices
         callAudioOutputDevices = snapshot.audioOutputDevices
@@ -3189,10 +3194,17 @@ public final class MessengerStore {
     }
 
     public func stopScreenShare() async {
+        let capturedCallEpoch = callSessionEpoch
         screenShareAttemptEpoch &+= 1
+        let capturedShareEpoch = screenShareAttemptEpoch
         do {
             try await callTransport.stopScreenShare()
         } catch {
+            guard !(error is CancellationError),
+                  self.callSessionEpoch == capturedCallEpoch,
+                  self.screenShareAttemptEpoch == capturedShareEpoch,
+                  self.activeCall != nil
+            else { return }
             errorBanner = "Failed to stop screen share: \(describeError(error))"
         }
     }

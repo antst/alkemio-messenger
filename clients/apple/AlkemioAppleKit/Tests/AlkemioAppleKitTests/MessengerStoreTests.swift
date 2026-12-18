@@ -5802,43 +5802,57 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mockTransport.setMicrophoneCalls, [true, false, true])
         await store.leaveActiveCall()
 
-        // Round 16 Finding #1: `CallTrackMuteSerializer` prevents a pending `mute()` (which stops
-        // capture before flipping `isMuted = true`) from beating a newer `unmute()`.
+        // Round 16 & 17 Finding #1: Single-runner `CallTrackMuteSerializer` reconciles
+        // `ON -> OFF (held) -> ON -> OFF (while compensating unmute is held)` with ZERO overlap,
+        // ending cleanly with `isMuted == true`!
         let muteSerializer = CallTrackMuteSerializer()
         let mockPub = MockMutablePublication()
         let muteGate = AsyncGate()
+        let unmuteGate = AsyncGate()
         mockPub.muteGate = muteGate
-        var desiredOn = false
-        let muteTask = Task {
-            try? await muteSerializer.mute([mockPub]) { desiredOn }
+        mockPub.unmuteGate = unmuteGate
+        let muteTask1 = Task {
+            try? await muteSerializer.reconcile(targets: [mockPub], desiredMuted: true)
         }
         await muteGate.waitUntilEntered()
-        // While `mute()` is awaiting track stop (`mockPub.isMuted` is still `false`), user toggles ON:
-        desiredOn = true
-        let unmuteTask = Task {
-            try? await muteSerializer.unmute(mockPub) { desiredOn }
+        // While `mute()` #1 is awaiting track stop (`isMuted` is still `false`), user toggles ON:
+        let unmuteTask1 = Task {
+            try? await muteSerializer.reconcile(targets: [mockPub], desiredMuted: false)
         }
         mockPub.muteGate = nil
         await muteGate.release()
-        await muteTask.value
-        await unmuteTask.value
-        XCTAssertFalse(mockPub.isMuted)
+        // Single-runner loop now runs compensating `unmute()` — hold it at `unmuteGate`:
+        await unmuteGate.waitUntilEntered()
+        // While compensating `unmute()` is suspended, user toggles OFF again:
+        let muteTask2 = Task {
+            try? await muteSerializer.reconcile(targets: [mockPub], desiredMuted: true)
+        }
+        mockPub.unmuteGate = nil
+        await unmuteGate.release()
+        await muteTask1.value
+        await unmuteTask1.value
+        await muteTask2.value
+        XCTAssertTrue(mockPub.isMuted)
 
-        // Round 16 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in flight
-        // passes `enableVideo == false` to `callTransport.connect(...)` and keeps camera OFF!
+        // Round 16 & 17 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in
+        // flight preserves `enableMic == true` AND passes `enableVideo == false` to `connect(...)`!
         let joinCameraGate = AsyncGate()
         mockClient.joinCallGate = joinCameraGate
         let joinVideoTask = Task {
             await store.startOrJoinCall(roomId: "room-a", isVideo: true)
         }
         await joinCameraGate.waitUntilEntered()
+        XCTAssertTrue(store.isCallMicEnabled)
         XCTAssertTrue(store.isCallCameraEnabled)
         await store.toggleCallCamera()
+        XCTAssertTrue(store.isCallMicEnabled)
         XCTAssertFalse(store.isCallCameraEnabled)
         mockClient.joinCallGate = nil
         await joinCameraGate.release()
         await joinVideoTask.value
+        XCTAssertEqual(mockTransport.lastConnectEnableMic, true)
         XCTAssertEqual(mockTransport.lastConnectEnableVideo, false)
+        XCTAssertTrue(store.isCallMicEnabled)
         XCTAssertFalse(store.isCallCameraEnabled)
 
         // Round 16 Finding #3: A failed/cancelled superseded screen-share attempt after switching
@@ -5874,6 +5888,7 @@ final class MessengerStoreTests: XCTestCase {
 private final class MockMutablePublication: CallTrackMuteTarget {
     var isMuted: Bool = false
     var muteGate: AsyncGate?
+    var unmuteGate: AsyncGate?
 
     func mute() async throws {
         // Mirror LiveKit 2.21.0: stop track (async suspension) BEFORE flipping `isMuted = true`.
@@ -5886,6 +5901,9 @@ private final class MockMutablePublication: CallTrackMuteTarget {
     func unmute() async throws {
         // Mirror LiveKit 2.21.0: no-op if `isMuted` is already `false`.
         guard isMuted else { return }
+        if let gate = unmuteGate {
+            await gate.enterAndWait()
+        }
         isMuted = false
     }
 }
