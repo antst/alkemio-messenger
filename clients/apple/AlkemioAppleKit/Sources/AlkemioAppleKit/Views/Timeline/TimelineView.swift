@@ -29,6 +29,7 @@ public struct TimelineView: View {
     private struct RowFrameMetrics: Equatable {
         let minY: CGFloat
         let height: CGFloat
+        let viewportHeight: CGFloat
         let prependGeneration: UInt64
     }
 
@@ -48,6 +49,7 @@ public struct TimelineView: View {
         let roomId: String
         let messageId: String
         let expectedPrependGeneration: UInt64
+        let isTopEdgeTarget: Bool
         let desiredMinY: CGFloat
         let usedRowHeight: CGFloat
         let usedViewportHeight: CGFloat
@@ -68,7 +70,6 @@ public struct TimelineView: View {
     /// cancels the restore if the user scrolls while the fetch is in flight.
     @State private var visibleRowIds: Set<String> = []
     @State private var visibleRowFrames: [String: RowFrameMetrics] = [:]
-    @State private var scrollViewportHeight: CGFloat = 0
     @State private var activePaginationRequestId: UUID?
     @State private var paginationAnchor: PaginationAnchor?
     @State private var pendingHeightRestore: PendingHeightRestore?
@@ -380,14 +381,16 @@ public struct TimelineView: View {
 
     private func messageList(room: FfiRoomSummary) -> some View {
         let rows = buildTimelineRows(from: store.timeline, room: room)
-        return ScrollViewReader { proxy in
+        return GeometryReader { scrollGeo in
+            let viewportHeight = scrollGeo.size.height
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if store.historyNextBatch != nil {
                         HStack {
                             Spacer()
                             Button {
-                                triggerOlderHistoryPagination(roomId: room.id)
+                                triggerOlderHistoryPagination(roomId: room.id, viewportHeight: viewportHeight)
                             } label: {
                                 if store.isLoadingHistory {
                                     ProgressView().controlSize(.small)
@@ -405,7 +408,7 @@ public struct TimelineView: View {
                             if hasCompletedInitialPositioningForRoomId == room.id,
                                !store.isLoadingHistory
                             {
-                                triggerOlderHistoryPagination(roomId: room.id)
+                                triggerOlderHistoryPagination(roomId: room.id, viewportHeight: viewportHeight)
                             }
                         }
                     }
@@ -458,6 +461,7 @@ public struct TimelineView: View {
                                             row.id: RowFrameMetrics(
                                                 minY: frame.minY,
                                                 height: frame.height,
+                                                viewportHeight: viewportHeight,
                                                 prependGeneration: currentPrependGeneration
                                             )
                                         ]
@@ -523,15 +527,6 @@ public struct TimelineView: View {
                 .background(TimelineScrollViewFinder(ref: nativeScrollViewRef))
             }
             .coordinateSpace(name: Self.timelineScrollSpace)
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear { scrollViewportHeight = geo.size.height }
-                        .onChange(of: geo.size.height) { _, newHeight in
-                            scrollViewportHeight = newHeight
-                        }
-                }
-            )
             .onPreferenceChange(VisibleRowFramePreferenceKey.self) { frames in
                 visibleRowFrames = frames
                 if let restore = pendingHeightRestore {
@@ -539,6 +534,7 @@ public struct TimelineView: View {
                         && store.selectedRoomId == room.id
                         && store.sessionEpoch == restore.expectedSessionEpoch
                         && store.scrollToMessageId == nil
+                        && restore.expectedPrependGeneration == store.paginationPrependGeneration
                         && DeferredScrollAdjustmentGuard.shouldBeginPaginationRestore(
                             startViewportIntentGeneration: restore.expectedViewportIntentGeneration,
                             currentViewportIntentGeneration: viewportIntentGeneration,
@@ -562,16 +558,17 @@ public struct TimelineView: View {
                             paginationAnchor = existingAnchor
                         }
                         if DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+                            isTopEdgeTarget: restore.isTopEdgeTarget,
                             usedRowHeight: restore.usedRowHeight,
                             measuredRowHeight: measured.height,
                             usedViewportHeight: restore.usedViewportHeight,
-                            currentViewportHeight: scrollViewportHeight
+                            currentViewportHeight: measured.viewportHeight
                         ) {
                             let reTarget = DeferredScrollAdjustmentGuard.resolveScrollAnchorTarget(
                                 rowId: restore.messageId,
                                 rowMinY: restore.desiredMinY,
                                 rowHeight: measured.height,
-                                viewportHeight: scrollViewportHeight
+                                viewportHeight: measured.viewportHeight
                             )
                             var tx = Transaction()
                             tx.disablesAnimations = true
@@ -591,7 +588,8 @@ public struct TimelineView: View {
                 {
                     if DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
                         capturedRowHeight: anchor.capturedRowHeight,
-                        measuredRowHeight: currentMetrics.height
+                        measuredRowHeight: currentMetrics.height,
+                        appliedIntermediatePrepend: anchor.appliedIntermediatePrepend
                     ) {
                         // Anchor started from unmeasured `visibleRowIds`: adopt its first real
                         // measured baseline instead of comparing against synthetic `minY = 0`.
@@ -654,7 +652,7 @@ public struct TimelineView: View {
                     // Late older-row prepend (e.g. a live refresh after a failed `cachedTimeline`
                     // read exposing persisted older rows): synthesize a restore anchor from the
                     // pre-prepend visible frames so the reader's viewport never jumps.
-                    resolvedAnchor = captureVisiblePaginationAnchor(roomId: room.id)
+                    resolvedAnchor = captureVisiblePaginationAnchor(roomId: room.id, viewportHeight: viewportHeight)
                 }
                 guard var anchor = resolvedAnchor,
                       store.timeline.contains(where: { $0.id == anchor.messageId })
@@ -685,18 +683,18 @@ public struct TimelineView: View {
                     rowId: anchor.messageId,
                     rowMinY: anchor.capturedMinY,
                     rowHeight: currentRowHeight,
-                    viewportHeight: scrollViewportHeight
+                    viewportHeight: viewportHeight
                 )
-                if currentRowHeight > 0,
-                   target.scrollTargetId != DeferredScrollAdjustmentGuard.rowTopAnchorId(anchor.messageId)
-                {
+                if currentRowHeight > 0 {
+                    let isTopEdgeTarget = target.scrollTargetId == DeferredScrollAdjustmentGuard.rowTopAnchorId(anchor.messageId)
                     pendingHeightRestore = PendingHeightRestore(
                         roomId: room.id,
                         messageId: anchor.messageId,
                         expectedPrependGeneration: newPrependGen,
+                        isTopEdgeTarget: isTopEdgeTarget,
                         desiredMinY: anchor.capturedMinY,
                         usedRowHeight: currentRowHeight,
-                        usedViewportHeight: scrollViewportHeight,
+                        usedViewportHeight: viewportHeight,
                         expectedSessionEpoch: store.sessionEpoch,
                         expectedViewportIntentGeneration: viewportIntentGeneration,
                         expectedUserScrollGeneration: nativeScrollViewRef.userScrollGeneration
@@ -842,11 +840,13 @@ public struct TimelineView: View {
                     Task { await store.markCurrentRoomReadIfNeeded() }
                 }
             }
+            }
         }
     }
 
     private func captureVisiblePaginationAnchor(
         roomId: String,
+        viewportHeight: CGFloat,
         requestId: UUID? = nil
     ) -> PaginationAnchor? {
         // Prefer a visible `.sent` row whose top edge is inside `[1, viewportHeight]` (its 1pt
@@ -857,7 +857,7 @@ public struct TimelineView: View {
                   let metrics = visibleRowFrames[item.id],
                   metrics.height > 0
             else { return false }
-            return metrics.minY >= 1 && metrics.minY <= scrollViewportHeight
+            return metrics.minY >= 1 && metrics.minY <= viewportHeight
         }
         let hasMeasuredFrame: (FfiTimelineItem) -> Bool = { item in
             guard visibleRowIds.contains(item.id),
@@ -874,7 +874,12 @@ public struct TimelineView: View {
             ?? store.timeline.first { visibleRowIds.contains($0.id) }
         guard let candidateRow else { return nil }
         let metrics = visibleRowFrames[candidateRow.id]
-            ?? RowFrameMetrics(minY: 0, height: 0, prependGeneration: store.paginationPrependGeneration)
+            ?? RowFrameMetrics(
+                minY: 0,
+                height: 0,
+                viewportHeight: viewportHeight,
+                prependGeneration: store.paginationPrependGeneration
+            )
         return PaginationAnchor(
             requestId: requestId,
             roomId: roomId,
@@ -887,7 +892,7 @@ public struct TimelineView: View {
         )
     }
 
-    private func triggerOlderHistoryPagination(roomId: String) {
+    private func triggerOlderHistoryPagination(roomId: String, viewportHeight: CGFloat) {
         guard store.selectedRoomId == roomId,
               store.historyNextBatch != nil,
               !store.isLoadingHistory,
@@ -895,7 +900,11 @@ public struct TimelineView: View {
         else { return }
         let requestId = UUID()
         activePaginationRequestId = requestId
-        paginationAnchor = captureVisiblePaginationAnchor(roomId: roomId, requestId: requestId)
+        paginationAnchor = captureVisiblePaginationAnchor(
+            roomId: roomId,
+            viewportHeight: viewportHeight,
+            requestId: requestId
+        )
         Task {
             defer {
                 if activePaginationRequestId == requestId {
@@ -2347,27 +2356,36 @@ public enum DeferredScrollAdjustmentGuard {
         return TimelineScrollAnchorTarget(scrollTargetId: rowId, anchorUnitY: 0)
     }
 
-    /// Returns `true` iff a height-sensitive anchor target should be re-resolved with a pure
-    /// `proxy.scrollTo` after the post-prepend layout pass reports a changed row or viewport height.
+    /// Returns `true` iff an anchor target should be re-resolved with a pure `proxy.scrollTo`
+    /// after the post-prepend layout pass reports a changed row or viewport height. Top-edge
+    /// anchors are invariant to row height growth and only re-resolve on viewport height changes.
     public static func shouldReResolveAnchorForHeightChange(
+        isTopEdgeTarget: Bool,
         usedRowHeight: CGFloat,
         measuredRowHeight: CGFloat,
         usedViewportHeight: CGFloat,
         currentViewportHeight: CGFloat
     ) -> Bool {
-        usedRowHeight > 0
-            && measuredRowHeight > 0
-            && (abs(measuredRowHeight - usedRowHeight) > 0.5
-                || abs(currentViewportHeight - usedViewportHeight) > 0.5)
+        guard usedRowHeight > 0,
+              measuredRowHeight > 0,
+              usedViewportHeight > 2,
+              currentViewportHeight > 2
+        else { return false }
+        if abs(currentViewportHeight - usedViewportHeight) > 0.5 {
+            return true
+        }
+        return !isTopEdgeTarget && abs(measuredRowHeight - usedRowHeight) > 0.5
     }
 
     /// Returns `true` iff a pagination anchor that started from unmeasured `visibleRowIds`
-    /// (`capturedRowHeight <= 0`) should adopt its first real measured frame baseline.
+    /// (`capturedRowHeight <= 0`) should adopt its first real measured frame baseline before any
+    /// intermediate prepend has displaced it.
     public static func shouldAdoptInitialMeasuredAnchor(
         capturedRowHeight: CGFloat,
-        measuredRowHeight: CGFloat
+        measuredRowHeight: CGFloat,
+        appliedIntermediatePrepend: Bool
     ) -> Bool {
-        capturedRowHeight <= 0 && measuredRowHeight > 0
+        !appliedIntermediatePrepend && capturedRowHeight <= 0 && measuredRowHeight > 0
     }
 
     /// Returns `true` iff no user scroll, wheel event, or programmatic viewport jump occurred

@@ -7379,46 +7379,73 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(unmeasuredTarget.scrollTargetId, "msg-unmeasured")
         XCTAssertEqual(unmeasuredTarget.anchorUnitY, 0)
 
-        // Round 33 Finding #1: Same-frame height change on a height-sensitive anchor triggers
-        // pure `proxy.scrollTo` re-resolution, while unchanged height does NOT re-scroll.
+        // Round 33/34 Finding #1: Same-frame height change on a height-sensitive anchor triggers
+        // pure `proxy.scrollTo` re-resolution; top-edge anchors ignore row-only growth but DO
+        // re-resolve on viewport height resize.
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            isTopEdgeTarget: false,
             usedRowHeight: 600,
             measuredRowHeight: 632,
             usedViewportHeight: 600,
             currentViewportHeight: 600
         ))
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            isTopEdgeTarget: false,
             usedRowHeight: 600,
             measuredRowHeight: 600,
             usedViewportHeight: 600,
             currentViewportHeight: 800
         ))
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            isTopEdgeTarget: true,
+            usedRowHeight: 80,
+            measuredRowHeight: 112,
+            usedViewportHeight: 600,
+            currentViewportHeight: 600
+        ), "Top-edge anchor is invariant to row-only growth")
+        XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            isTopEdgeTarget: true,
+            usedRowHeight: 80,
+            measuredRowHeight: 80,
+            usedViewportHeight: 600,
+            currentViewportHeight: 800
+        ), "Top-edge anchor MUST re-resolve when viewport height resizes")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            isTopEdgeTarget: false,
             usedRowHeight: 600,
             measuredRowHeight: 600,
             usedViewportHeight: 600,
             currentViewportHeight: 600
         ))
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldReResolveAnchorForHeightChange(
+            isTopEdgeTarget: false,
             usedRowHeight: 0,
             measuredRowHeight: 600,
             usedViewportHeight: 600,
             currentViewportHeight: 600
         ))
 
-        // Round 33 Finding #2: Unmeasured anchor (`capturedRowHeight == 0`) adopts its first real
-        // measured frame instead of cancelling against synthetic `minY = 0`.
+        // Round 33/34 Finding #3: Unmeasured anchor (`capturedRowHeight == 0`) adopts its first
+        // real measured frame ONLY before any intermediate prepend has displaced it.
         XCTAssertTrue(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
             capturedRowHeight: 0,
-            measuredRowHeight: 600
-        ))
-        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
-            capturedRowHeight: 600,
-            measuredRowHeight: 632
+            measuredRowHeight: 600,
+            appliedIntermediatePrepend: false
         ))
         XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
             capturedRowHeight: 0,
-            measuredRowHeight: 0
+            measuredRowHeight: 600,
+            appliedIntermediatePrepend: true
+        ), "Never adopt displaced post-prepend minY into an unmeasured anchor")
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
+            capturedRowHeight: 600,
+            measuredRowHeight: 632,
+            appliedIntermediatePrepend: false
+        ))
+        XCTAssertFalse(DeferredScrollAdjustmentGuard.shouldAdoptInitialMeasuredAnchor(
+            capturedRowHeight: 0,
+            measuredRowHeight: 0,
+            appliedIntermediatePrepend: false
         ))
 
         // Round 11 Finding #3: If clearing durable SQLite draft throws during stale-batch discard,
