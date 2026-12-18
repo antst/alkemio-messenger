@@ -4873,7 +4873,9 @@ final class MessengerStoreTests: XCTestCase {
         await disconnectGate.waitUntilEntered()
         mockTransport.disconnectGate = nil
         await disconnectGate.release()
-        await Task.yield()
+        for _ in 0..<25 where mockTransport.disconnectCount == 0 {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
         XCTAssertGreaterThanOrEqual(mockTransport.disconnectCount, 1)
     }
 
@@ -5865,6 +5867,40 @@ final class MessengerStoreTests: XCTestCase {
         await newUnmuteTask.value
         XCTAssertFalse(newPub.isMuted)
 
+        // Round 19 Finding #2: A retired runner throwing after `reset()` MUST NOT pollute
+        // `lastStepError` or fail a replacement room's mute call!
+        let throwingOldPub = MockMutablePublication()
+        let throwingOldGate = AsyncGate()
+        throwingOldPub.muteGate = throwingOldGate
+        throwingOldPub.muteErrorAfterGate = FfiError.Network(message: "old room mute failed")
+        let throwingOldTask = Task {
+            try? await muteSerializer.reconcile(targets: [throwingOldPub], desiredMuted: true)
+        }
+        await throwingOldGate.waitUntilEntered()
+        muteSerializer.reset()
+        let replacementPub = MockMutablePublication()
+        let replacementGate = AsyncGate()
+        replacementPub.muteGate = replacementGate
+        var replacementThrew = false
+        let replacementTask = Task {
+            do {
+                try await muteSerializer.reconcile(targets: [replacementPub], desiredMuted: true)
+            } catch {
+                replacementThrew = true
+            }
+        }
+        await replacementGate.waitUntilEntered()
+        // Release old throwing runner while replacement is in flight:
+        throwingOldPub.muteGate = nil
+        await throwingOldGate.release()
+        await throwingOldTask.value
+        // Now release replacement runner -> MUST succeed without throwing!
+        replacementPub.muteGate = nil
+        await replacementGate.release()
+        await replacementTask.value
+        XCTAssertFalse(replacementThrew)
+        XCTAssertTrue(replacementPub.isMuted)
+
         // Round 16 & 17 Finding #2: Toggling camera OFF while `client.joinCall(...)` is still in
         // flight preserves `enableMic == true` AND passes `enableVideo == false` to `connect(...)`!
         let joinCameraGate = AsyncGate()
@@ -5919,12 +5955,15 @@ final class MessengerStoreTests: XCTestCase {
 private final class MockMutablePublication: CallTrackMuteTarget {
     var isMuted: Bool = false
     var muteGate: AsyncGate?
+    var muteErrorAfterGate: Error?
     var unmuteGate: AsyncGate?
 
     func mute() async throws {
         // Mirror LiveKit 2.21.0: stop track (async suspension) BEFORE flipping `isMuted = true`.
         if let gate = muteGate {
+            let err = muteErrorAfterGate
             await gate.enterAndWait()
+            if let err { throw err }
         }
         isMuted = true
     }
