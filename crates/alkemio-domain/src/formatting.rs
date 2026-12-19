@@ -156,8 +156,15 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
         return Vec::new();
     }
     let (normalized, orig_to_norm) = normalize_newlines_with_offset_map(plain);
+    let orig_newlines: Vec<usize> = plain
+        .bytes()
+        .enumerate()
+        .filter_map(|(i, b)| matches!(b, b'\r' | b'\n').then_some(i))
+        .collect();
     let mut prose_collector = ProseCollector::default();
     let _ = parse_markdown_document_normalized(&normalized, &[], Some(&mut prose_collector));
+
+    let url_index = UrlTokenIndex::build(&normalized);
 
     ranges
         .iter()
@@ -166,7 +173,8 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
                 || end_byte > plain.len()
                 || !plain.is_char_boundary(start_byte)
                 || !plain.is_char_boundary(end_byte)
-                || plain[start_byte..end_byte].contains(['\r', '\n'])
+                || UrlTokenIndex::next_at_or_after(&orig_newlines, start_byte)
+                    .is_some_and(|p| p < end_byte)
             {
                 return false;
             }
@@ -182,9 +190,6 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
             if iv_s > ns || ne > iv_e {
                 return false;
             }
-            if !is_valid_single_token_url_range(&normalized[iv_s..iv_e], ns - iv_s, ne - iv_s) {
-                return false;
-            }
             let starts_inside_url = {
                 let u_idx = prose_collector
                     .bare_url_spans
@@ -197,7 +202,10 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
                     .partition_point(|&(s, _)| s < ne);
                 u_idx > 0 && ne < prose_collector.bare_url_spans[u_idx - 1].1
             };
-            !starts_inside_url && !ends_inside_url
+            if starts_inside_url || ends_inside_url {
+                return false;
+            }
+            url_index.is_valid_single_token_url(&normalized, ns, ne, iv_s, iv_e)
         })
         .collect()
 }
@@ -211,6 +219,11 @@ pub fn check_markdown_link_ranges(plain: &str, ranges: &[(usize, usize)]) -> Vec
         return Vec::new();
     }
     let (normalized, orig_to_norm) = normalize_newlines_with_offset_map(plain);
+    let orig_newlines: Vec<usize> = plain
+        .bytes()
+        .enumerate()
+        .filter_map(|(i, b)| matches!(b, b'\r' | b'\n').then_some(i))
+        .collect();
     let mut prose_collector = ProseCollector::default();
     let _ = parse_markdown_document_normalized(&normalized, &[], Some(&mut prose_collector));
 
@@ -221,7 +234,8 @@ pub fn check_markdown_link_ranges(plain: &str, ranges: &[(usize, usize)]) -> Vec
                 || end_byte > plain.len()
                 || !plain.is_char_boundary(start_byte)
                 || !plain.is_char_boundary(end_byte)
-                || plain[start_byte..end_byte].contains(['\r', '\n'])
+                || UrlTokenIndex::next_at_or_after(&orig_newlines, start_byte)
+                    .is_some_and(|p| p < end_byte)
             {
                 return false;
             }
@@ -553,6 +567,11 @@ fn normalize_with_mention_ranges<'a>(
         return (input.replace("\r\n", "\n").replace('\r', "\n"), Vec::new());
     }
 
+    let orig_newlines: Vec<usize> = input
+        .bytes()
+        .enumerate()
+        .filter_map(|(i, b)| matches!(b, b'\r' | b'\n').then_some(i))
+        .collect();
     let mut valid: Vec<&MentionRangeTarget> = ranges
         .iter()
         .filter(|r| {
@@ -560,7 +579,8 @@ fn normalize_with_mention_ranges<'a>(
                 && r.end_byte <= input.len()
                 && input.is_char_boundary(r.start_byte)
                 && input.is_char_boundary(r.end_byte)
-                && !input[r.start_byte..r.end_byte].contains(['\r', '\n'])
+                && UrlTokenIndex::next_at_or_after(&orig_newlines, r.start_byte)
+                    .is_none_or(|p| p >= r.end_byte)
                 && is_safe_link_url(r.matrix_to_url.trim())
         })
         .collect();
@@ -1853,12 +1873,17 @@ fn push_styled_text_with_mentions(
         *mention_cursor += 1;
     }
     let mut local_cursor = 0usize;
+    let mut url_index: Option<UrlTokenIndex> = None;
     while *mention_cursor < mentions.len() && mentions[*mention_cursor].0 < inner_end {
         let (ms, me, url) = mentions[*mention_cursor];
         if ms >= inner_start && me <= inner_end {
             let rel_s = ms - inner_start;
             let rel_e = me - inner_start;
-            if is_valid_single_token_url_range(inner, rel_s, rel_e) {
+            let valid_url = !UrlTokenIndex::has_safe_scheme(&inner[rel_s..rel_e])
+                || url_index
+                    .get_or_insert_with(|| UrlTokenIndex::build(inner))
+                    .is_valid_single_token_url(inner, rel_s, rel_e, 0, inner.len());
+            if valid_url {
                 if rel_s > local_cursor {
                     spans.push(style.into_span(inner[local_cursor..rel_s].to_string()));
                 }
@@ -1974,6 +1999,7 @@ fn push_autolinked_text_with_mentions(
         }
         let mut bu_start_idx = 0usize;
         let mut bu_end_idx = 0usize;
+        let mut url_index: Option<UrlTokenIndex> = None;
         while *mention_cursor < mentions.len() && mentions[*mention_cursor].0 < run_end {
             let (ms, me, url) = mentions[*mention_cursor];
             if ms >= base_offset && me <= run_end {
@@ -1991,10 +2017,13 @@ fn push_autolinked_text_with_mentions(
                 let ends_inside_url = bare_urls
                     .get(bu_end_idx)
                     .is_some_and(|&(u_s, u_t)| u_s < rel_e && rel_e < u_t);
-                if !starts_inside_url
+                let valid_url = !starts_inside_url
                     && !ends_inside_url
-                    && is_valid_single_token_url_range(text, rel_s, rel_e)
-                {
+                    && (!UrlTokenIndex::has_safe_scheme(&text[rel_s..rel_e])
+                        || url_index
+                            .get_or_insert_with(|| UrlTokenIndex::build(text))
+                            .is_valid_single_token_url(text, rel_s, rel_e, 0, text.len()));
+                if valid_url {
                     while bu_idx < bare_urls.len() && bare_urls[bu_idx].1 <= rel_s {
                         let (u_s, u_t) = bare_urls[bu_idx];
                         if u_s > cursor {
@@ -2049,33 +2078,150 @@ fn push_autolinked_text_with_mentions(
     }
 }
 
-/// Returns `false` if `text[rel_s..rel_e]` is a single-token safe URL (`http://`, `https://`,
-/// or `mailto:` with no whitespace) that is truncated inside a longer URL token in `text`
-/// (e.g. `https://example.com/docs` inside `**https://example.com/docs/next**` or
-/// `mailto:alice@example.com` inside `mailto:alice@example.com?subject=Review`).
-/// Because `text` is already the parsed prose or styled-inner slice (outside closing `**`, `*`,
-/// `~~`, `</u>`, code spans, and spoilers), styled URLs preceded by inline code like
-/// `` `**` **https://example.com/docs** `` are validated with exact CommonMark accuracy.
-fn is_valid_single_token_url_range(text: &str, rel_s: usize, rel_e: usize) -> bool {
-    let slice = &text[rel_s..rel_e];
-    if slice.chars().any(char::is_whitespace) || !is_safe_link_url(slice) {
-        return true;
+/// O(N)-built index enabling O(log N) single-token URL boundary checks with zero per-query
+/// string scanning or quadratic rescanning on overlapping queries inside a long URL token.
+struct UrlTokenIndex {
+    /// Sorted byte offsets of whitespace or control characters in `text`.
+    ws_or_control: Vec<usize>,
+    /// Sorted byte offsets of URL token delimiters (`whitespace` or `<`, `>`, `"`, `'`).
+    url_delims: Vec<usize>,
+    /// For each byte boundary `k` in `0..=text.len()`, the byte end of the rightmost character
+    /// ending at `<= k` that is NOT in `. , ! ? ; : ) ]`.
+    last_non_url_punct: Vec<usize>,
+    /// Cumulative counts of `(`, `)`, `[`, `]` in `text[..k]`.
+    prefix_open_paren: Vec<u32>,
+    prefix_close_paren: Vec<u32>,
+    prefix_open_bracket: Vec<u32>,
+    prefix_close_bracket: Vec<u32>,
+}
+
+impl UrlTokenIndex {
+    fn build(text: &str) -> Self {
+        let len = text.len();
+        let mut ws_or_control = Vec::new();
+        let mut url_delims = Vec::new();
+        let mut last_non_url_punct = vec![0usize; len + 1];
+        let mut prefix_open_paren = vec![0u32; len + 1];
+        let mut prefix_close_paren = vec![0u32; len + 1];
+        let mut prefix_open_bracket = vec![0u32; len + 1];
+        let mut prefix_close_bracket = vec![0u32; len + 1];
+
+        let mut last_non_punct = 0usize;
+        let mut op = 0u32;
+        let mut cp = 0u32;
+        let mut ob = 0u32;
+        let mut cb = 0u32;
+
+        for (pos, ch) in text.char_indices() {
+            let end = pos + ch.len_utf8();
+            if ch.is_whitespace() || ch.is_control() {
+                ws_or_control.push(pos);
+            }
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'') {
+                url_delims.push(pos);
+            }
+            match ch {
+                '(' => op += 1,
+                ')' => cp += 1,
+                '[' => ob += 1,
+                ']' => cb += 1,
+                _ => {}
+            }
+            if !matches!(ch, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']') {
+                last_non_punct = end;
+            }
+            for k in (pos + 1)..=end {
+                last_non_url_punct[k] = last_non_punct;
+                prefix_open_paren[k] = op;
+                prefix_close_paren[k] = cp;
+                prefix_open_bracket[k] = ob;
+                prefix_close_bracket[k] = cb;
+            }
+        }
+
+        Self {
+            ws_or_control,
+            url_delims,
+            last_non_url_punct,
+            prefix_open_paren,
+            prefix_close_paren,
+            prefix_open_bracket,
+            prefix_close_bracket,
+        }
     }
-    if rel_s > 0
-        && text[..rel_s]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric())
-    {
-        return false;
+
+    fn next_at_or_after(positions: &[usize], offset: usize) -> Option<usize> {
+        let idx = positions.partition_point(|&p| p < offset);
+        positions.get(idx).copied()
     }
-    let after = &text[rel_s..];
-    let raw_len = after
-        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
-        .unwrap_or(after.len());
-    let trimmed_len = trim_trailing_url_punctuation(&after[..raw_len]).len();
-    let span_len = rel_e - rel_s;
-    span_len >= trimmed_len && span_len <= raw_len
+
+    fn has_safe_scheme(slice: &str) -> bool {
+        let bytes = slice.as_bytes();
+        (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+            || (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+            || (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"mailto:"))
+    }
+
+    /// Validates a range `[ns..ne)` inside enclosing parsed interval `[iv_s..iv_e)` in O(log N)
+    /// time, rejecting truncated single-token safe URLs while preserving multi-word labels and
+    /// trailing punctuation (matching `trim_trailing_url_punctuation` algebraically).
+    fn is_valid_single_token_url(
+        &self,
+        text: &str,
+        ns: usize,
+        ne: usize,
+        iv_s: usize,
+        iv_e: usize,
+    ) -> bool {
+        if !Self::has_safe_scheme(&text[ns..ne]) {
+            return true;
+        }
+        // Multi-word labels (e.g. `https://example.com/docs guide`) or ranges with control chars
+        // are not single-token safe URLs and bypass this single-token check.
+        if Self::next_at_or_after(&self.ws_or_control, ns).is_some_and(|p| p < ne) {
+            return true;
+        }
+        if ns > iv_s
+            && text[..ns]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric())
+        {
+            return false;
+        }
+        let raw_end = Self::next_at_or_after(&self.url_delims, ns)
+            .unwrap_or(text.len())
+            .min(iv_e);
+        if ne > raw_end {
+            return false;
+        }
+        if ne == raw_end {
+            return true;
+        }
+        // Every character in `[ne..raw_end)` must be trailing URL punctuation (`. , ! ? ; : ) ]`).
+        if self.last_non_url_punct[raw_end] > ne {
+            return false;
+        }
+        // Because `[ne..raw_end)` contains no `(` or `[`, any `)` in `[ne..raw_end)` is stripped
+        // iff `close_paren(ns..ne) >= open_paren(ns..ne)` (and identically for `]`).
+        let close_paren_tail = self.prefix_close_paren[raw_end] - self.prefix_close_paren[ne];
+        if close_paren_tail > 0 {
+            let open_before = self.prefix_open_paren[ne] - self.prefix_open_paren[ns];
+            let close_before = self.prefix_close_paren[ne] - self.prefix_close_paren[ns];
+            if close_before < open_before {
+                return false;
+            }
+        }
+        let close_bracket_tail = self.prefix_close_bracket[raw_end] - self.prefix_close_bracket[ne];
+        if close_bracket_tail > 0 {
+            let open_before = self.prefix_open_bracket[ne] - self.prefix_open_bracket[ns];
+            let close_before = self.prefix_close_bracket[ne] - self.prefix_close_bracket[ns];
+            if close_before < open_before {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Trims trailing sentence punctuation and unbalanced closing parens/brackets in strict O(L).
@@ -4403,5 +4549,29 @@ mod tests {
             check_markdown_prose_ranges(mailto_ext, &[(me_start, me_end)]),
             vec![false]
         );
+
+        // Balanced vs unbalanced trailing `)`/`]` in `UrlTokenIndex` must match
+        // `trim_trailing_url_punctuation` identically AND run in O(N + M log N) even with
+        // thousands of overlapping URL-shaped ranges inside a single whitespace-free run.
+        let parens_doc = "**https://example.com/a(b)) https://example.com/a(b)**";
+        let p1_s = parens_doc.find("https://example.com/a(b))").unwrap();
+        let p1_e = p1_s + "https://example.com/a(b)".len();
+        let p2_s = parens_doc.rfind("https://example.com/a(b)").unwrap();
+        let p2_trunc_e = p2_s + "https://example.com/a(b".len();
+        assert_eq!(
+            check_markdown_prose_ranges(parens_doc, &[(p1_s, p1_e), (p2_s, p2_trunc_e)]),
+            vec![true, false]
+        );
+
+        let long_url = format!("**https://example.com/{}**", "a".repeat(20_000));
+        let overlapping_queries: Vec<(usize, usize)> = (0..5_000).map(|k| (2, 22 + k)).collect();
+        let t_url = std::time::Instant::now();
+        let url_flags = check_markdown_prose_ranges(&long_url, &overlapping_queries);
+        assert!(
+            t_url.elapsed() < std::time::Duration::from_secs(1),
+            "5k overlapping URL queries in 20k token took too long: {:?}",
+            t_url.elapsed()
+        );
+        assert!(url_flags.iter().all(|&f| !f));
     }
 }
