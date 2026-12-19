@@ -13112,6 +13112,99 @@ final class MessengerStoreTests: XCTestCase {
             "Semicolon-separated quoted URLs must preserve both links across an unrelated edit"
         )
 
+        // Round 27 #2: Bold-wrapped Markdown link syntax (`**[Docs](https://example.com/docs)**`
+        // with `bodyHtml = "<strong><a href=\"https://example.com/docs\">Docs</a></strong>"`)
+        // is NOT live Markdown in Rust (`checkMarkdownLinkRanges == [false]`), so `reconstructSelections`
+        // must emit `.preservedLink` (preserving the clickable link on unrelated edit) and drop
+        // `preservedLinks` if the user unwraps `**...**` so Rust parses the live Markdown link cleanly.
+        let boldMdLinkUrl = "https://example.com/docs"
+        let boldMdLinkPlain = "**[Docs](\(boldMdLinkUrl))**"
+        let boldMdLinkItem = FfiTimelineItem(
+            id: "evt-edit-bold-md-link",
+            matrixEventId: "$evt-edit-bold-md-link",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_719,
+            bodyPlain: boldMdLinkPlain,
+            bodyHtml: "<strong><a href=\"\(boldMdLinkUrl)\">Docs</a></strong>",
+            richBlocks: [],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let boldMdLinkSels = MentionParser.reconstructSelections(from: boldMdLinkItem)
+        XCTAssertEqual(
+            boldMdLinkSels,
+            [SelectedMention(target: .preservedLink(url: boldMdLinkUrl), token: "[Docs](\(boldMdLinkUrl))", location: 2)],
+            "Non-live **[Docs](https://example.com/docs)** must reconstruct as .preservedLink"
+        )
+        let boldMdLinkEditedSels = MentionParser.reconcileSelections(
+            boldMdLinkSels,
+            from: boldMdLinkPlain,
+            to: "\(boldMdLinkPlain)!",
+            edit: TextEditRange(replacedRange: boldMdLinkPlain.count..<boldMdLinkPlain.count, replacementLength: 1)
+        )
+        let boldMdLinkEditedExtract = MentionParser.extractMentions(
+            in: "\(boldMdLinkPlain)!",
+            members: [],
+            selections: boldMdLinkEditedSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            boldMdLinkEditedExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 2, endUtf8: 34, url: boldMdLinkUrl)],
+            "Unrelated edit on **[Docs](https://example.com/docs)** must keep preservedLink intact"
+        )
+        let boldMdLinkUnwrappedStep1 = MentionParser.reconcileSelections(
+            boldMdLinkSels,
+            from: boldMdLinkPlain,
+            to: "[Docs](\(boldMdLinkUrl))**",
+            edit: TextEditRange(replacedRange: 0..<2, replacementLength: 0)
+        )
+        let boldMdLinkUnwrappedStep2 = MentionParser.reconcileSelections(
+            boldMdLinkUnwrappedStep1,
+            from: "[Docs](\(boldMdLinkUrl))**",
+            to: "[Docs](\(boldMdLinkUrl))",
+            edit: TextEditRange(replacedRange: 32..<34, replacementLength: 0)
+        )
+        let boldMdLinkUnwrappedExtract = MentionParser.extractMentions(
+            in: "[Docs](\(boldMdLinkUrl))",
+            members: [],
+            selections: boldMdLinkUnwrappedStep2,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            boldMdLinkUnwrappedExtract.preservedLinks,
+            [],
+            "Unwrapping **...** around [Docs](https://example.com/docs) must drop preservedLink so Rust parses the live Markdown link"
+        )
+
+        // Round 27 #1: Unquoted `"https://example.com/?q=o';https://other.example/path"` must
+        // reject stale `.preservedLink("https://example.com/?q=o'")` on submit.
+        let unquotedSemiQueryUrl = "https://example.com/?q=o'"
+        let unquotedSemiQueryExtract = MentionParser.extractMentions(
+            in: "https://example.com/?q=o';https://other.example/path",
+            members: [],
+            selections: [
+                SelectedMention(target: .preservedLink(url: unquotedSemiQueryUrl), token: unquotedSemiQueryUrl, location: 0)
+            ],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            unquotedSemiQueryExtract.preservedLinks.isEmpty,
+            "Unquoted https://example.com/?q=o';https://other.example/path must reject stale preservedLink on submit"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
