@@ -10065,6 +10065,23 @@ final class MessengerStoreTests: XCTestCase {
             "Slow history hydration must not let the highlight timer clear scrollToMessageId before the target row arrives"
         )
 
+        // Round 88 Finding #1: User scrolling cancels a pending jump ONLY when the target is
+        // already in the timeline, NOT while scrolling up to paginate an older unloaded page.
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldCancelPendingJumpOnUserScroll(
+                scrollToMessageId: targetEventId,
+                targetExistsInTimeline: false
+            ),
+            "Scrolling up to paginate an older page must not cancel a pending jump whose target is not yet loaded"
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldCancelPendingJumpOnUserScroll(
+                scrollToMessageId: targetEventId,
+                targetExistsInTimeline: true
+            ),
+            "Manual scrolling must cancel a pending jump whose target is already in the timeline"
+        )
+
         mockClient.timelines[roomA] = [
             makeTestItem(id: targetEventId, roomId: roomA, body: "Linked target", ts: 1000)
         ]
@@ -10074,17 +10091,34 @@ final class MessengerStoreTests: XCTestCase {
         }
         XCTAssertTrue(store.timeline.contains(where: { $0.id == targetEventId }))
 
-        // Once hydrated, the highlight timer starts and clears scrollToMessageId shortly after.
+        // Round 88 Finding #3: Highlight timer must NOT fire while the native list has not yet
+        // executed the jump (e.g. deferred during an active user drag/scroll).
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(
+            store.scrollToMessageId,
+            targetEventId,
+            "Unexecuted/gesture-deferred jump must not be cleared by its own highlight timer before execution"
+        )
+
+        // Once the native list confirms it executed the jump, the highlight timer starts and clears it.
+        store.didExecuteScrollToMessage(
+            roomId: roomA,
+            roomSelectionEpoch: store.roomSelectionEpoch,
+            sessionEpoch: store.sessionEpoch,
+            messageId: targetEventId,
+            nonce: store.scrollToMessageNonce
+        )
         for _ in 0..<40 where store.scrollToMessageId != nil {
             try? await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertNil(
             store.scrollToMessageId,
-            "Highlight timer must clear scrollToMessageId after the linked message hydrates"
+            "Highlight timer must clear scrollToMessageId after the native list executes the jump"
         )
 
         // Part 2: Nonexistent / out-of-window target must remain armed while older history pages
-        // remain (`historyNextBatch != nil`), then clear once pagination exhausts history (`nil`).
+        // remain (`historyNextBatch != nil`), then clear once pagination exhausts history (`nil`),
+        // UNLESS a newer jump request was issued after the exhausting fetch started (Round 88 #2).
         let gateB = AsyncGate()
         mockClient.fetchHistoryGate = gateB
         let otherItemB = makeTestItem(id: otherEventId, roomId: roomB, body: "Different message", ts: 2000)
@@ -10112,17 +10146,40 @@ final class MessengerStoreTests: XCTestCase {
             missingEventId,
             "Unresolved linked message must stay preserved while older history pages remain"
         )
-        // Exhausting older history (`nextBatch == nil`) without finding the target clears it.
-        mockClient.fetchHistoryGate = nil
-        await store.hydrateRoomHistory(roomId: roomB, paginateOlder: true)
+
+        // Round 88 Finding #2: Issuing a newer jump while an older-history fetch is in flight
+        // must NOT be cleared when that older-history fetch completes with nextBatch == nil.
+        let gateB2 = AsyncGate()
+        mockClient.fetchHistoryGate = gateB2
+        let newerLiveEventId = "9117db78-0000-4000-8000-0000000000ea"
+        let paginateTask = Task {
+            await store.hydrateRoomHistory(roomId: roomB, paginateOlder: true)
+        }
+        await gateB2.waitUntilEntered()
+        store.jumpToMessage(id: newerLiveEventId)
+        await gateB2.release()
+        _ = await paginateTask.value
         XCTAssertNil(store.historyNextBatch)
+        XCTAssertEqual(
+            store.scrollToMessageId,
+            newerLiveEventId,
+            "An exhausting history fetch that started before a newer jump must not clear the newer jump"
+        )
+
+        // When a history fetch starts WITH the same jump nonce and completes with nextBatch == nil
+        // without finding the target, it DOES clear scrollToMessageId.
+        mockClient.fetchHistoryGate = nil
+        mockClient.historyPages[roomB] = [
+            nil: FfiTimelinePage(items: [otherItemB], nextBatch: nil),
+        ]
+        await store.hydrateRoomHistory(roomId: roomB, paginateOlder: false)
         XCTAssertNil(
             store.scrollToMessageId,
-            "Exhausting history without the linked message must clear scrollToMessageId"
+            "Exhausting history without the linked message for the same jump nonce must clear scrollToMessageId"
         )
 
         // Part 3: Failed fetchRoomHistory preserves scrollToMessageId so a later sync/refresh
-        // publishing the linked message still arms the jump and highlight clear timer.
+        // publishing the linked message still allows the native list to execute the jump.
         let roomC = "8006ca67-0000-4000-8000-0000000000c3"
         let retryEventId = "9117db78-0000-4000-8000-0000000000e3"
         mockClient.rooms.append(makeTestRoom(id: roomC, title: "Room C"))
@@ -10151,12 +10208,19 @@ final class MessengerStoreTests: XCTestCase {
         ]
         store.refreshCachedTimeline(for: roomC)
         XCTAssertEqual(store.scrollToMessageId, retryEventId)
+        store.didExecuteScrollToMessage(
+            roomId: roomC,
+            roomSelectionEpoch: store.roomSelectionEpoch,
+            sessionEpoch: store.sessionEpoch,
+            messageId: retryEventId,
+            nonce: store.scrollToMessageNonce
+        )
         for _ in 0..<40 where store.scrollToMessageId != nil {
             try? await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertNil(
             store.scrollToMessageId,
-            "Subsequent sync delivering the linked message must start and complete the highlight timer"
+            "Executing the jump after sync delivers the linked message must start and complete the highlight timer"
         )
 
         // Part 4: Repeated jumpToMessage to the same ID bumps scrollToMessageNonce so a
@@ -10166,6 +10230,13 @@ final class MessengerStoreTests: XCTestCase {
         store.jumpToMessage(id: retryEventId)
         let nonceFirst = store.scrollToMessageNonce
         XCTAssertEqual(nonceFirst, nonceBefore + 1)
+        store.didExecuteScrollToMessage(
+            roomId: roomC,
+            roomSelectionEpoch: store.roomSelectionEpoch,
+            sessionEpoch: store.sessionEpoch,
+            messageId: retryEventId,
+            nonce: nonceFirst
+        )
         store.jumpToMessage(id: retryEventId)
         XCTAssertEqual(
             store.scrollToMessageNonce,
@@ -10183,11 +10254,18 @@ final class MessengerStoreTests: XCTestCase {
             eventsAfter: []
         )
         store.selectSearchHit(searchHit)
+        store.didExecuteScrollToMessage(
+            roomId: roomC,
+            roomSelectionEpoch: store.roomSelectionEpoch,
+            sessionEpoch: store.sessionEpoch,
+            messageId: retryEventId,
+            nonce: store.scrollToMessageNonce
+        )
         try? await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(
             store.scrollToMessageId,
             retryEventId,
-            "selectSearchHit must cancel and fence an earlier jumpToMessage highlight timer for the same message"
+            "selectSearchHit must remain pinned and cancel/fence an earlier jumpToMessage highlight timer"
         )
 
         store.clearHighlightedSearchHit()

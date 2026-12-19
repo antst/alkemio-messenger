@@ -365,6 +365,15 @@ public struct TimelineView: View {
                     )
                 }
             },
+            onDidScrollToMessage: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch, messageId, nonce in
+                store.didExecuteScrollToMessage(
+                    roomId: reportedRoomId,
+                    roomSelectionEpoch: reportedSelectionEpoch,
+                    sessionEpoch: reportedSessionEpoch,
+                    messageId: messageId,
+                    nonce: nonce
+                )
+            },
             rowContent: { row in
                 VStack(alignment: .leading, spacing: 0) {
                     if row.showDateDivider {

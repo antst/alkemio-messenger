@@ -1799,11 +1799,10 @@ public final class MessengerStore {
     /// Duration to keep a non-pinned message jump highlight active once the target message is visible.
     public var highlightClearDelay: Duration = .milliseconds(1800)
 
-    private func scheduleHighlightClear(for id: String) {
+    private func scheduleHighlightClear(for id: String, nonce: UInt64) {
         highlightClearTask?.cancel()
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
-        let capturedNonce = scrollToMessageNonce
         let delay = highlightClearDelay
         highlightClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: delay)
@@ -1811,7 +1810,7 @@ public final class MessengerStore {
                   let self,
                   self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
-                  self.scrollToMessageNonce == capturedNonce,
+                  self.scrollToMessageNonce == nonce,
                   self.scrollToMessageId == id
             else { return }
             self.scrollToMessageId = nil
@@ -1819,14 +1818,38 @@ public final class MessengerStore {
         }
     }
 
-    private func reconcilePendingJumpAfterHydration() {
+    /// Called by `NativeTimelineListView` once the native list has actually scrolled to the
+    /// requested message. Starting the temporary highlight fade timer only after execution
+    /// guarantees an unexecuted or gesture-deferred jump is never erased by its own timer.
+    public func didExecuteScrollToMessage(
+        roomId: String,
+        roomSelectionEpoch: UInt64,
+        sessionEpoch: UInt64,
+        messageId: String,
+        nonce: UInt64
+    ) {
+        guard selectedRoomId == roomId,
+              self.roomSelectionEpoch == roomSelectionEpoch,
+              self.sessionEpoch == sessionEpoch,
+              scrollToMessageId == messageId,
+              scrollToMessageNonce == nonce,
+              pinnedSearchMessage?.id != messageId
+        else { return }
+        scheduleHighlightClear(for: messageId, nonce: nonce)
+    }
+
+    private func reconcilePendingJumpAfterHydration(
+        capturedJumpNonce: UInt64,
+        capturedJumpId: String?
+    ) {
         guard let pendingId = scrollToMessageId,
-              highlightClearTask == nil,
               pinnedSearchMessage?.id != pendingId
         else { return }
-        if timeline.contains(where: { $0.id == pendingId }) {
-            scheduleHighlightClear(for: pendingId)
-        } else if historyNextBatch == nil {
+        if !timeline.contains(where: { $0.id == pendingId }),
+           historyNextBatch == nil,
+           scrollToMessageNonce == capturedJumpNonce,
+           capturedJumpId == pendingId
+        {
             scrollToMessageId = nil
         }
     }
@@ -1837,9 +1860,6 @@ public final class MessengerStore {
         highlightClearTask = nil
         scrollToMessageNonce &+= 1
         scrollToMessageId = id
-        if timeline.contains(where: { $0.id == id }) {
-            scheduleHighlightClear(for: id)
-        }
     }
 
     /// Jumps to a search result hit — selects its room if needed, pins the matched event so
@@ -1873,13 +1893,6 @@ public final class MessengerStore {
             )
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: loaded)
             commitTimelineUpdate(updated)
-            if let pendingId = scrollToMessageId,
-               highlightClearTask == nil,
-               pinnedSearchMessage?.id != pendingId,
-               timeline.contains(where: { $0.id == pendingId })
-            {
-                scheduleHighlightClear(for: pendingId)
-            }
         } catch {
             errorBanner = describeError(error)
         }
@@ -1992,6 +2005,8 @@ public final class MessengerStore {
         }
 
         let preFetchGen = paginationPrependGeneration
+        let capturedJumpNonce = scrollToMessageNonce
+        let capturedJumpId = scrollToMessageId
 
         do {
             let page = try await client.fetchRoomHistory(
@@ -2020,7 +2035,10 @@ public final class MessengerStore {
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
             commitTimelineUpdate(updated)
-            reconcilePendingJumpAfterHydration()
+            reconcilePendingJumpAfterHydration(
+                capturedJumpNonce: capturedJumpNonce,
+                capturedJumpId: capturedJumpId
+            )
             guard paginateOlder, !persistedMainIds.isEmpty else { return nil }
             let updatedIds = Set(updated.map(\.id))
             let qualifyingIds = Set(persistedMainIds.filter { id in
