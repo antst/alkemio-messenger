@@ -10394,10 +10394,17 @@ final class MessengerStoreTests: XCTestCase {
             filename: "how-server-go-works.pdf",
             mimeType: "application/pdf"
         )
-        defer { try? FileManager.default.removeItem(at: stagedOpenURL.deletingLastPathComponent()) }
+        defer {
+            _ = Darwin.chmod(stagedOpenURL.deletingLastPathComponent().path, 0o700)
+            _ = Darwin.chmod(stagedOpenURL.path, 0o644)
+            try? FileManager.default.removeItem(at: stagedOpenURL.deletingLastPathComponent())
+        }
         XCTAssertEqual(stagedOpenURL.lastPathComponent, "how-server-go-works.pdf")
         XCTAssertEqual(try Data(contentsOf: stagedOpenURL), Data("pptx-payload".utf8))
-        // Round 1 Finding #1: Mutating the staged copy must NEVER mutate the cached original.
+        // Round 1 Finding #1: Mutating the staged copy (even after unlocking read-only perms)
+        // must NEVER mutate the cached original.
+        _ = Darwin.chmod(stagedOpenURL.deletingLastPathComponent().path, 0o700)
+        _ = Darwin.chmod(stagedOpenURL.path, 0o644)
         try Data("edited-in-external-app".utf8).write(to: stagedOpenURL)
         XCTAssertEqual(
             try Data(contentsOf: tempCacheFile),
@@ -13641,9 +13648,19 @@ final class MessengerStoreTests: XCTestCase {
 
         let scopeA = UUID().uuidString
         let scopeB = UUID().uuidString
+        func forceRemoveTree(_ root: URL) {
+            let fm = FileManager.default
+            if let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) {
+                for case let url as URL in enumerator {
+                    _ = Darwin.chmod(url.path, 0o700)
+                }
+            }
+            _ = Darwin.chmod(root.path, 0o700)
+            try? fm.removeItem(at: root)
+        }
         defer {
-            try? FileManager.default.removeItem(at: AttachmentFileActions.stagedOpenRootDirectory(scopeId: scopeA))
-            try? FileManager.default.removeItem(at: AttachmentFileActions.stagedOpenRootDirectory(scopeId: scopeB))
+            forceRemoveTree(AttachmentFileActions.stagedOpenRootDirectory(scopeId: scopeA))
+            forceRemoveTree(AttachmentFileActions.stagedOpenRootDirectory(scopeId: scopeB))
         }
 
         let openURL1 = try AttachmentFileActions.stageOpenableCopy(
@@ -13663,8 +13680,11 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(openURL1, openURL2, "Repeated opens for unchanged attachment must reuse the deterministic staged path")
         let attrs1 = try FileManager.default.attributesOfItem(atPath: openURL1.path)
         XCTAssertEqual((attrs1[.posixPermissions] as? NSNumber)?.int16Value, Int16(0o444), "Staged open copy must be read-only (0o444)")
+        let dirAttrs1 = try FileManager.default.attributesOfItem(atPath: openURL1.deletingLastPathComponent().path)
+        XCTAssertEqual((dirAttrs1[.posixPermissions] as? NSNumber)?.int16Value, Int16(0o555), "Staged open parent directory must be read-only (0o555)")
 
         // Same-size external modification: must neither return the modified file nor overwrite it.
+        _ = Darwin.chmod(openURL1.deletingLastPathComponent().path, 0o700)
         try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: openURL1.path)
         try Data("MOD-TEST-CONTENT".utf8).write(to: openURL1)
         let openURLSameSizeFallback = try AttachmentFileActions.stageOpenableCopy(
@@ -13695,6 +13715,7 @@ final class MessengerStoreTests: XCTestCase {
 
         // Different-size external modification on BOTH primary and fallback: must preserve both.
         try Data("USER-EDITED-LONGER-CONTENT".utf8).write(to: openURL1)
+        _ = Darwin.chmod(openURLSameSizeFallback.deletingLastPathComponent().path, 0o700)
         try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: openURLSameSizeFallback.path)
         try Data("FALLBACK-EDITED".utf8).write(to: openURLSameSizeFallback)
         let openURLDiffSizeFallback = try AttachmentFileActions.stageOpenableCopy(
@@ -13751,48 +13772,86 @@ final class MessengerStoreTests: XCTestCase {
             "Tearing down scopeA must NOT delete scopeB's staged files"
         )
 
-        // Round 43 #1–#4: Content-addressed staging (no sidecar), dotfile preservation, fail-closed
-        // sweep, and PID-only dead-process reclamation (never touching non-PID or live-PID dirs).
+        // Round 44 #1–#2: Zero-TOCTOU 0o555 dir + atomic rename reclamation, intermediate 545ace7
+        // sidecar reclamation (unmodified reclaimed, modified preserved), and 22abeaf UUID-only
+        // legacy root reclamation gated on `hasOtherRunningAppInstances == false`.
         let pidSweepBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("alkemio-pid-sweep-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: pidSweepBase, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: pidSweepBase) }
+        defer { forceRemoveTree(pidSweepBase) }
         let livePid = ProcessInfo.processInfo.processIdentifier
         let oldContent = Data("verified-unmodified-bytes".utf8)
         let oldDigest = SHA256.hash(data: oldContent).map { String(format: "%02x", $0) }.joined()
 
-        // Dead-PID directory with verified unmodified content -> MUST be swept cleanly.
+        // 1. Dead-PID directory with verified read-only unmodified content (0o555 dir, 0o444 file) -> MUST be swept.
         let deadDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999991-dead", isDirectory: true)
         let deadVerifiedLeaf = deadDir.appendingPathComponent(oldDigest, isDirectory: true)
         try FileManager.default.createDirectory(at: deadVerifiedLeaf, withIntermediateDirectories: true)
-        try oldContent.write(to: deadVerifiedLeaf.appendingPathComponent("file.pdf"))
+        let deadFile = deadVerifiedLeaf.appendingPathComponent("file.pdf")
+        try oldContent.write(to: deadFile)
+        _ = Darwin.chmod(deadFile.path, 0o444)
+        _ = Darwin.chmod(deadVerifiedLeaf.path, 0o555)
 
-        // Dead-PID directory with invalid (non-64-hex) subdir name -> MUST be preserved fail-closed.
+        // 2. Dead-PID directory with intermediate 545ace7 `.alkemio-sha256` sidecar (unmodified vs modified).
+        let deadSidecarDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999993-sidecar", isDirectory: true)
+        let cleanSidecarLeaf = deadSidecarDir.appendingPathComponent("legacy-key-clean", isDirectory: true)
+        try FileManager.default.createDirectory(at: cleanSidecarLeaf, withIntermediateDirectories: true)
+        let cleanSidecarFile = cleanSidecarLeaf.appendingPathComponent("clean.pdf")
+        try oldContent.write(to: cleanSidecarFile)
+        try oldDigest.write(to: cleanSidecarLeaf.appendingPathComponent(".alkemio-sha256"), atomically: true, encoding: .utf8)
+        _ = Darwin.chmod(cleanSidecarFile.path, 0o444)
+        _ = Darwin.chmod(cleanSidecarLeaf.path, 0o555)
+
+        let dirtySidecarLeaf = deadSidecarDir.appendingPathComponent("legacy-key-dirty", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirtySidecarLeaf, withIntermediateDirectories: true)
+        let dirtySidecarFile = dirtySidecarLeaf.appendingPathComponent("dirty.pdf")
+        try Data("edited-sidecar-bytes".utf8).write(to: dirtySidecarFile)
+        try oldDigest.write(to: dirtySidecarLeaf.appendingPathComponent(".alkemio-sha256"), atomically: true, encoding: .utf8)
+        _ = Darwin.chmod(dirtySidecarFile.path, 0o444)
+        _ = Darwin.chmod(dirtySidecarLeaf.path, 0o555)
+
+        // 3. Dead-PID directory with invalid (non-64-hex, no sidecar) subdir -> MUST be preserved fail-closed.
         let deadUnverifiedDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999992-unverified", isDirectory: true)
         let invalidLeaf = deadUnverifiedDir.appendingPathComponent("not-a-sha256", isDirectory: true)
         try FileManager.default.createDirectory(at: invalidLeaf, withIntermediateDirectories: true)
         let unverifiedFile = invalidLeaf.appendingPathComponent("precious.pdf")
         try oldContent.write(to: unverifiedFile)
+        _ = Darwin.chmod(unverifiedFile.path, 0o444)
+        _ = Darwin.chmod(invalidLeaf.path, 0o555)
 
-        // Live-PID and non-PID directories -> MUST NEVER be deleted by orphan sweep.
+        // 4. Live-PID dir (untouched) and legacy 22abeaf UUID-only dir (skipped when other instances run, reclaimed when none run).
         let liveDir = pidSweepBase.appendingPathComponent("alkemio-open-pid\(livePid)-live", isDirectory: true)
-        let nonPidFlatDir = pidSweepBase.appendingPathComponent("alkemio-open", isDirectory: true)
-        let nonPidUuidDir = pidSweepBase.appendingPathComponent("alkemio-open-\(UUID().uuidString)", isDirectory: true)
-        for dir in [liveDir, nonPidFlatDir, nonPidUuidDir] {
-            let leaf = dir.appendingPathComponent(oldDigest, isDirectory: true)
+        let legacyUuidDir = pidSweepBase.appendingPathComponent("alkemio-open-\(UUID().uuidString)", isDirectory: true)
+        for dir in [liveDir, legacyUuidDir] {
+            let leaf = dir.appendingPathComponent("legacy-leaf", isDirectory: true)
             try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: true)
-            try oldContent.write(to: leaf.appendingPathComponent("file.pdf"))
+            let f = leaf.appendingPathComponent("file.pdf")
+            try oldContent.write(to: f)
+            _ = Darwin.chmod(f.path, 0o444)
+            _ = Darwin.chmod(leaf.path, 0o555)
         }
 
+        // Pass 1: `hasOtherRunningAppInstances == true` -> legacy UUID dir MUST be skipped!
         AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs(
             in: pidSweepBase,
-            isProcessAlive: { $0 == livePid }
+            isProcessAlive: { $0 == livePid },
+            hasOtherRunningAppInstances: { true }
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: deadDir.path), "Dead-PID dir with verified unmodified file must be swept")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: unverifiedFile.path), "Subdir without valid 64-hex digest prefix must be preserved fail-closed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cleanSidecarFile.path), "Unmodified 545ace7 sidecar dir must be reclaimed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dirtySidecarFile.path), "Modified 545ace7 sidecar dir must be preserved")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unverifiedFile.path), "Subdir without valid 64-hex digest or sidecar must be preserved fail-closed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: liveDir.path), "Live-PID staging dir must be untouched")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: nonPidFlatDir.path), "Non-PID staging dir must NOT be deleted by orphan sweep")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: nonPidUuidDir.path), "Non-PID UUID staging dir must NOT be deleted by orphan sweep")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyUuidDir.path), "Legacy UUID dir must be skipped when other app instances are running")
+
+        // Pass 2: `hasOtherRunningAppInstances == false` -> read-only legacy UUID dir IS reclaimed!
+        AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs(
+            in: pidSweepBase,
+            isProcessAlive: { $0 == livePid },
+            hasOtherRunningAppInstances: { false }
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyUuidDir.path), "Read-only legacy UUID dir must be reclaimed when no other app instances are running")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: liveDir.path), "Live-PID staging dir must remain untouched")
         #endif
 
         // Round 40 #3: Transient failure of unfiltered non-archived cache read under a narrowed
@@ -13906,9 +13965,7 @@ final class MessengerStoreTests: XCTestCase {
         // any staged file (including edited `.env`) modified in place.
         #if os(macOS)
         defer {
-            try? FileManager.default.removeItem(
-                at: AttachmentFileActions.stagedOpenRootDirectory(scopeId: badgeStore.stagingScopeId)
-            )
+            forceRemoveTree(AttachmentFileActions.stagedOpenRootDirectory(scopeId: badgeStore.stagingScopeId))
         }
         let sidecarNamedURL = try AttachmentFileActions.stageOpenableCopy(
             cachedURL: sampleSource,
@@ -13933,6 +13990,7 @@ final class MessengerStoreTests: XCTestCase {
             contentKey: "mxc://alkem.io/dotenv-edited",
             scopeId: badgeStore.stagingScopeId
         )
+        _ = Darwin.chmod(editedDotEnvURL.deletingLastPathComponent().path, 0o700)
         try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: editedDotEnvURL.path)
         try Data("API_KEY=user-edited\n".utf8).write(to: editedDotEnvURL)
 
@@ -13962,6 +14020,7 @@ final class MessengerStoreTests: XCTestCase {
             contentKey: "mxc://alkem.io/quit-edited",
             scopeId: badgeStore.stagingScopeId
         )
+        _ = Darwin.chmod(quitEditedURL.deletingLastPathComponent().path, 0o700)
         try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: quitEditedURL.path)
         try Data("USER-EXTERNAL-EDIT".utf8).write(to: quitEditedURL)
         try await badgeStore.shutdown()

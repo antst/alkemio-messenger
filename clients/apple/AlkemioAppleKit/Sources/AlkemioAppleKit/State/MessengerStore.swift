@@ -1100,7 +1100,7 @@ public final class MessengerStore {
         flushPendingDraftNow()
         flushAllPendingThreadDraftsNow()
         try await client?.shutdown(timeoutMs: timeoutMs)
-        AttachmentFileActions.cleanupStagedOpenFiles(scopeId: stagingScopeId)
+        await AttachmentFileActions.cleanupStagedOpenFilesAsync(scopeId: stagingScopeId)
     }
 
     /// Explicit forced terminal shutdown ("Quit Anyway"): never waits on stalled network
@@ -1109,7 +1109,7 @@ public final class MessengerStore {
         flushPendingDraftNow()
         flushAllPendingThreadDraftsNow()
         await client?.forceShutdown()
-        AttachmentFileActions.cleanupStagedOpenFiles(scopeId: stagingScopeId)
+        await AttachmentFileActions.cleanupStagedOpenFilesAsync(scopeId: stagingScopeId)
     }
 
     /// Coordinates macOS deferred termination (`NSApplication.TerminateReply.terminateLater`).
@@ -1174,8 +1174,9 @@ public final class MessengerStore {
         notificationSessionToken = UUID().uuidString
         publishDockBadgeIfChanged()
         onClearAllNotifications?()
-        AttachmentFileActions.cleanupStagedOpenFiles(scopeId: stagingScopeId)
+        let scopeId = stagingScopeId
         Task.detached(priority: .utility) {
+            AttachmentFileActions.cleanupStagedOpenFiles(scopeId: scopeId)
             AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs()
         }
         onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)
