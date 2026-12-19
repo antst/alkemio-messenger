@@ -103,10 +103,11 @@ public enum TimelineViewportPlanner {
     public static func canCompleteInitialPositioning(
         rowCount: Int,
         unreadDividerBeforeEventId: String?,
-        hasUnreadDividerRow: Bool
+        hasUnreadDividerRow: Bool,
+        hasExplicitJumpTarget: Bool = false
     ) -> Bool {
         guard rowCount > 0 else { return false }
-        if unreadDividerBeforeEventId != nil && !hasUnreadDividerRow {
+        if !hasExplicitJumpTarget && unreadDividerBeforeEventId != nil && !hasUnreadDividerRow {
             return false
         }
         return true
@@ -1314,6 +1315,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             // 1. Explicit jump to bottom button (marks read ONLY once the viewport actually reaches bottom)
             if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                snappedUnreadDividerForRoomId = newParent.roomId
                 invalidateInFlightAnimations()
                 let bounds = scrollBounds()
                 setOffsetY(
@@ -1336,6 +1338,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             if let targetId = newParent.scrollToMessageId, targetId != lastScrollToMessageId {
                 lastScrollToMessageId = targetId
                 if let idx = entryIndex(forMessageId: targetId) {
+                    snappedUnreadDividerForRoomId = newParent.roomId
                     invalidateInFlightAnimations()
                     let rect = tv.rect(ofRow: idx)
                     let bounds = scrollBounds()
@@ -1510,11 +1513,13 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             guard let tv = tableView else { return }
             let bounds = scrollBounds()
             let hasUnreadDividerRow = parent.unreadDividerBeforeEventId.flatMap { entryIndex(forMessageId: $0) } != nil
+            let hasExplicitJumpTarget = parent.scrollToMessageId.flatMap { entryIndex(forMessageId: $0) } != nil
             guard bounds.viewportHeight > 1,
                   TimelineViewportPlanner.canCompleteInitialPositioning(
                       rowCount: parent.rows.count,
                       unreadDividerBeforeEventId: parent.unreadDividerBeforeEventId,
-                      hasUnreadDividerRow: hasUnreadDividerRow
+                      hasUnreadDividerRow: hasUnreadDividerRow,
+                      hasExplicitJumpTarget: hasExplicitJumpTarget
                   )
             else {
                 needsInitialPositioningOnLayout = true
@@ -1527,6 +1532,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                let idx = entryIndex(forMessageId: targetId)
             {
                 lastScrollToMessageId = targetId
+                snappedUnreadDividerForRoomId = parent.roomId
                 let rect = tv.rect(ofRow: idx)
                 let targetY = TimelineViewportPlanner.centeredMessageOffsetY(
                     targetRowMidY: rect.midY,
@@ -2256,6 +2262,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     } else if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
                         // 1. Explicit jump to bottom button (marks read ONLY once the viewport actually reaches bottom)
                         lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                        snappedUnreadDividerForRoomId = newParent.roomId
                         invalidateInFlightAnimations()
                         pendingAnimatedAction = { [weak self] in
                             self?.scrollToBottom(
@@ -2271,6 +2278,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                         // 2. Explicit jump to message (search / reply jump)
                         lastScrollToMessageId = targetId
                         if entryIndex(forMessageId: targetId) != nil {
+                            snappedUnreadDividerForRoomId = newParent.roomId
                             invalidateInFlightAnimations()
                             pendingAnimatedAction = { [weak self] in
                                 self?.scrollToMessage(messageId: targetId, animated: true)
@@ -2429,11 +2437,13 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             guard let cv = collectionView else { return false }
             let bounds = scrollBounds()
             let hasUnreadDividerRow = parent.unreadDividerBeforeEventId.flatMap { entryIndex(forMessageId: $0) } != nil
+            let hasExplicitJumpTarget = parent.scrollToMessageId.flatMap { entryIndex(forMessageId: $0) } != nil
             guard bounds.viewportHeight > 1,
                   TimelineViewportPlanner.canCompleteInitialPositioning(
                       rowCount: parent.rows.count,
                       unreadDividerBeforeEventId: parent.unreadDividerBeforeEventId,
-                      hasUnreadDividerRow: hasUnreadDividerRow
+                      hasUnreadDividerRow: hasUnreadDividerRow,
+                      hasExplicitJumpTarget: hasExplicitJumpTarget
                   )
             else {
                 needsInitialPositioningOnLayout = true
@@ -2445,6 +2455,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                let idx = entryIndex(forMessageId: targetId)
             {
                 lastScrollToMessageId = targetId
+                snappedUnreadDividerForRoomId = parent.roomId
                 let path = IndexPath(item: idx, section: 0)
                 withProgrammaticScroll {
                     cv.scrollToItem(at: path, at: .centeredVertically, animated: false)

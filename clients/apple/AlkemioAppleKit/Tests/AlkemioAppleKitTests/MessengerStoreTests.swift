@@ -7424,6 +7424,15 @@ final class MessengerStoreTests: XCTestCase {
                 hasUnreadDividerRow: true
             )
         )
+        XCTAssertTrue(
+            TimelineViewportPlanner.canCompleteInitialPositioning(
+                rowCount: 10,
+                unreadDividerBeforeEventId: "evt-unread",
+                hasUnreadDividerRow: false,
+                hasExplicitJumpTarget: true
+            ),
+            "Explicit cached message jump must complete initial positioning without waiting for an uncached unread divider"
+        )
         XCTAssertFalse(
             TimelineViewportPlanner.shouldAnimateTailAppend(
                 hasCompletedInitialPositioning: true,
