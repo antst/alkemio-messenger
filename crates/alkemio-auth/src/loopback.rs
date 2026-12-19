@@ -4,6 +4,7 @@ use std::time::Duration;
 use alkemio_domain::{DomainError, DomainResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use url::Url;
 
 const MAX_REQUEST_BYTES: usize = 8192;
@@ -60,6 +61,42 @@ impl LoopbackCallbackServer {
             .map_err(|_| {
                 DomainError::Unavailable("timed out waiting for OAuth loopback callback".into())
             })?
+    }
+
+    /// Same as [`Self::wait_for_callback`], plus immediate cancellation via `cancel_rx`
+    /// (dropping and closing the loopback listener immediately when `*cancel_rx.borrow()`
+    /// becomes `true` or the sender is dropped).
+    pub async fn wait_for_callback_cancellable(
+        self,
+        expected_state: &str,
+        timeout: Duration,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> DomainResult<OAuthCallbackResult> {
+        if *cancel_rx.borrow() {
+            return Err(DomainError::Unauthenticated(
+                "OAuth sign-in cancelled".into(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            _ = async {
+                loop {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    if cancel_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                Err(DomainError::Unauthenticated("OAuth sign-in cancelled".into()))
+            }
+            res = tokio::time::timeout(timeout, self.accept_loop(expected_state)) => {
+                res.map_err(|_| {
+                    DomainError::Unavailable("timed out waiting for OAuth loopback callback".into())
+                })?
+            }
+        }
     }
 
     async fn accept_loop(self, expected_state: &str) -> DomainResult<OAuthCallbackResult> {
@@ -303,5 +340,38 @@ mod tests {
             err,
             DomainError::Unauthenticated(msg) if msg.contains("access_denied")
         ));
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_cancellable_aborts_immediately_and_closes_listener() {
+        let server = LoopbackCallbackServer::bind().await.unwrap();
+        let port = server.redirect_uri().port().unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let wait_task = tokio::spawn(async move {
+            server
+                .wait_for_callback_cancellable("state-cancel", Duration::from_secs(30), cancel_rx)
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = cancel_tx.send(true);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("cancellation must return promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::Unauthenticated(msg) if msg.contains("cancelled")
+        ));
+
+        // Listener is dropped and closed immediately on cancel.
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+        );
     }
 }

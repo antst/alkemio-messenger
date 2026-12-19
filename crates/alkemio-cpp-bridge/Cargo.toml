@@ -1,0 +1,27 @@
+[package]
+name = "alkemio-cpp-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+name = "alkemio_cpp_bridge"
+
+[dependencies]
+alkemio-auth.workspace = true
+alkemio-core.workspace = true
+alkemio-domain.workspace = true
+cxx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+cxx-build.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

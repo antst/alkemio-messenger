@@ -8,6 +8,7 @@ members = [
     "crates/alkemio-graphql",
     "crates/alkemio-core",
     "crates/alkemio-ffi",
+    "crates/alkemio-cpp-bridge",
     "crates/alkemio-cli",
 ]
 
@@ -27,6 +28,8 @@ alkemio-core = { path = "crates/alkemio-core" }
 
 async-trait = "0.1"
 base64 = "0.22"
+cxx = "1.0"
+cxx-build = "1.0"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 matrix-sdk = { version = "0.18.0", default-features = false, features = ["bundled-sqlite", "markdown"] }

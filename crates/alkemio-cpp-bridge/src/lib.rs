@@ -1,0 +1,2005 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+
+use alkemio_auth::{LoopbackCallbackServer, OidcConfig, SecureStore};
+use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
+use alkemio_domain::{
+    ActorId, ChatFilter, DomainError, DomainResult, Draft, MediaVariant, Mentions, MessageBody,
+    MessageContent, MessageId, PresenceState, ReactionGroup, ReactionSender, RoomId, RoomKind,
+    RoomMember, RoomMemberRole, RoomSummary, SendState, SyncStatus, TimelineItem,
+    UserDirectoryEntry,
+};
+use cxx::UniquePtr;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::watch;
+use url::Url;
+use uuid::Uuid;
+
+static TRACING_INIT: Once = Once::new();
+
+fn init_tracing() {
+    TRACING_INIT.call_once(|| {
+        let filter = tracing_subscriber::EnvFilter::try_from_env("ALKEMIO_LOG")
+            .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
+            .unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("alkemio_matrix=info,alkemio_core=info,warn")
+            });
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(true)
+            .try_init();
+    });
+}
+
+#[cxx::bridge(namespace = "alkemio::cpp_bridge")]
+pub mod ffi {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppErrorKind {
+        None,
+        InvalidArgument,
+        Unauthenticated,
+        SecondFactorRequired,
+        Forbidden,
+        NotFound,
+        Network,
+        Unavailable,
+        Storage,
+        RateLimited,
+        Internal,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppError {
+        pub has_error: bool,
+        pub kind: CppErrorKind,
+        pub message: String,
+        pub retry_after_ms: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppSecureStoreOpResult {
+        pub ok: bool,
+        pub found: bool,
+        pub value: String,
+        pub error_message: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppEngineConfig {
+        pub homeserver_url: String,
+        pub graphql_url: String,
+        pub server_name: String,
+        pub data_dir: String,
+        pub oauth_client_id: String,
+        pub oauth_redirect_uri: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppLoginRequest {
+        pub authorize_url: String,
+        pub state: String,
+        pub device_id: String,
+        pub redirect_uri: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppSyncStatusKind {
+        Idle,
+        Connecting,
+        Syncing,
+        Backoff,
+        Disconnected,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppSyncStatus {
+        pub kind: CppSyncStatusKind,
+        pub retry_in_ms: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppRoomKind {
+        Direct,
+        Group,
+        Updates,
+        Comments,
+        Discussion,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppChatFilterKind {
+        All,
+        Unread,
+        People,
+        Groups,
+        Archived,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppPresenceState {
+        Online,
+        Unavailable,
+        Offline,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppSendState {
+        LocalEcho,
+        Sent,
+        Failed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppMemberRole {
+        Admin,
+        Moderator,
+        Member,
+        ReadOnly,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppReactionGroup {
+        pub key: String,
+        pub count: u32,
+        pub reacted_by_me: bool,
+        pub my_reaction_event_id: String,
+        pub preview_senders: Vec<String>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppReactionSender {
+        pub emoji_key: String,
+        pub actor_id: String,
+        pub display_name: String,
+        pub avatar_mxc: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+        pub event_id: String,
+        pub timestamp_ms: i64,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppRoomSummary {
+        pub id: String,
+        pub matrix_room_id: String,
+        pub kind: CppRoomKind,
+        pub title: String,
+        pub topic: String,
+        pub avatar_mxc: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+        pub unread_count: u32,
+        pub highlight_count: u32,
+        pub last_message_id: String,
+        pub last_message_preview: String,
+        pub has_last_message_ts: bool,
+        pub last_message_ts_ms: i64,
+        pub typing_actor_ids: Vec<String>,
+        pub is_pinned: bool,
+        pub is_muted: bool,
+        pub is_archived: bool,
+        pub is_marked_unread: bool,
+        pub draft_text: String,
+        pub direct_peer_id: String,
+        pub peer_presence: CppPresenceState,
+        pub is_virtual_contributor: bool,
+        pub active_call_id: String,
+        pub active_call_participants: Vec<String>,
+        pub can_edit_info: bool,
+        pub can_invite: bool,
+        pub can_kick_ban: bool,
+        pub can_manage_roles: bool,
+        pub can_reset_conversation: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppTimelineItem {
+        pub id: String,
+        pub matrix_event_id: String,
+        pub room_id: String,
+        pub sender_id: String,
+        pub sender_name: String,
+        pub sender_avatar_mxc: String,
+        pub sender_avatar_monogram: String,
+        pub sender_avatar_color_index: u8,
+        pub timestamp_ms: i64,
+        pub body_plain: String,
+        pub media_mxc_uri: String,
+        pub media_mime_type: String,
+        pub media_filename: String,
+        pub media_kind: String,
+        pub media_width: u32,
+        pub media_height: u32,
+        pub media_size_bytes: u64,
+        pub media_duration_ms: u64,
+        pub is_voice_note: bool,
+        pub is_redacted: bool,
+        pub is_edited: bool,
+        pub mentioned_user_ids: Vec<String>,
+        pub mentions_room: bool,
+        pub reply_to_id: String,
+        pub reply_preview_sender: String,
+        pub reply_preview_snippet: String,
+        pub thread_root_id: String,
+        pub thread_reply_count: u32,
+        pub reactions: Vec<CppReactionGroup>,
+        pub send_state: CppSendState,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppRoomMember {
+        pub actor_id: String,
+        pub matrix_user_id: String,
+        pub display_name: String,
+        pub avatar_mxc: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+        pub role: CppMemberRole,
+        pub presence: CppPresenceState,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppUserDirectoryEntry {
+        pub actor_id: String,
+        pub matrix_user_id: String,
+        pub display_name: String,
+        pub avatar_mxc: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppCoreEventKind {
+        SessionChanged,
+        SyncStatusChanged,
+        RoomsUpdated,
+        TimelineUpdated,
+        OutboxUpdated,
+        CallStateChanged,
+        Error,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCoreEvent {
+        pub kind: CppCoreEventKind,
+        pub authenticated: bool,
+        pub sync_status: CppSyncStatus,
+        pub rooms: Vec<CppRoomSummary>,
+        pub room_id: String,
+        pub call_active: bool,
+        pub message: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppUnitResult {
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoolResult {
+        pub value: bool,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppStringResult {
+        pub value: String,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppLoginRequestResult {
+        pub request: CppLoginRequest,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppRoomsResult {
+        pub rooms: Vec<CppRoomSummary>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppTimelineResult {
+        pub items: Vec<CppTimelineItem>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppHistoryPageResult {
+        pub items: Vec<CppTimelineItem>,
+        pub next_batch: String,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMembersResult {
+        pub members: Vec<CppRoomMember>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppReactionSendersResult {
+        pub senders: Vec<CppReactionSender>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppUsersResult {
+        pub users: Vec<CppUserDirectoryEntry>,
+        pub error: CppError,
+    }
+
+    unsafe extern "C++" {
+        include!("alkemio_cpp_bridge_host.h");
+
+        type CppSecureStoreHost;
+
+        fn cpp_secure_store_get(host: &CppSecureStoreHost, key: &str) -> CppSecureStoreOpResult;
+        fn cpp_secure_store_set(
+            host: &CppSecureStoreHost,
+            key: &str,
+            value: &str,
+        ) -> CppSecureStoreOpResult;
+        fn cpp_secure_store_remove(host: &CppSecureStoreHost, key: &str) -> CppSecureStoreOpResult;
+        fn cpp_secure_store_writer_scope_id(host: &CppSecureStoreHost) -> String;
+        fn new_in_memory_secure_store() -> UniquePtr<CppSecureStoreHost>;
+    }
+
+    extern "Rust" {
+        type CppAlkemioClient;
+
+        fn create_client(
+            config: &CppEngineConfig,
+            secure_store: UniquePtr<CppSecureStoreHost>,
+        ) -> Result<Box<CppAlkemioClient>>;
+
+        fn restore_session(self: &CppAlkemioClient) -> CppBoolResult;
+        fn begin_login(self: &CppAlkemioClient) -> CppLoginRequestResult;
+        fn begin_loopback_login(self: &CppAlkemioClient) -> CppLoginRequestResult;
+        fn wait_and_complete_loopback_login(
+            self: &CppAlkemioClient,
+            timeout_ms: u64,
+        ) -> CppUnitResult;
+        fn cancel_login(self: &CppAlkemioClient);
+        fn complete_login(self: &CppAlkemioClient, code: &str, state: &str) -> CppUnitResult;
+        fn logout(self: &CppAlkemioClient) -> CppUnitResult;
+        fn shutdown(self: &CppAlkemioClient) -> CppUnitResult;
+        fn start_sync(self: &CppAlkemioClient) -> CppUnitResult;
+        fn stop_sync(self: &CppAlkemioClient);
+        fn wait_next_events(self: &CppAlkemioClient, timeout_ms: u32) -> Vec<CppCoreEvent>;
+
+        fn cached_conversations(
+            self: &CppAlkemioClient,
+            filter: CppChatFilterKind,
+            include_archived: bool,
+        ) -> CppRoomsResult;
+        fn cached_timeline(self: &CppAlkemioClient, room_id: &str, limit: u32)
+        -> CppTimelineResult;
+        fn list_members(self: &CppAlkemioClient, room_id: &str) -> CppMembersResult;
+        fn list_message_reactions(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            target_event_id: &str,
+        ) -> CppReactionSendersResult;
+
+        fn send_text_message(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            body_plain: &str,
+            reply_to_id: &str,
+            thread_root_id: &str,
+        ) -> CppStringResult;
+        fn edit_message(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            target_event_id: &str,
+            new_body_plain: &str,
+        ) -> CppUnitResult;
+        fn redact_message(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            target_event_id: &str,
+            reason: &str,
+        ) -> CppUnitResult;
+        fn toggle_reaction(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            target_event_id: &str,
+            emoji_key: &str,
+        ) -> CppBoolResult;
+        fn fetch_room_history(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            from_token: &str,
+            limit: u32,
+        ) -> CppHistoryPageResult;
+        fn mark_room_as_read(self: &CppAlkemioClient, room_id: &str) -> CppBoolResult;
+        fn set_room_muted(self: &CppAlkemioClient, room_id: &str, muted: bool) -> CppUnitResult;
+        fn set_room_pinned(self: &CppAlkemioClient, room_id: &str, pinned: bool) -> CppUnitResult;
+        fn set_room_archived(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            archived: bool,
+        ) -> CppUnitResult;
+        fn set_room_marked_unread(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            marked_unread: bool,
+        ) -> CppUnitResult;
+        fn open_or_create_direct(self: &CppAlkemioClient, peer_actor_id: &str) -> CppStringResult;
+        fn create_group(
+            self: &CppAlkemioClient,
+            title: &str,
+            topic: &str,
+            invite_actor_ids: &[String],
+        ) -> CppStringResult;
+        fn search_users(self: &CppAlkemioClient, query: &str, limit: u32) -> CppUsersResult;
+        fn fetch_media_path(self: &CppAlkemioClient, mxc_uri: &str) -> CppStringResult;
+        fn save_draft(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            body_plain: &str,
+            reply_to_id: &str,
+        ) -> CppUnitResult;
+        fn clear_draft(self: &CppAlkemioClient, room_id: &str) -> CppUnitResult;
+        fn set_typing(self: &CppAlkemioClient, room_id: &str, typing: bool) -> CppUnitResult;
+    }
+}
+
+/// Thread-safe Rust adapter owning a C++ `CppSecureStoreHost` via `UniquePtr`.
+///
+/// SAFETY: All calls into the underlying C++ host are serialized under `self.host`
+/// (`std::sync::Mutex`), and ownership is uniquely held by `UniquePtr` so it is
+/// destroyed exactly once when the last `Arc<CppSecureStoreBridge>` drops.
+struct CppSecureStoreBridge {
+    host: Mutex<UniquePtr<ffi::CppSecureStoreHost>>,
+}
+
+unsafe impl Send for CppSecureStoreBridge {}
+unsafe impl Sync for CppSecureStoreBridge {}
+
+impl CppSecureStoreBridge {
+    fn new(host: UniquePtr<ffi::CppSecureStoreHost>) -> DomainResult<Self> {
+        if host.is_null() {
+            return Err(DomainError::InvalidConfig(
+                "CppSecureStoreHost pointer must not be null".into(),
+            ));
+        }
+        Ok(Self {
+            host: Mutex::new(host),
+        })
+    }
+}
+
+impl SecureStore for CppSecureStoreBridge {
+    fn get(&self, key: &str) -> DomainResult<Option<String>> {
+        let guard = self
+            .host
+            .lock()
+            .map_err(|_| DomainError::Storage("secure store lock poisoned".into()))?;
+        let host = guard
+            .as_ref()
+            .ok_or_else(|| DomainError::Storage("secure store host is null".into()))?;
+        let res = ffi::cpp_secure_store_get(host, key);
+        if !res.ok {
+            return Err(DomainError::Storage(res.error_message));
+        }
+        Ok(if res.found { Some(res.value) } else { None })
+    }
+
+    fn set(&self, key: &str, value: &str) -> DomainResult<()> {
+        let guard = self
+            .host
+            .lock()
+            .map_err(|_| DomainError::Storage("secure store lock poisoned".into()))?;
+        let host = guard
+            .as_ref()
+            .ok_or_else(|| DomainError::Storage("secure store host is null".into()))?;
+        let res = ffi::cpp_secure_store_set(host, key, value);
+        if !res.ok {
+            return Err(DomainError::Storage(res.error_message));
+        }
+        Ok(())
+    }
+
+    fn delete(&self, key: &str) -> DomainResult<()> {
+        let guard = self
+            .host
+            .lock()
+            .map_err(|_| DomainError::Storage("secure store lock poisoned".into()))?;
+        let host = guard
+            .as_ref()
+            .ok_or_else(|| DomainError::Storage("secure store host is null".into()))?;
+        let res = ffi::cpp_secure_store_remove(host, key);
+        if !res.ok {
+            return Err(DomainError::Storage(res.error_message));
+        }
+        Ok(())
+    }
+
+    fn writer_scope_id(&self) -> Option<String> {
+        let guard = self.host.lock().ok()?;
+        let host = guard.as_ref()?;
+        let id = ffi::cpp_secure_store_writer_scope_id(host);
+        if id.trim().is_empty() { None } else { Some(id) }
+    }
+}
+
+struct PendingLoopbackLogin {
+    attempt_id: u64,
+    server: LoopbackCallbackServer,
+    expected_state: String,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+pub struct CppAlkemioClient {
+    rt: tokio::runtime::Runtime,
+    engine: Arc<MessengerEngine>,
+    events_rx: tokio::sync::Mutex<CoreEventReceiver>,
+    shutdown_tx: watch::Sender<bool>,
+    _shutdown_rx: watch::Receiver<bool>,
+    next_loopback_id: AtomicU64,
+    pending_loopback: Mutex<Option<PendingLoopbackLogin>>,
+    active_loopback_cancel: Mutex<Option<(u64, watch::Sender<bool>)>>,
+}
+
+impl Drop for CppAlkemioClient {
+    fn drop(&mut self) {
+        self.cancel_active_loopback_locked();
+        let _ = self.shutdown_tx.send_replace(true);
+    }
+}
+
+fn no_error() -> ffi::CppError {
+    ffi::CppError {
+        has_error: false,
+        kind: ffi::CppErrorKind::None,
+        message: String::new(),
+        retry_after_ms: 0,
+    }
+}
+
+fn map_error(err: DomainError) -> ffi::CppError {
+    match err {
+        DomainError::InvalidId(message) | DomainError::InvalidConfig(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::InvalidArgument,
+            message,
+            retry_after_ms: 0,
+        },
+        DomainError::Unauthenticated(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Unauthenticated,
+            message,
+            retry_after_ms: 0,
+        },
+        DomainError::SecondFactorRequired => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::SecondFactorRequired,
+            message: "second factor required".into(),
+            retry_after_ms: 0,
+        },
+        DomainError::Forbidden(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Forbidden,
+            message,
+            retry_after_ms: 0,
+        },
+        DomainError::NotFound(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::NotFound,
+            message,
+            retry_after_ms: 0,
+        },
+        DomainError::Network(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Network,
+            message,
+            retry_after_ms: 0,
+        },
+        DomainError::Unavailable(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Unavailable,
+            message,
+            retry_after_ms: 0,
+        },
+        DomainError::Storage(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Storage,
+            message,
+            retry_after_ms: 0,
+        },
+        DomainError::RateLimited { retry_after_ms } => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::RateLimited,
+            message: format!("rate limited: retry after {retry_after_ms}ms"),
+            retry_after_ms,
+        },
+        other => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Internal,
+            message: other.to_string(),
+            retry_after_ms: 0,
+        },
+    }
+}
+
+fn empty_login_request() -> ffi::CppLoginRequest {
+    ffi::CppLoginRequest {
+        authorize_url: String::new(),
+        state: String::new(),
+        device_id: String::new(),
+        redirect_uri: String::new(),
+    }
+}
+
+fn plain_message_body(plain: &str) -> MessageBody {
+    MessageBody {
+        plain: plain.to_string(),
+        html: None,
+        mentions: Mentions::default(),
+    }
+}
+
+fn parse_uuid(raw: &str, label: &str) -> DomainResult<Uuid> {
+    Uuid::parse_str(raw.trim()).map_err(|e| DomainError::InvalidId(format!("invalid {label}: {e}")))
+}
+
+fn parse_optional_message_id(raw: &str, label: &str) -> DomainResult<Option<MessageId>> {
+    if raw.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(MessageId(parse_uuid(raw, label)?)))
+    }
+}
+
+fn map_sync_status(status: SyncStatus) -> ffi::CppSyncStatus {
+    match status {
+        SyncStatus::Idle => ffi::CppSyncStatus {
+            kind: ffi::CppSyncStatusKind::Idle,
+            retry_in_ms: 0,
+        },
+        SyncStatus::Connecting => ffi::CppSyncStatus {
+            kind: ffi::CppSyncStatusKind::Connecting,
+            retry_in_ms: 0,
+        },
+        SyncStatus::Syncing => ffi::CppSyncStatus {
+            kind: ffi::CppSyncStatusKind::Syncing,
+            retry_in_ms: 0,
+        },
+        SyncStatus::Backoff { retry_in_ms } => ffi::CppSyncStatus {
+            kind: ffi::CppSyncStatusKind::Backoff,
+            retry_in_ms,
+        },
+        SyncStatus::Disconnected => ffi::CppSyncStatus {
+            kind: ffi::CppSyncStatusKind::Disconnected,
+            retry_in_ms: 0,
+        },
+    }
+}
+
+fn map_room_kind(kind: RoomKind) -> ffi::CppRoomKind {
+    match kind {
+        RoomKind::Direct => ffi::CppRoomKind::Direct,
+        RoomKind::Group => ffi::CppRoomKind::Group,
+        RoomKind::Updates => ffi::CppRoomKind::Updates,
+        RoomKind::Comments => ffi::CppRoomKind::Comments,
+        RoomKind::Discussion => ffi::CppRoomKind::Discussion,
+    }
+}
+
+fn map_presence(state: PresenceState) -> ffi::CppPresenceState {
+    match state {
+        PresenceState::Online => ffi::CppPresenceState::Online,
+        PresenceState::Unavailable => ffi::CppPresenceState::Unavailable,
+        PresenceState::Offline => ffi::CppPresenceState::Offline,
+    }
+}
+
+fn map_send_state(state: SendState) -> ffi::CppSendState {
+    match state {
+        SendState::LocalEcho => ffi::CppSendState::LocalEcho,
+        SendState::Sent => ffi::CppSendState::Sent,
+        SendState::Failed => ffi::CppSendState::Failed,
+    }
+}
+
+fn map_member_role(role: RoomMemberRole) -> ffi::CppMemberRole {
+    match role {
+        RoomMemberRole::Admin => ffi::CppMemberRole::Admin,
+        RoomMemberRole::Moderator => ffi::CppMemberRole::Moderator,
+        RoomMemberRole::Member => ffi::CppMemberRole::Member,
+        RoomMemberRole::ReadOnly => ffi::CppMemberRole::ReadOnly,
+    }
+}
+
+fn map_chat_filter(filter: ffi::CppChatFilterKind) -> (ChatFilter, bool) {
+    match filter {
+        ffi::CppChatFilterKind::All => (ChatFilter::All, false),
+        ffi::CppChatFilterKind::Unread => (ChatFilter::Unread, false),
+        ffi::CppChatFilterKind::People => (ChatFilter::Direct, false),
+        ffi::CppChatFilterKind::Groups => (ChatFilter::Groups, false),
+        ffi::CppChatFilterKind::Archived => (ChatFilter::All, true),
+        _ => (ChatFilter::All, false),
+    }
+}
+
+fn map_reaction_group(g: ReactionGroup) -> ffi::CppReactionGroup {
+    ffi::CppReactionGroup {
+        key: g.key,
+        count: g.count,
+        reacted_by_me: g.reacted_by_me,
+        my_reaction_event_id: g
+            .my_reaction_event_id
+            .map(|id| id.0.to_string())
+            .unwrap_or_default(),
+        preview_senders: g.preview_senders,
+    }
+}
+
+fn map_reaction_sender(s: ReactionSender) -> ffi::CppReactionSender {
+    ffi::CppReactionSender {
+        emoji_key: s.emoji_key,
+        actor_id: s.actor_id.0.to_string(),
+        display_name: s.display_name.unwrap_or_default(),
+        avatar_mxc: s.avatar_mxc.unwrap_or_default(),
+        avatar_monogram: s.avatar_monogram,
+        avatar_color_index: s.avatar_color_index,
+        event_id: s.event_id.0.to_string(),
+        timestamp_ms: s.timestamp_ms,
+    }
+}
+
+fn map_room_summary(r: RoomSummary) -> ffi::CppRoomSummary {
+    ffi::CppRoomSummary {
+        id: r.id.0.to_string(),
+        matrix_room_id: r.matrix_room_id,
+        kind: map_room_kind(r.kind),
+        title: r.title,
+        topic: r.topic.unwrap_or_default(),
+        avatar_mxc: r.avatar_mxc.unwrap_or_default(),
+        avatar_monogram: r.avatar_monogram,
+        avatar_color_index: r.avatar_color_index,
+        unread_count: r.unread_count,
+        highlight_count: r.highlight_count,
+        last_message_id: r
+            .last_message_id
+            .map(|id| id.0.to_string())
+            .unwrap_or_default(),
+        last_message_preview: r.last_message_preview.unwrap_or_default(),
+        has_last_message_ts: r.last_message_ts_ms.is_some(),
+        last_message_ts_ms: r.last_message_ts_ms.unwrap_or(0),
+        typing_actor_ids: r
+            .typing_actors
+            .into_iter()
+            .map(|a| a.0.to_string())
+            .collect(),
+        is_pinned: r.is_pinned,
+        is_muted: r.is_muted,
+        is_archived: r.is_archived,
+        is_marked_unread: r.is_marked_unread,
+        draft_text: r.draft_text.unwrap_or_default(),
+        direct_peer_id: r
+            .direct_peer_id
+            .map(|id| id.0.to_string())
+            .unwrap_or_default(),
+        peer_presence: ffi::CppPresenceState::Offline,
+        is_virtual_contributor: r.is_virtual_contributor,
+        active_call_id: r.active_call_id.unwrap_or_default(),
+        active_call_participants: r
+            .active_call_participants
+            .into_iter()
+            .map(|a| a.0.to_string())
+            .collect(),
+        can_edit_info: r.capabilities.can_edit_info,
+        can_invite: r.capabilities.can_invite,
+        can_kick_ban: r.capabilities.can_kick_ban,
+        can_manage_roles: r.capabilities.can_manage_roles,
+        can_reset_conversation: r.capabilities.can_reset_conversation,
+    }
+}
+
+fn map_timeline_item(t: TimelineItem) -> ffi::CppTimelineItem {
+    let (
+        body_plain,
+        mentioned_user_ids,
+        mentions_room,
+        media_mxc_uri,
+        media_mime_type,
+        media_filename,
+        media_kind,
+        media_width,
+        media_height,
+        media_size_bytes,
+        media_duration_ms,
+        is_voice_note,
+        is_redacted,
+    ) = match t.content {
+        MessageContent::Text(b) => (
+            b.plain,
+            b.mentions
+                .user_ids
+                .into_iter()
+                .map(|id| id.0.to_string())
+                .collect(),
+            b.mentions.room,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            0,
+            0,
+            0,
+            false,
+            false,
+        ),
+        MessageContent::Image { caption, media } => {
+            let (plain, users, room) = extract_caption(caption);
+            (
+                plain,
+                users,
+                room,
+                media.mxc_uri,
+                media.mime_type.unwrap_or_default(),
+                media.filename.unwrap_or_default(),
+                "image".to_string(),
+                media.width.unwrap_or(0),
+                media.height.unwrap_or(0),
+                media.size_bytes.unwrap_or(0),
+                0,
+                false,
+                false,
+            )
+        }
+        MessageContent::Video { caption, media } => {
+            let (plain, users, room) = extract_caption(caption);
+            (
+                plain,
+                users,
+                room,
+                media.mxc_uri,
+                media.mime_type.unwrap_or_default(),
+                media.filename.unwrap_or_default(),
+                "video".to_string(),
+                media.width.unwrap_or(0),
+                media.height.unwrap_or(0),
+                media.size_bytes.unwrap_or(0),
+                media.duration_ms.unwrap_or(0),
+                false,
+                false,
+            )
+        }
+        MessageContent::Audio {
+            caption,
+            media,
+            is_voice_note,
+        } => {
+            let (plain, users, room) = extract_caption(caption);
+            (
+                plain,
+                users,
+                room,
+                media.mxc_uri,
+                media.mime_type.unwrap_or_default(),
+                media.filename.unwrap_or_default(),
+                "audio".to_string(),
+                0,
+                0,
+                media.size_bytes.unwrap_or(0),
+                media.duration_ms.unwrap_or(0),
+                is_voice_note,
+                false,
+            )
+        }
+        MessageContent::File { caption, media } => {
+            let (plain, users, room) = extract_caption(caption);
+            (
+                plain,
+                users,
+                room,
+                media.mxc_uri,
+                media.mime_type.unwrap_or_default(),
+                media.filename.unwrap_or_default(),
+                "file".to_string(),
+                0,
+                0,
+                media.size_bytes.unwrap_or(0),
+                0,
+                false,
+                false,
+            )
+        }
+        MessageContent::Call(c) => (
+            c.display_text().to_string(),
+            Vec::new(),
+            false,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            0,
+            0,
+            0,
+            false,
+            false,
+        ),
+        MessageContent::Redacted => (
+            String::new(),
+            Vec::new(),
+            false,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            0,
+            0,
+            0,
+            false,
+            true,
+        ),
+    };
+
+    ffi::CppTimelineItem {
+        id: t.id.0.to_string(),
+        matrix_event_id: t.matrix_event_id,
+        room_id: t.room_id.0.to_string(),
+        sender_id: t.sender_id.0.to_string(),
+        sender_name: t.sender_name.unwrap_or_default(),
+        sender_avatar_mxc: t.sender_avatar_mxc.unwrap_or_default(),
+        sender_avatar_monogram: t.sender_avatar_monogram,
+        sender_avatar_color_index: t.sender_avatar_color_index,
+        timestamp_ms: t.timestamp_ms,
+        body_plain,
+        media_mxc_uri,
+        media_mime_type,
+        media_filename,
+        media_kind,
+        media_width,
+        media_height,
+        media_size_bytes,
+        media_duration_ms,
+        is_voice_note,
+        is_redacted,
+        is_edited: t.is_edited,
+        mentioned_user_ids,
+        mentions_room,
+        reply_to_id: t
+            .reply_to
+            .as_ref()
+            .map(|r| r.target_message_id.0.to_string())
+            .unwrap_or_default(),
+        reply_preview_sender: t
+            .reply_to
+            .as_ref()
+            .and_then(|r| r.sender_name.clone())
+            .unwrap_or_default(),
+        reply_preview_snippet: t
+            .reply_to
+            .as_ref()
+            .map(|r| r.snippet.clone())
+            .unwrap_or_default(),
+        thread_root_id: t
+            .thread_root_id
+            .map(|id| id.0.to_string())
+            .unwrap_or_default(),
+        thread_reply_count: t.thread_summary.map(|s| s.reply_count).unwrap_or(0),
+        reactions: t.reactions.into_iter().map(map_reaction_group).collect(),
+        send_state: map_send_state(t.send_state),
+    }
+}
+
+fn extract_caption(caption: Option<MessageBody>) -> (String, Vec<String>, bool) {
+    match caption {
+        Some(c) => (
+            c.plain,
+            c.mentions
+                .user_ids
+                .into_iter()
+                .map(|id| id.0.to_string())
+                .collect(),
+            c.mentions.room,
+        ),
+        None => (String::new(), Vec::new(), false),
+    }
+}
+
+fn map_room_member(m: RoomMember) -> ffi::CppRoomMember {
+    ffi::CppRoomMember {
+        actor_id: m.actor_id.0.to_string(),
+        matrix_user_id: m.matrix_user_id,
+        display_name: m.display_name.unwrap_or_default(),
+        avatar_mxc: m.avatar_mxc.unwrap_or_default(),
+        avatar_monogram: m.avatar_monogram,
+        avatar_color_index: m.avatar_color_index,
+        role: map_member_role(m.role),
+        presence: map_presence(m.presence),
+    }
+}
+
+fn map_user_entry(u: UserDirectoryEntry) -> ffi::CppUserDirectoryEntry {
+    ffi::CppUserDirectoryEntry {
+        actor_id: u.actor_id.0.to_string(),
+        matrix_user_id: u.matrix_user_id,
+        display_name: u.display_name.unwrap_or_default(),
+        avatar_mxc: u.avatar_mxc.unwrap_or_default(),
+        avatar_monogram: u.avatar_monogram,
+        avatar_color_index: u.avatar_color_index,
+    }
+}
+
+fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
+    let base = ffi::CppCoreEvent {
+        kind: ffi::CppCoreEventKind::Error,
+        authenticated: false,
+        sync_status: ffi::CppSyncStatus {
+            kind: ffi::CppSyncStatusKind::Idle,
+            retry_in_ms: 0,
+        },
+        rooms: Vec::new(),
+        room_id: String::new(),
+        call_active: false,
+        message: String::new(),
+    };
+    match ev {
+        CoreEvent::SessionChanged { authenticated } => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::SessionChanged,
+            authenticated,
+            ..base
+        }),
+        CoreEvent::SyncStatusChanged(status) => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::SyncStatusChanged,
+            sync_status: map_sync_status(status),
+            ..base
+        }),
+        CoreEvent::RoomsUpdated(rooms) => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::RoomsUpdated,
+            rooms: rooms.into_iter().map(map_room_summary).collect(),
+            ..base
+        }),
+        CoreEvent::TimelineUpdated { room_id } => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::TimelineUpdated,
+            room_id: room_id.0.to_string(),
+            ..base
+        }),
+        CoreEvent::OutboxUpdated { room_id } => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::OutboxUpdated,
+            room_id: room_id.0.to_string(),
+            ..base
+        }),
+        CoreEvent::CallStateChanged { room_id, active } => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::CallStateChanged,
+            room_id: room_id.0.to_string(),
+            call_active: active,
+            ..base
+        }),
+        CoreEvent::Error { message } => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::Error,
+            message,
+            ..base
+        }),
+        CoreEvent::HierarchyUpdated(_)
+        | CoreEvent::IncomingCall(_)
+        | CoreEvent::CallDeclined { .. }
+        | CoreEvent::MediaTransferProgress { .. } => None,
+    }
+}
+
+pub fn create_client(
+    config: &ffi::CppEngineConfig,
+    secure_store: UniquePtr<ffi::CppSecureStoreHost>,
+) -> Result<Box<CppAlkemioClient>, DomainError> {
+    init_tracing();
+
+    let homeserver_url = Url::parse(config.homeserver_url.trim())
+        .map_err(|e| DomainError::InvalidConfig(format!("invalid homeserver_url: {e}")))?;
+    let graphql_url = Url::parse(config.graphql_url.trim())
+        .map_err(|e| DomainError::InvalidConfig(format!("invalid graphql_url: {e}")))?;
+    let oauth_redirect_uri = if config.oauth_redirect_uri.trim().is_empty() {
+        Url::parse("http://127.0.0.1/callback")
+            .map_err(|e| DomainError::InvalidConfig(format!("invalid default redirect_uri: {e}")))?
+    } else {
+        Url::parse(config.oauth_redirect_uri.trim())
+            .map_err(|e| DomainError::InvalidConfig(format!("invalid oauth_redirect_uri: {e}")))?
+    };
+
+    let oidc = OidcConfig {
+        client_id: config.oauth_client_id.clone(),
+        redirect_uri: oauth_redirect_uri,
+        ..OidcConfig::default()
+    };
+
+    let engine_config = EngineConfig::new(
+        homeserver_url,
+        graphql_url,
+        config.server_name.clone(),
+        PathBuf::from(&config.data_dir),
+        oidc,
+    );
+
+    let store_bridge: Arc<dyn SecureStore> = Arc::new(CppSecureStoreBridge::new(secure_store)?);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("alkemio-cpp-bridge")
+        .build()
+        .map_err(|e| DomainError::Protocol(format!("build tokio runtime: {e}")))?;
+
+    let engine = Arc::new(MessengerEngine::new(engine_config, store_bridge)?);
+    let events_rx = tokio::sync::Mutex::new(engine.subscribe());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    Ok(Box::new(CppAlkemioClient {
+        rt,
+        engine,
+        events_rx,
+        shutdown_tx,
+        _shutdown_rx: shutdown_rx,
+        next_loopback_id: AtomicU64::new(1),
+        pending_loopback: Mutex::new(None),
+        active_loopback_cancel: Mutex::new(None),
+    }))
+}
+
+impl CppAlkemioClient {
+    fn cancel_active_loopback_locked(&self) {
+        if let Ok(mut pending) = self.pending_loopback.lock() {
+            *pending = None;
+        }
+        if let Ok(mut cancel_guard) = self.active_loopback_cancel.lock()
+            && let Some((_, tx)) = cancel_guard.take()
+        {
+            let _ = tx.send_replace(true);
+        }
+    }
+
+    pub fn restore_session(&self) -> ffi::CppBoolResult {
+        match self.rt.block_on(self.engine.restore_session()) {
+            Ok(session) => ffi::CppBoolResult {
+                value: session.is_some(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppBoolResult {
+                value: false,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn begin_login(&self) -> ffi::CppLoginRequestResult {
+        self.cancel_active_loopback_locked();
+        match self.rt.block_on(self.engine.begin_login()) {
+            Ok(req) => ffi::CppLoginRequestResult {
+                request: ffi::CppLoginRequest {
+                    authorize_url: req.authorize_url.to_string(),
+                    state: req.state,
+                    device_id: req.device_id.0,
+                    redirect_uri: String::new(),
+                },
+                error: no_error(),
+            },
+            Err(err) => ffi::CppLoginRequestResult {
+                request: empty_login_request(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn begin_loopback_login(&self) -> ffi::CppLoginRequestResult {
+        self.cancel_active_loopback_locked();
+        let res: DomainResult<(LoopbackCallbackServer, alkemio_auth::AuthorizationRequest)> =
+            self.rt.block_on(async {
+                let server = LoopbackCallbackServer::bind().await?;
+                let redirect_uri = server.redirect_uri().clone();
+                let req = self.engine.begin_login_with_redirect(redirect_uri).await?;
+                Ok((server, req))
+            });
+
+        match res {
+            Ok((server, req)) => {
+                let redirect_uri = server.redirect_uri().to_string();
+                let expected_state = req.state.clone();
+                let attempt_id = self.next_loopback_id.fetch_add(1, Ordering::AcqRel);
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                if let Ok(mut guard) = self.active_loopback_cancel.lock() {
+                    *guard = Some((attempt_id, cancel_tx));
+                }
+                if let Ok(mut guard) = self.pending_loopback.lock() {
+                    *guard = Some(PendingLoopbackLogin {
+                        attempt_id,
+                        server,
+                        expected_state,
+                        cancel_rx,
+                    });
+                }
+                ffi::CppLoginRequestResult {
+                    request: ffi::CppLoginRequest {
+                        authorize_url: req.authorize_url.to_string(),
+                        state: req.state,
+                        device_id: req.device_id.0,
+                        redirect_uri,
+                    },
+                    error: no_error(),
+                }
+            }
+            Err(err) => ffi::CppLoginRequestResult {
+                request: empty_login_request(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn wait_and_complete_loopback_login(&self, timeout_ms: u64) -> ffi::CppUnitResult {
+        let pending = match self.pending_loopback.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => {
+                return ffi::CppUnitResult {
+                    error: map_error(DomainError::Protocol("loopback lock poisoned".into())),
+                };
+            }
+        };
+
+        let Some(PendingLoopbackLogin {
+            attempt_id,
+            server,
+            expected_state,
+            cancel_rx,
+        }) = pending
+        else {
+            return ffi::CppUnitResult {
+                error: map_error(DomainError::Unauthenticated(
+                    "no pending loopback login flow".into(),
+                )),
+            };
+        };
+
+        let timeout = Duration::from_millis(timeout_ms.max(1_000));
+        let res: DomainResult<()> = self.rt.block_on(async {
+            let cb = server
+                .wait_for_callback_cancellable(&expected_state, timeout, cancel_rx)
+                .await?;
+            self.engine.complete_login(&cb.code, &cb.state).await?;
+            Ok(())
+        });
+
+        if let Ok(mut cancel_guard) = self.active_loopback_cancel.lock()
+            && cancel_guard
+                .as_ref()
+                .is_some_and(|(active_id, _)| *active_id == attempt_id)
+        {
+            *cancel_guard = None;
+        }
+
+        match res {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn cancel_login(&self) {
+        self.cancel_active_loopback_locked();
+        self.rt.block_on(self.engine.cancel_login());
+    }
+
+    pub fn complete_login(&self, code: &str, state: &str) -> ffi::CppUnitResult {
+        match self.rt.block_on(self.engine.complete_login(code, state)) {
+            Ok(_) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn logout(&self) -> ffi::CppUnitResult {
+        self.cancel_active_loopback_locked();
+        match self.rt.block_on(self.engine.logout()) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn shutdown(&self) -> ffi::CppUnitResult {
+        self.cancel_active_loopback_locked();
+        let _ = self.shutdown_tx.send_replace(true);
+        match self.rt.block_on(self.engine.shutdown()) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn start_sync(&self) -> ffi::CppUnitResult {
+        match self.rt.block_on(self.engine.start_sync()) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn stop_sync(&self) {
+        self.rt.block_on(self.engine.stop_sync());
+    }
+
+    /// Blocks up to `timeout_ms` waiting for the next `CoreEvent` burst (or immediate wakeup on
+    /// `shutdown()`), then drains any additional immediately queued events up to 64 items.
+    pub fn wait_next_events(&self, timeout_ms: u32) -> Vec<ffi::CppCoreEvent> {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        if *shutdown_rx.borrow() {
+            return Vec::new();
+        }
+        let timeout = Duration::from_millis(u64::from(timeout_ms.max(1)));
+        self.rt.block_on(async {
+            let mut rx = self.events_rx.lock().await;
+            let mut batch = Vec::new();
+
+            let first = tokio::select! {
+                biased;
+                _ = async {
+                    loop {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        if shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => return batch,
+                res = tokio::time::timeout(timeout, rx.recv()) => res,
+            };
+
+            match first {
+                Ok(Ok(ev)) => {
+                    if let Some(mapped) = map_core_event(ev) {
+                        batch.push(mapped);
+                    }
+                }
+                Ok(Err(RecvError::Lagged(_))) => {
+                    // Caller will reconcile on next rooms/timeline update; continue draining.
+                }
+                Ok(Err(RecvError::Closed)) | Err(_) => return batch,
+            }
+
+            while batch.len() < 64 {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        if let Some(mapped) = map_core_event(ev) {
+                            batch.push(mapped);
+                        }
+                    }
+                    Err(TryRecvError::Lagged(_)) => continue,
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+                }
+            }
+            batch
+        })
+    }
+
+    pub fn cached_conversations(
+        &self,
+        filter: ffi::CppChatFilterKind,
+        include_archived: bool,
+    ) -> ffi::CppRoomsResult {
+        let (domain_filter, filter_only_archived) = map_chat_filter(filter);
+        let include = include_archived || filter_only_archived;
+        match self.engine.cached_conversations(&domain_filter, include) {
+            Ok(rooms) => {
+                let filtered = if filter_only_archived {
+                    rooms
+                        .into_iter()
+                        .filter(|r| r.is_archived)
+                        .map(map_room_summary)
+                        .collect()
+                } else {
+                    rooms.into_iter().map(map_room_summary).collect()
+                };
+                ffi::CppRoomsResult {
+                    rooms: filtered,
+                    error: no_error(),
+                }
+            }
+            Err(err) => ffi::CppRoomsResult {
+                rooms: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn cached_timeline(&self, room_id: &str, limit: u32) -> ffi::CppTimelineResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppTimelineResult {
+                    items: Vec::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.engine.cached_timeline(room_uuid, None, limit as usize) {
+            Ok(items) => ffi::CppTimelineResult {
+                items: items.into_iter().map(map_timeline_item).collect(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppTimelineResult {
+                items: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn list_members(&self, room_id: &str) -> ffi::CppMembersResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppMembersResult {
+                    members: Vec::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.list_members(room_uuid)) {
+            Ok(members) => ffi::CppMembersResult {
+                members: members.into_iter().map(map_room_member).collect(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppMembersResult {
+                members: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn list_message_reactions(
+        &self,
+        room_id: &str,
+        target_event_id: &str,
+    ) -> ffi::CppReactionSendersResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppReactionSendersResult {
+                    senders: Vec::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let target_uuid = match parse_uuid(target_event_id, "target_event_id") {
+            Ok(u) => MessageId(u),
+            Err(err) => {
+                return ffi::CppReactionSendersResult {
+                    senders: Vec::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.list_message_reactions(room_uuid, target_uuid))
+        {
+            Ok(senders) => ffi::CppReactionSendersResult {
+                senders: senders.into_iter().map(map_reaction_sender).collect(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppReactionSendersResult {
+                senders: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn send_text_message(
+        &self,
+        room_id: &str,
+        body_plain: &str,
+        reply_to_id: &str,
+        thread_root_id: &str,
+    ) -> ffi::CppStringResult {
+        let parsed: DomainResult<(RoomId, Option<MessageId>, Option<MessageId>)> = (|| {
+            Ok((
+                RoomId(parse_uuid(room_id, "room_id")?),
+                parse_optional_message_id(reply_to_id, "reply_to_id")?,
+                parse_optional_message_id(thread_root_id, "thread_root_id")?,
+            ))
+        })();
+        let (room_uuid, reply_to, thread_root) = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+
+        match self.rt.block_on(self.engine.enqueue_text_message(
+            room_uuid,
+            plain_message_body(body_plain),
+            reply_to,
+            thread_root,
+        )) {
+            Ok(outbox_item) => ffi::CppStringResult {
+                value: outbox_item.txn_id.to_string(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppStringResult {
+                value: String::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn edit_message(
+        &self,
+        room_id: &str,
+        target_event_id: &str,
+        new_body_plain: &str,
+    ) -> ffi::CppUnitResult {
+        let parsed: DomainResult<(RoomId, MessageId)> = (|| {
+            Ok((
+                RoomId(parse_uuid(room_id, "room_id")?),
+                MessageId(parse_uuid(target_event_id, "target_event_id")?),
+            ))
+        })();
+        let (room_uuid, target_uuid) = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.edit_message(
+            room_uuid,
+            target_uuid,
+            plain_message_body(new_body_plain),
+        )) {
+            Ok(_) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn redact_message(
+        &self,
+        room_id: &str,
+        target_event_id: &str,
+        reason: &str,
+    ) -> ffi::CppUnitResult {
+        let parsed: DomainResult<(RoomId, MessageId)> = (|| {
+            Ok((
+                RoomId(parse_uuid(room_id, "room_id")?),
+                MessageId(parse_uuid(target_event_id, "target_event_id")?),
+            ))
+        })();
+        let (room_uuid, target_uuid) = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        let reason_opt = if reason.trim().is_empty() {
+            None
+        } else {
+            Some(reason.trim())
+        };
+        match self.rt.block_on(
+            self.engine
+                .redact_message(room_uuid, target_uuid, reason_opt),
+        ) {
+            Ok(_) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn toggle_reaction(
+        &self,
+        room_id: &str,
+        target_event_id: &str,
+        emoji_key: &str,
+    ) -> ffi::CppBoolResult {
+        let parsed: DomainResult<(RoomId, MessageId)> = (|| {
+            Ok((
+                RoomId(parse_uuid(room_id, "room_id")?),
+                MessageId(parse_uuid(target_event_id, "target_event_id")?),
+            ))
+        })();
+        let (room_uuid, target_uuid) = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppBoolResult {
+                    value: false,
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(
+            self.engine
+                .toggle_reaction(room_uuid, target_uuid, emoji_key),
+        ) {
+            Ok(added) => ffi::CppBoolResult {
+                value: added,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppBoolResult {
+                value: false,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn fetch_room_history(
+        &self,
+        room_id: &str,
+        from_token: &str,
+        limit: u32,
+    ) -> ffi::CppHistoryPageResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppHistoryPageResult {
+                    items: Vec::new(),
+                    next_batch: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let from_opt = if from_token.trim().is_empty() {
+            None
+        } else {
+            Some(from_token.trim())
+        };
+        match self
+            .rt
+            .block_on(self.engine.fetch_room_history(room_uuid, from_opt, limit))
+        {
+            Ok(page) => ffi::CppHistoryPageResult {
+                items: page.items.into_iter().map(map_timeline_item).collect(),
+                next_batch: page.next_batch.unwrap_or_default(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppHistoryPageResult {
+                items: Vec::new(),
+                next_batch: String::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn mark_room_as_read(&self, room_id: &str) -> ffi::CppBoolResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppBoolResult {
+                    value: false,
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.mark_room_as_read(room_uuid)) {
+            Ok(marked) => ffi::CppBoolResult {
+                value: marked,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppBoolResult {
+                value: false,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn set_room_muted(&self, room_id: &str, muted: bool) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.set_room_muted(room_uuid, muted))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn set_room_pinned(&self, room_id: &str, pinned: bool) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.set_room_pinned(room_uuid, pinned))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn set_room_archived(&self, room_id: &str, archived: bool) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.set_room_archived(room_uuid, archived))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn set_room_marked_unread(&self, room_id: &str, marked_unread: bool) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.set_room_marked_unread(room_uuid, marked_unread))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn open_or_create_direct(&self, peer_actor_id: &str) -> ffi::CppStringResult {
+        let peer_uuid = match parse_uuid(peer_actor_id, "peer_actor_id") {
+            Ok(u) => ActorId(u),
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.open_or_create_direct(peer_uuid))
+        {
+            Ok(room_id) => ffi::CppStringResult {
+                value: room_id.0.to_string(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppStringResult {
+                value: String::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn create_group(
+        &self,
+        title: &str,
+        topic: &str,
+        invite_actor_ids: &[String],
+    ) -> ffi::CppStringResult {
+        let mut invites = Vec::with_capacity(invite_actor_ids.len());
+        for raw in invite_actor_ids {
+            match parse_uuid(raw, "invite_actor_id") {
+                Ok(u) => invites.push(ActorId(u)),
+                Err(err) => {
+                    return ffi::CppStringResult {
+                        value: String::new(),
+                        error: map_error(err),
+                    };
+                }
+            }
+        }
+        let title_opt = if title.trim().is_empty() {
+            None
+        } else {
+            Some(title.trim())
+        };
+        let topic_opt = if topic.trim().is_empty() {
+            None
+        } else {
+            Some(topic.trim())
+        };
+        match self.rt.block_on(
+            self.engine
+                .create_group(title_opt, topic_opt, &invites, None),
+        ) {
+            Ok(room_id) => ffi::CppStringResult {
+                value: room_id.0.to_string(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppStringResult {
+                value: String::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn search_users(&self, query: &str, limit: u32) -> ffi::CppUsersResult {
+        match self.rt.block_on(self.engine.search_users(query, limit)) {
+            Ok(users) => ffi::CppUsersResult {
+                users: users.into_iter().map(map_user_entry).collect(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppUsersResult {
+                users: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn fetch_media_path(&self, mxc_uri: &str) -> ffi::CppStringResult {
+        match self.rt.block_on(
+            self.engine
+                .fetch_media_path(mxc_uri, MediaVariant::Original),
+        ) {
+            Ok(path) => ffi::CppStringResult {
+                value: path.to_string_lossy().into_owned(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppStringResult {
+                value: String::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn save_draft(
+        &self,
+        room_id: &str,
+        body_plain: &str,
+        reply_to_id: &str,
+    ) -> ffi::CppUnitResult {
+        let parsed: DomainResult<(RoomId, Option<MessageId>)> = (|| {
+            Ok((
+                RoomId(parse_uuid(room_id, "room_id")?),
+                parse_optional_message_id(reply_to_id, "reply_to_id")?,
+            ))
+        })();
+        let (room_uuid, reply_to) = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        let draft = Draft {
+            room_id: room_uuid,
+            text: body_plain.to_string(),
+            reply_to_message_id: reply_to,
+            thread_root_id: None,
+            editing_message_id: None,
+            updated_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+        };
+        match self.engine.save_draft(&draft) {
+            Ok(_) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn clear_draft(&self, room_id: &str) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.engine.clear_draft(room_uuid) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn set_typing(&self, room_id: &str, typing: bool) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.set_typing(room_uuid, typing)) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn cpp_bridge_client_creates_reads_cached_state_and_shuts_down_cleanly() {
+        let dir = tempdir().unwrap();
+        let cfg = ffi::CppEngineConfig {
+            homeserver_url: "https://alkem.io".into(),
+            graphql_url: "https://alkem.io/graphql".into(),
+            server_name: "alkem.io".into(),
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            oauth_client_id: "alkemio-messenger".into(),
+            oauth_redirect_uri: "http://127.0.0.1/callback".into(),
+        };
+
+        let store = ffi::new_in_memory_secure_store();
+        let client = create_client(&cfg, store).expect("create C++ bridge client");
+
+        let restored = client.restore_session();
+        assert!(!restored.error.has_error);
+        assert!(!restored.value);
+
+        let convs = client.cached_conversations(ffi::CppChatFilterKind::All, false);
+        assert!(convs.error.has_error);
+        assert_eq!(convs.error.kind, ffi::CppErrorKind::Unauthenticated);
+        assert!(convs.rooms.is_empty());
+
+        let invalid_room = client.cached_timeline("not-a-uuid", 50);
+        assert!(invalid_room.error.has_error);
+        assert_eq!(invalid_room.error.kind, ffi::CppErrorKind::InvalidArgument);
+
+        let no_pending = client.wait_and_complete_loopback_login(1_000);
+        assert!(no_pending.error.has_error);
+        assert_eq!(no_pending.error.kind, ffi::CppErrorKind::Unauthenticated);
+
+        let shutdown = client.shutdown();
+        assert!(!shutdown.error.has_error);
+
+        // After shutdown, wait_next_events returns immediately without waiting for timeout.
+        let started = std::time::Instant::now();
+        let events = client.wait_next_events(5_000);
+        assert!(events.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "wait_next_events after shutdown must return immediately, took {:?}",
+            started.elapsed()
+        );
+    }
+}

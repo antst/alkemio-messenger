@@ -1912,6 +1912,13 @@ impl Drop for ActiveCall {
 /// Owns account-scoped local SQLite state, crash-safe optimistic outbox, LRU media cache,
 /// Sliding Sync loop with gap-free timeline reconciliation, Matrix + GraphQL coordination,
 /// LiveKit call heartbeats, and reactive events.
+struct PendingAuthFlow {
+    metadata: AuthMetadata,
+    request: AuthorizationRequest,
+    oidc_config: OidcConfig,
+    attempt_seq: u64,
+}
+
 pub struct MessengerEngine {
     engine_id: Uuid,
     config: EngineConfig,
@@ -1949,7 +1956,7 @@ pub struct MessengerEngine {
     /// `lifecycle_lock` without stale transitions ever overtaking newer ones.
     lifecycle_seq: Arc<AtomicU64>,
     runtime: Arc<RwLock<Option<Arc<ActiveRuntime>>>>,
-    pending_auth: Arc<RwLock<Option<(AuthMetadata, AuthorizationRequest, u64)>>>,
+    pending_auth: Arc<RwLock<Option<PendingAuthFlow>>>,
     /// Monotonic counter incremented by `begin_login()`, `logout()`, and terminal `shutdown()`
     /// (atomically with `pending_auth`) so a stalled discovery or in-flight code exchange can
     /// never overwrite a newer flow or commit credentials after sign-out or shutdown.
@@ -2212,6 +2219,30 @@ impl MessengerEngine {
     }
 
     pub async fn begin_login(&self) -> DomainResult<AuthorizationRequest> {
+        self.begin_login_with_oidc(self.config.oidc.clone()).await
+    }
+
+    /// Starts an OAuth 2.0 PKCE login flow using an explicit per-attempt `redirect_uri`
+    /// (e.g., an ephemeral RFC 8252 loopback listener `http://127.0.0.1:<port>/callback`
+    /// on Linux/Windows desktop) without recreating the engine.
+    pub async fn begin_login_with_redirect(
+        &self,
+        redirect_uri: Url,
+    ) -> DomainResult<AuthorizationRequest> {
+        let mut oidc = self.config.oidc.clone();
+        oidc.redirect_uri = redirect_uri;
+        self.begin_login_with_oidc(oidc).await
+    }
+
+    /// Cancels any pending OAuth login flow and advances `auth_seq` so an in-flight
+    /// discovery or stale callback cannot publish or exchange an authorization code.
+    pub async fn cancel_login(&self) {
+        let mut guard = self.pending_auth.write().await;
+        *guard = None;
+        self.auth_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    async fn begin_login_with_oidc(&self, oidc: OidcConfig) -> DomainResult<AuthorizationRequest> {
         let attempt_seq = {
             let mut guard = self.pending_auth.write().await;
             if self.is_closing_or_shut_down() {
@@ -2226,10 +2257,10 @@ impl MessengerEngine {
         let device_id = DeviceId::generate();
         let req = self
             .oidc
-            .build_authorization_request(&metadata, &self.config.oidc, device_id)?;
+            .build_authorization_request(&metadata, &oidc, device_id)?;
 
         // Check-and-publish under `pending_auth`'s write lock so a stalled discovery can never
-        // overwrite a newer `begin_login()`, `logout()`, or terminal `shutdown()`.
+        // overwrite a newer `begin_login()`, `cancel_login()`, `logout()`, or terminal `shutdown()`.
         let mut guard = self.pending_auth.write().await;
         if self.is_closing_or_shut_down() {
             return Err(DomainError::Unavailable("engine is shutting down".into()));
@@ -2239,7 +2270,12 @@ impl MessengerEngine {
                 "login flow superseded by logout or newer login".into(),
             ));
         }
-        *guard = Some((metadata, req.clone(), attempt_seq));
+        *guard = Some(PendingAuthFlow {
+            metadata,
+            request: req.clone(),
+            oidc_config: oidc,
+            attempt_seq,
+        });
         Ok(req)
     }
 
@@ -2255,7 +2291,7 @@ impl MessengerEngine {
         // or calling `exchange_code` (which activates a live Matrix device on `server-go`),
         // and arm `LoginExchangeGuard` under `pending_auth.write()` so graceful `shutdown()`
         // always observes and drains this exchange.
-        let (metadata, pending, attempt_seq, mut login_guard) = {
+        let (pending, mut login_guard) = {
             let mut guard = self.pending_auth.write().await;
             if self.is_closing_or_shut_down() {
                 return Err(DomainError::Unavailable("engine is shutting down".into()));
@@ -2264,29 +2300,36 @@ impl MessengerEngine {
                 None => {
                     return Err(DomainError::Unauthenticated("no pending login flow".into()));
                 }
-                Some((_, _, seq)) if *seq != self.auth_seq.load(Ordering::Acquire) => {
+                Some(flow) if flow.attempt_seq != self.auth_seq.load(Ordering::Acquire) => {
                     *guard = None;
                     return Err(DomainError::Unauthenticated(
                         "login flow superseded by logout or newer login".into(),
                     ));
                 }
-                Some((_, p, _)) if p.state != returned_state => {
+                Some(flow) if flow.request.state != returned_state => {
                     return Err(DomainError::Unauthenticated("OAuth state mismatch".into()));
                 }
                 Some(_) => {
-                    let (metadata, pending, seq) = guard.take().expect("checked Some above");
+                    let flow = guard.take().expect("checked Some above");
                     let login_guard = LoginExchangeGuard::new(
                         self.active_login_exchanges.clone(),
                         self.ambiguous_login_activation.clone(),
                     );
-                    (metadata, pending, seq, login_guard)
+                    (flow, login_guard)
                 }
             }
         };
 
+        let PendingAuthFlow {
+            metadata,
+            request: pending,
+            oidc_config,
+            attempt_seq,
+        } = pending;
+
         let token_resp = match self
             .oidc
-            .exchange_code_typed(&metadata, &self.config.oidc, code, &pending.pkce_verifier)
+            .exchange_code_typed(&metadata, &oidc_config, code, &pending.pkce_verifier)
             .await
         {
             Ok(resp) => {
@@ -2317,7 +2360,7 @@ impl MessengerEngine {
         let mut revoke_guard = RevokeTokenGuard::new(
             self.http.clone(),
             self.oidc.clone(),
-            self.config.oidc.clone(),
+            oidc_config,
             self.config.homeserver_url.clone(),
             grant_state,
             login_guard,

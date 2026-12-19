@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check clippy test check bindings-swift bindings-kotlin bindings-check design-gen design-check ci
+.PHONY: fmt fmt-check clippy test check bindings-swift bindings-kotlin bindings-cpp bindings-check design-gen design-check ci
 
 fmt:
 	cargo fmt --all
@@ -31,7 +31,28 @@ bindings-kotlin:
 		--language kotlin \
 		--out-dir target/uniffi-kotlin
 
-bindings-check: bindings-swift bindings-kotlin
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+CPP_BRIDGE_LIBS := -framework Security -framework CoreFoundation -framework SystemConfiguration -lpthread -lm
+else
+CPP_BRIDGE_LIBS := -lpthread -ldl -lm
+endif
+
+bindings-cpp:
+	cargo build -p alkemio-cpp-bridge
+	mkdir -p target/cpp-bridge/include/rust
+	cp target/cxxbridge/alkemio-cpp-bridge/src/lib.rs.h target/cpp-bridge/include/alkemio_cpp_bridge.h
+	cp target/cxxbridge/rust/cxx.h target/cpp-bridge/include/rust/cxx.h
+	cp crates/alkemio-cpp-bridge/include/alkemio_cpp_bridge_host.h target/cpp-bridge/include/alkemio_cpp_bridge_host.h
+	c++ -std=c++20 -Wall -Wextra -Werror \
+		-Itarget/cpp-bridge/include \
+		crates/alkemio-cpp-bridge/tests/cpp_smoke.cc \
+		target/debug/libalkemio_cpp_bridge.a \
+		$(CPP_BRIDGE_LIBS) \
+		-o target/cpp-bridge/cpp_smoke
+	./target/cpp-bridge/cpp_smoke
+
+bindings-check: bindings-swift bindings-kotlin bindings-cpp
 
 design-gen:
 	python3 scripts/gen-design-assets.py --write
