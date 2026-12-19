@@ -1522,14 +1522,13 @@ struct DelimiterIndex {
     double_tilde: Vec<usize>,
     close_u: Vec<usize>,
     close_bracket_open_paren: Vec<usize>,
-    /// Maps an unescaped `[` byte offset to its balanced matching `](` index (same line).
-    matching_bp_by_open_bracket: HashMap<usize, usize>,
+    /// Maps an unescaped `[` byte offset to its valid CommonMark §6.5 Markdown link `](` index
+    /// (balanced brackets on the same line, balanced `)` within a whitespace-free run, safe
+    /// scheme, and guaranteed to contain no inner valid Markdown link), precomputed in strict O(N).
+    valid_link_by_open_bracket: HashMap<usize, usize>,
     /// Balanced matching `)` byte offset for each `close_bracket_open_paren` opener (with zero
     /// whitespace/control chars in between), precomputed in O(N) via a paren stack.
     matching_close_paren: Vec<Option<usize>>,
-    /// Sorted `bracket_pos` byte offsets of valid Markdown links (non-empty label, balanced `)`,
-    /// safe scheme) used to enforce CommonMark §6.5 (links may not contain other links) in O(log N).
-    valid_link_bp_positions: Vec<usize>,
     newlines: Vec<usize>,
     c_double_star: usize,
     c_single_star: usize,
@@ -1557,9 +1556,8 @@ impl DelimiterIndex {
             double_tilde: Vec::new(),
             close_u: Vec::new(),
             close_bracket_open_paren: Vec::new(),
-            matching_bp_by_open_bracket: HashMap::new(),
+            valid_link_by_open_bracket: HashMap::new(),
             matching_close_paren: Vec::new(),
-            valid_link_bp_positions: Vec::new(),
             newlines: Vec::new(),
             c_double_star: 0,
             c_single_star: 0,
@@ -1599,7 +1597,6 @@ impl DelimiterIndex {
                         idx.close_bracket_open_paren.push(i);
                         idx.matching_close_paren.push(None);
                         bp_open_pos.push(open_pos);
-                        idx.matching_bp_by_open_bracket.insert(open_pos, bp_idx);
                         pending_bp_idx = Some(bp_idx);
                     }
                 }
@@ -1617,12 +1614,22 @@ impl DelimiterIndex {
                 }
             }
         }
+        // Strict O(N) CommonMark §6.5 filter: because `close_bracket_open_paren` is strictly
+        // ascending and `[...]` pairs from `bracket_stack` are properly nested, any valid inner
+        // link strictly inside `(open_pos, bp_pos)` has already been visited with
+        // `inner_open > open_pos`. Tracking `max_valid_link_open` therefore detects nested links
+        // in O(1) per candidate (strict Θ(N) total).
+        let mut max_valid_link_open: Option<usize> = None;
         for (bp_idx, &bp_pos) in idx.close_bracket_open_paren.iter().enumerate() {
-            if bp_pos > bp_open_pos[bp_idx] + 1
+            let open_pos = bp_open_pos[bp_idx];
+            let has_inner_valid_link = max_valid_link_open.is_some_and(|m| m > open_pos);
+            if !has_inner_valid_link
+                && bp_pos > open_pos + 1
                 && let Some(paren_pos) = idx.matching_close_paren[bp_idx]
                 && has_safe_unescaped_markdown_scheme(&text[bp_pos + 2..paren_pos])
             {
-                idx.valid_link_bp_positions.push(bp_pos);
+                idx.valid_link_by_open_bracket.insert(open_pos, bp_idx);
+                max_valid_link_open = Some(open_pos);
             }
         }
         // Pass 2: precompute disjoint valid Markdown link spans in O(N) so inline style
@@ -1885,7 +1892,7 @@ fn parse_non_code_inline(
             continue;
         }
 
-        // 6. Markdown link: `[label](https://...)` (O(1)/O(log N) lookup via DelimiterIndex)
+        // 6. Markdown link: `[label](https://...)` (O(1) lookup via DelimiterIndex)
         if bytes[i] == b'[' {
             if let Some((label, raw_url, link_end)) =
                 try_parse_markdown_link_at(text, &index, i, bytes.len())
@@ -1994,34 +2001,14 @@ fn try_parse_markdown_link_at<'a>(
     open_bracket: usize,
     limit: usize,
 ) -> Option<(&'a str, &'a str, usize)> {
-    let &bp_idx = index.matching_bp_by_open_bracket.get(&open_bracket)?;
+    let &bp_idx = index.valid_link_by_open_bracket.get(&open_bracket)?;
     let bracket_pos = index.close_bracket_open_paren[bp_idx];
-    if bracket_pos >= limit {
-        return None;
-    }
-    let label = &text[open_bracket + 1..bracket_pos];
-    if label.is_empty() {
-        return None;
-    }
     let paren_pos = index.matching_close_paren[bp_idx]?;
     if paren_pos >= limit {
         return None;
     }
-    // CommonMark §6.5: links may not contain other links.
-    let inner_idx = index
-        .valid_link_bp_positions
-        .partition_point(|&p| p <= open_bracket);
-    if index
-        .valid_link_bp_positions
-        .get(inner_idx)
-        .is_some_and(|&p| p < bracket_pos)
-    {
-        return None;
-    }
+    let label = &text[open_bracket + 1..bracket_pos];
     let raw_url = &text[bracket_pos + 2..paren_pos];
-    if !has_safe_unescaped_markdown_scheme(raw_url) {
-        return None;
-    }
     Some((label, raw_url, paren_pos + 1))
 }
 
