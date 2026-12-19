@@ -50,6 +50,8 @@ ClarityFlyout {
     width: ClarityTokens.layout_reactionPopoverWidth
     height: ClarityTokens.layout_reactionPopoverTabHeight + listHeight + padding * 2 + 1
     padding: 0
+    alignLeading: true
+    anchorGap: 6
 
     function openForPill(anchorItem, items, initialEmoji) {
         loadFailed = false
@@ -188,6 +190,7 @@ ClarityFlyout {
                         Text {
                             visible: root.selectedTab === "all"
                             text: modelData.emoji || ""
+                            font.family: "Noto Color Emoji"
                             font.pixelSize: 15
                         }
                     }

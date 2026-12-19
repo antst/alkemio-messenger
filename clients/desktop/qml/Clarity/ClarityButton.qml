@@ -75,7 +75,7 @@ AbstractButton {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.text
                 color: root.labelColor
-                font.family: root.isEmoji ? "Noto Color Emoji" : ""
+                font.family: root.isEmoji ? "Noto Color Emoji" : Qt.application.font.family
                 font.pixelSize: root.isEmoji ? 16 : (root.variant === "primary" ? ClarityTokens.fontSize_body : ClarityTokens.fontSize_bodySmall)
                 font.weight: root.variant === "primary" ? Font.DemiBold : Font.Medium
             }

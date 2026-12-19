@@ -18,6 +18,10 @@ Item {
     readonly property string selectedFolderId: appController ? appController.selectedFolderId : "all"
     readonly property bool isOverflowing: stripFlick.contentWidth > stripFlick.width + 2
 
+    function scrollToEnd() {
+        stripFlick.contentX = Math.max(0, stripFlick.contentWidth - stripFlick.width)
+    }
+
     implicitHeight: 34
     height: 34
 
@@ -56,10 +60,10 @@ Item {
                         text: title
                         emoji: iconEmoji
                         selected: root.selectedFolderId === folderId
-                        // Show unread badge on Unread + custom folders (keeps All/People/Groups quiet so custom folders fit cleanly).
-                        badgeCount: ((kind === "unread" || isCustom) && showsUnreadCount)
-                                    ? (unreadChatCount > 0 ? unreadChatCount : mutedUnreadChatCount)
-                                    : 0
+                        // "All" carries no badge (rail already shows total); built-ins & custom show unread counts.
+                        badgeCount: (kind === "all" || !showsUnreadCount)
+                                    ? 0
+                                    : (unreadChatCount > 0 ? unreadChatCount : mutedUnreadChatCount)
                         mutedBadge: unreadChatCount === 0 && mutedUnreadChatCount > 0
                         accessibleLabel: title + (badgeCount > 0 ? (" " + badgeCount) : "")
 

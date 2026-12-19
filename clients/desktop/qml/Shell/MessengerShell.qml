@@ -16,33 +16,39 @@ Item {
         qaShowcaseTimer.start()
     }
 
+    function showVisualQaCustomFolders() {
+        if (root.appController) {
+            root.appController.selectFolder("folder-launch")
+        }
+        Qt.callLater(folderStrip.scrollToEnd)
+    }
+
     function showVisualQaFolderEditor() {
         folderEditorDialog.openCreate("room-core-team")
     }
 
+    // Invoked exclusively by `--scene reactor` offscreen Visual QA (never started in normal usage).
     Timer {
         id: qaShowcaseTimer
         interval: 90
         repeat: false
         onTriggered: {
-            timelineListView.updateBottomAnchor()
             timelineListView.scrollToBottom()
-            const firstItem = timelineListView.itemAtIndex(0)
             const midItem = timelineListView.itemAtIndex(1)
-            const hoverY = midItem ? midItem.mapToItem(timelineListView, 0, 12).y : 560
-            timelineHoverToolbar.targetMessageId = "msg-maya-2"
-            timelineHoverToolbar.anchorRowY = hoverY
-            timelineHoverToolbar.active = true
-            reactorFlyout.openForPill(timelineListView, [
+            const lastItem = timelineListView.itemAtIndex(timelineListView.count - 1)
+            if (midItem) {
+                timelineHoverToolbar.targetMessageId = "msg-maya-2"
+                timelineHoverToolbar.anchorRowY = midItem.mapToItem(timelineListView, 0, 12).y
+                timelineHoverToolbar.active = true
+            }
+            // Anchor ReactorFlyout directly to the real measured `🎉 3` pill via ClarityFlyout math!
+            const pillAnchor = lastItem ? lastItem.firstReactionPillItem() : null
+            reactorFlyout.openForPill(pillAnchor || timelineListView, [
                 { emoji: "🎉", displayName: "Maya Lin", isSelf: false, monogram: "ML", colorIndex: 1 },
                 { emoji: "🎉", displayName: "Liam Patel", isSelf: false, monogram: "LP", colorIndex: 2 },
                 { emoji: "🎉", displayName: "Noah Kim", isSelf: false, monogram: "NK", colorIndex: 4 },
                 { emoji: "🔥", displayName: "You", isSelf: true, monogram: "AM", colorIndex: 0 }
             ], "all")
-            // Position cleanly above the bottom-anchored message group with zero overlap
-            const firstY = firstItem ? firstItem.mapToItem(Overlay.overlay, 0, 0).y : 420
-            reactorFlyout.x = 452
-            reactorFlyout.y = Math.max(72, firstY - reactorFlyout.height - 16)
         }
     }
 
@@ -153,10 +159,10 @@ Item {
                 color: ClarityTokens.separator
             }
 
-            // 2. Contextual Sidebar (280-360 px, default 348 px so built-ins + custom folder chip fit cleanly)
+            // 2. Contextual Sidebar (280-360 px, default 300 px per Clarity spec)
             Rectangle {
                 SplitView.minimumWidth: ClarityTokens.layout_sidebarMinWidth
-                SplitView.preferredWidth: 348
+                SplitView.preferredWidth: ClarityTokens.layout_sidebarDefaultWidth
                 SplitView.maximumWidth: ClarityTokens.layout_sidebarMaxWidth
                 SplitView.fillHeight: true
                 color: ClarityTokens.surfaceSidebar
@@ -367,7 +373,32 @@ Item {
                                             Layout.fillWidth: true
                                             spacing: ClarityTokens.space_s8
 
+                                            readonly property bool showDraft: !chatRowDelegate.hasActiveCall &&
+                                                                              !chatRowDelegate.isTyping &&
+                                                                              chatRowDelegate.draftText.length > 0
+
+                                            RowLayout {
+                                                visible: parent.showDraft
+                                                Layout.fillWidth: true
+                                                spacing: ClarityTokens.space_s4
+
+                                                Text {
+                                                    text: ClarityStrings.chatlistDraftPrefix
+                                                    color: ClarityTokens.danger
+                                                    font.pixelSize: ClarityTokens.fontSize_secondary
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: chatRowDelegate.draftText
+                                                    color: ClarityTokens.textSecondary
+                                                    font.pixelSize: ClarityTokens.fontSize_secondary
+                                                    elide: Text.ElideRight
+                                                }
+                                            }
+
                                             Text {
+                                                visible: !parent.showDraft
                                                 Layout.fillWidth: true
                                                 text: {
                                                     if (chatRowDelegate.hasActiveCall) return ClarityStrings.chatlistInCall
@@ -376,15 +407,11 @@ Item {
                                                                ? chatRowDelegate.typingText
                                                                : ClarityStrings.chatlistTyping
                                                     }
-                                                    if (chatRowDelegate.draftText.length > 0) {
-                                                        return ClarityStrings.chatlistDraftPrefix + " " + chatRowDelegate.draftText
-                                                    }
                                                     return chatRowDelegate.preview
                                                 }
                                                 color: {
                                                     if (chatRowDelegate.hasActiveCall) return ClarityTokens.success
                                                     if (chatRowDelegate.isTyping) return ClarityTokens.accent
-                                                    if (chatRowDelegate.draftText.length > 0) return ClarityTokens.danger
                                                     if (chatRowDelegate.unreadCount > 0 && !chatRowDelegate.isMuted) return ClarityTokens.textPrimary
                                                     return ClarityTokens.textSecondary
                                                 }
@@ -618,15 +645,17 @@ Item {
                             id: timelineListView
                             anchors.fill: parent
                             clip: true
+                            cacheBuffer: 1600
                             topMargin: ClarityTokens.space_s12
-                            bottomMargin: ClarityTokens.space_s16
+                            bottomMargin: 0
+                            footer: Item { width: 1; height: ClarityTokens.space_s16 }
                             model: root.appController ? root.appController.timeline : null
                             onContentYChanged: timelineHoverToolbar.hideImmediately()
 
                             function updateBottomAnchor() {
                                 // Bottom-anchor short timelines naturally above the composer without
                                 // creating a QML binding loop on topMargin/contentHeight.
-                                const desired = Math.max(ClarityTokens.space_s12, height - contentHeight - bottomMargin)
+                                const desired = Math.max(ClarityTokens.space_s12, height - contentHeight)
                                 if (Math.abs(topMargin - desired) > 0.5) {
                                     topMargin = desired
                                 }
@@ -653,6 +682,9 @@ Item {
 
                             delegate: Item {
                                 id: msgDelegate
+                                function firstReactionPillItem() {
+                                    return reactionRepeater.count > 0 ? reactionRepeater.itemAt(0) : null
+                                }
                                 required property string messageId
                                 required property string senderName
                                 required property string senderAvatarMxc
@@ -880,6 +912,7 @@ Item {
                                                     spacing: ClarityTokens.space_s4
 
                                                     Repeater {
+                                                        id: reactionRepeater
                                                         model: msgDelegate.reactions
 
                                                         ClarityPill {

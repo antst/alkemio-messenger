@@ -6,6 +6,8 @@ Popup {
     id: root
 
     property real edgeMargin: 8
+    property real anchorGap: 6
+    property bool alignLeading: false
     property int preferredPlacement: 0 // 0=below, 1=above
 
     parent: Overlay.overlay
@@ -34,11 +36,11 @@ Popup {
         const popW = width > 0 ? width : implicitWidth
         const popH = height > 0 ? height : implicitHeight
 
-        const targetX = topLeft.x + (anchorItem.width - popW) / 2
-        let targetY = topLeft.y + anchorItem.height + ClarityTokens.space_s8
+        const targetX = alignLeading ? topLeft.x : (topLeft.x + (anchorItem.width - popW) / 2)
+        let targetY = topLeft.y + anchorItem.height + anchorGap
 
-        if (preferredPlacement === 1 || (targetY + popH + edgeMargin > winH && topLeft.y - popH - ClarityTokens.space_s8 >= edgeMargin)) {
-            targetY = topLeft.y - popH - ClarityTokens.space_s8
+        if (preferredPlacement === 1 || (targetY + popH + edgeMargin > winH && topLeft.y - popH - anchorGap >= edgeMargin)) {
+            targetY = topLeft.y - popH - anchorGap
         }
 
         const clamped = clampPosition(targetX, targetY, popW, popH, winW, winH)

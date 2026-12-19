@@ -314,6 +314,10 @@ if(ALKEMIO_DESKTOP_BUILD_TESTS)
         COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
             $<TARGET_FILE:alkemio-desktop> --demo --scene foldereditor --theme light --capture "${ALKEMIO_QA_OUT_DIR}/folder-editor-light.png"
         COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene folders --theme light --capture "${ALKEMIO_QA_OUT_DIR}/folders-custom-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene folders --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/folders-custom-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
             $<TARGET_FILE:alkemio-desktop> --demo --scene foldereditor --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/folder-editor-dark.png"
         DEPENDS alkemio-desktop
         COMMENT "Rendering offscreen Alkemio Clarity Visual QA PNGs into ${ALKEMIO_QA_OUT_DIR}"

@@ -159,6 +159,8 @@ ApplicationWindow {
             ], 0)
         } else if (AlkemioInitialScene === "reactor") {
             shellView.showVisualQaReactorAndHover()
+        } else if (AlkemioInitialScene === "folders") {
+            shellView.showVisualQaCustomFolders()
         } else if (AlkemioInitialScene === "quickswitcher") {
             quickSwitcherOverlay.show("")
         } else if (AlkemioInitialScene === "foldereditor") {
