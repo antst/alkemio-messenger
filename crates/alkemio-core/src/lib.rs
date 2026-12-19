@@ -5762,7 +5762,10 @@ impl MessengerEngine {
         }
 
         match rt.matrix.create_direct(peer).await {
-            Ok(room_id) => Ok(room_id),
+            Ok(room_id) => {
+                self.ensure_direct_room_cached(&rt, room_id, peer).await;
+                Ok(room_id)
+            }
             Err(DomainError::Forbidden(msg)) if is_duplicate_direct_room_error(&msg) => {
                 if let Some(existing) = rt.store.find_direct_room_by_peer(peer)? {
                     if existing.is_archived {
@@ -5771,8 +5774,10 @@ impl MessengerEngine {
                     }
                     return Ok(existing.id);
                 }
-                if let Ok(direct_map) = rt.matrix.get_direct_rooms().await
-                    && let Some(candidates) = direct_map.get(&peer)
+                // Propagate lookup failures (timeout/503/rate-limit) directly so they are NEVER
+                // misreported as a permission denial.
+                let direct_map = rt.matrix.get_direct_rooms().await?;
+                if let Some(candidates) = direct_map.get(&peer)
                     && !candidates.is_empty()
                 {
                     let mut chosen: Option<(RoomId, bool)> = None;
@@ -5787,15 +5792,101 @@ impl MessengerEngine {
                             }
                         }
                     }
-                    let (room_id, is_archived) = chosen.unwrap_or((candidates[0], false));
-                    if is_archived {
+                    let (room_id, needs_unarchive, was_uncached) = match chosen {
+                        Some((rid, is_archived)) => (rid, is_archived, false),
+                        // An uncached candidate on a fresh client may be archived on the server;
+                        // `DELETE .../tags/m.lowpriority` is idempotent, so unarchive it cleanly.
+                        None => (candidates[0], true, true),
+                    };
+                    if needs_unarchive {
                         self.unarchive_direct_room_best_effort(&rt, room_id).await;
+                    }
+                    if was_uncached {
+                        self.ensure_direct_room_cached(&rt, room_id, peer).await;
                     }
                     return Ok(room_id);
                 }
-                Err(DomainError::Forbidden(msg))
+                Err(DomainError::Unavailable(
+                    "direct conversation already exists on server; please try again in a moment"
+                        .into(),
+                ))
             }
             Err(err) => Err(err),
+        }
+    }
+
+    async fn ensure_direct_room_cached(
+        &self,
+        rt: &Arc<ActiveRuntime>,
+        room_id: RoomId,
+        peer: ActorId,
+    ) {
+        if self.ensure_same_runtime(rt).await.is_err() || rt.store.is_retired() {
+            return;
+        }
+        if matches!(rt.store.get_room(room_id), Ok(Some(_))) {
+            return;
+        }
+        let cached_profile = rt
+            .store
+            .get_actor_profiles(&[peer])
+            .ok()
+            .and_then(|mut map| map.remove(&peer));
+        let (display_name, avatar_mxc) = match cached_profile {
+            Some(profile) if profile.display_name.is_some() || profile.avatar_mxc.is_some() => {
+                (profile.display_name, profile.avatar_mxc)
+            }
+            _ => rt.matrix.get_profile(peer).await.unwrap_or((None, None)),
+        };
+        let title = display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Chat")
+            .to_string();
+        let peer_id_str = peer.0.to_string();
+        let summary = RoomSummary {
+            id: room_id,
+            matrix_room_id: rt.matrix.codec().format_room(room_id),
+            kind: RoomKind::Direct,
+            title: title.clone(),
+            topic: None,
+            avatar_mxc,
+            avatar_monogram: alkemio_domain::compute_avatar_monogram(&title),
+            avatar_color_index: alkemio_domain::compute_avatar_color_index(&peer_id_str),
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: Some(now_ms()),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: Some(peer),
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+        if self.ensure_same_runtime(rt).await.is_ok()
+            && !rt.store.is_retired()
+            && rt.store.insert_room_if_absent(&summary).unwrap_or(false)
+            && let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+        {
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
         }
     }
 

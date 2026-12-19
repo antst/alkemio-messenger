@@ -21399,6 +21399,7 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
     let peer_active = ActorId(Uuid::new_v4());
     let peer_archived = ActorId(Uuid::new_v4());
     let peer_race = ActorId(Uuid::new_v4());
+    let peer_lookup_503 = ActorId(Uuid::new_v4());
     let peer_forbidden = ActorId(Uuid::new_v4());
     let peer_new = ActorId(Uuid::new_v4());
 
@@ -21408,16 +21409,19 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
     let room_new = RoomId(Uuid::new_v4());
 
     let peer_race_mxid = codec.format_user(peer_race);
+    let peer_lookup_503_mxid = codec.format_user(peer_lookup_503);
     let peer_forbidden_mxid = codec.format_user(peer_forbidden);
     let peer_new_mxid = codec.format_user(peer_new);
     let room_race_mxid = codec.format_room(room_race);
     let room_new_mxid = codec.format_room(room_new);
+    let fail_m_direct = Arc::new(AtomicBool::new(false));
+    let fail_m_direct_h = fail_m_direct.clone();
 
     let (base, recorded) = spawn_mock(move |req| {
         if req.method == "DELETE" && req.path.ends_with("/tags/m.lowpriority") {
             (200, b"{}".to_vec())
         } else if req.method == "POST" && req.path == "/_matrix/client/v3/createRoom" {
-            if req.body.contains(&peer_race_mxid) {
+            if req.body.contains(&peer_race_mxid) || req.body.contains(&peer_lookup_503_mxid) {
                 (
                     403,
                     serde_json::to_vec(&json!({
@@ -21444,11 +21448,26 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
                 (500, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec())
             }
         } else if req.method == "GET" && req.path.ends_with("/account_data/m.direct") {
+            if fail_m_direct_h.load(Ordering::SeqCst) {
+                return (
+                    503,
+                    b"{\"errcode\":\"M_UNKNOWN\",\"error\":\"busy\"}".to_vec(),
+                );
+            }
             let body = serde_json::to_vec(&json!({
                 peer_race_mxid.clone(): [room_race_mxid]
             }))
             .unwrap();
             (200, body)
+        } else if req.method == "GET" && req.path.contains("/profile/") {
+            (
+                200,
+                serde_json::to_vec(&json!({
+                    "displayname": "Maya Lin",
+                    "avatar_url": "mxc://alkem.io/maya-av"
+                }))
+                .unwrap(),
+            )
         } else {
             (200, b"{}".to_vec())
         }
@@ -21558,7 +21577,14 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
             .any(|r| r.method == "DELETE" && r.path.ends_with("/tags/m.lowpriority"))
     );
 
-    // 3. Uncached duplicate race (`403 direct conversation already exists`) resolves via `m.direct`.
+    // 3. Uncached duplicate race (`403 direct conversation already exists`) resolves via `m.direct`,
+    //    unarchives it on the server, and hydrates a RoomSummary into local cache immediately.
+    let before_unarchive_count = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "DELETE" && r.path.ends_with("/tags/m.lowpriority"))
+        .count();
     assert_eq!(
         engine.open_or_create_direct(peer_race).await.unwrap(),
         room_race
@@ -21570,6 +21596,36 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
             .iter()
             .any(|r| r.method == "GET" && r.path.ends_with("/account_data/m.direct"))
     );
+    let after_unarchive_count = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "DELETE" && r.path.ends_with("/tags/m.lowpriority"))
+        .count();
+    assert_eq!(
+        after_unarchive_count,
+        before_unarchive_count + 1,
+        "uncached m.direct room must be idempotently unarchived"
+    );
+    let cached_race = store
+        .get_room(room_race)
+        .unwrap()
+        .expect("uncached m.direct room must be hydrated into local cache immediately");
+    assert_eq!(cached_race.title, "Maya Lin");
+    assert_eq!(cached_race.direct_peer_id, Some(peer_race));
+    assert!(!cached_race.is_archived);
+
+    // 3b. Transient 503 during `m.direct` lookup propagates `Unavailable`, NOT `Forbidden`.
+    fail_m_direct.store(true, Ordering::SeqCst);
+    let lookup_err = engine
+        .open_or_create_direct(peer_lookup_503)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(lookup_err, DomainError::Unavailable(_)),
+        "expected Unavailable on m.direct 503, got {lookup_err:?}"
+    );
+    fail_m_direct.store(false, Ordering::SeqCst);
 
     // 4. Unrelated 403 error is preserved and NOT swallowed.
     let err = engine
@@ -21578,11 +21634,16 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
         .unwrap_err();
     assert!(matches!(err, DomainError::Forbidden(_)));
 
-    // 5. Genuine new chat creates normally via `POST /createRoom`.
+    // 5. Genuine new chat creates normally via `POST /createRoom` and hydrates into local cache.
     assert_eq!(
         engine.open_or_create_direct(peer_new).await.unwrap(),
         room_new
     );
+    let cached_new = store
+        .get_room(room_new)
+        .unwrap()
+        .expect("newly created direct room must be hydrated into local cache immediately");
+    assert_eq!(cached_new.direct_peer_id, Some(peer_new));
 
     engine.shutdown().await.unwrap();
 }

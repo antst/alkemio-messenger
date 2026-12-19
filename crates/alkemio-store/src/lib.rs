@@ -2957,6 +2957,50 @@ impl LocalStore {
         Ok(Some(room))
     }
 
+    /// Inserts `room` into the local room cache ONLY when no row for `room.id` exists yet,
+    /// returning `true` if inserted and `false` if a richer synced summary is already present.
+    pub fn insert_room_if_absent(&self, room: &RoomSummary) -> DomainResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room.id.0.to_string();
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if existing.is_some() {
+            return Ok(false);
+        }
+        let membership_gen = allocate_membership_gen(&tx)?;
+        let json = serde_json::to_string(room).map_err(ser_err)?;
+        let inserted = tx
+            .execute(
+                r#"
+                INSERT OR IGNORE INTO rooms (id, kind, is_pinned, is_muted, is_archived, is_marked_unread, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "#,
+                params![
+                    room_key,
+                    room_kind_key(room.kind),
+                    i64::from(room.is_pinned),
+                    i64::from(room.is_muted),
+                    i64::from(room.is_archived),
+                    i64::from(room.is_marked_unread),
+                    i64::from(room.unread_count),
+                    room.last_message_ts_ms,
+                    json,
+                    now_ms(),
+                    membership_gen,
+                ],
+            )
+            .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(inserted > 0)
+    }
+
     /// Finds an existing 1-on-1 direct chat with `peer_actor_id` (including archived chats,
     /// preferring non-archived and most recently active rooms when multiple exist).
     pub fn find_direct_room_by_peer(
