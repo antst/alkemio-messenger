@@ -244,6 +244,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     var sentMentions: [(userIds: [String], mentionRoom: Bool)] = []
     var sentMentionSpans: [[FfiMentionSpan]] = []
+    var sentPreservedLinks: [[FfiLinkSpan]] = []
     var reactionSenders: [FfiReactionSender] = []
     func editMessage(
         roomUuid: String,
@@ -252,11 +253,13 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         html: String?,
         mentionUserIds: [String],
         mentionSpans: [FfiMentionSpan],
+        preservedLinks: [FfiLinkSpan],
         mentionRoom: Bool
     ) async throws -> String {
         editedMessages.append((roomUuid, targetUuid, plain))
         sentMentions.append((mentionUserIds, mentionRoom))
         sentMentionSpans.append(mentionSpans)
+        sentPreservedLinks.append(preservedLinks)
         return "edit-evt-1"
     }
     var storedThreadDrafts: [String: String] = [:]
@@ -10741,10 +10744,11 @@ final class MessengerStoreTests: XCTestCase {
             sendState: .sent
         )
         let profileSelections = MentionParser.reconstructSelections(from: profileLinkNotMentioned)
+        let profileURL = "https://matrix.to/#/@\(alex2Id):alkem.io"
         XCTAssertEqual(
             profileSelections,
-            [SelectedMention(target: .literal, token: "@Alex", location: 4)],
-            "Plain matrix.to profile link must reconstruct as .literal to claim its span without mentioning"
+            [SelectedMention(target: .preservedLink(url: profileURL), token: "@Alex", location: 4)],
+            "Plain matrix.to profile link must reconstruct as .preservedLink to preserve its anchor without mentioning"
         )
         let profileExtract = MentionParser.extractMentions(
             in: "See @Alex profile!",
@@ -10755,6 +10759,117 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertTrue(
             profileExtract.userIds.isEmpty && profileExtract.mentionSpans.isEmpty,
             "Hand-typed fallback must NOT promote a plain matrix.to profile link into a mention on edit"
+        )
+        XCTAssertEqual(
+            profileExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 4, endUtf8: 9, url: profileURL)],
+            "Unrelated edit of a plain matrix.to profile link must preserve its anchor via preservedLinks"
+        )
+
+        // Round 7 #1 & #2: `"See Alex and ask @Alex"` where first `Alex` is a non-mention profile
+        // link and second `@Alex` is a genuine mention of `alex2`:
+        // - Cursor must NOT skip ahead over `Alex` to consume `@Alex`.
+        // - Unrelated edit must preserve the profile link in `editMessage.preservedLinks` AND keep
+        //   `alex2` in `mentionUserIds`/`mentionSpans`.
+        let alex1ProfileURL = "https://matrix.to/#/@\(alex1Id):alkem.io"
+        let profileThenMentionItem = FfiTimelineItem(
+            id: "evt-edit-profile-then-mention",
+            matrixEventId: "$evt-edit-profile-then-mention",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_662,
+            bodyPlain: "See Alex and ask @Alex",
+            bodyHtml: "See <a href=\"\(alex1ProfileURL)\">Alex</a> and ask <a href=\"\(profileURL)\">@Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "Alex", url: alex1ProfileURL),
+                    .text(text: " and ask "),
+                    .link(label: "@Alex", url: profileURL),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        store.beginEdit(item: profileThenMentionItem)
+        let prevEditLen = store.composerText.count
+        store.onComposerTextChanged(
+            "See Alex and ask @Alex today",
+            edit: TextEditRange(replacedRange: prevEditLen..<prevEditLen, replacementLength: 6)
+        )
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.last?.userIds, [alex2Id])
+        XCTAssertEqual(
+            mockClient.sentMentionSpans.last,
+            [FfiMentionSpan(startUtf8: 17, endUtf8: 22, actorUuid: alex2Id)]
+        )
+        XCTAssertEqual(
+            mockClient.sentPreservedLinks.last,
+            [FfiLinkSpan(startUtf8: 4, endUtf8: 8, url: alex1ProfileURL)]
+        )
+
+        // Round 7 #2b: Plain non-mention profile link `"See Alex"` edited cleanly -> `preservedLinks`
+        // sent with empty `userIds`/`mentionSpans`; wrapping `Alex` in backticks drops `preservedLinks`.
+        let plainProfileItem = FfiTimelineItem(
+            id: "evt-edit-plain-profile",
+            matrixEventId: "$evt-edit-plain-profile",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_663,
+            bodyPlain: "See Alex",
+            bodyHtml: "See <a href=\"\(alex1ProfileURL)\">Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "Alex", url: alex1ProfileURL),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let plainProfileSelections = MentionParser.reconstructSelections(from: plainProfileItem)
+        let plainProfileBackticked = MentionParser.reconcileSelections(
+            MentionParser.reconcileSelections(
+                plainProfileSelections,
+                from: "See Alex",
+                to: "See `Alex",
+                edit: TextEditRange(replacedRange: 4..<4, replacementLength: 1)
+            ),
+            from: "See `Alex",
+            to: "See `Alex`",
+            edit: TextEditRange(replacedRange: 9..<9, replacementLength: 1)
+        )
+        let backtickedProfileExtract = MentionParser.extractMentions(
+            in: "See `Alex`",
+            members: [alex1],
+            selections: plainProfileBackticked,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            backtickedProfileExtract.preservedLinks.isEmpty && backtickedProfileExtract.userIds.isEmpty,
+            "Wrapping a preserved link in inline backticks must drop preservedLinks via Rust prose check"
         )
 
         // Round 5 #2: Earlier HTML `<code>foo</code>` (no backticks in `bodyPlain`) + middle
@@ -10896,6 +11011,60 @@ final class MessengerStoreTests: XCTestCase {
                 allowRoomMention: true
             ).mentionRoom,
             "Deleting either @room occurrence from an unanchored multi-@room message must drop mentionRoom"
+        )
+
+        // Round 7 #3: Wrapping `@room`, `@Alex`, or hand-typed `@Polina Boneva` in Markdown
+        // fenced code, inline backticks, or `||spoilers||` without touching the token itself
+        // must drop mention eligibility via Rust `checkMarkdownProseRanges`.
+        let wrappedAllRoomsInFence = MentionParser.reconcileSelections(
+            MentionParser.reconcileSelections(
+                multiRoomSelections,
+                from: "@room please read @room rules",
+                to: "```\n@room please read @room rules",
+                edit: TextEditRange(replacedRange: 0..<0, replacementLength: 4)
+            ),
+            from: "```\n@room please read @room rules",
+            to: "```\n@room please read @room rules\n```",
+            edit: TextEditRange(replacedRange: 33..<33, replacementLength: 4)
+        )
+        XCTAssertFalse(
+            MentionParser.extractMentions(
+                in: "```\n@room please read @room rules\n```",
+                members: [],
+                selections: wrappedAllRoomsInFence,
+                allowRoomMention: true
+            ).mentionRoom,
+            "Wrapping multi-@room message in a fenced code block must drop mentionRoom"
+        )
+        let wrappedOneRoomInSpoiler = MentionParser.reconcileSelections(
+            MentionParser.reconcileSelections(
+                multiRoomSelections,
+                from: "@room please read @room rules",
+                to: "||@room please read @room rules",
+                edit: TextEditRange(replacedRange: 0..<0, replacementLength: 2)
+            ),
+            from: "||@room please read @room rules",
+            to: "||@room|| please read @room rules",
+            edit: TextEditRange(replacedRange: 7..<7, replacementLength: 2)
+        )
+        XCTAssertFalse(
+            MentionParser.extractMentions(
+                in: "||@room|| please read @room rules",
+                members: [],
+                selections: wrappedOneRoomInSpoiler,
+                allowRoomMention: true
+            ).mentionRoom,
+            "Moving even 1 of 2 reconstructed @room occurrences into a spoiler must drop mentionRoom"
+        )
+        let handTypedInCodeAndSpoiler = MentionParser.extractMentions(
+            in: "Ignore `@Anna` and ||@Anna||",
+            members: [annaUnique],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            handTypedInCodeAndSpoiler.userIds.isEmpty && handTypedInCodeAndSpoiler.mentionSpans.isEmpty,
+            "Hand-typed mentions inside inline backticks or spoilers must be rejected by Rust prose check"
         )
 
         #if os(macOS)

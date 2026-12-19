@@ -28,10 +28,13 @@ public struct SelectedMention: Equatable, Sendable {
         case actor(String)
         case room
         /// Unanchored multi-`@room` group reconstructed on edit: preserves `mentionRoom = true`
-        /// only while all `requiredCount` reconstructed occurrences remain intact.
+        /// only while all `requiredCount` reconstructed occurrences remain intact and in prose.
         case preservedRoom(groupId: UUID, requiredCount: Int)
-        /// Non-mention span (e.g. a plain `matrix.to` profile link not in `mentionedUserIds`)
-        /// reconstructed on edit so hand-typed fallback cannot promote it into a mention.
+        /// Non-mention link reconstructed on edit so its `<a href="...">label</a>` survives
+        /// unrelated edits via `preservedLinks` without being promoted into a mention.
+        case preservedLink(url: String)
+        /// Non-mention literal span (e.g. an unsafe-scheme link) reconstructed on edit so
+        /// hand-typed fallback cannot promote it into a mention.
         case literal
     }
 
@@ -195,7 +198,7 @@ public enum MentionParser {
                 // Edit touched or deleted this mention occurrence -> invalidate.
                 continue
             }
-            if isValidOccurrence(token: sel.token, at: newLocation, in: newChars) {
+            if isValidSelectionOccurrence(sel, at: newLocation, in: newChars) {
                 reconciled.append(
                     SelectedMention(target: sel.target, token: sel.token, location: newLocation)
                 )
@@ -231,7 +234,7 @@ public enum MentionParser {
             let newLoc = sel.location - leadingTrim
             if newLoc >= 0,
                newLoc + sel.length <= trimmedChars.count,
-               isValidOccurrence(token: sel.token, at: newLoc, in: trimmedChars)
+               isValidSelectionOccurrence(sel, at: newLoc, in: trimmedChars)
             {
                 translated.append(
                     SelectedMention(target: sel.target, token: sel.token, location: newLoc)
@@ -267,23 +270,74 @@ public enum MentionParser {
         return true
     }
 
+    private static func isValidSelectionOccurrence(
+        _ sel: SelectedMention,
+        at location: Int,
+        in chars: [Character]
+    ) -> Bool {
+        if sel.token.hasPrefix("@") {
+            return isValidOccurrence(token: sel.token, at: location, in: chars)
+        }
+        return isValidWordBoundedOccurrence(
+            token: sel.token,
+            at: location,
+            in: chars,
+            caseInsensitive: false
+        )
+    }
+
+    private static func isValidWordBoundedOccurrence(
+        token: String,
+        at location: Int,
+        in chars: [Character],
+        caseInsensitive: Bool
+    ) -> Bool {
+        let tokenChars = Array(token)
+        guard location >= 0, !tokenChars.isEmpty, location + tokenChars.count <= chars.count else {
+            return false
+        }
+        if location > 0 {
+            let prev = chars[location - 1]
+            guard !prev.isLetter && !prev.isNumber else { return false }
+        }
+        let end = location + tokenChars.count
+        if end < chars.count {
+            let next = chars[end]
+            guard !next.isLetter && !next.isNumber else { return false }
+        }
+        for i in 0..<tokenChars.count {
+            if caseInsensitive {
+                if String(chars[location + i]).lowercased() != String(tokenChars[i]).lowercased() {
+                    return false
+                }
+            } else if chars[location + i] != tokenChars[i] {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isSafeLinkURL(_ urlString: String) -> Bool {
+        let lower = urlString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("mailto:")
+    }
+
     /// Extracts deduplicated mentioned actor UUIDs, exact UTF-8 byte spans for HTML mention pills,
-    /// and `mentionRoom` flag from the final message text.
-    ///
-    /// 1. Explicitly picked `selections` claim ONLY their own bound character occurrence (never
-    ///    other occurrences in the string), preserving the selected actor's identity and exact
-    ///    UTF-8 byte span (even when two room members share a display name) and requiring an
-    ///    active, unedited `.room` selection for `mentionRoom`.
-    /// 2. Known room `members` then match unclaimed spans longest-first for hand-typed `@Name`
-    ///    mentions, so `@Anna Smith` never double-matches `@Anna` and picking `@Anna` once never
-    ///    suppresses a separate hand-typed `@Anna Smith`. Unambiguous display names also emit
-    ///    exact UTF-8 byte spans.
+    /// preserved non-mention links for edit fidelity, and `mentionRoom` flag from the final message
+    /// text. All candidate spans are validated against Rust's CommonMark §6.1 / ADR-0010 Markdown
+    /// parser via `checkMarkdownProseRanges` so tokens inside fenced code blocks, inline backticks,
+    /// `||spoilers||`, Markdown `[label](url)` links, or bare URLs are never promoted.
     public static func extractMentions(
         in text: String,
         members: [FfiRoomMember],
         selections: [SelectedMention],
         allowRoomMention: Bool
-    ) -> (userIds: [String], mentionSpans: [FfiMentionSpan], mentionRoom: Bool) {
+    ) -> (
+        userIds: [String],
+        mentionSpans: [FfiMentionSpan],
+        preservedLinks: [FfiLinkSpan],
+        mentionRoom: Bool
+    ) {
         let chars = Array(text)
         var utf8Offsets: [UInt32] = []
         utf8Offsets.reserveCapacity(chars.count + 1)
@@ -300,6 +354,7 @@ public enum MentionParser {
         var seen = Set<String>()
         var userIds: [String] = []
         var mentionSpans: [FfiMentionSpan] = []
+        var preservedLinks: [FfiLinkSpan] = []
         var mentionRoom = false
         var claimedRanges: [Range<Int>] = []
 
@@ -307,16 +362,30 @@ public enum MentionParser {
             claimedRanges.contains { $0.overlaps(range) }
         }
 
-        // 1. Apply occurrence-bound autocomplete selections (longest first in case of ties).
+        // 1. Collect valid occurrence-bound selections and validate prose eligibility via Rust.
         let sortedSelections = selections.sorted {
             if $0.length != $1.length { return $0.length > $1.length }
             return $0.location < $1.location
         }
-        var preservedRoomGroups: [UUID: (count: Int, required: Int)] = [:]
-        for sel in sortedSelections {
-            guard isValidOccurrence(token: sel.token, at: sel.location, in: chars) else {
-                continue
+        let validSelections = sortedSelections.filter {
+            isValidSelectionOccurrence($0, at: $0.location, in: chars)
+        }
+        let selectionProseFlags: [Bool]
+        if validSelections.isEmpty {
+            selectionProseFlags = []
+        } else {
+            let ranges = validSelections.map { sel in
+                FfiByteRange(
+                    startUtf8: utf8Offsets[sel.location],
+                    endUtf8: utf8Offsets[sel.endLocation]
+                )
             }
+            selectionProseFlags = checkMarkdownProseRanges(plain: text, ranges: ranges)
+        }
+
+        var preservedRoomGroups: [UUID: (count: Int, required: Int)] = [:]
+        for (idx, sel) in validSelections.enumerated() {
+            guard idx < selectionProseFlags.count, selectionProseFlags[idx] else { continue }
             let span = sel.location..<sel.endLocation
             guard !isClaimed(span) else { continue }
             switch sel.target {
@@ -343,6 +412,15 @@ public enum MentionParser {
                     let prev = preservedRoomGroups[groupId] ?? (count: 0, required: requiredCount)
                     preservedRoomGroups[groupId] = (count: prev.count + 1, required: requiredCount)
                 }
+            case .preservedLink(let url):
+                claimedRanges.append(span)
+                preservedLinks.append(
+                    FfiLinkSpan(
+                        startUtf8: utf8Offsets[span.lowerBound],
+                        endUtf8: utf8Offsets[span.upperBound],
+                        url: url
+                    )
+                )
             case .literal:
                 claimedRanges.append(span)
             }
@@ -353,30 +431,7 @@ public enum MentionParser {
             mentionRoom = true
         }
 
-        // 2. Fallback for hand-typed `@DisplayName` tokens on unclaimed spans, longest-first.
-        func claimMemberTokens(_ label: String) -> [Range<Int>] {
-            guard !label.isEmpty else { return [] }
-            let token = "@\(label)"
-            let tokenChars = Array(token)
-            let tokenLen = tokenChars.count
-            guard tokenLen <= chars.count else { return [] }
-            var matchedSpans: [Range<Int>] = []
-            var idx = 0
-            while idx + tokenLen <= chars.count {
-                if isValidOccurrence(token: token, at: idx, in: chars) {
-                    let span = idx..<(idx + tokenLen)
-                    if !isClaimed(span) {
-                        claimedRanges.append(span)
-                        matchedSpans.append(span)
-                        idx += tokenLen
-                        continue
-                    }
-                }
-                idx += 1
-            }
-            return matchedSpans
-        }
-
+        // 2. Fallback for hand-typed `@DisplayName` tokens on unclaimed prose spans, longest-first.
         let sortedMembers = members.compactMap { member -> (label: String, actorId: String)? in
             let label = member.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return label.isEmpty ? nil : (label, member.actorId)
@@ -389,12 +444,65 @@ public enum MentionParser {
         for entry in sortedMembers {
             labelCounts[entry.label.lowercased(), default: 0] += 1
         }
+
+        // Gather all candidate hand-typed spans once and batch-check prose eligibility via Rust.
+        var candidateSpansByLabel: [String: [Range<Int>]] = [:]
+        var uniqueCandidateSpans: [Range<Int>] = []
+        var uniqueCandidateSet = Set<Range<Int>>()
         for entry in sortedMembers {
-            // Always claim matched spans longest-first even for ambiguous duplicate display names
-            // so a shorter prefix (e.g. `@Anna`) can never steal the prefix of an ambiguous
+            let key = entry.label.lowercased()
+            guard candidateSpansByLabel[key] == nil else { continue }
+            let token = "@\(entry.label)"
+            let tokenLen = token.count
+            guard tokenLen <= chars.count else {
+                candidateSpansByLabel[key] = []
+                continue
+            }
+            var spans: [Range<Int>] = []
+            var idx = 0
+            while idx + tokenLen <= chars.count {
+                if isValidOccurrence(token: token, at: idx, in: chars) {
+                    let span = idx..<(idx + tokenLen)
+                    if !isClaimed(span) {
+                        spans.append(span)
+                        if uniqueCandidateSet.insert(span).inserted {
+                            uniqueCandidateSpans.append(span)
+                        }
+                        idx += tokenLen
+                        continue
+                    }
+                }
+                idx += 1
+            }
+            candidateSpansByLabel[key] = spans
+        }
+
+        var proseCandidateSpans = Set<Range<Int>>()
+        if !uniqueCandidateSpans.isEmpty {
+            let byteRanges = uniqueCandidateSpans.map { span in
+                FfiByteRange(
+                    startUtf8: utf8Offsets[span.lowerBound],
+                    endUtf8: utf8Offsets[span.upperBound]
+                )
+            }
+            let flags = checkMarkdownProseRanges(plain: text, ranges: byteRanges)
+            for (i, span) in uniqueCandidateSpans.enumerated() where i < flags.count && flags[i] {
+                proseCandidateSpans.insert(span)
+            }
+        }
+
+        for entry in sortedMembers {
+            let key = entry.label.lowercased()
+            guard let candidates = candidateSpansByLabel[key], !candidates.isEmpty else { continue }
+            var matchedSpans: [Range<Int>] = []
+            for span in candidates where proseCandidateSpans.contains(span) && !isClaimed(span) {
+                claimedRanges.append(span)
+                matchedSpans.append(span)
+            }
+            // Always claim matched prose spans longest-first even for ambiguous duplicate display
+            // names so a shorter prefix (e.g. `@Anna`) can never steal the prefix of an ambiguous
             // longer name (e.g. two `@Anna Smith` members).
-            let matchedSpans = claimMemberTokens(entry.label)
-            guard !matchedSpans.isEmpty, labelCounts[entry.label.lowercased()] == 1 else { continue }
+            guard !matchedSpans.isEmpty, labelCounts[key] == 1 else { continue }
             if seen.insert(entry.actorId).inserted {
                 userIds.append(entry.actorId)
             }
@@ -410,7 +518,8 @@ public enum MentionParser {
         }
 
         mentionSpans.sort { $0.startUtf8 < $1.startUtf8 }
-        return (userIds, mentionSpans, mentionRoom)
+        preservedLinks.sort { $0.startUtf8 < $1.startUtf8 }
+        return (userIds, mentionSpans, preservedLinks, mentionRoom)
     }
 
     /// Reconstructs occurrence-bound `SelectedMention`s from an existing message's `richBlocks`
@@ -553,6 +662,59 @@ public enum MentionParser {
             }
         }
 
+        func findLinkOccurrence(
+            token: String,
+            from startIdx: Int,
+            caseInsensitive: Bool
+        ) -> Range<Int>? {
+            let tokenLen = token.count
+            guard tokenLen > 0, startIdx + tokenLen <= chars.count else { return nil }
+            var idx = startIdx
+            while idx + tokenLen <= chars.count {
+                let candidate = idx..<(idx + tokenLen)
+                if !claimedRanges.contains(where: { $0.overlaps(candidate) }) {
+                    let valid = token.hasPrefix("@")
+                        ? isValidOccurrence(token: token, at: idx, in: chars)
+                        : isValidWordBoundedOccurrence(
+                            token: token,
+                            at: idx,
+                            in: chars,
+                            caseInsensitive: caseInsensitive
+                        )
+                    if valid {
+                        return candidate
+                    }
+                }
+                idx += 1
+            }
+            return nil
+        }
+
+        func markdownLinkRange(wrapping labelRange: Range<Int>, url: String) -> Range<Int>? {
+            guard labelRange.lowerBound > 0,
+                  chars[labelRange.lowerBound - 1] == "[",
+                  labelRange.upperBound + 1 < chars.count,
+                  chars[labelRange.upperBound] == "]",
+                  chars[labelRange.upperBound + 1] == "("
+            else {
+                return nil
+            }
+            let urlStart = labelRange.upperBound + 2
+            var scan = urlStart
+            while scan < chars.count {
+                if chars[scan] == ")" {
+                    let candidateUrl = String(chars[urlStart..<scan])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if candidateUrl == url.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        return (labelRange.lowerBound - 1)..<(scan + 1)
+                    }
+                    return nil
+                }
+                scan += 1
+            }
+            return nil
+        }
+
         func walk(spans: [FfiInlineSpan]) {
             for span in spans {
                 switch span {
@@ -564,63 +726,116 @@ public enum MentionParser {
                 case .spoiler(let s):
                     advanceCursor(past: s, excludeFromRoomMention: true)
                 case .link(let label, let urlString):
-                    if let url = URL(string: urlString),
-                       case .user(let actorId) = MessengerStore.parseMatrixLink(url),
-                       originalMentionedSet.contains(actorId.lowercased())
-                    {
-                        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { continue }
-                        let token = trimmed.hasPrefix("@") ? trimmed : "@\(trimmed)"
-                        let tokenLen = token.count
-                        guard tokenLen > 0, tokenLen <= chars.count else { continue }
-                        var idx = searchCursor
-                        while idx + tokenLen <= chars.count {
-                            let candidateSpan = idx..<(idx + tokenLen)
-                            if !claimedRanges.contains(where: { $0.overlaps(candidateSpan) }),
-                               isValidOccurrence(token: token, at: idx, in: chars)
+                    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    let parsedMatrix = URL(string: urlString).flatMap { MessengerStore.parseMatrixLink($0) }
+                    let isMatrixUserLink: Bool
+                    let mentionedActorId: String?
+                    if case .user(let actorId) = parsedMatrix {
+                        isMatrixUserLink = true
+                        mentionedActorId = originalMentionedSet.contains(actorId.lowercased()) ? actorId : nil
+                    } else {
+                        isMatrixUserLink = false
+                        mentionedActorId = nil
+                    }
+
+                    // Match the link label in `bodyPlain` without skipping ahead over an earlier
+                    // non-`@` profile link to consume a later `@Name` mention.
+                    var matchedRange: Range<Int>?
+                    if !trimmed.hasPrefix("@") {
+                        if let range = findLinkOccurrence(
+                            token: trimmed,
+                            from: searchCursor,
+                            caseInsensitive: isMatrixUserLink
+                        ) {
+                            if isMatrixUserLink,
+                               range.lowerBound > searchCursor,
+                               chars[range.lowerBound - 1] == "@"
                             {
-                                claimedRanges.append(candidateSpan)
-                                selections.append(
-                                    SelectedMention(
-                                        target: .actor(actorId),
-                                        token: token,
-                                        location: idx
-                                    )
-                                )
-                                searchCursor = idx + tokenLen
-                                break
+                                let extended = (range.lowerBound - 1)..<range.upperBound
+                                let atToken = "@\(trimmed)"
+                                if !claimedRanges.contains(where: { $0.overlaps(extended) }),
+                                   isValidOccurrence(token: atToken, at: extended.lowerBound, in: chars)
+                                {
+                                    matchedRange = extended
+                                } else {
+                                    matchedRange = range
+                                }
+                            } else {
+                                matchedRange = range
                             }
-                            idx += 1
+                        }
+                    } else if isMatrixUserLink {
+                        let withAt = findLinkOccurrence(
+                            token: trimmed,
+                            from: searchCursor,
+                            caseInsensitive: true
+                        )
+                        let stripped = String(trimmed.dropFirst())
+                        let withoutAt = stripped.isEmpty
+                            ? nil
+                            : findLinkOccurrence(
+                                token: stripped,
+                                from: searchCursor,
+                                caseInsensitive: true
+                            )
+                        switch (withAt, withoutAt) {
+                        case let (a?, b?):
+                            matchedRange = a.lowerBound <= b.lowerBound ? a : b
+                        case let (a?, nil):
+                            matchedRange = a
+                        case let (nil, b?):
+                            matchedRange = b
+                        case (nil, nil):
+                            matchedRange = nil
                         }
                     } else {
-                        // Advance past non-mention links (including plain `matrix.to` profile
-                        // links not in `item.mentionedUserIds`) and emit a `.literal` selection so
-                        // `extractMentions`'s hand-typed fallback cannot promote them into mentions
-                        // during an unrelated edit.
-                        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let matchedRange: Range<Int>?
-                        if !trimmed.isEmpty,
-                           let url = URL(string: urlString),
-                           case .user = MessengerStore.parseMatrixLink(url)
-                        {
-                            let atToken = trimmed.hasPrefix("@") ? trimmed : "@\(trimmed)"
-                            matchedRange = advanceCursor(past: atToken, excludeFromRoomMention: true)
-                                ?? advanceCursor(past: label, excludeFromRoomMention: true)
-                        } else {
-                            matchedRange = advanceCursor(past: label, excludeFromRoomMention: true)
-                        }
-                        if let range = matchedRange, !claimedRanges.contains(where: { $0.overlaps(range) }) {
-                            let literalToken = String(chars[range])
-                            if isValidOccurrence(token: literalToken, at: range.lowerBound, in: chars) {
-                                claimedRanges.append(range)
-                                selections.append(
-                                    SelectedMention(
-                                        target: .literal,
-                                        token: literalToken,
-                                        location: range.lowerBound
-                                    )
+                        matchedRange = findLinkOccurrence(
+                            token: trimmed,
+                            from: searchCursor,
+                            caseInsensitive: false
+                        )
+                    }
+
+                    guard let range = matchedRange else {
+                        advanceCursor(past: label, excludeFromRoomMention: true)
+                        continue
+                    }
+
+                    if let mdRange = markdownLinkRange(wrapping: range, url: urlString) {
+                        excludedRanges.append(mdRange)
+                        claimedRanges.append(mdRange)
+                        searchCursor = mdRange.upperBound
+                        continue
+                    }
+
+                    excludedRanges.append(range)
+                    searchCursor = range.upperBound
+
+                    if let actorId = mentionedActorId {
+                        claimedRanges.append(range)
+                        selections.append(
+                            SelectedMention(
+                                target: .actor(actorId),
+                                token: String(chars[range]),
+                                location: range.lowerBound
+                            )
+                        )
+                    } else {
+                        let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isBareUrl = (trimmed == trimmedUrl)
+                        if !isBareUrl {
+                            claimedRanges.append(range)
+                            let target: SelectedMention.Target = isSafeLinkURL(trimmedUrl)
+                                ? .preservedLink(url: trimmedUrl)
+                                : .literal
+                            selections.append(
+                                SelectedMention(
+                                    target: target,
+                                    token: String(chars[range]),
+                                    location: range.lowerBound
                                 )
-                            }
+                            )
                         }
                     }
                 }

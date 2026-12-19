@@ -2875,6 +2875,7 @@ public final class MessengerStore {
                     html: nil,
                     mentionUserIds: mentions.userIds,
                     mentionSpans: mentions.mentionSpans,
+                    preservedLinks: mentions.preservedLinks,
                     mentionRoom: mentions.mentionRoom
                 )
             }
@@ -3761,7 +3762,12 @@ public final class MessengerStore {
         in text: String,
         roomId: String,
         selections: [SelectedMention]
-    ) -> (userIds: [String], mentionSpans: [FfiMentionSpan], mentionRoom: Bool) {
+    ) -> (
+        userIds: [String],
+        mentionSpans: [FfiMentionSpan],
+        preservedLinks: [FfiLinkSpan],
+        mentionRoom: Bool
+    ) {
         let members = cachedMembersByRoom[roomId] ?? (selectedRoomId == roomId ? roomMembers : [])
         let room = rooms.first(where: { $0.id == roomId })
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
