@@ -890,6 +890,14 @@ public enum MentionParser {
         //    over `wsNormalizedChars` so omitted HTML `<code>` spans bail in O(1) without
         //    scanning to EOF, and matched spans advance `searchCursor` past every KMP-inspected
         //    character.
+        // When HTML is present, ask Rust to collapse nested style runs inside each `<a>...</a>`
+        // into a single `.link` span (keeping separate adjacent same-URL `<a>` elements distinct)
+        // so edit reconstruction has exact 1-to-1 anchor boundaries without heuristics.
+        let blocks: [FfiRichBlock] =
+            (item.bodyHtml?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? parseMessageBlocksForEdit(plain: item.bodyPlain, html: item.bodyHtml)
+            : item.richBlocks
+
         var uniqueInlineCodeTexts = Set<String>()
         func collectInlineCode(_ spans: [FfiInlineSpan]) {
             for span in spans {
@@ -898,7 +906,7 @@ public enum MentionParser {
                 }
             }
         }
-        for block in item.richBlocks {
+        for block in blocks {
             switch block {
             case .paragraph(let spans), .quote(let spans):
                 collectInlineCode(spans)
@@ -1171,33 +1179,8 @@ public enum MentionParser {
             return nil
         }
 
-        func linkSpanInfo(
-            _ span: FfiInlineSpan
-        ) -> (label: String, url: String, style: (Bool, Bool, Bool, Bool))? {
-            switch span {
-            case .link(let label, let urlString):
-                return (label, urlString, (false, false, false, false))
-            case .styledLink(let label, let urlString, let b, let i, let u, let s):
-                return (label, urlString, (b, i, u, s))
-            default:
-                return nil
-            }
-        }
-
         func walk(spans: [FfiInlineSpan]) {
-            var spanIdx = 0
-            // Cache the maximal consecutive same-URL alternating-style run `[cachedRunStart..<cachedRunEnd)`
-            // ONCE per run so subsequent spans in the same run slice directly into `cachedRunChars`
-            // with zero Θ(K²) suffix re-copying!
-            var cachedRunStart = 0
-            var cachedRunEnd = 0
-            var cachedRunChars: [Character] = []
-            var cachedRunSpanStarts: [Int] = [] // length = (cachedRunEnd - cachedRunStart) + 1
-
-            while spanIdx < spans.count {
-                let currentSpanIdx = spanIdx
-                let span = spans[spanIdx]
-                spanIdx += 1
+            for span in spans {
                 switch span {
                 case .text(let s), .bold(let s), .italic(let s), .underline(let s),
                      .strikethrough(let s):
@@ -1206,249 +1189,8 @@ public enum MentionParser {
                     advanceCursorPastInlineCode(s)
                 case .spoiler(let s):
                     advanceCursor(past: s, excludeFromRoomMention: true)
-                case .link, .styledLink:
-                    guard let firstInfo = linkSpanInfo(span) else { continue }
-                    let urlString = firstInfo.url
-                    // Coalesce immediately consecutive `.link`/`.styledLink` spans ONLY when:
-                    // 1. The first span is NOT already an exact Markdown `[label](url)` link at
-                    //    `searchCursor` (so adjacent `[@Alex](…)[@Alex](…)` stay separate), AND
-                    // 2. Adjacent spans share the exact same `urlString` AND have DIFFERENT style
-                    //    tuples `(bold, italic, underline, strikethrough)` (since Rust's
-                    //    `ActiveLink::push_text` already merges identical-style runs within a
-                    //    single `<a>`, two adjacent identical-style spans must be separate links).
-                    var label = firstInfo.label
-                    let firstTrimmed = firstInfo.label.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let isMatrixUserForCoalesce = URL(string: urlString)
-                        .flatMap { MessengerStore.parseMatrixLink($0) }
-                        .map { if case .user = $0 { return true }; return false } ?? false
-                    let firstStandaloneRange: Range<Int>? = firstTrimmed.isEmpty
-                        ? nil
-                        : findLinkOccurrence(
-                            token: firstTrimmed,
-                            from: searchCursor,
-                            caseInsensitive: isMatrixUserForCoalesce
-                        )
-                    let firstIsMarkdownLink = firstStandaloneRange.flatMap {
-                        markdownLinkRange(wrapping: $0, url: urlString)
-                    } != nil
-                    if !firstIsMarkdownLink {
-                        if currentSpanIdx >= cachedRunEnd {
-                            // Entering a new maximal same-URL alternating-style run: build ONCE.
-                            cachedRunStart = currentSpanIdx
-                            cachedRunChars = Array(firstInfo.label)
-                            cachedRunSpanStarts = [0, cachedRunChars.count]
-                            var runEnd = spanIdx
-                            var lastStyle = firstInfo.style
-                            while runEnd < spans.count,
-                                  let nextInfo = linkSpanInfo(spans[runEnd]),
-                                  nextInfo.url == urlString,
-                                  nextInfo.style != lastStyle
-                            {
-                                cachedRunChars.append(contentsOf: nextInfo.label)
-                                cachedRunSpanStarts.append(cachedRunChars.count)
-                                lastStyle = nextInfo.style
-                                runEnd += 1
-                            }
-                            cachedRunEnd = runEnd
-                        }
-
-                        let remainingSpansInRun = cachedRunEnd - currentSpanIdx
-                        // Coalesce when:
-                        // 1. `firstTrimmed` starts with a safe URL scheme (no whitespace) and is
-                        //    immediately followed by a URL continuation char (e.g. `mailto:alice@`
-                        //    + bold `example.com`), OR
-                        // 2. A combined span starts STRICTLY EARLIER than `firstStandaloneRange`
-                        //    (so independently word-bounded adjacent anchors like `Report` + bold
-                        //    `.pdf` stay separate bindings, while split-word styled links like
-                        //    `down` + bold `load` on `"download"` still coalesce).
-                        let shouldTryCoalesce: Bool
-                        let maxStart: Int
-                        if let standalone = firstStandaloneRange {
-                            let firstTrimmedChars = Array(firstTrimmed)
-                            let isUrlPrefixWithContinuation: Bool
-                            if !firstTrimmedChars.isEmpty, standalone.upperBound < chars.count {
-                                func isASCIIAlnum(_ ch: Character) -> Bool {
-                                    guard let ascii = ch.asciiValue else { return false }
-                                    return (ascii >= 48 && ascii <= 57)
-                                        || (ascii >= 65 && ascii <= 90)
-                                        || (ascii >= 97 && ascii <= 122)
-                                }
-                                var lastTokenStart = firstTrimmedChars.count
-                                while lastTokenStart > 0 && !firstTrimmedChars[lastTokenStart - 1].isWhitespace {
-                                    lastTokenStart -= 1
-                                }
-                                var hasUrlSchemeInLastToken = false
-                                var k = lastTokenStart
-                                while k < firstTrimmedChars.count {
-                                    if k == lastTokenStart || !isASCIIAlnum(firstTrimmedChars[k - 1]) {
-                                        if safeLinkSchemeLength(at: k, in: firstTrimmedChars) != nil {
-                                            hasUrlSchemeInLastToken = true
-                                            break
-                                        }
-                                    }
-                                    k += 1
-                                }
-                                if hasUrlSchemeInLastToken {
-                                    let next = chars[standalone.upperBound]
-                                    let afterNext = standalone.upperBound + 1
-                                    let isInternalApostrophe = (next == "'" && afterNext < chars.count && isASCIIAlnum(chars[afterNext]))
-                                    let isHardStop = next.isWhitespace
-                                        || next == "<" || next == ">" || next == "\""
-                                        || (next == "'" && !isInternalApostrophe)
-                                    let isTrailingSentencePunct: Bool
-                                    if [".", ",", "!", "?", ";", ":", ")", "]"].contains(next) {
-                                        isTrailingSentencePunct = afterNext >= chars.count || chars[afterNext].isWhitespace
-                                    } else {
-                                        isTrailingSentencePunct = false
-                                    }
-                                    isUrlPrefixWithContinuation = !isHardStop && !isTrailingSentencePunct
-                                } else {
-                                    isUrlPrefixWithContinuation = false
-                                }
-                            } else {
-                                isUrlPrefixWithContinuation = false
-                            }
-
-                            if isUrlPrefixWithContinuation {
-                                shouldTryCoalesce = true
-                                maxStart = standalone.lowerBound
-                            } else if standalone.lowerBound <= searchCursor {
-                                shouldTryCoalesce = false
-                                maxStart = searchCursor
-                            } else {
-                                shouldTryCoalesce = true
-                                maxStart = standalone.lowerBound - 1
-                            }
-                        } else {
-                            shouldTryCoalesce = true
-                            maxStart = chars.count
-                        }
-                        if remainingSpansInRun >= 2, shouldTryCoalesce {
-                            let localStartOffset = currentSpanIdx - cachedRunStart
-                            let runCharStart = cachedRunSpanStarts[localStartOffset]
-
-                            func trimmedSliceBounds(charEnd: Int) -> Range<Int> {
-                                var sliceStart = runCharStart
-                                while sliceStart < charEnd,
-                                      cachedRunChars[sliceStart].isWhitespace || cachedRunChars[sliceStart].isNewline
-                                {
-                                    sliceStart += 1
-                                }
-                                var sliceEnd = charEnd
-                                while sliceEnd > sliceStart,
-                                      cachedRunChars[sliceEnd - 1].isWhitespace || cachedRunChars[sliceEnd - 1].isNewline
-                                {
-                                    sliceEnd -= 1
-                                }
-                                return sliceStart..<sliceEnd
-                            }
-                            func findSliceMatch(charEnd: Int, requireRightBoundary: Bool) -> Range<Int>? {
-                                let slice = trimmedSliceBounds(charEnd: charEnd)
-                                let len = slice.count
-                                guard len > 0, searchCursor + len <= chars.count else { return nil }
-                                let upperStart = min(maxStart, chars.count - len)
-                                guard searchCursor <= upperStart else { return nil }
-                                let firstChar = cachedRunChars[slice.lowerBound]
-                                let lastChar = cachedRunChars[slice.upperBound - 1]
-                                let firstCharIsAt = firstChar == "@"
-                                let firstCharIsWord = firstChar.isLetter || firstChar.isNumber
-                                let lastCharIsWord = lastChar.isLetter || lastChar.isNumber
-                                var pos = searchCursor
-                                while pos <= upperStart {
-                                    let candidateRange = pos..<(pos + len)
-                                    let leftOk: Bool
-                                    if pos == 0 {
-                                        leftOk = true
-                                    } else if firstCharIsAt {
-                                        let prev = chars[pos - 1]
-                                        leftOk = prev.isWhitespace || prev == "(" || prev == "[" || prev == "*" || prev == "~" || prev == ">"
-                                    } else if firstCharIsWord {
-                                        let prev = chars[pos - 1]
-                                        leftOk = !prev.isLetter && !prev.isNumber
-                                    } else {
-                                        leftOk = true
-                                    }
-                                    if leftOk {
-                                        let rightOk: Bool
-                                        if !requireRightBoundary || !lastCharIsWord || pos + len == chars.count {
-                                            rightOk = true
-                                        } else {
-                                            let next = chars[pos + len]
-                                            rightOk = !next.isLetter && !next.isNumber
-                                        }
-                                        if rightOk {
-                                            var matched = true
-                                            for offset in 0..<len {
-                                                let a = chars[pos + offset]
-                                                let b = cachedRunChars[slice.lowerBound + offset]
-                                                if isMatrixUserForCoalesce {
-                                                    if String(a).lowercased() != String(b).lowercased() {
-                                                        matched = false
-                                                        break
-                                                    }
-                                                } else if a != b {
-                                                    matched = false
-                                                    break
-                                                }
-                                                if requireRightBoundary && claimed[pos + offset] {
-                                                    matched = false
-                                                    break
-                                                }
-                                            }
-                                            if matched { return candidateRange }
-                                        }
-                                    }
-                                    pos += 1
-                                }
-                                return nil
-                            }
-
-                            // Test the 2-span pair FIRST before probing `fullCharEnd`: if even the
-                            // first 2 spans don't match left-bounded, bail immediately in O(1)!
-                            let pairCharEnd = cachedRunSpanStarts[localStartOffset + 2]
-                            let pairMatches = findSliceMatch(
-                                charEnd: pairCharEnd,
-                                requireRightBoundary: remainingSpansInRun == 2
-                            ) != nil
-                            if pairMatches {
-                                if remainingSpansInRun == 2 {
-                                    label = String(cachedRunChars[runCharStart..<pairCharEnd])
-                                    spanIdx = currentSpanIdx + 2
-                                } else {
-                                    let fullCharEnd = cachedRunSpanStarts[cachedRunEnd - cachedRunStart]
-                                    if findSliceMatch(charEnd: fullCharEnd, requireRightBoundary: true) != nil {
-                                        label = String(cachedRunChars[runCharStart..<fullCharEnd])
-                                        spanIdx = cachedRunEnd
-                                    } else {
-                                        // Binary search `spanCount` in `2...(remainingSpansInRun - 1)`.
-                                        var lo = 2
-                                        var hi = remainingSpansInRun - 1
-                                        var bestSpanCount = 2
-                                        while lo <= hi {
-                                            let mid = lo + (hi - lo) / 2
-                                            let midCharEnd = cachedRunSpanStarts[localStartOffset + mid]
-                                            if findSliceMatch(charEnd: midCharEnd, requireRightBoundary: false) != nil {
-                                                bestSpanCount = mid
-                                                lo = mid + 1
-                                            } else {
-                                                hi = mid - 1
-                                            }
-                                        }
-                                        var walkCount = bestSpanCount
-                                        while walkCount >= 2 {
-                                            let endChar = cachedRunSpanStarts[localStartOffset + walkCount]
-                                            if findSliceMatch(charEnd: endChar, requireRightBoundary: true) != nil {
-                                                label = String(cachedRunChars[runCharStart..<endChar])
-                                                spanIdx = currentSpanIdx + walkCount
-                                                break
-                                            }
-                                            walkCount -= 1
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                case .link(let label, let urlString),
+                     .styledLink(let label, let urlString, _, _, _, _):
                     let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
                     let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1628,7 +1370,7 @@ public enum MentionParser {
             }
         }
 
-        for block in item.richBlocks {
+        for block in blocks {
             switch block {
             case .paragraph(let spans), .quote(let spans):
                 walk(spans: spans)

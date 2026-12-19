@@ -12835,6 +12835,124 @@ final class MessengerStoreTests: XCTestCase {
             "Quoted 'mailto:o'connor@example.com',https://example.com/docs must keep quoted mailto preservedLink intact"
         )
 
+        // Round 23 #1: Quoted URL with internal apostrophe before `/next` (`'https://example.com/o'/next'`)
+        // must reject the stale `https://example.com/o'` preserved link on submit.
+        let quotedSlashApostropheUrl = "https://example.com/o'"
+        let quotedSlashExtendedSels = MentionParser.reconcileSelections(
+            [SelectedMention(target: .preservedLink(url: quotedSlashApostropheUrl), token: quotedSlashApostropheUrl, location: 1)],
+            from: "'https://example.com/o''",
+            to: "'https://example.com/o'/next'",
+            edit: TextEditRange(replacedRange: 23..<23, replacementLength: 5)
+        )
+        let quotedSlashExtendedExtract = MentionParser.extractMentions(
+            in: "'https://example.com/o'/next'",
+            members: [],
+            selections: quotedSlashExtendedSels,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            quotedSlashExtendedExtract.preservedLinks.isEmpty,
+            "Extending 'https://example.com/o' with /next inside quotes must reject stale preservedLink"
+        )
+
+        // Round 23 #2: `<a href="u">https://example.com/o<strong>'/next</strong></a>` reconstructed
+        // via Rust `parseMessageBlocksForEdit` as ONE link and preserved on edit.
+        let styledApostropheSlashDest = "https://dest.example/o-next"
+        let styledApostropheSlashItem = FfiTimelineItem(
+            id: "evt-edit-styled-apostrophe-slash",
+            matrixEventId: "$evt-edit-styled-apostrophe-slash",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_715,
+            bodyPlain: "See https://example.com/o'/next now",
+            bodyHtml: "See <a href=\"\(styledApostropheSlashDest)\">https://example.com/o<strong>'/next</strong></a> now",
+            richBlocks: [],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let styledApostropheSlashSels = MentionParser.reconstructSelections(from: styledApostropheSlashItem)
+        XCTAssertEqual(
+            styledApostropheSlashSels,
+            [SelectedMention(target: .preservedLink(url: styledApostropheSlashDest), token: "https://example.com/o'/next", location: 4)],
+            "Single HTML <a> with bold '/next must reconstruct as ONE link via parseMessageBlocksForEdit"
+        )
+        let styledApostropheSlashExtract = MentionParser.extractMentions(
+            in: "See https://example.com/o'/next now",
+            members: [],
+            selections: styledApostropheSlashSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            styledApostropheSlashExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 4, endUtf8: 31, url: styledApostropheSlashDest)],
+            "Reconstructed https://example.com/o'/next link must survive submit-time validation"
+        )
+
+        // Round 23 #3: Separate adjacent same-URL anchors
+        // `<a href="u">URL=https://example.com/docs</a><a href="u"><strong>(more)</strong></a>`
+        // must reconstruct as TWO separate links so deleting `(more)` keeps `URL=https://example.com/docs` linked!
+        let adjacentUrlMoreDest = "https://dest.example/docs"
+        let adjacentUrlMoreItem = FfiTimelineItem(
+            id: "evt-edit-adjacent-url-more",
+            matrixEventId: "$evt-edit-adjacent-url-more",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_716,
+            bodyPlain: "URL=https://example.com/docs(more)",
+            bodyHtml: "<a href=\"\(adjacentUrlMoreDest)\">URL=https://example.com/docs</a><a href=\"\(adjacentUrlMoreDest)\"><strong>(more)</strong></a>",
+            richBlocks: [],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let adjacentUrlMoreSels = MentionParser.reconstructSelections(from: adjacentUrlMoreItem)
+        XCTAssertEqual(
+            adjacentUrlMoreSels,
+            [
+                SelectedMention(target: .preservedLink(url: adjacentUrlMoreDest), token: "URL=https://example.com/docs", location: 0),
+                SelectedMention(target: .preservedLink(url: adjacentUrlMoreDest), token: "(more)", location: 28)
+            ],
+            "Separate adjacent same-URL <a> tags must remain TWO distinct bindings via parseMessageBlocksForEdit"
+        )
+        let afterDeleteMoreSels = MentionParser.reconcileSelections(
+            adjacentUrlMoreSels,
+            from: "URL=https://example.com/docs(more)",
+            to: "URL=https://example.com/docs",
+            edit: TextEditRange(replacedRange: 28..<34, replacementLength: 0)
+        )
+        let afterDeleteMoreExtract = MentionParser.extractMentions(
+            in: "URL=https://example.com/docs",
+            members: [],
+            selections: afterDeleteMoreSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            afterDeleteMoreExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 0, endUtf8: 28, url: adjacentUrlMoreDest)],
+            "Deleting `(more)` must keep `URL=https://example.com/docs` linked to its original href"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
