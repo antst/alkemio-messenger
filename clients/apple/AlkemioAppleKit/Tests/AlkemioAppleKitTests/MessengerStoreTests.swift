@@ -482,8 +482,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func leaveCallAttempt(roomUuid: String, joinToken: String) async throws {
         leftCallAttempts.append((roomUuid, joinToken))
     }
+    var preserveRoomOnLeave: Set<String> = []
     func leaveRoom(roomUuid: String) async throws {
         leftRooms.append(roomUuid)
+        if !preserveRoomOnLeave.contains(roomUuid) {
+            rooms.removeAll { $0.id == roomUuid }
+        }
     }
     func listBannedMembers(roomUuid: String) async throws -> [FfiUserDirectoryEntry] {
         bannedMembersResult
@@ -15372,15 +15376,31 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.threadComposerText, "")
         XCTAssertEqual(store.composerText, "")
 
-        // Leave-first departure (leaveRoom) must clear the exact same room-scoped state.
+        // Leave-first departure when Rust preserved a rejoined replacement membership in SQLite:
+        // selection, cached room entry, and thread drafts must NOT be discarded.
         mock.rooms = [realRoom]
         store.handleCoreEvent(.roomsUpdated(rooms: [realRoom]))
         store.selectRoom(roomId)
         store.inspectorMode = .thread(rootMessageId: "m1")
-        store.threadComposerText = "Unsent thread reply"
-        store.composerText = "Unsent composer draft"
+        store.threadComposerText = "Rejoined thread draft"
+        store.composerText = "Rejoined composer draft"
+        mock.preserveRoomOnLeave = [roomId]
         await store.leaveRoom(roomId: roomId)
-        XCTAssertNil(store.selectedRoomId, "leaveRoom must clear selectedRoomId")
+        XCTAssertEqual(
+            store.selectedRoomId,
+            roomId,
+            "leaveRoom must preserve selection when Rust preserved a rejoined replacement membership"
+        )
+        XCTAssertEqual(store.selectedRoom?.id, roomId)
+        XCTAssertEqual(store.inspectorMode, .thread(rootMessageId: "m1"))
+        XCTAssertEqual(store.threadComposerText, "Rejoined thread draft")
+        XCTAssertEqual(store.composerText, "Rejoined composer draft")
+
+        // Normal leave-first departure (room removed from SQLite) clears selection, inspector, and drafts.
+        mock.preserveRoomOnLeave = []
+        await store.leaveRoom(roomId: roomId)
+        XCTAssertNil(store.selectedRoomId, "leaveRoom must clear selectedRoomId when room is removed")
+        XCTAssertNil(store.selectedRoom)
         XCTAssertEqual(store.inspectorMode, .none, "leaveRoom must close the inspector")
         XCTAssertTrue(store.threadItems.isEmpty)
         XCTAssertEqual(store.threadComposerText, "")
