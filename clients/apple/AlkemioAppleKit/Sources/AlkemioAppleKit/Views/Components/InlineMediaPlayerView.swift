@@ -754,16 +754,39 @@ public enum AttachmentFileActions {
         return false
     }
 
+    private static func restoreIsolatedSubdir(
+        _ isolatedURL: URL,
+        to origName: String,
+        in root: URL
+    ) {
+        let primaryRestore = root.appendingPathComponent(origName, isDirectory: true)
+        if Darwin.renamex_np(isolatedURL.path, primaryRestore.path, UInt32(RENAME_EXCL)) == 0 {
+            return
+        }
+        // `<origName>` is already occupied: move to a visible non-hidden sibling so edited user
+        // files are never stranded inside a hidden `.reclaim-*` directory.
+        let shortId = String(UUID().uuidString.prefix(8))
+        let visibleFallback = root.appendingPathComponent("\(origName)-recovered-\(shortId)", isDirectory: true)
+        _ = Darwin.renamex_np(isolatedURL.path, visibleFallback.path, UInt32(RENAME_EXCL))
+    }
+
     /// Mathematically zero-TOCTOU, resumable, fail-closed sweep of a staged root directory:
     /// 1. Resumes any interrupted `.reclaim-<UUID>__<origName>` directories left by a prior crash
-    ///    (deleting if verified unmodified, or atomically restoring to `<origName>` if edited).
-    /// 2. For normal candidate subdirectories (skipping `.stage-*`), FIRST atomically `rename`s
-    ///    `root/subdir` -> `root/.reclaim-<UUID>__<origName>` before reading or hashing any bytes.
-    /// 3. Verifies EVERY entry inside `.reclaim-*` (`options: []`, `O_RDONLY | O_NOFOLLOW`, `fstat`
+    ///    (deleting if verified unmodified, or atomically restoring to `<origName>` — or a visible
+    ///    `<origName>-recovered-<shortUUID>` sibling if occupied — if edited).
+    /// 2. When `isDeadProcessSweep == true`, also removes leftover `.stage-*` partial staging
+    ///    directories (never touching `.stage-*` in a live scope).
+    /// 3. For normal candidate subdirectories, FIRST atomically `rename`s `root/subdir` ->
+    ///    `root/.reclaim-<UUID>__<origName>` before reading or hashing any bytes.
+    /// 4. Verifies EVERY entry inside `.reclaim-*` (`options: []`, `O_RDONLY | O_NOFOLLOW`, `fstat`
     ///    regular & `(mode & 0o222) == 0`, streaming `sha256(fd)`).
-    /// 4. Deletes ONLY when all entries verify; otherwise atomically `rename`s back to `<origName>`.
-    /// 5. Removes `root` only when completely empty.
-    private static func sweepStagedRootPreservingEdits(_ root: URL, fm: FileManager) {
+    /// 5. Deletes ONLY when all entries verify; otherwise atomically restores via `restoreIsolatedSubdir`.
+    /// 6. Removes `root` only when completely empty.
+    private static func sweepStagedRootPreservingEdits(
+        _ root: URL,
+        fm: FileManager,
+        isDeadProcessSweep: Bool = false
+    ) {
         guard fm.fileExists(atPath: root.path) else { return }
         guard let subdirs = try? fm.contentsOfDirectory(
             at: root,
@@ -773,6 +796,10 @@ public enum AttachmentFileActions {
         for subdir in subdirs {
             let name = subdir.lastPathComponent
             if name.hasPrefix(".stage-") {
+                if isDeadProcessSweep {
+                    _ = Darwin.chmod(subdir.path, 0o700)
+                    try? fm.removeItem(at: subdir)
+                }
                 continue
             }
             var st = stat()
@@ -780,12 +807,11 @@ public enum AttachmentFileActions {
 
             // Resume any interrupted `.reclaim-<UUID>__<origName>` directory from a prior crash.
             if let origName = parseReclaimOriginalName(name) {
-                let restoreURL = root.appendingPathComponent(origName, isDirectory: true)
                 if verifyIsolatedSubdir(at: subdir, originalName: origName, fm: fm) {
                     _ = Darwin.chmod(subdir.path, 0o700)
                     try? fm.removeItem(at: subdir)
-                } else if !fm.fileExists(atPath: restoreURL.path) {
-                    _ = Darwin.rename(subdir.path, restoreURL.path)
+                } else {
+                    restoreIsolatedSubdir(subdir, to: origName, in: root)
                 }
                 continue
             }
@@ -811,7 +837,7 @@ public enum AttachmentFileActions {
                 _ = Darwin.chmod(reclaimURL.path, 0o700)
                 try? fm.removeItem(at: reclaimURL)
             } else {
-                _ = Darwin.rename(reclaimURL.path, subdir.path)
+                restoreIsolatedSubdir(reclaimURL, to: name, in: root)
             }
         }
         if let remaining = try? fm.contentsOfDirectory(
@@ -866,7 +892,7 @@ public enum AttachmentFileActions {
                   pid > 0,
                   !isProcessAlive(pid)
             else { continue }
-            sweepStagedRootPreservingEdits(entry, fm: fm)
+            sweepStagedRootPreservingEdits(entry, fm: fm, isDeadProcessSweep: true)
         }
     }
 
@@ -1050,7 +1076,8 @@ public enum AttachmentFileActions {
         filename: String?,
         mimeType: String?,
         store: MessengerStore,
-        reuseByContentKey: Bool = true
+        reuseByContentKey: Bool = true,
+        afterStageHook: (@MainActor () async -> Void)? = nil
     ) async throws -> URL? {
         let capturedEpoch = store.sessionEpoch
         let capturedScopeId = store.stagingScopeId
@@ -1074,6 +1101,9 @@ public enum AttachmentFileActions {
                     contentKey: reuseByContentKey ? mxcUri : nil,
                     scopeId: capturedScopeId
                 )
+                if let afterStageHook {
+                    await afterStageHook()
+                }
                 guard store.sessionEpoch == capturedEpoch else {
                     if !reuseByContentKey {
                         removeEphemeralStagedDir(stagedURL.deletingLastPathComponent())
@@ -1123,7 +1153,12 @@ public enum AttachmentFileActions {
         guard panel.runModal() == .OK, let dest = panel.url else {
             return false
         }
-        try await MediaLightboxView.saveImageAtomicallyAsync(from: stagedURL, to: dest)
+        let allowOverwrite = FileManager.default.fileExists(atPath: dest.path)
+        try await MediaLightboxView.saveImageAtomicallyAsync(
+            from: stagedURL,
+            to: dest,
+            allowOverwrite: allowOverwrite
+        )
         return true
     }
     #elseif canImport(UIKit)

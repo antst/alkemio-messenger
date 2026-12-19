@@ -182,18 +182,29 @@ public struct MediaLightboxView: View {
     }
 
     /// Atomically saves `sourceURL` to `destinationURL` by copying to a sibling temp file first
-    /// and swapping via `replaceItemAt`, so an existing file at `destinationURL` is NEVER deleted
-    /// if `sourceURL` was evicted from cache or the copy fails.
-    public nonisolated static func saveImageAtomically(from sourceURL: URL, to destinationURL: URL) throws {
+    /// and swapping via `replaceItemAt` (when `allowOverwrite == true`) or exclusive
+    /// `renamex_np(..., RENAME_EXCL)` (when `allowOverwrite == false`, refusing to overwrite an
+    /// unapproved file created after `NSSavePanel` closed).
+    public nonisolated static func saveImageAtomically(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        allowOverwrite: Bool = true
+    ) throws {
         let fm = FileManager()
         let parentDir = destinationURL.deletingLastPathComponent()
         let tempURL = parentDir.appendingPathComponent(".alkemio-save-\(UUID().uuidString).tmp")
         do {
             try fm.copyItem(at: sourceURL, to: tempURL)
-            if fm.fileExists(atPath: destinationURL.path) {
-                _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
+            if allowOverwrite {
+                if fm.fileExists(atPath: destinationURL.path) {
+                    _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
+                } else {
+                    try fm.moveItem(at: tempURL, to: destinationURL)
+                }
             } else {
-                try fm.moveItem(at: tempURL, to: destinationURL)
+                if Darwin.renamex_np(tempURL.path, destinationURL.path, UInt32(RENAME_EXCL)) != 0 {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EEXIST)
+                }
             }
         } catch {
             try? fm.removeItem(at: tempURL)
@@ -202,7 +213,8 @@ public struct MediaLightboxView: View {
     }
 
     /// Per-destination FIFO export queue so overlapping Save As operations targeting the same
-    /// file path always complete in strict approval order (newer export always wins).
+    /// file path (including via symlinked parent directories) always complete in strict approval
+    /// order (newer export always wins).
     private actor DestinationExportQueue {
         static let shared = DestinationExportQueue()
         private var tailByPath: [String: Task<Void, Never>] = [:]
@@ -211,7 +223,11 @@ public struct MediaLightboxView: View {
             destinationURL: URL,
             operation: @escaping @Sendable () async throws -> Void
         ) async throws {
-            let key = destinationURL.standardizedFileURL.path
+            let key = destinationURL
+                .deletingLastPathComponent()
+                .resolvingSymlinksInPath()
+                .appendingPathComponent(destinationURL.lastPathComponent)
+                .standardizedFileURL.path
             let previous = tailByPath[key]
             let work = Task.detached(priority: .utility) { () -> Result<Void, Error> in
                 _ = await previous?.value
@@ -234,19 +250,20 @@ public struct MediaLightboxView: View {
         }
     }
 
-    /// Off-main-actor FIFO-serialized async wrapper around `saveImageAtomically(from:to:)` so
-    /// large exports never block `@MainActor` and overlapping exports to the same destination
+    /// Off-main-actor FIFO-serialized async wrapper around `saveImageAtomically(from:to:allowOverwrite:)`
+    /// so large exports never block `@MainActor` and overlapping exports to the same destination
     /// always finish in strict approval order.
     public nonisolated static func saveImageAtomicallyAsync(
         from sourceURL: URL,
         to destinationURL: URL,
+        allowOverwrite: Bool = true,
         beforeCopy: (@Sendable () async -> Void)? = nil
     ) async throws {
         try await DestinationExportQueue.shared.run(destinationURL: destinationURL) {
             if let beforeCopy {
                 await beforeCopy()
             }
-            try saveImageAtomically(from: sourceURL, to: destinationURL)
+            try saveImageAtomically(from: sourceURL, to: destinationURL, allowOverwrite: allowOverwrite)
         }
     }
 
@@ -269,9 +286,14 @@ public struct MediaLightboxView: View {
         panel.nameFieldStringValue = media.filename
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dest = panel.url else { return }
+        let allowOverwrite = FileManager.default.fileExists(atPath: dest.path)
         Task { @MainActor in
             do {
-                try await Self.saveImageAtomicallyAsync(from: localURL, to: dest)
+                try await Self.saveImageAtomicallyAsync(
+                    from: localURL,
+                    to: dest,
+                    allowOverwrite: allowOverwrite
+                )
                 saveError = nil
             } catch {
                 saveError = "Save failed: \(error.localizedDescription)"
