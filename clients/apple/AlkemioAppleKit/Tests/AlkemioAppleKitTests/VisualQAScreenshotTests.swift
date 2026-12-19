@@ -88,15 +88,24 @@ final class VisualQAScreenshotTests: XCTestCase {
             to: outputDir
         )
 
-        // 4. Full-window Video Lightbox with a real generated 1s MP4 (actual VideoPlayer + controls!)
+        // 4. Full-window Video Lightbox with a real generated 1s 1280x720 MP4 + decoded poster frame
         let videoFileURL = tempAssetsDir.appendingPathComponent("clarity-slice2-walkthrough.mp4")
         try await generateSyntheticMP4(to: videoFileURL, width: 1280, height: 720)
+        let extractedVideo = await MediaLightboxView.extractVideoPosterAndSize(from: videoFileURL)
+        let videoPoster: Image? = extractedVideo.image.map { cg in
+            Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+        }
         try capture(
-            lightboxVideoFixture(store: store, localURL: videoFileURL),
+            lightboxVideoFixture(
+                store: store,
+                localURL: videoFileURL,
+                poster: videoPoster,
+                naturalSize: extractedVideo.naturalSize ?? CGSize(width: 1280, height: 720)
+            ),
             name: "04-lightbox-video-player-dark.png",
             appearance: .darkAqua,
             to: outputDir,
-            settleSeconds: 0.25
+            settleSeconds: 0.15
         )
 
         // 5. Inline Audio (sleek Clarity progress bar + 1× speed pill) + Inline Video cards (Light)
@@ -149,7 +158,12 @@ final class VisualQAScreenshotTests: XCTestCase {
         .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
     }
 
-    private func lightboxVideoFixture(store: MessengerStore, localURL: URL) -> some View {
+    private func lightboxVideoFixture(
+        store: MessengerStore,
+        localURL: URL,
+        poster: Image?,
+        naturalSize: CGSize
+    ) -> some View {
         let item = LightboxMediaItem(
             mxcUri: "mxc://example.org/release-walkthrough",
             filename: "clarity-slice2-walkthrough.mp4",
@@ -171,6 +185,8 @@ final class VisualQAScreenshotTests: XCTestCase {
             store: store,
             galleryOverride: gallery,
             previewLocalURLOverride: localURL,
+            previewVideoPosterOverride: poster,
+            previewVideoSizeOverride: naturalSize,
             onDismiss: {}
         )
         .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)

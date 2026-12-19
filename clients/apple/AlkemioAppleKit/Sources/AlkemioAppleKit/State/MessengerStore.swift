@@ -1114,6 +1114,8 @@ public final class MessengerStore {
             eventSubscription?.cancel()
             eventSubscription = nil
             inflightMediaTasks.removeAll()
+            inflightMediaCallerCountByCacheKey.removeAll()
+            reactionSendersCacheByEventId.removeAll()
             for task in inflightUrlPreviewTasks.values {
                 task.cancel()
             }
@@ -1235,6 +1237,8 @@ public final class MessengerStore {
             task.cancel()
         }
         inflightMediaTasks.removeAll()
+        inflightMediaCallerCountByCacheKey.removeAll()
+        reactionSendersCacheByEventId.removeAll()
         for task in inflightUrlPreviewTasks.values {
             task.cancel()
         }

@@ -176,13 +176,14 @@ public struct InlineVideoPlayerView: View {
                         ZStack {
                             RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
                                 .fill(ClarityTokens.Colors.surfaceRaised)
-                                .frame(width: 340, height: 192)
+                                .frame(width: 340, height: 191)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                                        .stroke(ClarityTokens.Colors.separator, lineWidth: 1)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
                                 )
-                            VStack(spacing: 10) {
-                                if isLoading {
+
+                            if isLoading {
+                                VStack(spacing: 10) {
                                     let progress = store.activeDownloadProgress(mxcUri: mxcUri, thumbWidth: nil, thumbHeight: nil)
                                     if let fraction = progress?.fractionCompleted {
                                         ProgressView(value: fraction)
@@ -203,35 +204,44 @@ public struct InlineVideoPlayerView: View {
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
-                                } else {
-                                    ZStack {
-                                        Circle()
-                                            .fill(loadFailed ? ClarityTokens.Colors.warning.opacity(0.18) : ClarityTokens.Colors.accent)
-                                            .frame(width: 52, height: 52)
-                                        if loadFailed {
-                                            Image(systemName: "exclamationmark.triangle.fill")
-                                                .font(.system(size: 20, weight: .semibold))
-                                                .foregroundStyle(ClarityTokens.Colors.warning)
-                                        } else {
-                                            ClarityIconView(.mediaPlay, size: 22, lineWidth: 2)
-                                                .foregroundStyle(ClarityTokens.Colors.textOnAccent)
-                                                .offset(x: 1.5)
-                                        }
+                                }
+                            } else {
+                                // Dead-center circular Play button (0 pt vertical offset)
+                                ZStack {
+                                    Circle()
+                                        .fill(loadFailed ? ClarityTokens.Colors.warning.opacity(0.18) : ClarityTokens.Colors.accent)
+                                        .frame(width: 52, height: 52)
+                                    if loadFailed {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 20, weight: .semibold))
+                                            .foregroundStyle(ClarityTokens.Colors.warning)
+                                    } else {
+                                        ClarityIconView(.mediaPlay, size: 22, lineWidth: 2)
+                                            .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                            .offset(x: 1.5)
                                     }
+                                }
+
+                                // Subtle bottom filename / retry overlay keeping Play dead-center
+                                VStack {
+                                    Spacer()
                                     if loadFailed {
                                         Text("Failed to load — Click to retry")
                                             .font(ClarityTokens.Typography.caption.font)
                                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                             .lineLimit(1)
-                                            .padding(.horizontal, 14)
+                                            .padding(.horizontal, 12)
+                                            .padding(.bottom, 10)
                                     } else if let filename, !filename.isEmpty {
                                         Text(filename)
                                             .font(ClarityTokens.Typography.caption.font)
                                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                             .lineLimit(1)
-                                            .padding(.horizontal, 14)
+                                            .padding(.horizontal, 12)
+                                            .padding(.bottom, 10)
                                     }
                                 }
+                                .frame(width: 340, height: 191)
                             }
                         }
                     }
@@ -464,7 +474,7 @@ public struct InlineAudioPlayerView: View {
                         Text(speedLabel)
                             .font(ClarityTokens.Typography.badge.font)
                             .foregroundStyle(playbackRate > 1.0 ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary)
-                            .frame(minWidth: 32, minHeight: 22)
+                            .frame(minWidth: 34, minHeight: 24)
                             .padding(.horizontal, 4)
                             .background(
                                 Capsule(style: .circular)
@@ -526,10 +536,11 @@ public struct InlineAudioPlayerView: View {
                     }
                 }
             }
-            .frame(width: 244)
+            .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+        .frame(width: 300)
         .background(ClarityTokens.Colors.surfaceRaised, in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)

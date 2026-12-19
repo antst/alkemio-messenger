@@ -1,3 +1,4 @@
+import AVFoundation
 import AlkemioFFI
 import XCTest
 @testable import AlkemioAppleKit
@@ -202,5 +203,97 @@ final class ClaritySlice2Tests: XCTestCase {
         XCTAssertLessThan(expandedOrigin.y, smallOrigin.y)
         XCTAssertGreaterThanOrEqual(expandedOrigin.y, 8)
         XCTAssertLessThanOrEqual(expandedOrigin.y + expandedSize.height, bottomPill.minY - 6 + 0.5)
+    }
+
+    func testLightboxVideoPlayerLoadsAndReachesReadyToPlay() async throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-ready-to-play-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let width = 1280
+        let height = 720
+        let writer = try AVAssetWriter(outputURL: tempURL, fileType: .mp4)
+        let input = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height,
+            ]
+        )
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ]
+        )
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        var pixelBuffer: CVPixelBuffer?
+        CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            [
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            ] as CFDictionary,
+            &pixelBuffer
+        )
+        let buffer = try XCTUnwrap(pixelBuffer)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let ctx = CGContext(
+            data: CVPixelBufferGetBaseAddress(buffer),
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) {
+            ctx.setFillColor(CGColor(srgbRed: 0.08, green: 0.44, blue: 0.52, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+
+        for frame in 0..<15 {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 15))
+        }
+        input.markAsFinished()
+        await withCheckedContinuation { continuation in
+            writer.finishWriting { continuation.resume() }
+        }
+
+        // 1. Verify MediaLightboxView.extractVideoPosterAndSize decodes a non-black 1280x720 CGImage
+        let extracted = await MediaLightboxView.extractVideoPosterAndSize(from: tempURL)
+        XCTAssertEqual(extracted.naturalSize, CGSize(width: 1280, height: 720))
+        let cgImage = try XCTUnwrap(extracted.image)
+        XCTAssertEqual(cgImage.width, 1280)
+        XCTAssertEqual(cgImage.height, 720)
+        // Sample center pixel to verify non-black decoded frame
+        let dataProvider = try XCTUnwrap(cgImage.dataProvider)
+        let pixelData = try XCTUnwrap(dataProvider.data as Data?)
+        XCTAssertTrue(pixelData.contains(where: { $0 > 20 }), "Decoded video poster frame must be non-black")
+
+        // 2. Attach to AVPlayerItem / AVPlayer and await status == .readyToPlay
+        let item = AVPlayerItem(url: tempURL)
+        let player = AVPlayer(playerItem: item)
+        defer { player.replaceCurrentItem(with: nil) }
+
+        let deadline = Date().addingTimeInterval(5.0)
+        while item.status == .unknown && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(item.status, .readyToPlay)
+        XCTAssertEqual(item.presentationSize, CGSize(width: 1280, height: 720))
+        XCTAssertGreaterThan(item.duration.seconds, 0.0)
     }
 }

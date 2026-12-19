@@ -78,6 +78,8 @@ public struct MediaLightboxView: View {
     public let previewImageOverride: Image?
     public let previewImageSizeOverride: CGSize?
     public let previewLocalURLOverride: URL?
+    public let previewVideoPosterOverride: Image?
+    public let previewVideoSizeOverride: CGSize?
     public let onDismiss: () -> Void
 
     @State private var currentItem: LightboxMediaItem
@@ -85,6 +87,10 @@ public struct MediaLightboxView: View {
     @State private var loadedImage: Image?
     @State private var loadedImageSize: CGSize = .zero
     @State private var videoPlayer: AVPlayer?
+    @State private var videoPosterImage: Image?
+    @State private var videoNaturalSize: CGSize = CGSize(width: 16, height: 9)
+    @State private var loadFailed: Bool = false
+    @State private var retryNonce: UInt64 = 0
     @State private var videoPlaybackId = UUID()
     @State private var videoPlaybackObserver: NSKeyValueObservation?
 
@@ -109,6 +115,8 @@ public struct MediaLightboxView: View {
         previewImageOverride: Image? = nil,
         previewImageSizeOverride: CGSize? = nil,
         previewLocalURLOverride: URL? = nil,
+        previewVideoPosterOverride: Image? = nil,
+        previewVideoSizeOverride: CGSize? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.initialMedia = media
@@ -117,14 +125,47 @@ public struct MediaLightboxView: View {
         self.previewImageOverride = previewImageOverride
         self.previewImageSizeOverride = previewImageSizeOverride
         self.previewLocalURLOverride = previewLocalURLOverride
+        self.previewVideoPosterOverride = previewVideoPosterOverride
+        self.previewVideoSizeOverride = previewVideoSizeOverride
         self.onDismiss = onDismiss
         _currentItem = State(initialValue: media)
         _localURL = State(initialValue: previewLocalURLOverride)
         _loadedImage = State(initialValue: previewImageOverride)
         _loadedImageSize = State(initialValue: previewImageSizeOverride ?? .zero)
+        _videoPosterImage = State(initialValue: previewVideoPosterOverride)
+        if let previewVideoSizeOverride, previewVideoSizeOverride.width > 0, previewVideoSizeOverride.height > 0 {
+            _videoNaturalSize = State(initialValue: previewVideoSizeOverride)
+        }
         if media.isVideo, let previewLocalURLOverride {
             _videoPlayer = State(initialValue: AVPlayer(url: previewLocalURLOverride))
         }
+    }
+
+    /// Extracts the first decoded video frame (`AVAssetImageGenerator`) and orientation-corrected
+    /// natural pixel dimensions from a local video file.
+    public nonisolated static func extractVideoPosterAndSize(
+        from url: URL
+    ) async -> (image: CGImage?, naturalSize: CGSize?) {
+        let asset = AVURLAsset(url: url)
+        var resolvedSize: CGSize?
+        if let track = try? await asset.loadTracks(withMediaType: .video).first,
+           let rawSize = try? await track.load(.naturalSize),
+           let transform = try? await track.load(.preferredTransform)
+        {
+            let transformed = rawSize.applying(transform)
+            let w = abs(transformed.width)
+            let h = abs(transformed.height)
+            if w > 0, h > 0 {
+                resolvedSize = CGSize(width: w, height: h)
+            }
+        }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        let cgImage = try? await generator.image(at: .zero).image
+        if resolvedSize == nil, let cgImage {
+            resolvedSize = CGSize(width: cgImage.width, height: cgImage.height)
+        }
+        return (cgImage, resolvedSize)
     }
 
     private var galleryItems: [LightboxMediaItem] {
@@ -324,7 +365,7 @@ public struct MediaLightboxView: View {
             hudHideTask?.cancel()
             teardownVideoPlayer()
         }
-        .task(id: currentItem.id) {
+        .task(id: "\(currentItem.id)#\(retryNonce)") {
             await loadCurrentMedia()
         }
     }
@@ -388,6 +429,8 @@ public struct MediaLightboxView: View {
                             dragStartOffset = panOffset
                         }
                 )
+        } else if loadFailed {
+            loadErrorPlaceholder(label: ClarityStrings.mediaLoadError)
         } else {
             loadingPlaceholder(label: "Loading original image…")
         }
@@ -396,20 +439,56 @@ public struct MediaLightboxView: View {
     @ViewBuilder
     private func videoStage(in mediaBounds: CGSize) -> some View {
         if let videoPlayer {
-            VideoPlayer(player: videoPlayer)
-                .frame(
-                    width: min(mediaBounds.width, 1080),
-                    height: min(mediaBounds.height, 640)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.5), radius: 24, y: 10)
+            let natural = (videoNaturalSize.width > 0 && videoNaturalSize.height > 0)
+                ? videoNaturalSize
+                : CGSize(width: 16, height: 9)
+            let fitScale = ClarityAnchoredPlacement.fitToWindowScale(
+                imageSize: natural,
+                viewportSize: mediaBounds,
+                padding: 0
+            )
+            let targetW = min(mediaBounds.width, natural.width * fitScale)
+            let targetH = min(mediaBounds.height, natural.height * fitScale)
+
+            ZStack {
+                if let poster = videoPosterImage {
+                    poster
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                }
+                VideoPlayer(player: videoPlayer)
+                    .opacity(previewVideoPosterOverride != nil ? 0.01 : 1.0)
+            }
+            .frame(width: max(targetW, 240), height: max(targetH, 135))
+            .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.5), radius: 24, y: 10)
+        } else if loadFailed {
+            loadErrorPlaceholder(label: "Couldn't load this video")
         } else {
             loadingPlaceholder(label: "Loading video…")
         }
+    }
+
+    private func loadErrorPlaceholder(label: String) -> some View {
+        VStack(spacing: 12) {
+            ClarityIconView(.statusAlert, size: 28, lineWidth: 1.75)
+                .foregroundStyle(ClarityTokens.Colors.warning)
+            Text(label)
+                .font(ClarityTokens.Typography.bodySmall.font)
+                .foregroundStyle(.white.opacity(0.9))
+            Button(ClarityStrings.timelineRetry) {
+                loadFailed = false
+                retryNonce &+= 1
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(24)
+        .background(ClarityTokens.Colors.surfaceHud, in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
     }
 
     private func loadingPlaceholder(label: String) -> some View {
@@ -650,6 +729,7 @@ public struct MediaLightboxView: View {
     }
 
     private func loadCurrentMedia() async {
+        loadFailed = false
         if currentItem.id == initialMedia.id {
             if previewImageOverride != nil {
                 localURL = previewLocalURLOverride
@@ -662,12 +742,19 @@ public struct MediaLightboxView: View {
                 if videoPlayer == nil {
                     videoPlayer = AVPlayer(url: previewLocalURLOverride)
                 }
+                if let previewVideoPosterOverride {
+                    videoPosterImage = previewVideoPosterOverride
+                }
+                if let previewVideoSizeOverride, previewVideoSizeOverride.width > 0, previewVideoSizeOverride.height > 0 {
+                    videoNaturalSize = previewVideoSizeOverride
+                }
                 return
             }
         }
         localURL = nil
         loadedImage = nil
         loadedImageSize = .zero
+        videoPosterImage = nil
         teardownVideoPlayer()
 
         let targetMxc = currentItem.mxcUri
@@ -682,7 +769,11 @@ public struct MediaLightboxView: View {
                 cancelOnTaskCancellation: true
             )
         }
-        guard !Task.isCancelled, currentItem.mxcUri == targetMxc, let resolved else { return }
+        guard !Task.isCancelled, currentItem.mxcUri == targetMxc else { return }
+        guard let resolved else {
+            loadFailed = true
+            return
+        }
         localURL = resolved
 
         if currentItem.isVideo {
@@ -691,6 +782,18 @@ public struct MediaLightboxView: View {
                 filename: currentItem.filename,
                 mimeType: currentItem.mimeType
             )
+            let extracted = await Self.extractVideoPosterAndSize(from: playable)
+            guard !Task.isCancelled, currentItem.mxcUri == targetMxc else { return }
+            if let naturalSize = extracted.naturalSize {
+                videoNaturalSize = naturalSize
+            }
+            if let cgImage = extracted.image {
+                #if os(macOS)
+                videoPosterImage = Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
+                #elseif canImport(UIKit)
+                videoPosterImage = Image(uiImage: UIImage(cgImage: cgImage))
+                #endif
+            }
             let player = AVPlayer(url: playable)
             videoPlayer = player
             videoPlaybackObserver = MediaPlaybackCoordinator.shared.observe(
@@ -712,6 +815,8 @@ public struct MediaLightboxView: View {
                 } else {
                     loadedImageSize = nsImage.size
                 }
+            } else {
+                loadFailed = true
             }
             #elseif canImport(UIKit)
             if let uiImage = UIImage(contentsOfFile: resolved.path) {
@@ -720,6 +825,8 @@ public struct MediaLightboxView: View {
                     width: uiImage.size.width * uiImage.scale,
                     height: uiImage.size.height * uiImage.scale
                 )
+            } else {
+                loadFailed = true
             }
             #endif
         }
