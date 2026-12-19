@@ -119,6 +119,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var sendMediaGate: AsyncGate?
     var sendMediaGateQueue: [AsyncGate] = []
     var fetchHistoryGate: AsyncGate?
+    var fetchHistoryError: Error?
     var sendMediaError: Error?
     var fetchMediaCount = 0
     var fetchMediaDelayNs: UInt64 = 0
@@ -319,6 +320,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt32) async throws -> FfiTimelinePage {
         if let fetchHistoryGate {
             await fetchHistoryGate.enterAndWait()
+        }
+        if let fetchHistoryError {
+            throw fetchHistoryError
         }
         if let roomPages = historyPages[roomUuid], let page = roomPages[fromToken] {
             return page
@@ -10104,9 +10108,57 @@ final class MessengerStoreTests: XCTestCase {
             "Nonexistent linked message must clear scrollToMessageId once hydration completes without it"
         )
 
-        // Part 3: Explicit clearHighlightedSearchHit cancels an active highlight timer cleanly.
-        store.jumpToMessage(id: otherEventId)
-        XCTAssertEqual(store.scrollToMessageId, otherEventId)
+        // Part 3: Failed fetchRoomHistory preserves scrollToMessageId so a later sync/refresh
+        // publishing the linked message still arms the jump and highlight clear timer.
+        let roomC = "8006ca67-0000-4000-8000-0000000000c3"
+        let retryEventId = "9117db78-0000-4000-8000-0000000000e3"
+        mockClient.rooms.append(makeTestRoom(id: roomC, title: "Room C"))
+        mockClient.timelines[roomC] = []
+        store.refreshCachedRooms()
+        let gateC = AsyncGate()
+        mockClient.fetchHistoryGate = gateC
+        mockClient.fetchHistoryError = FfiError.Internal(message: "transient 503")
+        let linkC = try XCTUnwrap(URL(string: "https://matrix.to/#/!\(roomC):alkem.io/$\(retryEventId)"))
+        XCTAssertTrue(store.handleInAppURL(linkC))
+        await gateC.waitUntilEntered()
+        await gateC.release()
+        for _ in 0..<40 where store.isLoadingHistory {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(
+            store.scrollToMessageId,
+            retryEventId,
+            "Failed fetchRoomHistory must preserve scrollToMessageId until a later sync delivers the message"
+        )
+        mockClient.fetchHistoryGate = nil
+        mockClient.fetchHistoryError = nil
+        mockClient.timelines[roomC] = [
+            makeTestItem(id: retryEventId, roomId: roomC, body: "Arrived via sync", ts: 3000)
+        ]
+        store.refreshCachedTimeline(for: roomC)
+        XCTAssertEqual(store.scrollToMessageId, retryEventId)
+        for _ in 0..<40 where store.scrollToMessageId != nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(
+            store.scrollToMessageId,
+            "Subsequent sync delivering the linked message must start and complete the highlight timer"
+        )
+
+        // Part 4: Repeated jumpToMessage to the same ID bumps scrollToMessageNonce so a
+        // previously canceled jump re-arms cleanly, and clearHighlightedSearchHit cancels it.
+        let nonceBefore = store.scrollToMessageNonce
+        store.jumpToMessage(id: retryEventId)
+        let nonceFirst = store.scrollToMessageNonce
+        XCTAssertEqual(nonceFirst, nonceBefore + 1)
+        store.jumpToMessage(id: retryEventId)
+        XCTAssertEqual(
+            store.scrollToMessageNonce,
+            nonceFirst + 1,
+            "Re-jumping to the same message ID must increment scrollToMessageNonce"
+        )
+        XCTAssertEqual(store.scrollToMessageId, retryEventId)
         store.clearHighlightedSearchHit()
         XCTAssertNil(store.scrollToMessageId)
 

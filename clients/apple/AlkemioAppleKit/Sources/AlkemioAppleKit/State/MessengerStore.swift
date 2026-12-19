@@ -226,6 +226,7 @@ public final class MessengerStore {
     /// published it in the current room selection.
     private var prependGenerationByItemId: [String: UInt64] = [:]
     public var scrollToMessageId: String?
+    public private(set) var scrollToMessageNonce: UInt64 = 0
     /// Event ID before which the Telegram-style `"Unread Messages"` divider is rendered when
     /// opening a room with unread messages. Cleared once the user reaches the bottom / marks read.
     public private(set) var unreadDividerBeforeEventId: String?
@@ -1621,7 +1622,7 @@ public final class MessengerStore {
             }
         }
         Task {
-            await hydrateRoomHistory(roomId: roomId, paginateOlder: false)
+            let (_, hydratedOK) = await hydrateRoomHistoryDetailed(roomId: roomId, paginateOlder: false)
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
@@ -1640,7 +1641,8 @@ public final class MessengerStore {
                 )
             }
 
-            if let pendingId = self.scrollToMessageId,
+            if hydratedOK,
+               let pendingId = self.scrollToMessageId,
                self.highlightClearTask == nil,
                self.pinnedSearchMessage?.id != pendingId
             {
@@ -1831,6 +1833,7 @@ public final class MessengerStore {
     public func jumpToMessage(id: String) {
         highlightClearTask?.cancel()
         highlightClearTask = nil
+        scrollToMessageNonce &+= 1
         scrollToMessageId = id
         if timeline.contains(where: { $0.id == id }) {
             scheduleHighlightClear(for: id)
@@ -1845,6 +1848,7 @@ public final class MessengerStore {
         }
         pinnedSearchMessage = hit.message
         refreshCachedTimeline(for: hit.roomId)
+        scrollToMessageNonce &+= 1
         scrollToMessageId = hit.message.id
     }
 
@@ -1966,13 +1970,20 @@ public final class MessengerStore {
 
     @discardableResult
     public func hydrateRoomHistory(roomId: String, paginateOlder: Bool) async -> PaginationRestoreToken? {
-        guard let client, !isLoadingHistory else { return nil }
+        await hydrateRoomHistoryDetailed(roomId: roomId, paginateOlder: paginateOlder).token
+    }
+
+    private func hydrateRoomHistoryDetailed(
+        roomId: String,
+        paginateOlder: Bool
+    ) async -> (token: PaginationRestoreToken?, succeeded: Bool) {
+        guard let client, !isLoadingHistory else { return (nil, false) }
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
-        guard selectedRoomId == roomId else { return nil }
+        guard selectedRoomId == roomId else { return (nil, false) }
 
         let token = paginateOlder ? historyNextBatch : nil
-        if paginateOlder && token == nil { return nil }
+        if paginateOlder && token == nil { return (nil, false) }
         isLoadingHistory = true
         defer {
             if self.sessionEpoch == capturedEpoch
@@ -1994,7 +2005,7 @@ public final class MessengerStore {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
-            else { return nil }
+            else { return (nil, false) }
             let mainPageItems = page.items.filter { $0.threadRootId == nil }
             let persistedMainIds = Set(page.persistedMainItemIds)
             let nextLimit: UInt32 = (paginateOlder && !persistedMainIds.isEmpty)
@@ -2012,24 +2023,27 @@ public final class MessengerStore {
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
             commitTimelineUpdate(updated)
-            guard paginateOlder, !persistedMainIds.isEmpty else { return nil }
+            guard paginateOlder, !persistedMainIds.isEmpty else { return (nil, true) }
             let updatedIds = Set(updated.map(\.id))
             let qualifyingIds = Set(persistedMainIds.filter { id in
                 updatedIds.contains(id) && (prependGenerationByItemId[id] ?? 0) > preFetchGen
             })
-            guard !qualifyingIds.isEmpty else { return nil }
+            guard !qualifyingIds.isEmpty else { return (nil, true) }
             paginationRestoreGeneration &+= 1
-            return PaginationRestoreToken(
-                generation: paginationRestoreGeneration,
-                qualifyingRowIds: qualifyingIds
+            return (
+                PaginationRestoreToken(
+                    generation: paginationRestoreGeneration,
+                    qualifyingRowIds: qualifyingIds
+                ),
+                true
             )
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
-            else { return nil }
+            else { return (nil, false) }
             errorBanner = describeError(error)
-            return nil
+            return (nil, false)
         }
     }
 

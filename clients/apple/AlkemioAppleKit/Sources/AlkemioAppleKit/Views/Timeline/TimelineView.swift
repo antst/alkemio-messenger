@@ -322,6 +322,7 @@ public struct TimelineView: View {
             isLoadingHistory: store.isLoadingHistory,
             unreadDividerBeforeEventId: store.unreadDividerBeforeEventId,
             scrollToMessageId: store.scrollToMessageId,
+            scrollToMessageNonce: store.scrollToMessageNonce,
             scrollToBottomTrigger: scrollToBottomTrigger,
             pinnedSearchMessageId: store.pinnedSearchMessageId,
             onLoadOlderHistory: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch in
