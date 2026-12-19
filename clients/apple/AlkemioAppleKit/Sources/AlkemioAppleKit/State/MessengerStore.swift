@@ -5156,7 +5156,7 @@ public final class MessengerStore {
 
     /// Parses `https://matrix.to/#/...` and `matrix:` URIs targeting Alkemio canonical UUID
     /// actors (`@<uuid>:<server>`) or rooms (`!<uuid>:<server>`, optionally with `/$<event_uuid>`).
-    public static func parseMatrixLink(_ url: URL) -> MatrixLinkTarget? {
+    public nonisolated static func parseMatrixLink(_ url: URL) -> MatrixLinkTarget? {
         let scheme = url.scheme?.lowercased()
         if scheme == "https" || scheme == "http" {
             guard url.host?.lowercased() == "matrix.to" else { return nil }
@@ -5204,7 +5204,7 @@ public final class MessengerStore {
         return nil
     }
 
-    private static func extractCanonicalMatrixUUID(from raw: String, sigil: Character) -> String? {
+    private nonisolated static func extractCanonicalMatrixUUID(from raw: String, sigil: Character) -> String? {
         guard raw.first == sigil else { return nil }
         let body = raw.dropFirst()
         let localpart: Substring

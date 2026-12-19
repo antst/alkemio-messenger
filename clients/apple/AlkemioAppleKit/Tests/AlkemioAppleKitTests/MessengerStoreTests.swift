@@ -10457,6 +10457,48 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.threadComposerText, "Hi @Polina Boneva ")
         await store.sendThreadReply()
         XCTAssertEqual(mockClient.sentMentions.last?.userIds, ["actor-polina"])
+
+        // 4. Matrix mention links (`https://matrix.to/#/@...`) must be excluded from URL link
+        // previews and external-browser link menus so real links later in the message still unfurl.
+        let mentionWithLink = FfiTimelineItem(
+            id: "evt-mention-link",
+            matrixEventId: "$evt-mention-link",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 2_000,
+            bodyPlain: "Hey @Polina Boneva check https://alkem.io",
+            bodyHtml: "<a href=\"https://matrix.to/#/@512a4d1b-0000-4000-8000-000000000001:alkem.io\">@Polina Boneva</a> check <a href=\"https://alkem.io\">https://alkem.io</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Hey "),
+                    .link(
+                        label: "@Polina Boneva",
+                        url: "https://matrix.to/#/@512a4d1b-0000-4000-8000-000000000001:alkem.io"
+                    ),
+                    .text(text: " check "),
+                    .link(label: "https://alkem.io", url: "https://alkem.io"),
+                ])
+            ],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        XCTAssertEqual(
+            mentionWithLink.firstPreviewableURL,
+            "https://alkem.io",
+            "Matrix mention links must not be treated as previewable HTTP URLs or eclipse real links"
+        )
+        XCTAssertEqual(mentionWithLink.extractedHttpURLs, ["https://alkem.io"])
+
         await store.signOut()
     }
 }

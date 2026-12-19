@@ -75,7 +75,8 @@ public extension FfiTimelineItem {
               let scheme = url.scheme?.lowercased(),
               (scheme == "https" || scheme == "http"),
               let host = url.host,
-              !host.isEmpty
+              !host.isEmpty,
+              MessengerStore.parseMatrixLink(url) == nil
         else {
             return false
         }
