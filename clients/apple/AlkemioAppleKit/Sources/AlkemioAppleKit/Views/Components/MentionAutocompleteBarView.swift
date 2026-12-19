@@ -840,7 +840,6 @@ public enum MentionParser {
         var searchCursor = 0
         var mentionedActorLinksByKey: [String: [(actorId: String, url: String, token: String, location: Int, isMarkdownSyntax: Bool)]] = [:]
         var mentionedActorKeyOrder: [String] = []
-        var pendingMarkdownLinks: [(mdRange: Range<Int>, actorId: String?, trimmedUrl: String)] = []
 
         func isClaimed(_ range: Range<Int>) -> Bool {
             for pos in range where claimed[pos] {
@@ -1320,7 +1319,29 @@ public enum MentionParser {
                     }
 
                     if let mdRange = markdownLinkRange(wrapping: range, url: urlString) {
-                        pendingMarkdownLinks.append((mdRange: mdRange, actorId: mentionedActorId, trimmedUrl: trimmedUrl))
+                        if let actorId = mentionedActorId {
+                            let key = actorId.lowercased()
+                            if mentionedActorLinksByKey[key] == nil {
+                                mentionedActorKeyOrder.append(key)
+                            }
+                            mentionedActorLinksByKey[key, default: []].append(
+                                (
+                                    actorId: actorId,
+                                    url: trimmedUrl,
+                                    token: String(chars[mdRange]),
+                                    location: mdRange.lowerBound,
+                                    isMarkdownSyntax: true
+                                )
+                            )
+                        } else {
+                            selections.append(
+                                SelectedMention(
+                                    target: .literal,
+                                    token: String(chars[mdRange]),
+                                    location: mdRange.lowerBound
+                                )
+                            )
+                        }
                         excludeFromRoom(mdRange)
                         claim(mdRange)
                         searchCursor = mdRange.upperBound
@@ -1387,64 +1408,6 @@ public enum MentionParser {
                 }
             case .codeBlock(_, let code):
                 advanceCursor(past: code, excludeFromRoomMention: true)
-            }
-        }
-
-        // Batch-validate syntactically wrapped `[label](url)` matches via Rust `checkMarkdownLinkRanges`
-        // so live Markdown links (`See [Docs](...)`) stay `.literal` / `isMarkdownSyntax: true` while
-        // non-live links inside bold/styled spans (`**[Docs](https://example.com/docs)**`) emit
-        // `.preservedLink` / `isMarkdownSyntax: false` and preserve their clickable anchor on edit.
-        if !pendingMarkdownLinks.isEmpty {
-            var utf8Offsets: [UInt32] = []
-            utf8Offsets.reserveCapacity(chars.count + 1)
-            var runningBytes: UInt32 = 0
-            for ch in chars {
-                utf8Offsets.append(runningBytes)
-                runningBytes += UInt32(ch.utf8.count)
-            }
-            utf8Offsets.append(runningBytes)
-
-            let pendingByteRanges = pendingMarkdownLinks.map { entry in
-                FfiByteRange(
-                    startUtf8: utf8Offsets[entry.mdRange.lowerBound],
-                    endUtf8: utf8Offsets[entry.mdRange.upperBound]
-                )
-            }
-            let liveFlags = checkMarkdownLinkRanges(plain: item.bodyPlain, ranges: pendingByteRanges)
-            for (idx, entry) in pendingMarkdownLinks.enumerated() {
-                let isLive = idx < liveFlags.count && liveFlags[idx]
-                let token = String(chars[entry.mdRange])
-                if let actorId = entry.actorId {
-                    let key = actorId.lowercased()
-                    if mentionedActorLinksByKey[key] == nil {
-                        mentionedActorKeyOrder.append(key)
-                    }
-                    mentionedActorLinksByKey[key, default: []].append(
-                        (
-                            actorId: actorId,
-                            url: entry.trimmedUrl,
-                            token: token,
-                            location: entry.mdRange.lowerBound,
-                            isMarkdownSyntax: isLive
-                        )
-                    )
-                } else {
-                    let target: SelectedMention.Target
-                    if isLive {
-                        target = .literal
-                    } else {
-                        target = isSafeLinkURL(entry.trimmedUrl)
-                            ? .preservedLink(url: entry.trimmedUrl)
-                            : .literal
-                    }
-                    selections.append(
-                        SelectedMention(
-                            target: target,
-                            token: token,
-                            location: entry.mdRange.lowerBound
-                        )
-                    )
-                }
             }
         }
 

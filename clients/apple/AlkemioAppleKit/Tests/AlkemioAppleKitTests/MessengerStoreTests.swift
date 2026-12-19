@@ -11710,13 +11710,38 @@ final class MessengerStoreTests: XCTestCase {
             selections: boldWrappedMdSels,
             allowRoomMention: false
         )
+        XCTAssertEqual(
+            boldWrappedMdExtract.userIds,
+            [alex2Id],
+            "Rust natively parses [Alex](...) inside **...**, so checkMarkdownLinkRanges keeps alex2Id"
+        )
+        let codeWrappedMdPlain = "See `[Alex](\(profileURL))`"
+        let codeWrappedMdSels = MentionParser.reconcileSelections(
+            MentionParser.reconcileSelections(
+                loneMdSels,
+                from: loneMdPlain,
+                to: "See `[Alex](\(profileURL))",
+                edit: TextEditRange(replacedRange: 4..<4, replacementLength: 1)
+            ),
+            from: "See `[Alex](\(profileURL))",
+            to: codeWrappedMdPlain,
+            edit: TextEditRange(replacedRange: (loneMdPlain.count + 1)..<(loneMdPlain.count + 1), replacementLength: 1)
+        )
+        let codeWrappedMdExtract = MentionParser.extractMentions(
+            in: codeWrappedMdPlain,
+            members: [alex2],
+            selections: codeWrappedMdSels,
+            allowRoomMention: false
+        )
         XCTAssertTrue(
-            boldWrappedMdExtract.userIds.isEmpty,
-            "Wrapping [Alex](...) in **...** makes it literal bold text, so checkMarkdownLinkRanges must drop alex2Id"
+            codeWrappedMdExtract.userIds.isEmpty,
+            "Wrapping [Alex](...) in backticks makes it inline code, so checkMarkdownLinkRanges must drop alex2Id"
         )
 
-        // Round 13 #1: Unique room member `Alex` with `**[@Alex](matrix.to…)**` must claim its
-        // Markdown-syntax span even when ineligible so hand-typed fallback cannot re-add `alex2Id`!
+        // Round 13 #1 + Round 28: Unique room member `Alex` with `**[@Alex](matrix.to…)**` is a
+        // live bold mention, while wrapping in inline code `` `[@Alex](matrix.to…)` `` or spoiler
+        // `||[@Alex](matrix.to…)||` fails `checkMarkdownLinkRanges` and claims its span so
+        // hand-typed fallback cannot re-add `alex2Id`!
         let boldWrappedAtMdPlain = "See **[@Alex](\(profileURL))**"
         let loneAtMdPlain = "See [@Alex](\(profileURL))"
         let loneAtMdItem = FfiTimelineItem(
@@ -11765,9 +11790,54 @@ final class MessengerStoreTests: XCTestCase {
             selections: boldWrappedAtMdSels,
             allowRoomMention: false
         )
+        XCTAssertEqual(
+            boldWrappedAtMdExtract.userIds,
+            [alex2Id],
+            "Bold **[@Alex](...)** is natively parsed by Rust, preserving alex2Id"
+        )
+        let codeWrappedAtMdPlain = "See `[@Alex](\(profileURL))`"
+        let codeWrappedAtMdSels = MentionParser.reconcileSelections(
+            MentionParser.reconcileSelections(
+                loneAtMdSels,
+                from: loneAtMdPlain,
+                to: "See `[@Alex](\(profileURL))",
+                edit: TextEditRange(replacedRange: 4..<4, replacementLength: 1)
+            ),
+            from: "See `[@Alex](\(profileURL))",
+            to: codeWrappedAtMdPlain,
+            edit: TextEditRange(replacedRange: (loneAtMdPlain.count + 1)..<(loneAtMdPlain.count + 1), replacementLength: 1)
+        )
+        let codeWrappedAtMdExtract = MentionParser.extractMentions(
+            in: codeWrappedAtMdPlain,
+            members: [alex2],
+            selections: codeWrappedAtMdSels,
+            allowRoomMention: false
+        )
         XCTAssertTrue(
-            boldWrappedAtMdExtract.userIds.isEmpty && boldWrappedAtMdExtract.mentionSpans.isEmpty,
-            "Ineligible **[@Alex](...)** must claim its span so hand-typed fallback cannot re-mention unique member Alex"
+            codeWrappedAtMdExtract.userIds.isEmpty && codeWrappedAtMdExtract.mentionSpans.isEmpty,
+            "Ineligible `[@Alex](...)` must claim its span so hand-typed fallback cannot re-mention unique member Alex"
+        )
+        let spoilerWrappedAtMdPlain = "See ||[@Alex](\(profileURL))||"
+        let spoilerWrappedAtMdSels = MentionParser.reconcileSelections(
+            MentionParser.reconcileSelections(
+                loneAtMdSels,
+                from: loneAtMdPlain,
+                to: "See ||[@Alex](\(profileURL))",
+                edit: TextEditRange(replacedRange: 4..<4, replacementLength: 2)
+            ),
+            from: "See ||[@Alex](\(profileURL))",
+            to: spoilerWrappedAtMdPlain,
+            edit: TextEditRange(replacedRange: (loneAtMdPlain.count + 2)..<(loneAtMdPlain.count + 2), replacementLength: 2)
+        )
+        let spoilerWrappedAtMdExtract = MentionParser.extractMentions(
+            in: spoilerWrappedAtMdPlain,
+            members: [alex2],
+            selections: spoilerWrappedAtMdSels,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            spoilerWrappedAtMdExtract.userIds.isEmpty && spoilerWrappedAtMdExtract.mentionSpans.isEmpty,
+            "Ineligible ||[@Alex](...)|| must claim its span so hand-typed fallback cannot re-mention unique member Alex"
         )
 
         // Round 13 #2: Adjacent distinct anchors `[.link("Read", url), .styledLink("this", url, bold: true)]`
@@ -13112,11 +13182,11 @@ final class MessengerStoreTests: XCTestCase {
             "Semicolon-separated quoted URLs must preserve both links across an unrelated edit"
         )
 
-        // Round 27 #2: Bold-wrapped Markdown link syntax (`**[Docs](https://example.com/docs)**`
-        // with `bodyHtml = "<strong><a href=\"https://example.com/docs\">Docs</a></strong>"`)
-        // is NOT live Markdown in Rust (`checkMarkdownLinkRanges == [false]`), so `reconstructSelections`
-        // must emit `.preservedLink` (preserving the clickable link on unrelated edit) and drop
-        // `preservedLinks` if the user unwraps `**...**` so Rust parses the live Markdown link cleanly.
+        // Round 28 #1 & #2: Rust natively parses `[label](url)` inside `**...**`, so
+        // `**[Docs](https://example.com/docs)**` reconstructs as `.literal` (keeping `preservedLinks == []`
+        // so Rust renders exact `<strong><a href="https://example.com/docs">Docs</a></strong>!` with no
+        // raw brackets/URL exposed!), and `**[@Alex](matrix.to…)**` stays `isMarkdownSyntax: true` BOTH
+        // while bold and after removing `**...**`.
         let boldMdLinkUrl = "https://example.com/docs"
         let boldMdLinkPlain = "**[Docs](\(boldMdLinkUrl))**"
         let boldMdLinkItem = FfiTimelineItem(
@@ -13145,8 +13215,8 @@ final class MessengerStoreTests: XCTestCase {
         let boldMdLinkSels = MentionParser.reconstructSelections(from: boldMdLinkItem)
         XCTAssertEqual(
             boldMdLinkSels,
-            [SelectedMention(target: .preservedLink(url: boldMdLinkUrl), token: "[Docs](\(boldMdLinkUrl))", location: 2)],
-            "Non-live **[Docs](https://example.com/docs)** must reconstruct as .preservedLink"
+            [SelectedMention(target: .literal, token: "[Docs](\(boldMdLinkUrl))", location: 2)],
+            "**[Docs](https://example.com/docs)** must reconstruct as .literal so Rust parses it natively"
         )
         let boldMdLinkEditedSels = MentionParser.reconcileSelections(
             boldMdLinkSels,
@@ -13162,31 +13232,113 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertEqual(
             boldMdLinkEditedExtract.preservedLinks,
-            [FfiLinkSpan(startUtf8: 2, endUtf8: 34, url: boldMdLinkUrl)],
-            "Unrelated edit on **[Docs](https://example.com/docs)** must keep preservedLink intact"
+            [],
+            "Unrelated edit on **[Docs](https://example.com/docs)**! must keep preservedLinks empty so Rust renders exact <strong><a>Docs</a></strong>!"
         )
-        let boldMdLinkUnwrappedStep1 = MentionParser.reconcileSelections(
-            boldMdLinkSels,
-            from: boldMdLinkPlain,
-            to: "[Docs](\(boldMdLinkUrl))**",
+        XCTAssertEqual(
+            checkMarkdownLinkRanges(
+                plain: "\(boldMdLinkPlain)!",
+                ranges: [FfiByteRange(startUtf8: 2, endUtf8: 34)]
+            ),
+            [true],
+            "Rust checkMarkdownLinkRanges must treat [Docs](https://example.com/docs) inside **...** as a live Markdown link"
+        )
+
+        // Round 28 #2: `**[@Alex](matrix.to…)**` (`mentionedUserIds = [alex2Id]`): removing `**`
+        // keeps `userIds == [alex2Id]` cleanly without losing the mention!
+        let boldAtMdPlain = "**[@Alex](\(profileURL))**"
+        let boldAtMdItem = FfiTimelineItem(
+            id: "evt-edit-bold-at-md-mention",
+            matrixEventId: "$evt-edit-bold-at-md-mention",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_720,
+            bodyPlain: boldAtMdPlain,
+            bodyHtml: "<strong><a href=\"\(profileURL)\">@Alex</a></strong>",
+            richBlocks: [],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let boldAtMdSels = MentionParser.reconstructSelections(from: boldAtMdItem)
+        let unwrappedAtMdStep1 = MentionParser.reconcileSelections(
+            boldAtMdSels,
+            from: boldAtMdPlain,
+            to: "[@Alex](\(profileURL))**",
             edit: TextEditRange(replacedRange: 0..<2, replacementLength: 0)
         )
-        let boldMdLinkUnwrappedStep2 = MentionParser.reconcileSelections(
-            boldMdLinkUnwrappedStep1,
-            from: "[Docs](\(boldMdLinkUrl))**",
-            to: "[Docs](\(boldMdLinkUrl))",
-            edit: TextEditRange(replacedRange: 32..<34, replacementLength: 0)
+        let unwrappedAtMdStep2 = MentionParser.reconcileSelections(
+            unwrappedAtMdStep1,
+            from: "[@Alex](\(profileURL))**",
+            to: "[@Alex](\(profileURL))",
+            edit: TextEditRange(replacedRange: (boldAtMdPlain.count - 4)..<(boldAtMdPlain.count - 2), replacementLength: 0)
         )
-        let boldMdLinkUnwrappedExtract = MentionParser.extractMentions(
-            in: "[Docs](\(boldMdLinkUrl))",
-            members: [],
-            selections: boldMdLinkUnwrappedStep2,
+        let unwrappedAtMdExtract = MentionParser.extractMentions(
+            in: "[@Alex](\(profileURL))",
+            members: [alex1, alex2],
+            selections: unwrappedAtMdStep2,
             allowRoomMention: false
         )
         XCTAssertEqual(
-            boldMdLinkUnwrappedExtract.preservedLinks,
-            [],
-            "Unwrapping **...** around [Docs](https://example.com/docs) must drop preservedLink so Rust parses the live Markdown link"
+            unwrappedAtMdExtract.userIds,
+            [alex2Id],
+            "Removing ** around **[@Alex](matrix.to…)** must preserve alex2Id in userIds"
+        )
+
+        // Round 28 #3: `'(https://example.com/docs)'` preserves clean `https://example.com/docs`
+        // without trailing `)'`.
+        let parenQuotedUrl = "https://example.com/docs"
+        let parenQuotedPlain = "'(\(parenQuotedUrl))'"
+        let parenQuotedItem = FfiTimelineItem(
+            id: "evt-edit-paren-quoted-url",
+            matrixEventId: "$evt-edit-paren-quoted-url",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_721,
+            bodyPlain: parenQuotedPlain,
+            bodyHtml: "'(<a href=\"\(parenQuotedUrl)\">\(parenQuotedUrl)</a>)'",
+            richBlocks: [],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let parenQuotedSels = MentionParser.reconstructSelections(from: parenQuotedItem)
+        let parenQuotedEditedSels = MentionParser.reconcileSelections(
+            parenQuotedSels,
+            from: parenQuotedPlain,
+            to: "\(parenQuotedPlain)!",
+            edit: TextEditRange(replacedRange: parenQuotedPlain.count..<parenQuotedPlain.count, replacementLength: 1)
+        )
+        let parenQuotedExtract = MentionParser.extractMentions(
+            in: "\(parenQuotedPlain)!",
+            members: [],
+            selections: parenQuotedEditedSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            parenQuotedExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 2, endUtf8: 26, url: parenQuotedUrl)],
+            "'(https://example.com/docs)' must preserve clean https://example.com/docs without trailing )'"
         )
 
         // Round 27 #1: Unquoted `"https://example.com/?q=o';https://other.example/path"` must
