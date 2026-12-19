@@ -602,11 +602,41 @@ public enum AttachmentFileActions {
     }
 
     /// Sweeps all staged attachment copies for a single `MessengerStore` instance on session
-    /// teardown / sign-out so no sensitive files linger across accounts or sessions without
+    /// teardown / sign-out / quit so no sensitive files linger across accounts or sessions without
     /// touching other running client instances.
     public static func cleanupStagedOpenFiles(scopeId: String) {
         try? FileManager.default.removeItem(at: stagedOpenRootDirectory(scopeId: scopeId))
         try? FileManager.default.removeItem(at: ephemeralOpenRootDirectory(scopeId: scopeId))
+    }
+
+    /// Sweeps orphaned `alkemio-open-pid<pid>-*` and `alkemio-open-ephemeral-pid<pid>-*` staging
+    /// directories left behind by crashed/killed processes whose PID is no longer running
+    /// (`kill(pid, 0) != 0 && errno == ESRCH`), never touching live peer processes.
+    public static func cleanupOrphanedDeadProcessStagingDirs(
+        in baseDirectory: URL = FileManager.default.temporaryDirectory,
+        isProcessAlive: (pid_t) -> Bool = { pid in
+            kill(pid, 0) == 0 || errno != ESRCH
+        }
+    ) {
+        let fm = FileManager()
+        guard let entries = try? fm.contentsOfDirectory(
+            at: baseDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let prefixes = ["alkemio-open-pid", "alkemio-open-ephemeral-pid"]
+        for entry in entries {
+            let name = entry.lastPathComponent
+            guard let prefix = prefixes.first(where: { name.hasPrefix($0) }) else { continue }
+            let remainder = name.dropFirst(prefix.count)
+            guard let dashIdx = remainder.firstIndex(of: "-"),
+                  let pid = pid_t(remainder[..<dashIdx]),
+                  pid > 0
+            else { continue }
+            if !isProcessAlive(pid) {
+                try? fm.removeItem(at: entry)
+            }
+        }
     }
 
     private static func copyReadOnly(from cachedURL: URL, to dest: URL, in dir: URL) throws {
@@ -629,9 +659,10 @@ public enum AttachmentFileActions {
     ///
     /// When `contentKey` is provided (e.g. `mxcUri` for macOS open), stages into a deterministic
     /// per-content-key subdirectory under `stagedOpenRootDirectory(scopeId:)` and reuses an
-    /// existing regular file ONLY when its bytes match `cachedURL` (`contentsEqual`). If the
-    /// staged file was modified externally, preserves the user's edited file untouched and stages
-    /// the original into a fresh non-colliding sibling directory.
+    /// existing regular file (at `<hash>/<safeName>` or any `<hash>-*/<safeName>` fallback) ONLY
+    /// when its bytes match `cachedURL` (`contentsEqual`). If the deterministic copy was modified
+    /// externally and no matching fallback exists yet, preserves the edited file untouched and
+    /// stages the original into a fresh non-colliding sibling directory.
     public static func stageOpenableCopy(
         cachedURL: URL,
         filename: String?,
@@ -655,8 +686,30 @@ public enum AttachmentFileActions {
                 {
                     return dest
                 }
-                // External modification or non-regular entry at deterministic path: preserve it
-                // untouched and stage the original bytes into a fresh non-colliding directory.
+                // Check existing `<hash>-*` fallback directories before allocating a new UUID dir.
+                let fallbackPrefix = "\(hex)-"
+                if let siblings = try? fm.contentsOfDirectory(
+                    at: root,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for sibling in siblings
+                        where sibling.lastPathComponent.hasPrefix(fallbackPrefix)
+                    {
+                        let candidate = root
+                            .appendingPathComponent(sibling.lastPathComponent, isDirectory: true)
+                            .appendingPathComponent(safeName)
+                        if fm.fileExists(atPath: candidate.path),
+                           let candAttrs = try? fm.attributesOfItem(atPath: candidate.path),
+                           (candAttrs[.type] as? FileAttributeType) == .typeRegular,
+                           fm.contentsEqual(atPath: candidate.path, andPath: cachedURL.path)
+                        {
+                            return candidate
+                        }
+                    }
+                }
+                // External modification or non-regular entry at deterministic path with no matching
+                // fallback yet: preserve it untouched and stage original bytes into a fresh dir.
                 let fallbackDir = root.appendingPathComponent("\(hex)-\(UUID().uuidString)", isDirectory: true)
                 try fm.createDirectory(at: fallbackDir, withIntermediateDirectories: true)
                 let fallbackDest = fallbackDir.appendingPathComponent(safeName)

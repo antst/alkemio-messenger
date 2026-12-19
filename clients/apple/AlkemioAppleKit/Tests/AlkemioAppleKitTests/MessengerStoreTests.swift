@@ -13677,8 +13677,25 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: openURL1), Data("MOD-TEST-CONTENT".utf8), "Same-size external modification must not be overwritten")
         XCTAssertEqual(try Data(contentsOf: openURLSameSizeFallback), Data("PDF-TEST-CONTENT".utf8), "Fallback copy must hold original bytes")
 
-        // Different-size external modification: must also be preserved untouched.
+        // Round 41 #1: A 3rd open after modifying the first copy must reuse the untouched fallback
+        // copy instead of allocating yet another UUID directory.
+        let openURLThirdOpen = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: "Quarterly Spec.pdf",
+            mimeType: "application/pdf",
+            contentKey: "mxc://alkem.io/r40-spec",
+            scopeId: scopeA
+        )
+        XCTAssertEqual(
+            openURLThirdOpen,
+            openURLSameSizeFallback,
+            "Reopening after modifying the primary staged copy must reuse the untouched fallback copy"
+        )
+
+        // Different-size external modification on BOTH primary and fallback: must preserve both.
         try Data("USER-EDITED-LONGER-CONTENT".utf8).write(to: openURL1)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: openURLSameSizeFallback.path)
+        try Data("FALLBACK-EDITED".utf8).write(to: openURLSameSizeFallback)
         let openURLDiffSizeFallback = try AttachmentFileActions.stageOpenableCopy(
             cachedURL: sampleSource,
             filename: "Quarterly Spec.pdf",
@@ -13687,6 +13704,7 @@ final class MessengerStoreTests: XCTestCase {
             scopeId: scopeA
         )
         XCTAssertNotEqual(openURLDiffSizeFallback, openURL1)
+        XCTAssertNotEqual(openURLDiffSizeFallback, openURLSameSizeFallback)
         XCTAssertEqual(try Data(contentsOf: openURL1), Data("USER-EDITED-LONGER-CONTENT".utf8), "Different-size external modification must be preserved")
         XCTAssertEqual(try Data(contentsOf: openURLDiffSizeFallback), Data("PDF-TEST-CONTENT".utf8))
 
@@ -13718,6 +13736,24 @@ final class MessengerStoreTests: XCTestCase {
             FileManager.default.fileExists(atPath: openURLScopeB.path),
             "Tearing down scopeA must NOT delete scopeB's staged files"
         )
+
+        // Round 41 #2b: Dead-PID staging directory sweep removes dead-process directories while
+        // leaving live-process directories untouched.
+        let pidSweepBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-pid-sweep-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: pidSweepBase, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: pidSweepBase) }
+        let livePid = ProcessInfo.processInfo.processIdentifier
+        let deadDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999991-dead", isDirectory: true)
+        let liveDir = pidSweepBase.appendingPathComponent("alkemio-open-pid\(livePid)-live", isDirectory: true)
+        try FileManager.default.createDirectory(at: deadDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: liveDir, withIntermediateDirectories: true)
+        AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs(
+            in: pidSweepBase,
+            isProcessAlive: { $0 == livePid }
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: deadDir.path), "Dead-PID staging dir must be swept")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: liveDir.path), "Live-PID staging dir must be untouched")
         #endif
 
         // Round 40 #3: Transient failure of unfiltered non-archived cache read under a narrowed
@@ -13774,23 +13810,55 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(badgeStore.dockBadgeLabel, "3")
         XCTAssertTrue(emittedNotifications.isEmpty, "Initial baseline priming must not fire notifications")
 
-        // Narrow to `.direct` while unfiltered non-archived read transiently fails.
+        // Narrow to `.direct` while BOTH unfiltered reads transiently fail: Dock badge must not
+        // undercount and recovery must not fire duplicate notifications.
         badgeMock.cachedConversationsUnfilteredNonArchivedError = FfiError.Storage(message: "transient busy")
+        badgeMock.cachedConversationsIncludeArchivedError = FfiError.Storage(message: "transient busy")
         badgeStore.selectFilter(.direct)
         XCTAssertEqual(
             badgeStore.dockBadgeLabel,
             "3",
-            "Dock badge must not undercount when unfiltered non-archived cache read fails under .direct filter"
+            "Dock badge must not undercount when both unfiltered cache reads fail under .direct filter"
         )
 
-        // Recover unfiltered read with the exact same unread group: must NOT fire a duplicate notification.
+        // Recover unfiltered reads with the exact same unread group: must NOT fire a duplicate notification.
         badgeMock.cachedConversationsUnfilteredNonArchivedError = nil
+        badgeMock.cachedConversationsIncludeArchivedError = nil
         badgeStore.selectFilter(.all)
         XCTAssertEqual(badgeStore.dockBadgeLabel, "3")
         XCTAssertTrue(
             emittedNotifications.isEmpty,
             "Recovering from a transient unfiltered cache read failure must NOT fire duplicate notifications for already-seen unread rooms"
         )
+
+        // Round 41 #3: When `includeArchived: false` fails BUT `includeArchived: true` succeeds
+        // with a newly archived room, `allNonArchivedRooms` must be derived from `allJoined` so
+        // the Dock badge drops stale unread counts immediately.
+        badgeMock.rooms[0].isArchived = true
+        badgeMock.cachedConversationsUnfilteredNonArchivedError = FfiError.Storage(message: "transient busy")
+        badgeStore.selectFilter(.direct)
+        XCTAssertNil(
+            badgeStore.dockBadgeLabel,
+            "When includeArchived:false fails but includeArchived:true succeeds, allNonArchivedRooms must derive from allJoined and drop newly archived unreads"
+        )
+        badgeMock.cachedConversationsUnfilteredNonArchivedError = nil
+
+        // Round 41 #2a: Normal quit (`shutdown()`) cleans up its own staging scope.
+        #if os(macOS)
+        let quitStagedURL = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: "QuitCleanup.pdf",
+            mimeType: "application/pdf",
+            contentKey: "mxc://alkem.io/quit-cleanup",
+            scopeId: badgeStore.stagingScopeId
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: quitStagedURL.path))
+        try await badgeStore.shutdown()
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: quitStagedURL.path),
+            "Graceful shutdown() must sweep the store's staged open files"
+        )
+        #endif
 
         // Failed logout preserves the saved room (teardown did not commit).
         restoreMock.logoutError = FfiError.Storage(message: "keychain locked")

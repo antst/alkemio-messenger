@@ -504,9 +504,9 @@ public final class MessengerStore {
             ?? threadItems.first(where: { $0.id == rootId })
     }
 
-    /// Unique per-instance scope identifier for temporary staged attachment copies so tearing down
-    /// one running `MessengerStore` never deletes another running client's staged/exporting files.
-    public let stagingScopeId: String = UUID().uuidString
+    /// Unique per-instance scope identifier for temporary staged attachment copies (PID-prefixed
+    /// so dead-process crash leftovers can be swept without touching live peer instances).
+    public let stagingScopeId: String = "pid\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
     /// Invoked whenever the user selects a conversation (or signs out, passing `nil`), keyed by
     /// `connectionConfig.homeserverURL`, so the host app can reopen the last selected chat on launch.
     public var onSelectedRoomChanged: ((String?, String) -> Void)?
@@ -632,7 +632,15 @@ public final class MessengerStore {
 
     /// Attempts to restore an existing Keychain session once on app launch and start Sliding Sync.
     /// No-op if already bootstrapped, already signed in, or another auth transition is in progress.
+    private static var didSweepOrphanedStagingDirsOnLaunch = false
+
     public func bootstrap() async {
+        if !Self.didSweepOrphanedStagingDirsOnLaunch {
+            Self.didSweepOrphanedStagingDirsOnLaunch = true
+            Task.detached(priority: .utility) {
+                AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs()
+            }
+        }
         guard !hasBootstrapped, sessionState == .signedOut, !isAuthenticating else { return }
         hasBootstrapped = true
         authTransitionEpoch &+= 1
@@ -1092,6 +1100,7 @@ public final class MessengerStore {
         flushPendingDraftNow()
         flushAllPendingThreadDraftsNow()
         try await client?.shutdown(timeoutMs: timeoutMs)
+        AttachmentFileActions.cleanupStagedOpenFiles(scopeId: stagingScopeId)
     }
 
     /// Explicit forced terminal shutdown ("Quit Anyway"): never waits on stalled network
@@ -1100,6 +1109,7 @@ public final class MessengerStore {
         flushPendingDraftNow()
         flushAllPendingThreadDraftsNow()
         await client?.forceShutdown()
+        AttachmentFileActions.cleanupStagedOpenFiles(scopeId: stagingScopeId)
     }
 
     /// Coordinates macOS deferred termination (`NSApplication.TerminateReply.terminateLater`).
@@ -1165,6 +1175,9 @@ public final class MessengerStore {
         publishDockBadgeIfChanged()
         onClearAllNotifications?()
         AttachmentFileActions.cleanupStagedOpenFiles(scopeId: stagingScopeId)
+        Task.detached(priority: .utility) {
+            AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs()
+        }
         onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)
         pendingInitialRoomRestore = nil
         selectedRoomId = nil
@@ -1414,6 +1427,11 @@ public final class MessengerStore {
                 includeArchived: showArchivedRooms
             ).map(sanitizingInFlightMainDraft)
             rooms = loaded
+            let joinedAll = try? client.cachedConversations(
+                filter: .all,
+                includeArchived: true
+            ).map(sanitizingInFlightMainDraft)
+
             let didLoadAllNonArchived: Bool
             if selectedFilter == .all && !showArchivedRooms {
                 allNonArchivedRooms = loaded
@@ -1424,8 +1442,14 @@ public final class MessengerStore {
             ).map(sanitizingInFlightMainDraft) {
                 allNonArchivedRooms = unfilteredNonArchived
                 didLoadAllNonArchived = true
+            } else if let joinedAll {
+                // `includeArchived: false` failed, but `includeArchived: true` succeeded:
+                // derive the authoritative non-archived list directly from `joinedAll` so
+                // newly archived or departed rooms never leave stale summaries behind.
+                allNonArchivedRooms = joinedAll.filter { !$0.isArchived }
+                didLoadAllNonArchived = true
             } else {
-                // Unfiltered non-archived read failed under a narrowed filter or archive view:
+                // Both unfiltered cache reads failed under a narrowed filter or archive view:
                 // preserve previously known non-archived rooms and update matching non-archived
                 // entries from `loaded` in-place so the Dock badge never undercounts and
                 // notification snapshots are never pruned.
@@ -1446,10 +1470,8 @@ public final class MessengerStore {
                 allNonArchivedRooms = mergedOrder
                 didLoadAllNonArchived = false
             }
-            if let joinedAll = try? client.cachedConversations(
-                filter: .all,
-                includeArchived: true
-            ).map(sanitizingInFlightMainDraft) {
+
+            if let joinedAll {
                 let nextJoinedById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
                 reconcileJoinedRoomsSnapshot(nextJoinedById, authoritative: true)
             } else {
