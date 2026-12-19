@@ -2197,21 +2197,29 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             }
             if c == '\'' {
                 let after_quote = &after[idx + 1..];
-                let next_ch = after_quote.chars().next();
-                let is_closing_quote = match next_ch {
+                let is_hard_delim = |ch: char| {
+                    ch.is_whitespace()
+                        || ch.is_control()
+                        || matches!(ch, '<' | '>' | '"' | ')' | ']')
+                };
+                let is_closing_quote = match after_quote.chars().next() {
                     None => true,
-                    Some('.') => after_quote[1..]
-                        .chars()
-                        .next()
-                        .is_none_or(|c2| !c2.is_ascii_alphanumeric()),
-                    Some(n) => {
-                        n.is_whitespace()
-                            || n.is_control()
-                            || matches!(
-                                n,
-                                '<' | '>' | '"' | ',' | ';' | '!' | '?' | ':' | ')' | ']'
-                            )
+                    Some(n) if is_hard_delim(n) => true,
+                    Some(n) if matches!(n, '.' | ',' | ';' | ':' | '!' | '?') => {
+                        let rest = &after_quote[1..];
+                        let followed_by_hard_delim = rest.chars().next().is_none_or(is_hard_delim);
+                        let comma_target = rest.strip_prefix('\'').unwrap_or(rest);
+                        let comma_before_url = n == ','
+                            && ((comma_target.len() > 8
+                                && comma_target.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+                                || (comma_target.len() > 7
+                                    && (comma_target.as_bytes()[..7]
+                                        .eq_ignore_ascii_case(b"http://")
+                                        || comma_target.as_bytes()[..7]
+                                            .eq_ignore_ascii_case(b"mailto:"))));
+                        followed_by_hard_delim || comma_before_url
                     }
+                    Some(_) => false,
                 };
                 if is_closing_quote {
                     raw_end = idx;
@@ -4806,7 +4814,7 @@ mod tests {
                 ],
             }]
         );
-        // Apostrophe followed by `.pdf` inside single-quoted URL MUST NOT truncate at `'`.
+        // Apostrophe followed by `.pdf` or `;v=2` path parameter MUST NOT truncate at `'`.
         let quoted_ext_pdf = "'https://example.com/parents'.pdf'";
         let qep_s = quoted_ext_pdf.find("https://").unwrap();
         let qep_stale_e = qep_s + "https://example.com/parents'".len();
@@ -4817,6 +4825,40 @@ mod tests {
                 &[(qep_s, qep_stale_e), (qep_s, qep_full_e)]
             ),
             vec![false, true]
+        );
+        let semi_param = "https://example.com/name';v=2";
+        let sp_stale_e = "https://example.com/name'".len();
+        assert_eq!(
+            check_markdown_prose_ranges(semi_param, &[(0, sp_stale_e), (0, semi_param.len())]),
+            vec![false, true]
+        );
+        let query_after_quote = "https://example.com/name'?a=1";
+        assert_eq!(
+            check_markdown_prose_ranges(
+                query_after_quote,
+                &[(0, sp_stale_e), (0, query_after_quote.len())]
+            ),
+            vec![false, true]
+        );
+        let comma_quoted_pair = "'https://example.com/a','https://example.com/b'";
+        let cqp_blocks = parse_message_blocks_for_edit(comma_quoted_pair, None);
+        assert_eq!(
+            cqp_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("'".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/a".into(),
+                        url: "https://example.com/a".into(),
+                    },
+                    InlineSpan::Text("','".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/b".into(),
+                        url: "https://example.com/b".into(),
+                    },
+                    InlineSpan::Text("'".into()),
+                ],
+            }]
         );
 
         // Bare URLs immediately after non-ASCII / CJK text (`参照https://example.com/docs`)
