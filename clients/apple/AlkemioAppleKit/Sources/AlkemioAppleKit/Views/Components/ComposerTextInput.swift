@@ -1359,13 +1359,15 @@ private struct IOSComposerTextView: UIViewRepresentable {
             replacementText text: String
         ) -> Bool {
             guard !isProgrammaticChange else { return true }
+            let current = textView.text ?? ""
             if textView.markedTextRange == nil,
+               range.length == 0,
+               range.location == (current as NSString).length,
                (text == "\n" || text == "\t"),
                parent.onAutocompleteKey?(.accept) == true
             {
                 return false
             }
-            let current = textView.text ?? ""
             if let swiftRange = Range(range, in: current) {
                 let start = current.distance(from: current.startIndex, to: swiftRange.lowerBound)
                 let end = current.distance(from: current.startIndex, to: swiftRange.upperBound)

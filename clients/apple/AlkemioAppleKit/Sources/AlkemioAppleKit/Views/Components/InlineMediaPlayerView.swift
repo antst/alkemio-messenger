@@ -542,6 +542,17 @@ public struct InlineAudioPlayerView: View {
     }
 }
 
+public enum AttachmentSaveError: LocalizedError, Sendable {
+    case downloadFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .downloadFailed:
+            return "Failed to download attachment"
+        }
+    }
+}
+
 /// Pure, unit-testable helper for opening and saving cached Matrix file attachments with their
 /// real filename and extension (since Rust's media cache stores files under opaque UUID keys).
 public enum AttachmentFileActions {
@@ -664,7 +675,8 @@ public enum AttachmentFileActions {
             mimeType: mimeType,
             store: store
         ) else {
-            return false
+            guard store.sessionEpoch == capturedEpoch else { return false }
+            throw AttachmentSaveError.downloadFailed
         }
         defer {
             try? FileManager.default.removeItem(at: stagedURL.deletingLastPathComponent())
@@ -682,6 +694,7 @@ public enum AttachmentFileActions {
     #elseif canImport(UIKit)
     @MainActor
     public static func presentFileOnIOS(_ fileURL: URL) -> Bool {
+        let stagedDir = fileURL.deletingLastPathComponent()
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive })
@@ -689,6 +702,7 @@ public enum AttachmentFileActions {
               let rootVC = scene.windows.first(where: \.isKeyWindow)?.rootViewController
                 ?? scene.windows.first?.rootViewController
         else {
+            try? FileManager.default.removeItem(at: stagedDir)
             return false
         }
         var topVC = rootVC
@@ -696,6 +710,9 @@ public enum AttachmentFileActions {
             topVC = presented
         }
         let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        activityVC.completionWithItemsHandler = { _, _, _, _ in
+            try? FileManager.default.removeItem(at: stagedDir)
+        }
         if let popover = activityVC.popoverPresentationController {
             popover.sourceView = topVC.view
             popover.sourceRect = CGRect(

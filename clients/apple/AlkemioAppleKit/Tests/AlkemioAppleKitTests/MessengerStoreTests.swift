@@ -264,6 +264,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var forwardedMessages: [(sourceRoom: String, messageId: String, targetRoom: String)] = []
     var cancelledTransferIds: [String] = []
     var trackedFetchTransferIds: [String] = []
+    var fetchMediaError: Error?
     func fetchMediaPath(mxcUri: String, thumbWidth: UInt32?, thumbHeight: UInt32?) async throws -> String {
         fetchMediaCount += 1
         if let mediaFetchGate {
@@ -271,6 +272,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         }
         if fetchMediaDelayNs > 0 {
             try? await Task.sleep(nanoseconds: fetchMediaDelayNs)
+        }
+        if let fetchMediaError {
+            throw fetchMediaError
         }
         return mediaFilePathToReturn
     }
@@ -10506,6 +10510,98 @@ final class MessengerStoreTests: XCTestCase {
             [FfiMentionSpan(startUtf8: 0, endUtf8: 5, actorUuid: "actor-anna")],
             "Selected @Anna followed by literal ' Smith' must emit ONLY @Anna's exact byte span"
         )
+
+        // Round 2 Finding #1: Duplicate display names ("Alex" x2) must NOT be guessed by
+        // hand-typed fallback, and editing an existing message mentioning alex2 must preserve
+        // alex2's exact actor UUID and span.
+        let alex1Id = "11111111-0000-4000-8000-000000000001"
+        let alex2Id = "22222222-0000-4000-8000-000000000002"
+        let alex1 = FfiRoomMember(
+            actorId: alex1Id,
+            matrixUserId: "@\(alex1Id):alkem.io",
+            displayName: "Alex",
+            avatarMxc: nil,
+            role: .member,
+            presence: .online
+        )
+        let alex2 = FfiRoomMember(
+            actorId: alex2Id,
+            matrixUserId: "@\(alex2Id):alkem.io",
+            displayName: "Alex",
+            avatarMxc: nil,
+            role: .member,
+            presence: .online
+        )
+        let ambiguousHandTyped = MentionParser.extractMentions(
+            in: "Hey @Alex",
+            members: [alex1, alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(ambiguousHandTyped.userIds.isEmpty, "Ambiguous hand-typed @Alex must not guess an actor UUID")
+        XCTAssertTrue(ambiguousHandTyped.mentionSpans.isEmpty, "Ambiguous hand-typed @Alex must not emit a span")
+
+        mockClient.members = [alex1, alex2]
+        await store.loadMembers(for: roomId)
+        let existingAlex2Message = FfiTimelineItem(
+            id: "evt-edit-alex2",
+            matrixEventId: "$evt-edit-alex2",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_500,
+            bodyPlain: "Hey @Alex please review",
+            bodyHtml: "Hey <a href=\"https://matrix.to/#/@\(alex2Id):alkem.io\">@Alex</a> please review",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Hey "),
+                    .link(label: "@Alex", url: "https://matrix.to/#/@\(alex2Id):alkem.io"),
+                    .text(text: " please review"),
+                ])
+            ],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        store.beginEdit(item: existingAlex2Message)
+        let oldLen = store.composerText.count
+        store.onComposerTextChanged(
+            "Hey @Alex please review soon",
+            edit: TextEditRange(replacedRange: oldLen..<oldLen, replacementLength: 5)
+        )
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.last?.userIds, [alex2Id])
+        XCTAssertEqual(
+            mockClient.sentMentionSpans.last,
+            [FfiMentionSpan(startUtf8: 4, endUtf8: 9, actorUuid: alex2Id)],
+            "Editing a message with a duplicate-display-name mention must preserve the original actor UUID and span"
+        )
+
+        #if os(macOS)
+        // Round 2 Finding #3: Download failure during Save As must throw AttachmentSaveError.downloadFailed
+        // instead of silently returning false like a user-canceled NSSavePanel.
+        mockClient.fetchMediaError = FfiError.Internal(message: "network down")
+        do {
+            _ = try await AttachmentFileActions.saveAttachmentWithPanel(
+                mxcUri: "mxc://alkem.io/missing-file",
+                filename: "slides.pptx",
+                mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                store: store
+            )
+            XCTFail("Expected AttachmentSaveError.downloadFailed when media download fails")
+        } catch AttachmentSaveError.downloadFailed {
+            // Expected
+        }
+        mockClient.fetchMediaError = nil
+        #endif
 
         // 4. Matrix mention links (`https://matrix.to/#/@...`) must be excluded from URL link
         // previews and external-browser link menus so real links later in the message still unfurl.

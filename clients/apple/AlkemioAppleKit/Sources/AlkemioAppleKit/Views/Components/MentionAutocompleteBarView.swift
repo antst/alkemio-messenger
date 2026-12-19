@@ -370,26 +370,114 @@ public enum MentionParser {
             labelCounts[entry.label.lowercased(), default: 0] += 1
         }
         for entry in sortedMembers {
+            guard labelCounts[entry.label.lowercased()] == 1 else { continue }
             let matchedSpans = claimMemberTokens(entry.label)
             guard !matchedSpans.isEmpty else { continue }
             if seen.insert(entry.actorId).inserted {
                 userIds.append(entry.actorId)
             }
-            if labelCounts[entry.label.lowercased()] == 1 {
-                for span in matchedSpans {
-                    mentionSpans.append(
-                        FfiMentionSpan(
-                            startUtf8: utf8Offsets[span.lowerBound],
-                            endUtf8: utf8Offsets[span.upperBound],
-                            actorUuid: entry.actorId
-                        )
+            for span in matchedSpans {
+                mentionSpans.append(
+                    FfiMentionSpan(
+                        startUtf8: utf8Offsets[span.lowerBound],
+                        endUtf8: utf8Offsets[span.upperBound],
+                        actorUuid: entry.actorId
                     )
-                }
+                )
             }
         }
 
         mentionSpans.sort { $0.startUtf8 < $1.startUtf8 }
         return (userIds, mentionSpans, mentionRoom)
+    }
+
+    /// Reconstructs occurrence-bound `SelectedMention`s from an existing message's `richBlocks`
+    /// and `bodyPlain` when entering edit mode, preserving exact bound actor UUIDs even when
+    /// multiple room members share the same display name.
+    public static func reconstructSelections(from item: FfiTimelineItem) -> [SelectedMention] {
+        let chars = Array(item.bodyPlain)
+        guard !chars.isEmpty else { return [] }
+
+        var rawMentions: [(token: String, actorId: String)] = []
+        func collect(from spans: [FfiInlineSpan]) {
+            for span in spans {
+                if case .link(let label, let urlString) = span,
+                   let url = URL(string: urlString),
+                   case .user(let actorId) = MessengerStore.parseMatrixLink(url)
+                {
+                    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    let token = trimmed.hasPrefix("@") ? trimmed : "@\(trimmed)"
+                    rawMentions.append((token: token, actorId: actorId))
+                }
+            }
+        }
+        for block in item.richBlocks {
+            switch block {
+            case .paragraph(let spans), .quote(let spans):
+                collect(from: spans)
+            case .bulletList(let items), .orderedList(_, let items):
+                for itemSpans in items {
+                    collect(from: itemSpans)
+                }
+            case .codeBlock:
+                break
+            }
+        }
+
+        var selections: [SelectedMention] = []
+        var claimedRanges: [Range<Int>] = []
+        var searchCursor = 0
+
+        for mention in rawMentions {
+            let tokenLen = mention.token.count
+            guard tokenLen > 0, tokenLen <= chars.count else { continue }
+            var foundAt: Int?
+            var idx = searchCursor
+            while idx + tokenLen <= chars.count {
+                let candidateSpan = idx..<(idx + tokenLen)
+                if !claimedRanges.contains(where: { $0.overlaps(candidateSpan) }),
+                   isValidOccurrence(token: mention.token, at: idx, in: chars)
+                {
+                    foundAt = idx
+                    break
+                }
+                idx += 1
+            }
+            if let loc = foundAt {
+                claimedRanges.append(loc..<(loc + tokenLen))
+                selections.append(
+                    SelectedMention(
+                        target: .actor(mention.actorId),
+                        token: mention.token,
+                        location: loc
+                    )
+                )
+                searchCursor = loc + tokenLen
+            }
+        }
+
+        if item.mentionsRoom {
+            let roomToken = "@room"
+            let tokenLen = roomToken.count
+            var idx = 0
+            while idx + tokenLen <= chars.count {
+                let candidateSpan = idx..<(idx + tokenLen)
+                if !claimedRanges.contains(where: { $0.overlaps(candidateSpan) }),
+                   isValidOccurrence(token: roomToken, at: idx, in: chars)
+                {
+                    claimedRanges.append(candidateSpan)
+                    selections.append(
+                        SelectedMention(target: .room, token: roomToken, location: idx)
+                    )
+                    idx += tokenLen
+                    continue
+                }
+                idx += 1
+            }
+        }
+
+        return selections
     }
 }
 

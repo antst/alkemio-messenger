@@ -2166,7 +2166,12 @@ public final class MessengerStore {
         composerText = item.bodyPlain
         if let roomId = selectedRoomId {
             let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: nil)
-            pendingMentionsByScope.removeValue(forKey: scopeKey)
+            let reconstructed = MentionParser.reconstructSelections(from: item)
+            if reconstructed.isEmpty {
+                pendingMentionsByScope.removeValue(forKey: scopeKey)
+            } else {
+                pendingMentionsByScope[scopeKey] = reconstructed
+            }
             roomDraftRevisions[roomId, default: 0] &+= 1
         }
     }
