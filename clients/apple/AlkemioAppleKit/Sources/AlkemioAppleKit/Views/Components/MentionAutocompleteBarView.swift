@@ -1176,14 +1176,33 @@ public enum MentionParser {
             return nil
         }
 
-        func isBackslashEscaped(at index: Int) -> Bool {
-            var count = 0
-            var pos = index - 1
-            while pos >= 0 && chars[pos] == "\\" {
-                count += 1
-                pos -= 1
+        // Precompute O(1) backslash-escape flags and balanced `(` -> `)` matches within
+        // whitespace/control-free runs ONCE in O(N) so `markdownLinkRange(wrapping:url:)`
+        // rejects nested link candidates in O(1) without rescanning overlapping suffixes.
+        var isCharEscaped = Array(repeating: false, count: chars.count)
+        var matchingCloseParenByOpenParen: [Int: Int] = [:]
+        do {
+            var parenStack: [Int] = []
+            var consecutiveBackslashes = 0
+            for idx in 0..<chars.count {
+                let c = chars[idx]
+                let escaped = (consecutiveBackslashes & 1) == 1
+                isCharEscaped[idx] = escaped
+                if c == "\\" {
+                    consecutiveBackslashes += 1
+                } else {
+                    consecutiveBackslashes = 0
+                }
+                if c.isWhitespace || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                    parenStack.removeAll(keepingCapacity: true)
+                } else if !escaped && c == "(" {
+                    parenStack.append(idx)
+                } else if !escaped && c == ")" {
+                    if let openPos = parenStack.popLast() {
+                        matchingCloseParenByOpenParen[openPos] = idx
+                    }
+                }
             }
-            return (count & 1) == 1
         }
 
         func isCommonMarkAsciiPunctuation(_ ch: Character) -> Bool {
@@ -1214,53 +1233,30 @@ public enum MentionParser {
         func markdownLinkRange(wrapping labelRange: Range<Int>, url: String) -> Range<Int>? {
             guard labelRange.lowerBound > 0,
                   chars[labelRange.lowerBound - 1] == "[",
-                  !isBackslashEscaped(at: labelRange.lowerBound - 1),
+                  !isCharEscaped[labelRange.lowerBound - 1],
                   labelRange.upperBound + 1 < chars.count,
                   chars[labelRange.upperBound] == "]",
-                  !isBackslashEscaped(at: labelRange.upperBound),
+                  !isCharEscaped[labelRange.upperBound],
                   chars[labelRange.upperBound + 1] == "("
             else {
                 return nil
             }
-            let urlStart = labelRange.upperBound + 2
+            let openParenIdx = labelRange.upperBound + 1
+            guard let closeParen = matchingCloseParenByOpenParen[openParenIdx] else {
+                return nil
+            }
+            let urlStart = openParenIdx + 1
             let targetUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
-            var scan = urlStart
-            var parenDepth = 0
-            var escaped = false
-            while scan < chars.count {
-                let c = chars[scan]
-                if c.isWhitespace || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
-                    return nil
-                }
-                if escaped {
-                    escaped = false
-                    scan += 1
-                    continue
-                }
-                if c == "\\" {
-                    escaped = true
-                    scan += 1
-                    continue
-                }
-                if c == "(" {
-                    parenDepth += 1
-                    scan += 1
-                    continue
-                }
-                if c == ")" {
-                    if parenDepth > 0 {
-                        parenDepth -= 1
-                        scan += 1
-                        continue
-                    }
-                    let candidateUrl = String(chars[urlStart..<scan])
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if candidateUrl == targetUrl || unescapeCommonMarkAsciiPunctuation(candidateUrl) == targetUrl {
-                        return (labelRange.lowerBound - 1)..<(scan + 1)
-                    }
-                    return nil
-                }
-                scan += 1
+            let targetLen = targetUrl.count
+            let rawLen = closeParen - urlStart
+            // Unescaping `\` before ASCII punctuation can at most halve length; O(1) reject
+            // oversized nested suffixes so total work stays strict O(N + total_url_len).
+            guard targetLen > 0, rawLen >= targetLen, rawLen <= targetLen * 2 else {
+                return nil
+            }
+            let candidateUrl = String(chars[urlStart..<closeParen])
+            if candidateUrl == targetUrl || unescapeCommonMarkAsciiPunctuation(candidateUrl) == targetUrl {
+                return (labelRange.lowerBound - 1)..<(closeParen + 1)
             }
             return nil
         }

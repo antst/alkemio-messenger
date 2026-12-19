@@ -13420,6 +13420,50 @@ final class MessengerStoreTests: XCTestCase {
             "Backslash-escaped \\( in styled Markdown link must reconstruct as .literal over [Docs](https://example.com/a\\(b)"
         )
 
+        // Round 34 #3: Nested rejected `[a]([a]([a]...)))` candidates in `reconstructSelections`
+        // must complete in strict O(N + total_url_len) via precomputed paren matching + O(1) length gate.
+        let nestedDepth = 2_000
+        let nestedPlain = String(repeating: "[a](", count: nestedDepth) + "end" + String(repeating: ")", count: nestedDepth)
+        let nestedSpans: [FfiInlineSpan] = (0..<nestedDepth).map { _ in
+            .link(label: "a", url: "https://example.com/x")
+        }
+        let nestedRejectedItem = FfiTimelineItem(
+            id: "evt-edit-nested-rejected-md",
+            matrixEventId: "$evt-edit-nested-rejected-md",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_724,
+            bodyPlain: nestedPlain,
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: nestedSpans)],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let nestedStart = Date()
+        let nestedSels = MentionParser.reconstructSelections(from: nestedRejectedItem)
+        let nestedElapsed = Date().timeIntervalSince(nestedStart)
+        XCTAssertEqual(
+            nestedSels.count,
+            nestedDepth,
+            "All 2,000 nested rejected `[a](` anchors must still bind their `a` labels cleanly"
+        )
+        XCTAssertLessThan(
+            nestedElapsed,
+            1.0,
+            "2,000 nested rejected `[a](` anchors must complete in linear time well under 1s (took \(nestedElapsed)s)"
+        )
+
         // Round 27 #1: Unquoted `"https://example.com/?q=o';https://other.example/path"` must
         // reject stale `.preservedLink("https://example.com/?q=o'")` on submit.
         let unquotedSemiQueryUrl = "https://example.com/?q=o'"
