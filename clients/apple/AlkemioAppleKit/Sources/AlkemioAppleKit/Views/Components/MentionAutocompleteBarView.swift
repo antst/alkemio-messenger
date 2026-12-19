@@ -562,8 +562,14 @@ public enum MentionParser {
         }
 
         // 1. Collect valid occurrence-bound selections and validate eligibility via Rust:
-        //    - Normal prose selections -> `checkMarkdownProseRanges`
+        //    - Link-emitting prose selections (`.actor`, non-Markdown `.preservedActor`,
+        //      `.preservedLink`) -> `checkMarkdownProseRanges` (batched separately from room
+        //      mentions so non-link-emitting `@room` or `.literal` spans can never chain with
+        //      adjacent link spans across a bare-URL boundary!)
+        //    - Room mentions (`.room`, `.preservedRoom`, when `allowRoomMention`) -> separate
+        //      `checkMarkdownProseRanges` call
         //    - Exact Markdown `[label](url)` syntax selections -> `checkMarkdownLinkRanges`
+        //    - `.literal` -> skipped from Rust validation (always claimed below to block fallback)
         let sortedSelections = selections.sorted {
             if $0.length != $1.length { return $0.length > $1.length }
             return $0.location < $1.location
@@ -572,8 +578,10 @@ public enum MentionParser {
             isValidSelectionOccurrence($0, at: $0.location, in: chars)
         }
         var selectionEligibilityFlags = Array(repeating: false, count: validSelections.count)
-        var proseIndices: [Int] = []
-        var proseRanges: [FfiByteRange] = []
+        var linkProseIndices: [Int] = []
+        var linkProseRanges: [FfiByteRange] = []
+        var roomProseIndices: [Int] = []
+        var roomProseRanges: [FfiByteRange] = []
         var markdownLinkIndices: [Int] = []
         var markdownLinkRanges: [FfiByteRange] = []
         for (idx, sel) in validSelections.enumerated() {
@@ -581,17 +589,31 @@ public enum MentionParser {
                 startUtf8: utf8Offsets[sel.location],
                 endUtf8: utf8Offsets[sel.endLocation]
             )
-            if case .preservedActor(_, _, _, _, isMarkdownSyntax: true) = sel.target {
+            switch sel.target {
+            case .actor, .preservedActor(_, _, _, _, isMarkdownSyntax: false), .preservedLink:
+                linkProseIndices.append(idx)
+                linkProseRanges.append(byteRange)
+            case .room, .preservedRoom:
+                if allowRoomMention {
+                    roomProseIndices.append(idx)
+                    roomProseRanges.append(byteRange)
+                }
+            case .preservedActor(_, _, _, _, isMarkdownSyntax: true):
                 markdownLinkIndices.append(idx)
                 markdownLinkRanges.append(byteRange)
-            } else {
-                proseIndices.append(idx)
-                proseRanges.append(byteRange)
+            case .literal:
+                break
             }
         }
-        if !proseRanges.isEmpty {
-            let flags = checkMarkdownProseRanges(plain: text, ranges: proseRanges)
-            for (i, selIdx) in proseIndices.enumerated() where i < flags.count {
+        if !linkProseRanges.isEmpty {
+            let flags = checkMarkdownProseRanges(plain: text, ranges: linkProseRanges)
+            for (i, selIdx) in linkProseIndices.enumerated() where i < flags.count {
+                selectionEligibilityFlags[selIdx] = flags[i]
+            }
+        }
+        if !roomProseRanges.isEmpty {
+            let flags = checkMarkdownProseRanges(plain: text, ranges: roomProseRanges)
+            for (i, selIdx) in roomProseIndices.enumerated() where i < flags.count {
                 selectionEligibilityFlags[selIdx] = flags[i]
             }
         }

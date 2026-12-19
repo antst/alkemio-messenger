@@ -12953,6 +12953,59 @@ final class MessengerStoreTests: XCTestCase {
             "Deleting `(more)` must keep `URL=https://example.com/docs` linked to its original href"
         )
 
+        // Round 25 #1: Non-link-emitting `.room` and `.literal` selections MUST NOT be batched
+        // with link-emitting selections in `checkMarkdownProseRanges`, so `"https://example.com/(@room"`
+        // cannot chain `.preservedLink("https://example.com/(")` (or `.literal`) with `.room("@room")`.
+        let urlRoomChainText = "https://example.com/(@room"
+        let urlRoomWithPreservedLink = MentionParser.extractMentions(
+            in: urlRoomChainText,
+            members: [],
+            selections: [
+                SelectedMention(target: .preservedLink(url: "https://dest.example"), token: "https://example.com/(", location: 0),
+                SelectedMention(target: .room, token: "@room", location: 21)
+            ],
+            allowRoomMention: true
+        )
+        XCTAssertFalse(
+            urlRoomWithPreservedLink.mentionRoom,
+            "@room inside https://example.com/(@room must NOT chain with adjacent preservedLink to set mentionRoom"
+        )
+        XCTAssertEqual(
+            urlRoomWithPreservedLink.preservedLinks,
+            [],
+            "Truncated https://example.com/( inside https://example.com/(@room must NOT emit preservedLink"
+        )
+        let urlRoomWithLiteral = MentionParser.extractMentions(
+            in: urlRoomChainText,
+            members: [],
+            selections: [
+                SelectedMention(target: .literal, token: "https://example.com/(", location: 0),
+                SelectedMention(target: .room, token: "@room", location: 21)
+            ],
+            allowRoomMention: true
+        )
+        XCTAssertFalse(
+            urlRoomWithLiteral.mentionRoom,
+            "@room inside https://example.com/(@room must NOT chain with adjacent .literal to set mentionRoom"
+        )
+        XCTAssertEqual(urlRoomWithLiteral.preservedLinks, [])
+
+        // Round 25 #2: `"https://example.com/name';v=2"` must reject stale
+        // `.preservedLink("https://example.com/name'")` on submit.
+        let semicolonApostropheUrl = "https://example.com/name'"
+        let semicolonApostropheExtract = MentionParser.extractMentions(
+            in: "https://example.com/name';v=2",
+            members: [],
+            selections: [
+                SelectedMention(target: .preservedLink(url: semicolonApostropheUrl), token: semicolonApostropheUrl, location: 0)
+            ],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            semicolonApostropheExtract.preservedLinks.isEmpty,
+            "Extending https://example.com/name' with ;v=2 must reject stale preservedLink on submit"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
