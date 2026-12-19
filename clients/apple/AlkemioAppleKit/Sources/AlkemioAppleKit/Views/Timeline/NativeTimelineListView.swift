@@ -584,10 +584,25 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         }
 
         private func invalidateInFlightAnimations(cancelActiveAnimatedJump: Bool = true) {
+            let hadActiveAnimation = programmaticAnimationCount > 0
             animationEpoch &+= 1
             programmaticAnimationCount = 0
             isAnimatingTailFollow = false
             tailFollowPendingReadReceipt = false
+            if hadActiveAnimation, !isUserLiveScrolling, let sv = scrollView {
+                let clipView = sv.contentView
+                let presY = clipView.layer?.presentation()?.bounds.origin.y
+                withProgrammaticScroll {
+                    clipView.layer?.removeAllAnimations()
+                    if let presY {
+                        NSAnimationContext.runAnimationGroup { ctx in
+                            ctx.duration = 0
+                            clipView.setBoundsOrigin(NSPoint(x: 0, y: presY))
+                        }
+                        sv.reflectScrolledClipView(clipView)
+                    }
+                }
+            }
             if let activeNonce = activeAnimatedJumpNonce {
                 activeAnimatedJumpNonce = nil
                 if cancelActiveAnimatedJump {
@@ -1933,10 +1948,22 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         }
 
         private func invalidateInFlightAnimations(cancelActiveAnimatedJump: Bool = true) {
+            let hadActiveAnimation = programmaticAnimationCount > 0
             animationEpoch &+= 1
             programmaticAnimationCount = 0
             isAnimatingTailFollow = false
             tailFollowPendingReadReceipt = false
+            if hadActiveAnimation, !isUserInteractingWithScrollView(), let cv = collectionView {
+                let presY = cv.layer.presentation()?.bounds.origin.y
+                UIView.performWithoutAnimation {
+                    cv.layer.removeAllAnimations()
+                    if let presY {
+                        withProgrammaticScroll {
+                            cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: presY), animated: false)
+                        }
+                    }
+                }
+            }
             if let activeNonce = activeAnimatedJumpNonce {
                 activeAnimatedJumpNonce = nil
                 if cancelActiveAnimatedJump {
