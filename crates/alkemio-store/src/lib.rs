@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -798,6 +799,48 @@ impl LocalStore {
             )));
         }
         Ok(dest.to_string_lossy().into_owned())
+    }
+
+    /// Stages media bytes from an already-opened reader (such as an open `media_cache` file
+    /// handle) into `<account_dir>/outbox-media/<txn_id>` atomically via `.part` + `rename`.
+    /// Holding an open handle across cache lookup -> staging makes media forwarding immune to
+    /// concurrent LRU cache eviction unlinking the cache path.
+    pub fn stage_outbox_media_from_reader<R: std::io::Read>(
+        &self,
+        txn_id: Uuid,
+        reader: &mut R,
+    ) -> DomainResult<String> {
+        let dir = self.account_dir.join("outbox-media");
+        fs::create_dir_all(&dir)
+            .map_err(|e| DomainError::Storage(format!("create outbox media dir: {e}")))?;
+        let tmp = dir.join(format!("{txn_id}.part"));
+        let dest = dir.join(txn_id.to_string());
+        let copy_res: std::io::Result<()> = (|| {
+            let mut out = fs::File::create(&tmp)?;
+            std::io::copy(reader, &mut out)?;
+            out.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(DomainError::Storage(format!(
+                "stage media attachment {txn_id}: {e}"
+            )));
+        }
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(DomainError::Storage(format!(
+                "publish staged media attachment {txn_id}: {e}"
+            )));
+        }
+        Ok(dest.to_string_lossy().into_owned())
+    }
+
+    /// Stages in-memory media bytes into `<account_dir>/outbox-media/<txn_id>` atomically via
+    /// `.part` + `rename`, avoiding any dependency on `media_cache` survival after download.
+    pub fn stage_outbox_media_bytes(&self, txn_id: Uuid, bytes: &[u8]) -> DomainResult<String> {
+        let mut cursor = std::io::Cursor::new(bytes);
+        self.stage_outbox_media_from_reader(txn_id, &mut cursor)
     }
 
     /// Removes a staged attachment copy inside `<account_dir>/outbox-media/` (no-op for external paths).
@@ -5943,6 +5986,119 @@ impl LocalStore {
                 .map(PathBuf::from)
                 .filter(|p| p.exists());
             return Ok(path);
+        }
+
+        Err(sql_err(begin_err))
+    }
+
+    /// Looks up a cached media blob and opens a read-only OS file handle to it atomically inside
+    /// `BEGIN IMMEDIATE`, refreshing its LRU timestamp.
+    ///
+    /// Because `media_cache` blobs are immutable unique-UUID files, holding the returned
+    /// `fs::File` keeps the blob readable even if a concurrent download immediately LRU-evicts
+    /// and unlinks its path before the caller finishes copying it (e.g. outbox staging for
+    /// `forward_message`).
+    pub fn open_cached_media(
+        &self,
+        mxc_uri: &str,
+        variant: MediaVariant,
+    ) -> DomainResult<Option<fs::File>> {
+        let key = media_cache_key(mxc_uri, variant);
+        let mut conn = self.lock()?;
+        if self.is_retired() {
+            return Err(DomainError::Unavailable(
+                "local store retired by sign-out or shutdown".into(),
+            ));
+        }
+
+        let begin_err = match conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        {
+            Ok(tx) => {
+                let row: Option<String> = tx
+                    .query_row(
+                        "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                        params![key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                let Some(path_str) = row else {
+                    return Ok(None);
+                };
+                let path = PathBuf::from(&path_str);
+                let file = match fs::File::open(&path) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let cleanup_res: rusqlite::Result<()> = (|| {
+                            tx.execute(
+                                "DELETE FROM media_cache WHERE cache_key = ?1 AND file_path = ?2",
+                                params![key, path_str],
+                            )?;
+                            tx.commit()?;
+                            Ok(())
+                        })();
+                        match cleanup_res {
+                            Ok(()) => {}
+                            Err(err)
+                                if is_disk_full_or_readonly_sql_err(&err) && !self.is_retired() => {
+                            }
+                            Err(err) => return Err(sql_err(err)),
+                        }
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        return Err(DomainError::Storage(format!(
+                            "open cached media {}: {err}",
+                            path.display()
+                        )));
+                    }
+                };
+
+                let touch_res: rusqlite::Result<usize> = (|| {
+                    let updated = tx.execute(
+                        "UPDATE media_cache SET last_accessed_ms = ?2 WHERE cache_key = ?1 AND file_path = ?3",
+                        params![key, now_ms(), path_str],
+                    )?;
+                    if updated == 0 {
+                        return Ok(0);
+                    }
+                    tx.commit()?;
+                    Ok(updated)
+                })();
+                return match touch_res {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(file)),
+                    Err(err) if is_disk_full_or_readonly_sql_err(&err) && !self.is_retired() => {
+                        Ok(Some(file))
+                    }
+                    Err(err) => Err(sql_err(err)),
+                };
+            }
+            Err(err) => err,
+        };
+
+        if is_disk_full_or_readonly_sql_err(&begin_err) && !self.is_retired() {
+            let path: Option<PathBuf> = conn
+                .query_row(
+                    "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                    params![key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql_err)?
+                .map(PathBuf::from);
+            return match path {
+                None => Ok(None),
+                Some(path) => match fs::File::open(&path) {
+                    Ok(file) => Ok(Some(file)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(DomainError::Storage(format!(
+                        "open cached media {}: {err}",
+                        path.display()
+                    ))),
+                },
+            };
         }
 
         Err(sql_err(begin_err))
@@ -13594,5 +13750,56 @@ mod tests {
             matches!(draft_err, Err(DomainError::Unavailable(_))),
             "shared engine shutdown flag must atomically reject uncommitted SQLite writes, got {draft_err:?}"
         );
+    }
+
+    #[test]
+    fn open_cached_media_survives_concurrent_lru_eviction_and_stages_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        // Cache cap of 16 bytes: storing a 12-byte blob A then a 12-byte blob B evicts & unlinks A.
+        let store = LocalStore::open(dir.path(), 16).unwrap();
+        let mxc_a = "mxc://alkem.io/evict-source-a";
+        let mxc_b = "mxc://alkem.io/evict-trigger-b";
+        let payload_a = b"source-bytes"; // 12 bytes
+        let payload_b = b"evict-trigg!"; // 12 bytes
+
+        let path_a = store
+            .put_cached_media(mxc_a, MediaVariant::Original, payload_a)
+            .unwrap();
+        assert!(path_a.exists());
+
+        let mut handle_a = store
+            .open_cached_media(mxc_a, MediaVariant::Original)
+            .unwrap()
+            .expect("cached blob A must open");
+
+        // Concurrent download writes blob B, exceeding 16 bytes -> evicts & unlinks blob A on disk.
+        let path_b = store
+            .put_cached_media(mxc_b, MediaVariant::Original, payload_b)
+            .unwrap();
+        assert!(path_b.exists());
+        assert!(
+            !path_a.exists(),
+            "blob A must be evicted and unlinked from media_cache before staging"
+        );
+        assert_eq!(
+            store
+                .get_cached_media(mxc_a, MediaVariant::Original)
+                .unwrap(),
+            None
+        );
+
+        // Staging from the open FD still succeeds and copies the exact bytes of A.
+        let txn_id = Uuid::new_v4();
+        let staged = store
+            .stage_outbox_media_from_reader(txn_id, &mut handle_a)
+            .unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), payload_a);
+
+        // Staging directly from downloaded bytes also works independently of media_cache.
+        let txn_bytes = Uuid::new_v4();
+        let staged_bytes = store
+            .stage_outbox_media_bytes(txn_bytes, payload_b)
+            .unwrap();
+        assert_eq!(fs::read(&staged_bytes).unwrap(), payload_b);
     }
 }

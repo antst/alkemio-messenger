@@ -21391,3 +21391,310 @@ async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt(
     engine.shutdown().await.unwrap();
     srv.abort();
 }
+
+#[tokio::test]
+async fn forward_media_survives_concurrent_cache_eviction_between_lookup_and_staging() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server_name = "alkem.io".to_string();
+    let actor_id = ActorId(Uuid::new_v4());
+    let peer_id = ActorId(Uuid::new_v4());
+    let room_src = RoomId(Uuid::new_v4());
+    let room_dst = RoomId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new(&server_name).unwrap();
+
+    let cached_media_id = Uuid::new_v4();
+    let uncached_media_id = Uuid::new_v4();
+    let cached_mxc = format!("mxc://alkem.io/{cached_media_id}");
+    let uncached_mxc = format!("mxc://alkem.io/{uncached_media_id}");
+    let evictor_mxc = format!("mxc://alkem.io/{}", Uuid::new_v4());
+    let uncached_dl_path =
+        format!("/_matrix/client/v1/media/download/alkem.io/{uncached_media_id}");
+    let cached_payload: Vec<u8> = b"cached-fwd-payload!!".to_vec(); // 20 bytes
+    let uncached_payload: Vec<u8> = b"fresh-download-body!".to_vec(); // 20 bytes
+    let evictor_payload: Vec<u8> = b"evictor-cache-entry!".to_vec(); // 20 bytes
+
+    let uploaded_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let uploaded_srv = uploaded_bodies.clone();
+    let uncached_srv = uncached_payload.clone();
+    let uncached_dl_path_srv = uncached_dl_path.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let uploaded_srv = uploaded_srv.clone();
+            let uncached_srv = uncached_srv.clone();
+            let uncached_dl_path_srv = uncached_dl_path_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let first_line = header_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let content_len = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = socket.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let req_body =
+                    raw[header_end..header_end.saturating_add(content_len).min(raw.len())].to_vec();
+
+                if path == uncached_dl_path_srv {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        uncached_srv.len()
+                    );
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.write_all(&uncached_srv).await;
+                } else if path.starts_with("/_matrix/client/v1/media/download/") {
+                    // `cached_mxc` MUST be staged from its already-opened FD, never re-downloaded!
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.starts_with("/_matrix/media/v3/upload") {
+                    uploaded_srv.lock().unwrap().push(req_body);
+                    let resp_body =
+                        format!(r#"{{"content_uri":"mxc://alkem.io/{}"}}"#, Uuid::new_v4());
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.contains("/send/m.room.message/") {
+                    let resp_body = format!(r#"{{"event_id":"${}"}}"#, Uuid::new_v4());
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        server_name.clone(),
+        dir.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    // 24-byte media cache cap: a second 20-byte write deterministically evicts & unlinks the first.
+    cfg.media_cache_max_bytes = 24;
+
+    let engine =
+        Arc::new(MessengerEngine::new(cfg, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: server_name.clone(),
+            actor_id,
+            matrix_user_id: codec.format_user(actor_id),
+            device_id: DeviceId("DEVFWD".into()),
+            access_token: "fwd-at".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let account_dir = alkemio_core::account_storage_dir(
+        dir.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        &server_name,
+        actor_id,
+    );
+    let store = alkemio_store::LocalStore::open(&account_dir, 24).unwrap();
+
+    let make_room = |id: RoomId, title: &str| alkemio_domain::RoomSummary {
+        id,
+        matrix_room_id: codec.format_room(id),
+        kind: alkemio_domain::RoomKind::Group,
+        title: title.into(),
+        topic: None,
+        avatar_mxc: None,
+        avatar_monogram: "R".into(),
+        avatar_color_index: 0,
+        unread_count: 0,
+        highlight_count: 0,
+        last_message_id: None,
+        last_message_preview: None,
+        last_message_ts_ms: Some(1_000),
+        typing_actors: vec![],
+        is_pinned: false,
+        is_muted: false,
+        is_archived: false,
+        is_marked_unread: false,
+        draft_text: None,
+        peer_presence: None,
+        fully_read_event_id: None,
+        fully_read_up_to_ts_ms: None,
+        peer_read_event_id: None,
+        peer_read_up_to_ts_ms: None,
+        direct_peer_id: None,
+        is_virtual_contributor: false,
+        active_call_id: None,
+        active_call_participants: vec![],
+        active_call_memberships: vec![],
+        context: None,
+        capabilities: alkemio_domain::RoomCapabilities::default(),
+    };
+    store.upsert_room(&make_room(room_src, "Source")).unwrap();
+    store.upsert_room(&make_room(room_dst, "Dest")).unwrap();
+
+    let cached_msg_id = MessageId(Uuid::new_v4());
+    let uncached_msg_id = MessageId(Uuid::new_v4());
+    let make_img_item =
+        |id: MessageId, mxc: String, filename: &str, ts: i64| alkemio_domain::TimelineItem {
+            id,
+            matrix_event_id: codec.format_event(id),
+            room_id: room_src,
+            sender_id: peer_id,
+            sender_name: Some("Peer".into()),
+            sender_avatar_mxc: None,
+            sender_avatar_monogram: "P".into(),
+            sender_avatar_color_index: 1,
+            timestamp_ms: ts,
+            content: MessageContent::Image {
+                caption: None,
+                media: alkemio_domain::MediaAttachment {
+                    mxc_uri: mxc,
+                    filename: Some(filename.into()),
+                    mime_type: Some("image/png".into()),
+                    size_bytes: Some(20),
+                    width: Some(10),
+                    height: Some(10),
+                    duration_ms: None,
+                    thumbnail_mxc_uri: None,
+                },
+            },
+            is_edited: false,
+            reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            send_state: SendState::Sent,
+            local_echo_id: None,
+            server_ts_observed: true,
+        };
+    store
+        .upsert_messages_batch(&[
+            make_img_item(cached_msg_id, cached_mxc.clone(), "cached.png", 1_000),
+            make_img_item(uncached_msg_id, uncached_mxc.clone(), "uncached.png", 2_000),
+        ])
+        .unwrap();
+
+    // Pre-populate cache with `cached_mxc`.
+    let cached_path = store
+        .put_cached_media(
+            &cached_mxc,
+            alkemio_domain::MediaVariant::Original,
+            &cached_payload,
+        )
+        .unwrap();
+    assert!(cached_path.exists());
+
+    // Hold the cross-engine outbox staging lock BEFORE launching `forward_message`, so
+    // `forward_media_on` opens the cached FD and then blocks waiting on `lock_outbox_media()`
+    // right before staging — the exact lookup-to-staging race window.
+    let outbox_lock = store.lock_outbox_media().unwrap();
+    let eng_fwd = engine.clone();
+    let fwd_task = tokio::spawn(async move {
+        eng_fwd
+            .forward_message(room_src, cached_msg_id, room_dst)
+            .await
+    });
+
+    // Wait briefly so `forward_media_on` has completed `open_cached_media` and is parked on
+    // `lock_outbox_media()`, then trigger a concurrent cache write that LRU-evicts & unlinks
+    // `cached_path` on disk while the lock is still held.
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let evictor_path = store
+        .put_cached_media(
+            &evictor_mxc,
+            alkemio_domain::MediaVariant::Original,
+            &evictor_payload,
+        )
+        .unwrap();
+    assert!(evictor_path.exists());
+    assert!(
+        !cached_path.exists(),
+        "concurrent cache write must have evicted and unlinked cached source file"
+    );
+
+    // Release the staging lock: `forward_message` MUST succeed by reading its open FD!
+    drop(outbox_lock);
+    let outbox_cached = fwd_task
+        .await
+        .unwrap()
+        .expect("cached forward must succeed despite LRU eviction before staging");
+    assert!(matches!(
+        outbox_cached.payload,
+        alkemio_domain::OutboxPayload::Media { .. }
+    ));
+
+    // Also verify forwarding an uncached media item stages directly from downloaded bytes even
+    // when the cache is small or immediately evicted.
+    let outbox_uncached = engine
+        .forward_message(room_src, uncached_msg_id, room_dst)
+        .await
+        .expect("uncached forward must stage directly from downloaded bytes");
+    assert!(matches!(
+        outbox_uncached.payload,
+        alkemio_domain::OutboxPayload::Media { .. }
+    ));
+
+    // Wait until outbox worker finishes uploading both forwarded items with exact bytes.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if uploaded_bodies.lock().unwrap().len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for forwarded uploads"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let bodies = uploaded_bodies.lock().unwrap().clone();
+    assert!(bodies.contains(&cached_payload));
+    assert!(bodies.contains(&uncached_payload));
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}

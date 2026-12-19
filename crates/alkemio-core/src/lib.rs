@@ -110,6 +110,12 @@ pub struct EnqueueMediaRequest {
     pub expected_membership_gen: Option<i64>,
 }
 
+enum MediaStageSource {
+    Path(String),
+    OpenedFile(std::fs::File),
+    Bytes(Vec<u8>),
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub homeserver_url: Url,
@@ -3978,7 +3984,8 @@ impl MessengerEngine {
                 let _ = resume.await;
             }
         }
-        self.enqueue_media_message_on(&rt, req, None, Some(target_gen))
+        let stage_source = MediaStageSource::Path(req.local_path.clone());
+        self.enqueue_media_message_on(&rt, req, stage_source, None, Some(target_gen))
             .await
     }
 
@@ -3986,6 +3993,7 @@ impl MessengerEngine {
         &self,
         rt: &Arc<ActiveRuntime>,
         req: EnqueueMediaRequest,
+        stage_source: MediaStageSource,
         require_unredacted_source: Option<(RoomId, MessageId, i64)>,
         require_target_membership_gen: Option<i64>,
     ) -> DomainResult<OutboxItem> {
@@ -4003,7 +4011,17 @@ impl MessengerEngine {
         let (item, main_draft_cleared) =
             tokio::task::spawn_blocking(move || -> DomainResult<(OutboxItem, bool)> {
                 let _file_lock = store_clone.lock_outbox_media()?;
-                let staged_path = store_clone.stage_outbox_media(txn_id, &req.local_path)?;
+                let staged_path = match stage_source {
+                    MediaStageSource::Path(path) => {
+                        store_clone.stage_outbox_media(txn_id, &path)?
+                    }
+                    MediaStageSource::OpenedFile(mut file) => {
+                        store_clone.stage_outbox_media_from_reader(txn_id, &mut file)?
+                    }
+                    MediaStageSource::Bytes(bytes) => {
+                        store_clone.stage_outbox_media_bytes(txn_id, &bytes)?
+                    }
+                };
 
                 let placeholder_media = MediaAttachment {
                     mxc_uri: format!("local://{staged_path}"),
@@ -4250,9 +4268,44 @@ impl MessengerEngine {
         if let Some(ref mut c) = caption {
             c.mentions = Mentions::default();
         }
-        let local_path = self
-            .fetch_media_path_on(rt, &media.mxc_uri, MediaVariant::Original, None, None)
-            .await?;
+        // Hold either an open read-only FD to the immutable `media_cache` blob or the freshly
+        // downloaded bytes in memory across the gap into `enqueue_media_message_on` so concurrent
+        // LRU cache eviction unlinking the cached path can never fail outbox staging.
+        let stage_source = match rt
+            .store
+            .open_cached_media(&media.mxc_uri, MediaVariant::Original)?
+        {
+            Some(file) => MediaStageSource::OpenedFile(file),
+            None => {
+                let mut rt_cancel = rt.cancel_tx.subscribe();
+                let mut engine_cancel = self.shutdown_tx.subscribe();
+                if *rt_cancel.borrow() || *engine_cancel.borrow() {
+                    return Err(DomainError::Unavailable(
+                        "media download cancelled by session change or shutdown".into(),
+                    ));
+                }
+                let (bytes, _ct) = tokio::select! {
+                    res = rt.matrix.download_media(&media.mxc_uri, MediaVariant::Original) => res?,
+                    _ = rt_cancel.wait_for(|&cancelled| cancelled) => {
+                        return Err(DomainError::Unavailable(
+                            "media download cancelled by session change".into(),
+                        ));
+                    }
+                    _ = engine_cancel.wait_for(|&cancelled| cancelled) => {
+                        return Err(DomainError::Unavailable(
+                            "media download cancelled by shutdown".into(),
+                        ));
+                    }
+                };
+                self.ensure_same_runtime(rt).await?;
+                // Best-effort cache population; forwarding stages directly from `bytes` so a
+                // transient cache error or immediate LRU eviction cannot fail the forward.
+                let _ = rt
+                    .store
+                    .put_cached_media(&media.mxc_uri, MediaVariant::Original, &bytes);
+                MediaStageSource::Bytes(bytes)
+            }
+        };
         self.ensure_same_runtime(rt).await?;
         let filename = media
             .filename
@@ -4266,7 +4319,7 @@ impl MessengerEngine {
             rt,
             EnqueueMediaRequest {
                 room_id: target_room_id,
-                local_path: local_path.to_string_lossy().into_owned(),
+                local_path: String::new(),
                 filename,
                 mime_type,
                 caption,
@@ -4276,6 +4329,7 @@ impl MessengerEngine {
                 clear_draft_rev: None,
                 expected_membership_gen: None,
             },
+            stage_source,
             source_ref,
             target_gen_fence,
         )
