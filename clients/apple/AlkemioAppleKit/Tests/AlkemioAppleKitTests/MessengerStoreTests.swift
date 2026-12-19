@@ -179,8 +179,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         bannedCalls.append((roomUuid, actorUuid, reason))
     }
     func beginLogin() async throws -> FfiLoginRequest { loginRequest }
+    var cachedConversationsIncludeArchivedError: Error?
     func cachedConversations(filter: FfiChatFilter, includeArchived: Bool) throws -> [FfiRoomSummary] {
-        rooms.filter { room in
+        if includeArchived, let err = cachedConversationsIncludeArchivedError {
+            throw err
+        }
+        return rooms.filter { room in
             if !includeArchived && room.isArchived { return false }
             switch filter {
             case .all: return true
@@ -13564,6 +13568,23 @@ final class MessengerStoreTests: XCTestCase {
             "arch-evt-2",
             "Reopening a hidden archived room must restore its unread divider"
         )
+        // Transient failure of the archive-inclusive cache read must NOT evict the open archived
+        // room as departed (keeping `selectedRoom` resolved and preserving its thread draft).
+        restoreStore.openThread(rootMessageId: "arch-evt-2")
+        restoreStore.threadComposerText = "pending archived thread draft"
+        restoreMock.cachedConversationsIncludeArchivedError = FfiError.Storage(message: "transient busy")
+        restoreStore.refreshCachedRooms()
+        XCTAssertEqual(
+            restoreStore.selectedRoom?.id,
+            "!room-2:alkem.io",
+            "Failed includeArchived:true cache read must not evict an open archived room"
+        )
+        XCTAssertEqual(
+            restoreStore.threadComposerText,
+            "pending archived thread draft",
+            "Failed includeArchived:true cache read must not evict thread drafts for an archived room"
+        )
+        restoreMock.cachedConversationsIncludeArchivedError = nil
         restoreStore.selectRoom("!room-1:alkem.io")
         XCTAssertEqual(persistedSelections.last?.0, "!room-1:alkem.io")
 
@@ -13649,6 +13670,66 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertTrue(
             crossServerPersisted.isEmpty,
             "Signing into Server B must NOT overwrite Server B's saved room with Server A's pending room"
+        )
+
+        // Canceled sign-in rollback: if startup restore fails on Server A, sign-in to Server B is
+        // canceled (rolling connectionConfig back to Server A), and the user then signs into
+        // Server A, Server A's pending initial room must still be restored.
+        let rollbackMock = MockAlkemioClient()
+        rollbackMock.restoreResult = false
+        rollbackMock.rooms = [
+            FfiRoomSummary(
+                id: "!room-a:server-a",
+                matrixRoomId: "!room-a:server-a",
+                kind: .group,
+                title: "Server A Room",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: nil,
+                lastMessageTsMs: 1_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+        ]
+        let rollbackAuthorizer = MockOAuthAuthorizer()
+        let serverAConfig = AppConnectionConfig(
+            homeserverURL: "https://server-a.example",
+            serverName: "server-a.example",
+            oauthClientID: "alkemio-apple",
+            oauthRedirectURI: "io.alkem.messenger:/callback"
+        )
+        let serverBConfig = AppConnectionConfig(
+            homeserverURL: "https://server-b.example",
+            serverName: "server-b.example",
+            oauthClientID: "alkemio-apple",
+            oauthRedirectURI: "io.alkem.messenger:/callback"
+        )
+        let rollbackStore = MessengerStore(
+            connectionConfig: serverAConfig,
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: rollbackAuthorizer,
+            initialSelectedRoomId: "!room-a:server-a",
+            clientFactory: { _, _ in rollbackMock }
+        )
+        await rollbackStore.bootstrap()
+        XCTAssertEqual(rollbackStore.sessionState, .signedOut)
+        rollbackAuthorizer.result = .failure(OAuthAuthorizerError.cancelled)
+        await rollbackStore.signIn(with: serverBConfig)
+        XCTAssertEqual(rollbackStore.sessionState, .signedOut)
+        XCTAssertEqual(rollbackStore.connectionConfig.homeserverURL, serverAConfig.homeserverURL)
+        rollbackAuthorizer.result = .success(OAuthCallbackPayload(code: "code-a", state: "state-12345678"))
+        await rollbackStore.signIn(with: serverAConfig)
+        XCTAssertEqual(rollbackStore.sessionState, .signedIn)
+        XCTAssertEqual(
+            rollbackStore.selectedRoomId,
+            "!room-a:server-a",
+            "Canceling sign-in to Server B and rolling back to Server A must preserve Server A's pending initial room restore"
         )
 
         // Round 27 #1: Unquoted `"https://example.com/?q=o';https://other.example/path"` must

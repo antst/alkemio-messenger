@@ -735,9 +735,6 @@ public final class MessengerStore {
                 if switchedServer {
                     connectionConfig = activeConfig
                     switchedToCandidateConfig = true
-                    if pendingInitialRoomRestore?.homeserverURL != activeConfig.homeserverURL {
-                        pendingInitialRoomRestore = nil
-                    }
                 }
             }
             let client = try ensureClient()
@@ -776,6 +773,9 @@ public final class MessengerStore {
             }
             sessionEpoch &+= 1
             let loginEpoch = sessionEpoch
+            if pendingInitialRoomRestore?.homeserverURL != activeConfig.homeserverURL {
+                pendingInitialRoomRestore = nil
+            }
             onConfigCommitted?(activeConfig)
             await activateAdmittedSession(
                 client: client,
@@ -1418,12 +1418,22 @@ public final class MessengerStore {
                     includeArchived: false
                 )) ?? loaded).map(sanitizingInFlightMainDraft)
             }
-            let joinedAll = ((try? client.cachedConversations(
+            if let joinedAll = try? client.cachedConversations(
                 filter: .all,
                 includeArchived: true
-            )) ?? allNonArchivedRooms).map(sanitizingInFlightMainDraft)
-            let nextJoinedById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
-            reconcileJoinedRoomsSnapshot(nextJoinedById)
+            ).map(sanitizingInFlightMainDraft) {
+                let nextJoinedById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
+                reconcileJoinedRoomsSnapshot(nextJoinedById)
+            } else {
+                // Archive-inclusive cache read failed: update non-archived rooms while
+                // preserving previously known archived rooms so an open archived chat is
+                // never falsely treated as departed or has its thread drafts evicted.
+                var mergedJoinedById = allJoinedRoomsById.filter { $0.value.isArchived }
+                for room in allNonArchivedRooms {
+                    mergedJoinedById[room.id] = room
+                }
+                reconcileJoinedRoomsSnapshot(mergedJoinedById)
+            }
             restorePendingInitialSelectedRoomIfAvailable()
             processRoomNotificationsAndBadge(for: allNonArchivedRooms)
             if reconcileActiveRoomReadState {
@@ -1459,7 +1469,10 @@ public final class MessengerStore {
     }
 
     private func refreshUnfilteredJoinedRooms(client: AlkemioClientProtocol) {
-        if let joinedAll = try? client.cachedConversations(filter: .all, includeArchived: true) {
+        if let joinedAll = try? client.cachedConversations(
+            filter: .all,
+            includeArchived: true
+        ).map(sanitizingInFlightMainDraft) {
             let nextById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
             reconcileJoinedRoomsSnapshot(nextById)
         }
