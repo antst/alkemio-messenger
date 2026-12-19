@@ -346,7 +346,7 @@ public struct CallStageView: View {
                         .fill(Color.accentColor.opacity(0.32))
                         .frame(width: compact ? 42 : 64, height: compact ? 42 : 64)
                         .overlay {
-                            Text(String(participant.name.prefix(2)).uppercased())
+                            Text(UserFacingError.participantInitials(for: participant.name))
                                 .font(.system(size: compact ? 15 : 22, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white)
                         }
@@ -360,7 +360,7 @@ public struct CallStageView: View {
                         .font(.caption2)
                         .foregroundStyle(.red)
                 }
-                Text(participant.isLocal ? "\(participant.name) (You)" : participant.name)
+                Text(UserFacingError.callParticipantLabel(name: participant.name, isLocal: participant.isLocal))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)

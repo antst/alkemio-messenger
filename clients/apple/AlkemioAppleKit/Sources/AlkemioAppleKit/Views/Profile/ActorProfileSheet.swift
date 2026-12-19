@@ -102,7 +102,7 @@ public struct ActorProfileSheet: View {
                     )
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text(profile.displayName ?? profile.handle ?? String(profile.id.prefix(8)))
+                            Text(profile.displayName ?? profile.handle ?? "Unknown person")
                                 .font(.title3.weight(.semibold))
                             kindBadge(profile)
                         }
@@ -287,8 +287,8 @@ public struct ActorProfileSheet: View {
         case .user: "Member"
         case .agent:
             switch profile.agentKind {
-            case .vc: "Virtual Contributor"
-            case .assistant: "AI Assistant"
+            case .vc: "AI assistant"
+            case .assistant: "AI assistant"
             case .service: "Service"
             case .bot: "Bot"
             case nil: "Agent"

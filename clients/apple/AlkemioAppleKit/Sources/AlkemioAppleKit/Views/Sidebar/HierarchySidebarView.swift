@@ -22,7 +22,7 @@ public struct HierarchySidebarView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if !scope.directRooms.isEmpty {
-                            sectionHeader("ROOMS")
+                            sectionHeader("CHATS")
                             ForEach(scope.directRooms, id: \.id) { room in
                                 Button {
                                     store.selectRoom(room.id)

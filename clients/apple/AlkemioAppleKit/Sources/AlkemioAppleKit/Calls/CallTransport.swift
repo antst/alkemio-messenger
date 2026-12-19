@@ -649,7 +649,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 await newRoom.disconnect()
                 return
             }
-            connectionState = .failed(error.localizedDescription)
+            connectionState = .failed(UserFacingError.message(for: error))
             self.localParticipantStateCancellable?.cancel()
             self.localParticipantStateCancellable = nil
             self.room = nil

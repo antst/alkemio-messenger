@@ -70,7 +70,7 @@ public struct TimelineView: View {
                             .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
                             .background(Color.accentColor.opacity(0.08))
                             .overlay {
-                                Label("Drop file to stage", systemImage: "paperclip")
+                                Label("Drop to attach", systemImage: "paperclip")
                                     .font(.headline)
                                     .foregroundStyle(Color.accentColor)
                             }
@@ -157,7 +157,7 @@ public struct TimelineView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
-                    Text(room.isVirtualContributor ? "AI Virtual Contributor" : (room.kind == .direct ? "Direct Message" : "Group Chat"))
+                    Text(room.isVirtualContributor ? "AI assistant" : (room.kind == .direct ? "Direct chat" : "Group chat"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -251,7 +251,7 @@ public struct TimelineView: View {
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
-                .help("Room Info & Members (⌘⇧I)")
+                .help("Chat Info (⌘⇧I)")
             }
             .foregroundStyle(.secondary)
         }
@@ -1022,7 +1022,16 @@ struct MessageRowView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     mediaAttachmentView
-                    if !item.bodyPlain.isEmpty || !item.richBlocks.isEmpty {
+                    let isRedundantAttachmentFilename: Bool = {
+                        guard item.mediaMxcUri != nil,
+                              let filename = item.mediaFilename?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !filename.isEmpty
+                        else {
+                            return false
+                        }
+                        return item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines) == filename
+                    }()
+                    if (!item.bodyPlain.isEmpty || !item.richBlocks.isEmpty) && !isRedundantAttachmentFilename {
                         HStack(alignment: .bottom, spacing: 6) {
                             RichMessageView(
                                 blocks: item.richBlocks,
@@ -1282,7 +1291,7 @@ struct MessageRowView: View {
                                     )
                                 } catch {
                                     if store.sessionEpoch == capturedEpoch {
-                                        store.errorBanner = "Save attachment failed: \(error.localizedDescription)"
+                                        store.errorBanner = "Couldn't save file. \(UserFacingError.message(for: error))"
                                     }
                                 }
                             }

@@ -73,7 +73,7 @@ public enum ChatFilterTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .all: return "All"
         case .unread: return "Unread"
-        case .direct: return "DM"
+        case .direct: return "People"
         case .groups: return "Groups"
         }
     }

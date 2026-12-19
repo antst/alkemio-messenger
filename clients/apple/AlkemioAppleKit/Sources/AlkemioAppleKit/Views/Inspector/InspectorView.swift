@@ -65,7 +65,7 @@ public struct InspectorView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .help("Close Inspector")
+            .help("Close")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -75,7 +75,7 @@ public struct InspectorView: View {
         switch store.inspectorMode {
         case .none: return ""
         case .thread: return "Thread"
-        case .roomInfo: return "Room Info"
+        case .roomInfo: return "Chat Info"
         case .sharedMedia: return "Shared Media"
         case .search: return "Search Messages"
         }
@@ -414,7 +414,7 @@ public struct InspectorView: View {
 
                         if isEditingRoomName && room.canEditInfo {
                             VStack(spacing: 6) {
-                                TextField("Group name (3–128 chars)", text: $editedRoomName)
+                                TextField("Group name", text: $editedRoomName)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.subheadline)
                                 HStack(spacing: 8) {
@@ -688,7 +688,7 @@ public struct InspectorView: View {
                     Button(role: .destructive) {
                         pendingLeaveTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
                     } label: {
-                        Label("Leave Conversation", systemImage: "rectangle.portrait.and.arrow.right")
+                        Label("Leave Group", systemImage: "rectangle.portrait.and.arrow.right")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
@@ -803,7 +803,7 @@ public struct InspectorView: View {
             ),
             titleVisibility: .visible
         ) {
-            Button("Leave Conversation", role: .destructive) {
+            Button("Leave Group", role: .destructive) {
                 if let target = pendingLeaveTarget {
                     pendingLeaveTarget = nil
                     Task {
@@ -912,7 +912,7 @@ public struct InspectorView: View {
                                             #endif
                                         } catch {
                                             if store.sessionEpoch == capturedEpoch {
-                                                store.errorBanner = "Unable to open attachment: \(error.localizedDescription)"
+                                                store.errorBanner = "Couldn't open file. \(UserFacingError.message(for: error))"
                                             }
                                         }
                                     }

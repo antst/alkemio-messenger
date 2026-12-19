@@ -345,7 +345,7 @@ public struct MediaLightboxView: View {
                 )
                 saveError = nil
             } catch {
-                saveError = "Save failed: \(error.localizedDescription)"
+                saveError = "Couldn't save image. \(UserFacingError.message(for: error))"
             }
         }
     }

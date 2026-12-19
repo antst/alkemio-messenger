@@ -1,20 +1,23 @@
 import AlkemioFFI
 import SwiftUI
 
-/// Modal sheet for starting a Direct Message (via Matrix user directory search)
-/// or creating a new Group conversation.
+/// Modal sheet for starting a chat with a person or creating a new group, aligned with `design/strings.json`.
 public struct NewChatSheet: View {
     @Bindable var store: MessengerStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var mode: CreationMode = .direct
+    @State private var mode: CreationMode = .person
     @State private var searchText: String = ""
     @State private var groupName: String = ""
     @State private var groupTopic: String = ""
     @State private var selectedMembers: [FfiUserDirectoryEntry] = []
+    @State private var openingActorId: String?
+    @State private var isCreatingGroup: Bool = false
+    @State private var inlineError: String?
+    @FocusState private var isSearchFocused: Bool
 
     private enum CreationMode: String, CaseIterable {
-        case direct = "Direct Message"
+        case person = "New Chat"
         case group = "New Group"
     }
 
@@ -23,27 +26,41 @@ public struct NewChatSheet: View {
     }
 
     public var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             HStack {
-                Text(mode.rawValue)
+                Text(mode == .person ? "New Chat" : "New Group")
                     .font(.headline)
                 Spacer()
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
 
-            Picker("Mode", selection: $mode) {
+            Picker("", selection: $mode) {
                 ForEach(CreationMode.allCases, id: \.self) { m in
                     Text(m.rawValue).tag(m)
                 }
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
+
+            if let inlineError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(inlineError)
+                        .font(.caption)
+                        .lineLimit(3)
+                    Spacer()
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
 
             if mode == .group {
                 VStack(alignment: .leading, spacing: 8) {
-                    TextField("Group name (optional)", text: $groupName)
+                    TextField("Group name", text: $groupName)
                         .textFieldStyle(.roundedBorder)
-                    TextField("Topic (optional)", text: $groupTopic)
+                    TextField("Description (optional)", text: $groupTopic)
                         .textFieldStyle(.roundedBorder)
                     if let hint = groupValidationHint {
                         Text(hint)
@@ -57,7 +74,7 @@ public struct NewChatSheet: View {
                         HStack(spacing: 6) {
                             ForEach(selectedMembers, id: \.actorId) { member in
                                 HStack(spacing: 4) {
-                                    Text(member.displayName ?? member.matrixUserId)
+                                    Text(displayLabel(for: member))
                                         .font(.caption)
                                     Button {
                                         selectedMembers.removeAll { $0.actorId == member.actorId }
@@ -76,12 +93,97 @@ public struct NewChatSheet: View {
                 }
             }
 
-            TextField("Search people by name…", text: $searchText)
+            TextField("Search people", text: $searchText)
                 .textFieldStyle(.roundedBorder)
+                .focused($isSearchFocused)
                 .onChange(of: searchText) { _, newValue in
+                    inlineError = nil
                     Task { await store.searchUsers(term: newValue) }
                 }
 
+            peopleList
+                .frame(minHeight: 200)
+
+            if mode == .group {
+                HStack {
+                    if !selectedMembers.isEmpty {
+                        Text("\(selectedMembers.count) selected")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(isCreatingGroup ? "Creating…" : "Create") {
+                        guard !isCreatingGroup else { return }
+                        inlineError = nil
+                        isCreatingGroup = true
+                        let ids = selectedMembers.map(\.actorId)
+                        Task {
+                            defer { isCreatingGroup = false }
+                            let created = await store.createGroup(
+                                name: groupName,
+                                topic: groupTopic,
+                                memberActorIds: ids
+                            )
+                            if created {
+                                dismiss()
+                            } else {
+                                inlineError = store.errorBanner ?? "Something went wrong. Try again."
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canCreateGroup || isCreatingGroup)
+                }
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 420, minHeight: 420)
+        .onAppear {
+            isSearchFocused = true
+        }
+    }
+
+    @ViewBuilder
+    private var peopleList: some View {
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedQuery.isEmpty && mode == .person && !existingDirectChats.isEmpty {
+            List {
+                Section("Recent") {
+                    ForEach(existingDirectChats, id: \.id) { room in
+                        Button {
+                            store.selectRoom(room.id)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 10) {
+                                AvatarView(
+                                    monogram: room.avatarMonogram,
+                                    colorIndex: room.avatarColorIndex,
+                                    avatarMxc: store.roomAvatarMxc(for: room),
+                                    size: 32,
+                                    store: store
+                                )
+                                Text(room.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .listStyle(.inset)
+        } else if !trimmedQuery.isEmpty && store.userDirectoryResults.isEmpty {
+            VStack(spacing: 6) {
+                Spacer()
+                Text("No one found for \"\(trimmedQuery)\"")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
+        } else {
             List(store.userDirectoryResults, id: \.actorId) { entry in
                 HStack(spacing: 10) {
                     AvatarView(
@@ -91,23 +193,22 @@ public struct NewChatSheet: View {
                         size: 32,
                         store: store
                     )
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(entry.displayName ?? entry.actorId)
-                            .font(.subheadline.weight(.medium))
-                        Text(entry.matrixUserId)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    Text(displayLabel(for: entry))
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
                     Spacer()
-                    if mode == .direct {
-                        Button("Message") {
-                            Task {
-                                await store.startDirectMessage(with: entry.actorId)
-                                dismiss()
+                    if mode == .person {
+                        if openingActorId == entry.actorId {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Button("Message") {
+                                openDirectChat(with: entry.actorId)
                             }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(openingActorId != nil)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
                     } else {
                         let isPicked = selectedMembers.contains { $0.actorId == entry.actorId }
                         Button(isPicked ? "Added" : "Add") {
@@ -121,38 +222,39 @@ public struct NewChatSheet: View {
                         .controlSize(.small)
                     }
                 }
-            }
-            .listStyle(.inset)
-            .frame(minHeight: 200)
-
-            if mode == .group {
-                HStack {
-                    if !selectedMembers.isEmpty {
-                        Text("\(selectedMembers.count) selected")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if mode == .person {
+                        openDirectChat(with: entry.actorId)
                     }
-                    Spacer()
-                    Button("Create Group") {
-                        let ids = selectedMembers.map(\.actorId)
-                        Task {
-                            let created = await store.createGroup(
-                                name: groupName,
-                                topic: groupTopic,
-                                memberActorIds: ids
-                            )
-                            if created {
-                                dismiss()
-                            }
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canCreateGroup)
                 }
             }
+            .listStyle(.inset)
         }
-        .padding(20)
-        .frame(minWidth: 420, minHeight: 420)
+    }
+
+    private func openDirectChat(with actorId: String) {
+        guard openingActorId == nil else { return }
+        inlineError = nil
+        openingActorId = actorId
+        Task {
+            defer { openingActorId = nil }
+            let ok = await store.startDirectMessage(with: actorId)
+            if ok {
+                dismiss()
+            } else {
+                inlineError = store.errorBanner ?? "Something went wrong. Try again."
+            }
+        }
+    }
+
+    private var existingDirectChats: [FfiRoomSummary] {
+        store.rooms.filter { $0.kind == .direct }
+    }
+
+    private func displayLabel(for entry: FfiUserDirectoryEntry) -> String {
+        let trimmed = entry.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "Unknown person" : trimmed
     }
 
     private var trimmedGroupName: String {
@@ -169,10 +271,7 @@ public struct NewChatSheet: View {
 
     private var groupValidationHint: String? {
         if isGroupMetadataInvalid {
-            return "Group name must be 3–128 characters, or leave blank for a dynamic name."
-        }
-        if trimmedGroupName.isEmpty {
-            return "Leave name blank for an automatic dynamic name based on members."
+            return "Group name must be 3–128 characters, or leave blank."
         }
         return nil
     }

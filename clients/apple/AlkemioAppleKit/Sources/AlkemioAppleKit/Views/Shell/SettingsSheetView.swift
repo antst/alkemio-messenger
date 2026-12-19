@@ -1,10 +1,12 @@
 import AlkemioFFI
 import SwiftUI
 
-/// Account, connection, and clean sign-out settings modal.
+/// Account, preferences, and clean sign-out settings modal aligned with `design/strings.json`.
 public struct SettingsSheetView: View {
     @Bindable var store: MessengerStore
     @Environment(\.dismiss) private var dismiss
+    @State private var showAdvanced: Bool = false
+    @State private var showSignOutConfirmation: Bool = false
 
     public init(store: MessengerStore) {
         self.store = store
@@ -13,7 +15,7 @@ public struct SettingsSheetView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("Alkemio Settings")
+                Text("Settings")
                     .font(.headline)
                 Spacer()
                 Button("Done") { dismiss() }
@@ -21,14 +23,7 @@ public struct SettingsSheetView: View {
             }
 
             Form {
-                Section("Connection") {
-                    LabeledContent("Homeserver", value: store.connectionConfig.homeserverURL)
-                    LabeledContent("Matrix Server", value: store.connectionConfig.serverName)
-                    LabeledContent("OAuth Client", value: store.connectionConfig.oauthClientID)
-                    LabeledContent("Sync State", value: syncStatusLabel)
-                }
-
-                Section("Conversations") {
+                Section("General") {
                     #if os(macOS)
                     Picker(
                         "Send messages with",
@@ -46,35 +41,61 @@ public struct SettingsSheetView: View {
                         .foregroundStyle(.secondary)
                     #endif
                     Toggle(
-                        "Show URL link previews",
+                        "Show link previews",
                         isOn: Binding(
                             get: { store.linkPreviewsEnabled },
                             set: { store.setLinkPreviewsEnabled($0) }
                         )
                     )
-                    Toggle("Show archived chats", isOn: $store.showArchivedRooms)
-                        .onChange(of: store.showArchivedRooms) { _, _ in
-                            store.refreshCachedRooms()
-                        }
+                    Toggle(
+                        "Show archived chats",
+                        isOn: Binding(
+                            get: { store.showArchivedRooms },
+                            set: { store.setShowArchivedRooms($0) }
+                        )
+                    )
                 }
 
                 Section("Account") {
-                    Button("View & Edit Profile…") {
+                    Button("Edit Profile…") {
                         dismiss()
                         Task { await store.openMyProfile() }
                     }
-                    Button("Sign Out", role: .destructive) {
-                        Task {
-                            await store.signOut()
-                            dismiss()
-                        }
+                    Button("Sign out", role: .destructive) {
+                        showSignOutConfirmation = true
+                    }
+                }
+
+                Section {
+                    DisclosureGroup("Advanced", isExpanded: $showAdvanced) {
+                        LabeledContent("Alkemio server", value: serverHostLabel)
+                        LabeledContent("Status", value: connectionStatusLabel)
                     }
                 }
             }
             .formStyle(.grouped)
         }
         .padding(20)
-        .frame(width: 460, height: 460)
+        .frame(minWidth: 460, minHeight: 420, idealHeight: 520)
+        .confirmationDialog(
+            "Sign out of Alkemio?",
+            isPresented: $showSignOutConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Sign out", role: .destructive) {
+                Task {
+                    await store.signOut()
+                    dismiss()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You'll need to sign in again to see your chats on this device.")
+        }
+    }
+
+    private var serverHostLabel: String {
+        URL(string: store.connectionConfig.homeserverURL)?.host ?? store.connectionConfig.serverName
     }
 
     #if os(macOS)
@@ -88,13 +109,12 @@ public struct SettingsSheetView: View {
     }
     #endif
 
-    private var syncStatusLabel: String {
+    private var connectionStatusLabel: String {
         switch store.syncStatus {
-        case .idle: return "Idle"
-        case .connecting: return "Connecting"
-        case .syncing: return "Connected (Sliding Sync)"
-        case .backoff(let ms): return "Reconnecting (\(ms)ms)"
-        case .disconnected: return "Disconnected"
+        case .syncing: return "Connected"
+        case .connecting, .idle: return "Connecting…"
+        case .backoff: return "Reconnecting…"
+        case .disconnected: return "Offline"
         }
     }
 }

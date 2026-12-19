@@ -246,7 +246,16 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         }
     }
     var createdGroups: [(name: String?, topic: String?, inviteeUuids: [String])] = []
+    var openedOrCreatedDirects: [String] = []
+    var openOrCreateDirectError: Error?
     func createDirect(peerActorUuid: String) async throws -> String { "dm-\(peerActorUuid)" }
+    func openOrCreateDirect(peerActorUuid: String) async throws -> String {
+        openedOrCreatedDirects.append(peerActorUuid)
+        if let openOrCreateDirectError {
+            throw openOrCreateDirectError
+        }
+        return "dm-\(peerActorUuid)"
+    }
     func createGroup(name: String?, topic: String?, inviteeUuids: [String], avatarMxc: String?) async throws -> String {
         createdGroups.append((name: name, topic: topic, inviteeUuids: inviteeUuids))
         return "group-\(name ?? "unnamed")"
@@ -14725,6 +14734,109 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mentionWithLink.extractedHttpURLs, ["https://alkem.io"])
 
         await store.signOut()
+    }
+
+    func testClaritySlice1UserFacingErrorsOpenOrCreateDirectMimeLabelsCallTilesAndTeardown() async {
+        // 1. Every single FfiError variant maps to plain human copy with zero protocol jargon.
+        let allFfiErrors: [FfiError] = [
+            .InvalidArgument(message: "bad homeserver url"),
+            .Unauthenticated(message: "OAuth token expired"),
+            .SecondFactorRequired,
+            .Forbidden(message: "M_FORBIDDEN"),
+            .NotFound(message: "room not found on homeserver"),
+            .Network(message: "Matrix sync HTTP 503"),
+            .Unavailable(message: "LiveKit SFU 404"),
+            .Storage(message: "sqlite busy"),
+            .RateLimited(retryAfterMs: 4500),
+            .Internal(message: "unexpected panic in Matrix worker"),
+        ]
+        let forbiddenTokens = ["ffierror", "matrix", "homeserver", "oauth", "m_forbidden", "sqlite", "503", "404"]
+        for err in allFfiErrors {
+            let rendered = UserFacingError.message(for: err)
+            XCTAssertFalse(rendered.isEmpty, "Mapped error must never be empty")
+            let lowered = rendered.lowercased()
+            for token in forbiddenTokens {
+                XCTAssertFalse(
+                    lowered.contains(token),
+                    "User-facing error '\(rendered)' must not contain protocol jargon '\(token)'"
+                )
+            }
+        }
+        XCTAssertTrue(
+            UserFacingError.message(for: FfiError.RateLimited(retryAfterMs: 4500)).contains("4 seconds"),
+            "RateLimited should display retryAfterMs in human seconds"
+        )
+        XCTAssertEqual(
+            UserFacingError.message(for: OAuthAuthorizerError.cancelled),
+            "Sign-in was canceled."
+        )
+
+        // 2. Friendly MIME labels never expose raw MIME strings containing '/'.
+        let mimeCases: [(String?, Bool, String)] = [
+            ("audio/ogg", true, "Voice message"),
+            ("audio/mpeg", false, "Audio"),
+            ("application/pdf", false, "PDF"),
+            ("application/vnd.openxmlformats-officedocument.presentationml.presentation", false, "Presentation"),
+            ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", false, "Spreadsheet"),
+            ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", false, "Document"),
+            ("image/png", false, "Image"),
+            ("video/mp4", false, "Video"),
+            ("application/octet-stream", false, "File"),
+            (nil, false, "File"),
+        ]
+        for (mime, isVoice, expected) in mimeCases {
+            let label = UserFacingError.friendlyMimeLabel(mimeType: mime, isVoiceNote: isVoice)
+            XCTAssertEqual(label, expected)
+            XCTAssertFalse(label.contains("/"), "Friendly MIME label must never contain '/'")
+        }
+
+        // 3. Call participant label & initials helpers prevent '(You) (You)' and fix two-word initials.
+        XCTAssertEqual(UserFacingError.callParticipantLabel(name: "Alex Mercer", isLocal: true), "You")
+        XCTAssertEqual(UserFacingError.callParticipantLabel(name: "Alex Mercer (You)", isLocal: true), "You")
+        XCTAssertEqual(UserFacingError.callParticipantLabel(name: "Alex Mercer (You)", isLocal: false), "Alex Mercer")
+        XCTAssertEqual(UserFacingError.callParticipantLabel(name: "   ", isLocal: false), "Unknown person")
+        XCTAssertEqual(UserFacingError.participantInitials(for: "Alex Mercer"), "AM")
+        XCTAssertEqual(UserFacingError.participantInitials(for: "Alex Mercer (You)"), "AM")
+        XCTAssertEqual(UserFacingError.participantInitials(for: "Polina"), "P")
+
+        // 4. ChatFilterTab uses plain "People" label instead of "DM".
+        XCTAssertEqual(ChatFilterTab.direct.title, "People")
+
+        // 5. Idempotent startDirectMessage uses openOrCreateDirect, returns Bool, and signOut clears errorBanner.
+        let mock = MockAlkemioClient()
+        var persistedShowArchived: Bool?
+        let store = MessengerStore(
+            dataDir: "/tmp/alkemio-slice1-test",
+            showArchivedRooms: false,
+            clientFactory: { _, _ in mock }
+        )
+        store.onShowArchivedRoomsChanged = { persistedShowArchived = $0 }
+        await store.bootstrap()
+
+        store.setShowArchivedRooms(true)
+        XCTAssertTrue(store.showArchivedRooms)
+        XCTAssertEqual(persistedShowArchived, true)
+
+        mock.openOrCreateDirectError = FfiError.Unavailable(message: "backend 503")
+        let failed = await store.startDirectMessage(with: "peer-uuid-1")
+        XCTAssertFalse(failed, "startDirectMessage must return false on failure so sheet stays open")
+        XCTAssertEqual(mock.openedOrCreatedDirects, ["peer-uuid-1"])
+        XCTAssertEqual(
+            store.errorBanner,
+            "Alkemio is temporarily unavailable. Try again in a moment.",
+            "Failure must surface friendly errorBanner without raw FfiError details"
+        )
+
+        mock.openOrCreateDirectError = nil
+        let succeeded = await store.startDirectMessage(with: "peer-uuid-2")
+        XCTAssertTrue(succeeded, "startDirectMessage must return true on success")
+        XCTAssertEqual(mock.openedOrCreatedDirects, ["peer-uuid-1", "peer-uuid-2"])
+        XCTAssertEqual(store.selectedRoomId, "dm-peer-uuid-2")
+
+        // Error banner must clear cleanly on sign-out / local session teardown.
+        store.errorBanner = "Stale error from previous session"
+        await store.signOut()
+        XCTAssertNil(store.errorBanner, "performLocalSessionTeardown must clear errorBanner")
     }
 }
 

@@ -98,7 +98,7 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .warning
         alert.messageText = "Couldn’t finish saving your sign-in"
         alert.informativeText =
-            "Your sign-in or credential update could not be finalized (\(error.localizedDescription)). Quitting now may leave an active device or require you to sign in again."
+            "Your sign-in couldn't be finalized (\(UserFacingError.message(for: error))). Quitting now may require you to sign in again."
         alert.addButton(withTitle: "Retry")
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Quit Anyway")
@@ -124,6 +124,7 @@ struct AlkemioMacApp: App {
         let savedConfig = Self.loadSavedConfig()
         let savedSendKeyBehavior = Self.loadSavedSendKeyBehavior()
         let savedLinkPreviewsEnabled = Self.loadSavedLinkPreviewsEnabled()
+        let savedShowArchivedRooms = Self.loadSavedShowArchivedRooms()
         let savedLastSelectedRoomId = Self.loadSavedLastSelectedRoomId(for: savedConfig.homeserverURL)
         let store = MessengerStore(
             connectionConfig: savedConfig,
@@ -133,11 +134,13 @@ struct AlkemioMacApp: App {
             featureFlags: .mvp,
             sendKeyBehavior: savedSendKeyBehavior,
             linkPreviewsEnabled: savedLinkPreviewsEnabled,
+            showArchivedRooms: savedShowArchivedRooms,
             initialSelectedRoomId: savedLastSelectedRoomId
         )
         store.onConfigCommitted = Self.persistConfig
         store.onSendKeyBehaviorChanged = Self.persistSendKeyBehavior
         store.onLinkPreviewsEnabledChanged = Self.persistLinkPreviewsEnabled
+        store.onShowArchivedRoomsChanged = Self.persistShowArchivedRooms
         store.onSelectedRoomChanged = Self.persistLastSelectedRoomId
         store.onUnreadBadgeChanged = { label in
             MacNotificationCoordinator.shared.updateDockBadge(label)
@@ -188,7 +191,7 @@ struct AlkemioMacApp: App {
                 .keyboardShortcut("k", modifiers: .command)
                 .disabled(store.sessionState != .signedIn)
 
-                Button("New Chat or Group…") {
+                Button("New Chat…") {
                     openWindow(id: "main")
                     store.showNewChatSheet = true
                 }
@@ -197,14 +200,14 @@ struct AlkemioMacApp: App {
 
                 Divider()
 
-                Button("Search in Conversation") {
+                Button("Search in Chat") {
                     openWindow(id: "main")
                     store.toggleInspector(.search)
                 }
                 .keyboardShortcut("f", modifiers: .command)
                 .disabled(store.selectedRoomId == nil)
 
-                Button("Toggle Room Info") {
+                Button("Toggle Chat Info") {
                     openWindow(id: "main")
                     store.toggleInspector(.roomInfo)
                 }
@@ -226,6 +229,7 @@ struct AlkemioMacApp: App {
     private static let configDefaultsKey = "io.alkem.messenger.connectionConfig"
     private static let sendKeyBehaviorDefaultsKey = "io.alkem.messenger.sendKeyBehavior"
     private static let linkPreviewsEnabledDefaultsKey = "io.alkem.messenger.linkPreviewsEnabled"
+    private static let showArchivedRoomsDefaultsKey = "io.alkem.messenger.showArchivedRooms"
     private static let lastSelectedRoomDefaultsPrefix = "io.alkem.messenger.lastSelectedRoomId."
 
     private static func loadSavedConfig() -> AppConnectionConfig {
@@ -265,6 +269,14 @@ struct AlkemioMacApp: App {
 
     private static func persistLinkPreviewsEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: linkPreviewsEnabledDefaultsKey)
+    }
+
+    private static func loadSavedShowArchivedRooms() -> Bool {
+        UserDefaults.standard.bool(forKey: showArchivedRoomsDefaultsKey)
+    }
+
+    private static func persistShowArchivedRooms(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: showArchivedRoomsDefaultsKey)
     }
 
     private static func loadSavedLastSelectedRoomId(for homeserverURL: String) -> String? {

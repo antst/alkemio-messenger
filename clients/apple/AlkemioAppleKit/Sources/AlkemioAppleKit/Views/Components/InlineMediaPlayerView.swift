@@ -378,7 +378,7 @@ public struct InlineAudioPlayerView: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     } else if let mimeType, !mimeType.isEmpty {
-                        Text(mimeType)
+                        Text(UserFacingError.friendlyMimeLabel(mimeType: mimeType, isVoiceNote: isVoiceNote))
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
@@ -1403,8 +1403,8 @@ public struct FileAttachmentCardView: View {
         if !ext.isEmpty {
             return "\(ext) file · Click to open"
         }
-        let mime = (mimeType ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return mime.isEmpty ? "Click to open" : mime
+        let friendly = UserFacingError.friendlyMimeLabel(mimeType: mimeType)
+        return "\(friendly) · Click to open"
     }
 
     public var body: some View {
@@ -1535,7 +1535,7 @@ public struct FileAttachmentCardView: View {
                 )
             } catch {
                 if store.sessionEpoch == capturedEpoch {
-                    statusError = "Save failed: \(error.localizedDescription)"
+                    statusError = "Couldn't save file. \(UserFacingError.message(for: error))"
                 }
             }
         }

@@ -17,8 +17,16 @@ public struct MessengerShellView: View {
         Group {
             switch store.sessionState {
             case .restoring:
-                ProgressView("Restoring session…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 14) {
+                    AlkemioAppMarkView(size: 56, cornerRadius: 14)
+                        .shadow(color: AlkemioBrand.slate.opacity(0.14), radius: 8, y: 3)
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Opening your chats…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .signedOut, .signingIn:
                 SignInView(store: store)
             case .signedIn:

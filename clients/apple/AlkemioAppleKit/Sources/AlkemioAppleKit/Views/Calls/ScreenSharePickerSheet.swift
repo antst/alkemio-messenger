@@ -413,7 +413,7 @@ public struct ScreenSharePickerSheet: View {
             }
             isLoading = false
         } catch {
-            loadError = "Unable to enumerate displays/windows: \(error.localizedDescription)"
+            loadError = "Couldn't load your screens or windows. \(UserFacingError.message(for: error))"
             isLoading = false
         }
     }

@@ -47,7 +47,7 @@ public struct NavigationRailView: View {
 
             // New Chat / Group (Cmd+N)
             railIconButton(
-                help: "New Chat or Group (⌘N)",
+                help: "New Chat (⌘N)",
                 systemImage: "square.and.pencil"
             ) {
                 store.showNewChatSheet = true
@@ -82,11 +82,11 @@ public struct NavigationRailView: View {
     private var syncStatusIndicator: some View {
         let (color, label): (Color, String) = {
             switch store.syncStatus {
-            case .syncing: return (.green, "Connected (Sliding Sync)")
+            case .syncing: return (.green, "Connected")
             case .connecting: return (.yellow, "Connecting…")
             case .backoff: return (.orange, "Reconnecting…")
-            case .idle: return (.secondary, "Idle")
-            case .disconnected: return (.red, "Disconnected")
+            case .idle: return (.secondary, "Connecting…")
+            case .disconnected: return (.red, "Offline")
             }
         }()
 

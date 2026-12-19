@@ -514,6 +514,8 @@ public final class MessengerStore {
     /// Most recent detached teardown staging cleanup task (exposed so tests can await sign-out's
     /// exact teardown sweep deterministically).
     public private(set) var lastTeardownStagingCleanupTask: Task<Void, Never>?
+    /// Invoked whenever the user toggles "Show archived chats" so the host app can persist it.
+    public var onShowArchivedRoomsChanged: ((Bool) -> Void)?
     /// Invoked whenever the user selects a conversation (or signs out, passing `nil`), keyed by
     /// `connectionConfig.homeserverURL`, so the host app can reopen the last selected chat on launch.
     public var onSelectedRoomChanged: ((String?, String) -> Void)?
@@ -527,6 +529,7 @@ public final class MessengerStore {
         featureFlags: FeatureFlags = .mvp,
         sendKeyBehavior: SendKeyBehavior = .enter,
         linkPreviewsEnabled: Bool = true,
+        showArchivedRooms: Bool = false,
         initialSelectedRoomId: String? = nil,
         retireTimeoutMs: UInt64 = 5_000,
         callTransport: (any CallTransport)? = nil,
@@ -541,6 +544,7 @@ public final class MessengerStore {
         self.featureFlags = featureFlags
         self.sendKeyBehavior = sendKeyBehavior
         self.linkPreviewsEnabled = linkPreviewsEnabled
+        self.showArchivedRooms = showArchivedRooms
         self.pendingInitialRoomRestore = initialSelectedRoomId.map {
             (roomId: $0, homeserverURL: connectionConfig.homeserverURL)
         }
@@ -562,6 +566,13 @@ public final class MessengerStore {
         guard linkPreviewsEnabled != enabled else { return }
         linkPreviewsEnabled = enabled
         onLinkPreviewsEnabledChanged?(enabled)
+    }
+
+    public func setShowArchivedRooms(_ enabled: Bool) {
+        guard showArchivedRooms != enabled else { return }
+        showArchivedRooms = enabled
+        onShowArchivedRoomsChanged?(enabled)
+        refreshCachedRooms()
     }
 
     // MARK: - Pure WP-M2e Helpers (Unit-Testable)
@@ -1181,6 +1192,7 @@ public final class MessengerStore {
         notificationSessionToken = UUID().uuidString
         publishDockBadgeIfChanged()
         onClearAllNotifications?()
+        errorBanner = nil
         let previousScopeId = stagingScopeId
         stagingScopeId = Self.makeStagingScopeId()
         lastTeardownStagingCleanupTask = Task.detached(priority: .utility) {
@@ -2484,7 +2496,7 @@ public final class MessengerStore {
             )
             stagedAttachmentsByRoom[scopeKey] = existing
         } catch {
-            errorBanner = "Could not stage attachment: \(error.localizedDescription)"
+            errorBanner = "Couldn't attach file. \(UserFacingError.message(for: error))"
         }
     }
 
@@ -4198,7 +4210,7 @@ public final class MessengerStore {
             let trimmed = room.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        return String(actorId.prefix(8))
+        return "Unknown person"
     }
 
     /// Resolves an actor's `mxc://` avatar URI from `roomMembers`, `myProfile`, or DM room summary.
@@ -5009,15 +5021,18 @@ public final class MessengerStore {
         }
     }
 
-    public func startDirectMessage(with peerActorId: String) async {
-        guard let client else { return }
+    @discardableResult
+    public func startDirectMessage(with peerActorId: String) async -> Bool {
+        guard let client else { return false }
         do {
-            let roomId = try await client.createDirect(peerActorUuid: peerActorId)
+            let roomId = try await client.openOrCreateDirect(peerActorUuid: peerActorId)
             showNewChatSheet = false
             refreshCachedRooms()
             selectRoom(roomId)
+            return true
         } catch {
             errorBanner = describeError(error)
+            return false
         }
     }
 
@@ -5879,21 +5894,7 @@ public final class MessengerStore {
     }
 
     private func describeError(_ error: Error) -> String {
-        if let ffiErr = error as? FfiError {
-            switch ffiErr {
-            case .SecondFactorRequired:
-                return "Two-factor authentication is required. Please verify your Alkemio account."
-            case .Unauthenticated(let message):
-                return "Session expired (\(message)). Please sign in again."
-            case .Network(let message):
-                return "Network issue: \(message)"
-            case .RateLimited(let ms):
-                return "Rate limited — please wait \(max(1, ms / 1000))s."
-            default:
-                return ffiErr.localizedDescription
-            }
-        }
-        return error.localizedDescription
+        UserFacingError.message(for: error)
     }
 
     private func guessMimeType(for url: URL) -> String {

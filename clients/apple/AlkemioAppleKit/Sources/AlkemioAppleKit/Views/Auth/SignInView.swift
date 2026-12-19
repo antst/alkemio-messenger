@@ -1,15 +1,25 @@
 import SwiftUI
 
-/// Calm Alkemio OAuth 2.0 PKCE sign-in screen.
+/// Calm, zero-config Alkemio sign-in screen aligned with `design/strings.json`.
 public struct SignInView: View {
+    private static let defaultServerURL = "https://alkem.io"
+
     @Bindable var store: MessengerStore
-    @State private var homeserverInput: String
-    @State private var showAdvanced: Bool = false
-    @State private var serverNameOverride: String = ""
+    @State private var activeServerURL: String
+    @State private var showServerPopover: Bool = false
+    @State private var useCustomServer: Bool = false
+    @State private var customServerInput: String = ""
+    @State private var customServerError: String?
+    @State private var signInTask: Task<Void, Never>?
 
     public init(store: MessengerStore) {
         self.store = store
-        self._homeserverInput = State(initialValue: store.connectionConfig.homeserverURL)
+        let initial = store.connectionConfig.homeserverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = initial.isEmpty ? Self.defaultServerURL : initial
+        self._activeServerURL = State(initialValue: resolved)
+        let isCustom = Self.normalizedHost(for: resolved) != "alkem.io"
+        self._useCustomServer = State(initialValue: isCustom)
+        self._customServerInput = State(initialValue: isCustom ? resolved : "")
     }
 
     public var body: some View {
@@ -20,44 +30,42 @@ public struct SignInView: View {
                 AlkemioAppMarkView(size: 72, cornerRadius: 18)
                     .shadow(color: AlkemioBrand.slate.opacity(0.18), radius: 10, y: 4)
 
-                AlkemioWordmarkView(height: 24)
+                Text("Welcome to Alkemio")
+                    .font(.title2.weight(.semibold))
 
-                Text("Fast, calm messaging for your Alkemio conversations and spaces.")
+                Text("Sign in to chat with the people and communities you work with.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 340)
             }
 
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Alkemio Server")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    TextField("https://alkem.io", text: $homeserverInput)
-                        .textFieldStyle(.roundedBorder)
-                        .disableAutocorrection(true)
-                }
-
-                DisclosureGroup("Advanced OAuth Settings", isExpanded: $showAdvanced) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        TextField(
-                            "Matrix Server Name (auto-derived if empty)",
-                            text: $serverNameOverride
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .disableAutocorrection(true)
-                        Text("Client ID: \(store.connectionConfig.oauthClientID)")
-                            .font(.caption)
+            VStack(spacing: 14) {
+                if let customHost = nonDefaultServerHost {
+                    HStack(spacing: 6) {
+                        Image(systemName: "server.rack")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
-                        Text("Redirect URI: \(store.connectionConfig.oauthRedirectURI)")
-                            .font(.caption)
+                        Text("Server: \(customHost)")
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
+                        Button {
+                            activeServerURL = Self.defaultServerURL
+                            useCustomServer = false
+                            customServerInput = ""
+                            customServerError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Use default Alkemio server")
                     }
-                    .padding(.top, 6)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
 
                 if let error = store.errorBanner {
                     HStack(alignment: .top, spacing: 8) {
@@ -72,44 +80,160 @@ public struct SignInView: View {
                     .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                 }
 
-                Button {
-                    let trimmedServer = serverNameOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let config = AppConnectionConfig(
-                        homeserverURL: homeserverInput,
-                        serverName: trimmedServer.isEmpty ? nil : trimmedServer,
-                        oauthClientID: store.connectionConfig.oauthClientID,
-                        oauthRedirectURI: store.connectionConfig.oauthRedirectURI
-                    )
-                    Task {
-                        await store.signIn(with: config)
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        if store.sessionState == .signingIn || store.sessionState == .restoring {
+                if store.sessionState == .signingIn {
+                    VStack(spacing: 12) {
+                        HStack(spacing: 10) {
                             ProgressView()
                                 .controlSize(.small)
+                            Text("Finish signing in in your browser…")
+                                .font(.subheadline.weight(.medium))
                         }
-                        Text(store.sessionState == .signingIn ? "Opening Browser…" : "Sign in with Alkemio")
-                            .fontWeight(.semibold)
+                        .padding(.vertical, 6)
+
+                        Button("Cancel") {
+                            signInTask?.cancel()
+                            signInTask = nil
+                            if store.sessionState == .signingIn {
+                                store.sessionState = .signedOut
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                } else {
+                    Button {
+                        let config = AppConnectionConfig(
+                            homeserverURL: activeServerURL,
+                            serverName: nil,
+                            oauthClientID: store.connectionConfig.oauthClientID,
+                            oauthRedirectURI: store.connectionConfig.oauthRedirectURI
+                        )
+                        signInTask = Task {
+                            await store.signIn(with: config)
+                        }
+                    } label: {
+                        Text("Sign in to Alkemio")
+                            .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(store.sessionState == .restoring)
+
+                    Text("We'll open your browser to sign in securely.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(
-                    homeserverInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || store.sessionState == .signingIn
-                        || store.sessionState == .restoring
-                )
             }
-            .frame(maxWidth: 360)
-            .padding(20)
+            .frame(maxWidth: 340)
+            .padding(22)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            Button("Change server…") {
+                customServerError = nil
+                showServerPopover = true
+            }
+            .buttonStyle(.plain)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .disabled(store.sessionState == .signingIn)
+            .popover(isPresented: $showServerPopover, arrowEdge: .bottom) {
+                serverPickerPopover
+            }
 
             Spacer()
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var serverPickerPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Alkemio server")
+                .font(.subheadline.weight(.semibold))
+
+            Button {
+                activeServerURL = Self.defaultServerURL
+                useCustomServer = false
+                customServerError = nil
+                showServerPopover = false
+            } label: {
+                HStack {
+                    Image(systemName: !useCustomServer ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(!useCustomServer ? Color.accentColor : Color.secondary)
+                    Text("Alkemio (default)")
+                        .font(.subheadline)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    useCustomServer = true
+                } label: {
+                    HStack {
+                        Image(systemName: useCustomServer ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(useCustomServer ? Color.accentColor : Color.secondary)
+                        Text("Custom…")
+                            .font(.subheadline)
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if useCustomServer {
+                    TextField("https://alkem.io", text: $customServerInput)
+                        .textFieldStyle(.roundedBorder)
+                        .disableAutocorrection(true)
+
+                    if let customServerError {
+                        Text(customServerError)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+
+                    HStack {
+                        Spacer()
+                        Button("Use Server") {
+                            applyCustomServer()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    private func applyCustomServer() {
+        let trimmed = customServerInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !host.isEmpty
+        else {
+            customServerError = "Enter a valid https:// server address."
+            return
+        }
+        activeServerURL = trimmed
+        customServerError = nil
+        showServerPopover = false
+    }
+
+    private var nonDefaultServerHost: String? {
+        let host = Self.normalizedHost(for: activeServerURL)
+        return host.isEmpty || host == "alkem.io" ? nil : host
+    }
+
+    private static func normalizedHost(for rawURL: String) -> String {
+        URL(string: rawURL)?.host?.lowercased() ?? ""
     }
 }

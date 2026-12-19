@@ -85,7 +85,7 @@ public enum MentionCandidate: Identifiable, Equatable, Sendable {
             return "room"
         case .member(let m):
             let trimmed = m.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return trimmed.isEmpty ? String(m.actorId.prefix(8)) : trimmed
+            return trimmed.isEmpty ? "Unknown person" : trimmed
         }
     }
 }
@@ -1602,11 +1602,8 @@ public struct MentionAutocompleteBarView: View {
                                                 .foregroundStyle(Color.accentColor)
                                                 .frame(width: 20, height: 20)
                                                 .background(Color.accentColor.opacity(0.14), in: Circle())
-                                            Text("@room")
+                                            Text("Everyone in this chat")
                                                 .font(.caption.weight(.semibold))
-                                            Text("Notify everyone")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
                                         case .member(let member):
                                             AvatarView(
                                                 monogram: member.avatarMonogram,

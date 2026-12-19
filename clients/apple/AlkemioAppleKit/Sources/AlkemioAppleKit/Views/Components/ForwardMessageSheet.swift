@@ -117,7 +117,7 @@ public struct ForwardMessageSheet: View {
                                             .font(.system(size: 13.5, weight: .medium))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
-                                        Text(room.kind == .direct ? "Direct Message" : "Group Chat")
+                                        Text(room.kind == .direct ? "Direct chat" : "Group chat")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     }
