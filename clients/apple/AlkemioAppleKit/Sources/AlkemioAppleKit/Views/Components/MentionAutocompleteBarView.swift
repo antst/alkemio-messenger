@@ -149,14 +149,36 @@ public enum MentionParser {
         return results
     }
 
-    /// Replaces the trailing `@query` token with `@DisplayName ` (or `@room `).
+    /// Returns the replacement string for inserting `candidate` at `query.range` in `text`.
+    /// Omits the trailing space when `@` immediately follows a Markdown/HTML style opener
+    /// (`*`, `~`, `>`) so the user can immediately type the closing delimiter (`**@Alex**`,
+    /// `*@Alex*`, `~~@Alex~~`, `<u>@Alex</u>`) without an invalid trailing space before closing.
+    public static func replacementText(
+        for candidate: MentionCandidate,
+        in text: String,
+        query: MentionQuery
+    ) -> String {
+        if query.range.lowerBound > text.startIndex {
+            let prev = text[text.index(before: query.range.lowerBound)]
+            if prev == "*" || prev == "~" || prev == ">" {
+                return "@\(candidate.insertLabel)"
+            }
+        }
+        return "@\(candidate.insertLabel) "
+    }
+
+    /// Replaces the trailing `@query` token with `@DisplayName ` (or `@DisplayName` inside style
+    /// delimiters like `**@Al`, `*@Al`, `~~@Al`, `<u>@Al`).
     public static func applyingMention(
         _ candidate: MentionCandidate,
         to text: String,
         query: MentionQuery
     ) -> String {
         var updated = text
-        updated.replaceSubrange(query.range, with: "@\(candidate.insertLabel) ")
+        updated.replaceSubrange(
+            query.range,
+            with: replacementText(for: candidate, in: text, query: query)
+        )
         return updated
     }
 
@@ -584,6 +606,7 @@ public enum MentionParser {
         var searchCursor = 0
         var mentionedActorLinksByKey: [String: [(actorId: String, url: String, token: String, location: Int)]] = [:]
         var mentionedActorKeyOrder: [String] = []
+        var markdownMentionedActorKeys = Set<String>()
 
         func isInlineCodeWhitespace(_ ch: Character) -> Bool {
             ch == " " || ch == "\n" || ch == "\r" || ch == "\r\n"
@@ -853,6 +876,9 @@ public enum MentionParser {
                     }
 
                     if let mdRange = markdownLinkRange(wrapping: range, url: urlString) {
+                        if let actorId = mentionedActorId {
+                            markdownMentionedActorKeys.insert(actorId.lowercased())
+                        }
                         excludedRanges.append(mdRange)
                         claimedRanges.append(mdRange)
                         searchCursor = mdRange.upperBound
@@ -923,13 +949,25 @@ public enum MentionParser {
         }
 
         // Resolve per-actor `matrix.to` links for actors present in `item.mentionedUserIds`:
-        // - Single link -> `.actor` (unambiguous mention).
+        // - If the message also contains an existing Markdown `[@Name](matrix.to…)` link for the
+        //   same actor, bind every non-Markdown link as `.preservedLink` (or `.literal`) so
+        //   deleting the Markdown link never retains `actorId` in `m.mentions.user_ids`.
+        // - Single link (and no Markdown link) -> `.actor` (unambiguous mention).
         // - Multiple links -> `.preservedActor` group requiring ALL occurrences intact (no `@`
         //   prefix heuristic), so deleting ANY occurrence drops the actor from `m.mentions` while
         //   keeping surviving link(s) in `preservedLinks`.
         for key in mentionedActorKeyOrder {
             guard let links = mentionedActorLinksByKey[key], !links.isEmpty else { continue }
-            if links.count == 1 {
+            if markdownMentionedActorKeys.contains(key) {
+                for link in links {
+                    let target: SelectedMention.Target = isSafeLinkURL(link.url)
+                        ? .preservedLink(url: link.url)
+                        : .literal
+                    selections.append(
+                        SelectedMention(target: target, token: link.token, location: link.location)
+                    )
+                }
+            } else if links.count == 1 {
                 let single = links[0]
                 selections.append(
                     SelectedMention(

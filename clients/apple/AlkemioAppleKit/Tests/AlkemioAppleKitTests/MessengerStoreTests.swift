@@ -11280,6 +11280,122 @@ final class MessengerStoreTests: XCTestCase {
             "Explicit HTTP(S) link ending in '!' must be preserved verbatim via preservedLinks"
         )
 
+        // Round 10 #1: Existing Markdown `[@Alex](matrix.to…)` link + plain profile link `Alex`
+        // for the same actor (`mentionedUserIds = [alex2Id]`): deleting `[@Alex](...)` must yield
+        // `userIds == []`, `mentionSpans == []`, while keeping `Alex` in `preservedLinks`.
+        let mdAndPlainSameActor = FfiTimelineItem(
+            id: "evt-edit-md-and-plain-same-actor",
+            matrixEventId: "$evt-edit-md-and-plain-same-actor",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_695,
+            bodyPlain: "See Alex and [@Alex](\(profileURL))",
+            bodyHtml: "See <a href=\"\(profileURL)\">Alex</a> and <a href=\"\(profileURL)\">@Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "Alex", url: profileURL),
+                    .text(text: " and "),
+                    .link(label: "@Alex", url: profileURL),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let mdAndPlainSels = MentionParser.reconstructSelections(from: mdAndPlainSameActor)
+        let mdDeletedExtract = MentionParser.extractMentions(
+            in: "See Alex and ",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                mdAndPlainSels,
+                from: "See Alex and [@Alex](\(profileURL))",
+                to: "See Alex and ",
+                edit: TextEditRange(
+                    replacedRange: 13..<("See Alex and [@Alex](\(profileURL))".count),
+                    replacementLength: 0
+                )
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertTrue(mdDeletedExtract.userIds.isEmpty)
+        XCTAssertTrue(mdDeletedExtract.mentionSpans.isEmpty)
+        XCTAssertEqual(
+            mdDeletedExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 4, endUtf8: 8, url: profileURL)],
+            "Deleting Markdown [@Alex](...) must drop alex2 from userIds while keeping Alex in preservedLinks"
+        )
+
+        // Round 10 #3: Accepting autocomplete inside style delimiters (`**@Al`, `*@Al`, `~~@Al`,
+        // `<u>@Al`) must NOT insert a trailing space so appending closing delimiters produces valid
+        // Markdown styling, AND `applyMention` must reconcile earlier mentions with exact edit length.
+        for (prefix, closing) in [("**", "**"), ("*", "*"), ("~~", "~~"), ("<u>", "</u>")] {
+            let draft = "\(prefix)@Al"
+            let q = try XCTUnwrap(MentionParser.trailingMentionQuery(in: draft))
+            let inserted = MentionParser.applyingMention(.member(alex2), to: draft, query: q)
+            XCTAssertEqual(
+                inserted,
+                "\(prefix)@Alex",
+                "Styled mention autocomplete after '\(prefix)' must not insert a trailing space"
+            )
+            let closed = inserted + closing
+            let extracted = MentionParser.extractMentions(
+                in: closed,
+                members: [alex1, alex2],
+                selections: [SelectedMention(target: .actor(alex2Id), token: "@Alex", location: prefix.count)],
+                allowRoomMention: false
+            )
+            XCTAssertEqual(extracted.userIds, [alex2Id])
+            XCTAssertEqual(
+                extracted.mentionSpans,
+                [
+                    FfiMentionSpan(
+                        startUtf8: UInt32(prefix.utf8.count),
+                        endUtf8: UInt32(prefix.utf8.count + "@Alex".utf8.count),
+                        actorUuid: alex2Id
+                    )
+                ]
+            )
+        }
+        // End-to-end via `store.applyMention`: earlier mention + styled mention in the same draft.
+        store.onComposerTextChanged("@Al")
+        let firstQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.member(alex1), query: firstQ)
+        XCTAssertEqual(store.composerText, "@Alex ")
+        let afterFirst = store.composerText.count
+        store.onComposerTextChanged(
+            "@Alex **@Al",
+            edit: TextEditRange(replacedRange: afterFirst..<afterFirst, replacementLength: 5)
+        )
+        let secondQ = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.member(alex2), query: secondQ)
+        XCTAssertEqual(store.composerText, "@Alex **@Alex")
+        let afterSecond = store.composerText.count
+        store.onComposerTextChanged(
+            "@Alex **@Alex**",
+            edit: TextEditRange(replacedRange: afterSecond..<afterSecond, replacementLength: 2)
+        )
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.last?.userIds, [alex1Id, alex2Id])
+        XCTAssertEqual(
+            mockClient.sentMentionSpans.last,
+            [
+                FfiMentionSpan(startUtf8: 0, endUtf8: 5, actorUuid: alex1Id),
+                FfiMentionSpan(startUtf8: 8, endUtf8: 13, actorUuid: alex2Id),
+            ],
+            "applyMention inside **...** must keep exact TextEditRange length so earlier and styled mentions both resolve"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the

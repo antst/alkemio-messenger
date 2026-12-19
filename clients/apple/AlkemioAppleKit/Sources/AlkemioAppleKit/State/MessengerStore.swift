@@ -3700,7 +3700,7 @@ public final class MessengerStore {
         guard let roomId = selectedRoomId else { return }
         let tokenOffset = composerText.distance(from: composerText.startIndex, to: query.range.lowerBound)
         let queryEndOffset = composerText.distance(from: composerText.startIndex, to: query.range.upperBound)
-        let replacement = "@\(candidate.insertLabel) "
+        let replacement = MentionParser.replacementText(for: candidate, in: composerText, query: query)
         let updated = MentionParser.applyingMention(candidate, to: composerText, query: query)
         onComposerTextChanged(
             updated,
@@ -3731,7 +3731,7 @@ public final class MessengerStore {
         guard let roomId = selectedRoomId else { return }
         let tokenOffset = threadComposerText.distance(from: threadComposerText.startIndex, to: query.range.lowerBound)
         let queryEndOffset = threadComposerText.distance(from: threadComposerText.startIndex, to: query.range.upperBound)
-        let replacement = "@\(candidate.insertLabel) "
+        let replacement = MentionParser.replacementText(for: candidate, in: threadComposerText, query: query)
         let updated = MentionParser.applyingMention(candidate, to: threadComposerText, query: query)
         onThreadComposerTextChanged(
             updated,
