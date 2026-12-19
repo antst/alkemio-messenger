@@ -13464,8 +13464,8 @@ final class MessengerStoreTests: XCTestCase {
             "2,000 nested rejected `[a](` anchors must complete in linear time well under 1s (took \(nestedElapsed)s)"
         )
 
-        // Row height sanitization: NaN / infinity / greatestFiniteMagnitude / <= 0 must never reach
-        // NSTableView (prevents macOS `_NSViewValidateGeometry: Invalid view geometry: height is NaN`).
+        // Row height sanitization: NaN / infinity / greatestFiniteMagnitude / <= 0 must fall back
+        // to 44pt while genuinely tall finite rows (e.g. 150,000pt) are preserved without capping.
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(.nan), 44)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(.infinity), 44)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(-.infinity), 44)
@@ -13474,9 +13474,12 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(-12), 44)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(12.2), 24)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(61.2), 62)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(150_000.0), 150_000.0)
 
-        // Last selected chat restoration on launch: persists via `onSelectedRoomChanged`, reopens on
-        // bootstrap when present, and clears on `signOut()`.
+        // Last selected chat restoration on launch:
+        // 1. Archived saved chat still resolves `store.selectedRoom` even with `showArchivedRooms == false`.
+        // 2. Failed `logout()` does NOT wipe the saved room.
+        // 3. Switching chats while `logout()` is suspended is still cleared when teardown commits.
         let restoreMock = MockAlkemioClient()
         restoreMock.restoreResult = true
         restoreMock.rooms = [
@@ -13501,7 +13504,7 @@ final class MessengerStoreTests: XCTestCase {
                 id: "!room-2:alkem.io",
                 matrixRoomId: "!room-2:alkem.io",
                 kind: .group,
-                title: "Beta",
+                title: "Beta Archived",
                 topic: nil,
                 avatarMxc: nil,
                 unreadCount: 0,
@@ -13511,7 +13514,7 @@ final class MessengerStoreTests: XCTestCase {
                 lastMessageTsMs: 2_000,
                 isPinned: false,
                 isMuted: false,
-                isArchived: false,
+                isArchived: true,
                 draftText: nil
             ),
         ]
@@ -13531,12 +13534,36 @@ final class MessengerStoreTests: XCTestCase {
             "!room-2:alkem.io",
             "App launch must automatically reopen the last selected chat when present in joined rooms"
         )
+        XCTAssertEqual(
+            restoreStore.selectedRoom?.id,
+            "!room-2:alkem.io",
+            "An archived saved chat must still resolve `selectedRoom` even when `showArchivedRooms == false`"
+        )
         restoreStore.selectRoom("!room-1:alkem.io")
         XCTAssertEqual(persistedSelections.last?.0, "!room-1:alkem.io")
+
+        // Failed logout preserves the saved room (teardown did not commit).
+        restoreMock.logoutError = FfiError.Storage(message: "keychain locked")
         await restoreStore.signOut()
+        XCTAssertEqual(
+            persistedSelections.last?.0,
+            "!room-1:alkem.io",
+            "Failed logout must NOT clear the persisted last selected room"
+        )
+        restoreMock.logoutError = nil
+
+        // Switching rooms while logout is suspended is still cleared when teardown commits.
+        let logoutGate = AsyncGate()
+        restoreMock.logoutGate = logoutGate
+        let signOutTask = Task { await restoreStore.signOut() }
+        await logoutGate.waitUntilEntered()
+        restoreStore.selectRoom("!room-2:alkem.io")
+        XCTAssertEqual(persistedSelections.last?.0, "!room-2:alkem.io")
+        await logoutGate.release()
+        await signOutTask.value
         XCTAssertNil(
             persistedSelections.last?.0,
-            "Signing out must clear the persisted last selected room for the homeserver"
+            "Committed sign-out teardown must clear any room persisted before or during suspended logout"
         )
 
         // Round 27 #1: Unquoted `"https://example.com/?q=o';https://other.example/path"` must

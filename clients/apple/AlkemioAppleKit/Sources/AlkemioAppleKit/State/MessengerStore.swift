@@ -451,6 +451,7 @@ public final class MessengerStore {
         guard let selectedRoomId else { return nil }
         return rooms.first(where: { $0.id == selectedRoomId })
             ?? allNonArchivedRooms.first(where: { $0.id == selectedRoomId })
+            ?? allJoinedRoomsById[selectedRoomId]
     }
 
     /// Unfiltered list of joined non-archived conversations for destination pickers (e.g. Forward),
@@ -882,7 +883,6 @@ public final class MessengerStore {
     /// the storage error so the user cannot switch servers while old credentials remain stored.
     public func signOut() async {
         let logoutEpoch = sessionEpoch
-        onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)
         draftSaveTask?.cancel()
         typingResetTask?.cancel()
         errorBanner = nil
@@ -1156,6 +1156,7 @@ public final class MessengerStore {
         notificationSessionToken = UUID().uuidString
         publishDockBadgeIfChanged()
         onClearAllNotifications?()
+        onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)
         pendingInitialRoomRestoreId = nil
         selectedRoomId = nil
         timeline = []
@@ -1586,7 +1587,9 @@ public final class MessengerStore {
         isSearching = false
         pendingInitialRoomRestoreId = nil
         selectedRoomId = roomId
-        onSelectedRoomChanged?(roomId, connectionConfig.homeserverURL)
+        if sessionState == .signedIn {
+            onSelectedRoomChanged?(roomId, connectionConfig.homeserverURL)
+        }
         composerMode = .normal
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil

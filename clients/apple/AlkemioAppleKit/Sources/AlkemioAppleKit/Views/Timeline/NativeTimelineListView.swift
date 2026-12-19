@@ -79,8 +79,10 @@ public enum TimelineViewportPlanner {
     public static let autoPaginateTopThreshold: CGFloat = 120.0
     public static let loadEarlierHeaderId = "__alkemio_load_earlier_header__"
     public static let minRowHeight: CGFloat = 24.0
-    public static let maxRowHeight: CGFloat = 100_000.0
     public static let fallbackRowHeight: CGFloat = 44.0
+    /// Threshold strictly rejecting floating-point unbounded proposal sentinels (e.g.
+    /// `CGFloat.greatestFiniteMagnitude`) without capping genuinely tall finite message rows.
+    public static let unboundedHeightSentinel: CGFloat = CGFloat.greatestFiniteMagnitude / 2
 
     /// Sanitizes a measured SwiftUI row height before passing it to `NSTableView` so non-finite
     /// (`NaN` / `±infinity`) or unbounded (`CGFloat.greatestFiniteMagnitude`) measurements can
@@ -89,7 +91,7 @@ public enum TimelineViewportPlanner {
         _ rawHeight: CGFloat,
         fallback: CGFloat = fallbackRowHeight
     ) -> CGFloat {
-        guard rawHeight.isFinite, rawHeight > 0, rawHeight < maxRowHeight else {
+        guard rawHeight.isFinite, rawHeight > 0, rawHeight < unboundedHeightSentinel else {
             return fallback
         }
         return max(minRowHeight, ceil(rawHeight))
@@ -553,7 +555,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             let rawFitting = hostingController.sizeThatFits(
                 in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
             ).height
-            guard rawFitting.isFinite, rawFitting > 1, rawFitting < TimelineViewportPlanner.maxRowHeight else { return }
+            guard rawFitting.isFinite, rawFitting > 1, rawFitting < TimelineViewportPlanner.unboundedHeightSentinel else { return }
             let fitting = TimelineViewportPlanner.sanitizedRowHeight(rawFitting)
             guard abs(fitting - lastReportedHeight) > 1.0 else { return }
             lastReportedHeight = fitting
@@ -1287,7 +1289,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             guard let tv = tableView,
                   newHeight.isFinite,
                   newHeight > 0,
-                  newHeight < TimelineViewportPlanner.maxRowHeight
+                  newHeight < TimelineViewportPlanner.unboundedHeightSentinel
             else { return }
             let row = tv.row(for: cell)
             guard row >= 0, row < entries.count else { return }
