@@ -5777,7 +5777,7 @@ impl MessengerEngine {
         {
             if existing.is_archived {
                 self.unarchive_direct_room_best_effort(&rt, existing.id, Some(expected_fence))
-                    .await;
+                    .await?;
                 self.ensure_same_runtime(&rt).await?;
                 if rt.store.room_membership_gen(existing.id)? != Some(expected_fence.0) {
                     return Err(DomainError::Unavailable(
@@ -5800,7 +5800,7 @@ impl MessengerEngine {
                             existing.id,
                             Some(expected_fence),
                         )
-                        .await;
+                        .await?;
                         self.ensure_same_runtime(&rt).await?;
                         if rt.store.room_membership_gen(existing.id)? != Some(expected_fence.0) {
                             return Err(DomainError::Unavailable(
@@ -5835,7 +5835,7 @@ impl MessengerEngine {
                         chosen.unwrap_or((candidates[0], true, None));
                     if needs_unarchive {
                         self.unarchive_direct_room_best_effort(&rt, room_id, expected_fence)
-                            .await;
+                            .await?;
                         self.ensure_same_runtime(&rt).await?;
                         if let Some((gen_before, _)) = expected_fence
                             && rt.store.room_membership_gen(room_id)? != Some(gen_before)
@@ -5861,7 +5861,7 @@ impl MessengerEngine {
         rt: &Arc<ActiveRuntime>,
         room_id: RoomId,
         expected_archive_fence: Option<(i64, i64)>,
-    ) {
+    ) -> DomainResult<()> {
         let archive_lock = rt.archive_op_lock(room_id);
         #[cfg(test)]
         if let Some(notify) = rt
@@ -5874,7 +5874,7 @@ impl MessengerEngine {
         }
         let _archive_guard = archive_lock.lock().await;
         if self.ensure_same_runtime(rt).await.is_err() || rt.store.is_retired() {
-            return;
+            return Ok(());
         }
         match expected_archive_fence {
             Some(expected_fence) => {
@@ -5889,7 +5889,7 @@ impl MessengerEngine {
                     .map(|(_, fence)| fence)
                     != Some(expected_fence)
                 {
-                    return;
+                    return Ok(());
                 }
             }
             None => {
@@ -5900,7 +5900,7 @@ impl MessengerEngine {
                     rt.store.get_room_with_archive_fence(room_id)
                     && (!cached.is_archived || archive_rev > 0)
                 {
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -5925,13 +5925,18 @@ impl MessengerEngine {
                         all,
                     );
                 }
+                Ok(())
             }
+            Err(DomainError::Forbidden(_) | DomainError::NotFound(_)) => Err(
+                DomainError::Unavailable("conversation is no longer available".into()),
+            ),
             Err(err) => {
                 tracing::warn!(
                     room = %room_id.0,
                     error = %err,
                     "open_or_create_direct could not unarchive existing chat; opening anyway"
                 );
+                Ok(())
             }
         }
     }
@@ -13536,13 +13541,19 @@ mod tests {
         let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
 
         let me = ActorId(Uuid::new_v4());
+        let peer_direct = ActorId(Uuid::new_v4());
         let peer_uncached = ActorId(Uuid::new_v4());
+        let peer_stale_direct = ActorId(Uuid::new_v4());
         let room_id = RoomId(Uuid::new_v4());
         let room_uncached = RoomId(Uuid::new_v4());
+        let room_stale_direct = RoomId(Uuid::new_v4());
         let room_cache_miss = RoomId(Uuid::new_v4());
         let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
         let peer_uncached_mxid = codec.format_user(peer_uncached);
         let room_uncached_mxid = codec.format_room(room_uncached);
+        let peer_stale_mxid = codec.format_user(peer_stale_direct);
+        let room_stale_mxid = codec.format_room(room_stale_direct);
+        let room_stale_str = room_stale_direct.0.to_string();
         let room_cache_miss_str = room_cache_miss.0.to_string();
 
         let ops: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
@@ -13560,6 +13571,9 @@ mod tests {
         let release_delete_s = release_delete.clone();
         let peer_uncached_mxid_s = peer_uncached_mxid.clone();
         let room_uncached_mxid_s = room_uncached_mxid.clone();
+        let peer_stale_mxid_s = peer_stale_mxid.clone();
+        let room_stale_mxid_s = room_stale_mxid.clone();
+        let room_stale_str_s = room_stale_str.clone();
         let room_cache_miss_str_s = room_cache_miss_str.clone();
 
         let srv = tokio::spawn(async move {
@@ -13575,6 +13589,9 @@ mod tests {
                 let release_delete = release_delete_s.clone();
                 let peer_uncached_mxid = peer_uncached_mxid_s.clone();
                 let room_uncached_mxid = room_uncached_mxid_s.clone();
+                let peer_stale_mxid = peer_stale_mxid_s.clone();
+                let room_stale_mxid = room_stale_mxid_s.clone();
+                let room_stale_str = room_stale_str_s.clone();
                 let room_cache_miss_str = room_cache_miss_str_s.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
@@ -13597,8 +13614,11 @@ mod tests {
                     {
                         (
                             "200 OK",
-                            serde_json::json!({ peer_uncached_mxid: [room_uncached_mxid] })
-                                .to_string(),
+                            serde_json::json!({
+                                peer_uncached_mxid: [room_uncached_mxid],
+                                peer_stale_mxid: [room_stale_mxid],
+                            })
+                            .to_string(),
                         )
                     } else if first_line.starts_with("PUT ")
                         && first_line.contains("/tags/m.lowpriority")
@@ -13614,11 +13634,18 @@ mod tests {
                     } else if first_line.starts_with("DELETE ")
                         && first_line.contains("/tags/m.lowpriority")
                     {
-                        ops.lock().unwrap().push("DELETE_START".into());
-                        delete_entered.notify_one();
-                        release_delete.notified().await;
-                        ops.lock().unwrap().push("DELETE_DONE".into());
-                        ("200 OK", "{}".into())
+                        if first_line.contains(&room_stale_str) {
+                            (
+                                "403 Forbidden",
+                                r#"{"errcode":"M_FORBIDDEN","error":"not a member"}"#.to_string(),
+                            )
+                        } else {
+                            ops.lock().unwrap().push("DELETE_START".into());
+                            delete_entered.notify_one();
+                            release_delete.notified().await;
+                            ops.lock().unwrap().push("DELETE_DONE".into());
+                            ("200 OK", "{}".into())
+                        }
                     } else {
                         ("200 OK", "{}".into())
                     };
@@ -13754,12 +13781,15 @@ mod tests {
         );
 
         // C. A concurrent `set_room_archived(true)` (`PUT`) waits for an active in-flight
-        //    unarchive `DELETE` holding `archive_op_lock`, so a delayed `DELETE` can never land
-        //    on the server after a newer `Archive` request.
+        //    automatic unarchive `DELETE` triggered by `open_or_create_direct`, so a delayed
+        //    automatic unarchive can never land on the server after a newer `Archive` request.
         *rt.archive_lock_wait_notify.lock().unwrap() = None;
+        let mut archived_dm = make_dm(room_id, true);
+        archived_dm.direct_peer_id = Some(peer_direct);
+        rt.store.upsert_room(&archived_dm).unwrap();
         let engine_del = engine.clone();
         let mut del_task =
-            tokio::spawn(async move { engine_del.set_room_archived(room_id, false).await });
+            tokio::spawn(async move { engine_del.open_or_create_direct(peer_direct).await });
         tokio::select! {
             _ = delete_entered.notified() => {}
             res = &mut del_task => panic!("del_task exited before DELETE: {res:?}"),
@@ -13779,7 +13809,7 @@ mod tests {
             tokio::select! {
                 biased;
                 _ = put_entered.notified() => {
-                    panic!("PUT fired while DELETE still held archive_op_lock")
+                    panic!("PUT fired while open_or_create_direct DELETE still held archive_op_lock")
                 }
                 res = &mut put_task => {
                     panic!("put_task finished while DELETE still held archive_op_lock: {res:?}")
@@ -13791,7 +13821,7 @@ mod tests {
         }
         assert_eq!(*ops.lock().unwrap(), vec!["DELETE_START"]);
         release_delete.notify_one();
-        del_task.await.unwrap().unwrap();
+        assert_eq!(del_task.await.unwrap().unwrap(), room_id);
         put_task.await.unwrap().unwrap();
         assert_eq!(
             *ops.lock().unwrap(),
@@ -13823,6 +13853,13 @@ mod tests {
                 .is_archived,
             "cache-miss set_room_archived must not perform an unfenced SQLite write"
         );
+
+        // E. A stale `m.direct` room that departed before unarchive (`403 M_FORBIDDEN`) fails
+        //    with `Unavailable` instead of returning a dead room ID that strands New Chat.
+        assert!(matches!(
+            engine.open_or_create_direct(peer_stale_direct).await,
+            Err(DomainError::Unavailable(_))
+        ));
 
         engine.force_shutdown().await;
         srv.abort();
