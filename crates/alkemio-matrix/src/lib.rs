@@ -1082,18 +1082,6 @@ impl MatrixAdapter {
             }
         }
         cache.retain(|rid, _| live_joined.contains(rid));
-        self.latest_preview_by_room
-            .write()
-            .await
-            .retain(|rid, _| live_joined.contains(rid));
-        self.typing_by_room
-            .write()
-            .await
-            .retain(|rid, _| live_joined.contains(rid));
-        self.peer_read_by_room
-            .write()
-            .await
-            .retain(|rid, _| live_joined.contains(rid));
 
         let mut out: Vec<RoomSummary> = cache
             .values()

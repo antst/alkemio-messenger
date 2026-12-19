@@ -3084,42 +3084,47 @@ impl LocalStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
-        let (deleted_rooms, staged_paths) = remove_room_on_tx(&tx, &room_key)?;
+        let staged_paths = collect_room_outbox_media_paths_on(&tx, &room_key)?;
+        let deleted_rooms = tx
+            .execute("DELETE FROM rooms WHERE id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        tx.execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM thread_drafts WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
+            .map_err(sql_err)?;
+        delete_room_sync_state_on(&tx, &room_key)?;
+        tx.execute(
+            "DELETE FROM room_pending_receipts WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_event_timestamps WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_missing_events WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         if deleted_rooms > 0 {
             self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
         }
         Ok(staged_paths)
-    }
-
-    /// Removes a room and all of its local cached state ONLY if `rooms.membership_gen` still
-    /// matches `expected_membership_gen`. Returns `Ok(None)` without touching any table if the
-    /// room already departed or rejoined under a newer membership generation.
-    pub fn remove_room_locally_fenced(
-        &self,
-        room_id: RoomId,
-        expected_membership_gen: i64,
-    ) -> DomainResult<Option<Vec<String>>> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(sql_err)?;
-        let room_key = room_id.0.to_string();
-        let current_gen: Option<i64> = tx
-            .query_row(
-                "SELECT membership_gen FROM rooms WHERE id = ?1",
-                params![room_key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        if current_gen != Some(expected_membership_gen) {
-            return Ok(None);
-        }
-        let (deleted_rooms, staged_paths) = remove_room_on_tx(&tx, &room_key)?;
-        tx.commit().map_err(sql_err)?;
-        if deleted_rooms > 0 {
-            self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok(Some(staged_paths))
     }
 
     /// Returns the highest server-observed cached timestamp (ms) known locally for `room_id`
@@ -7396,49 +7401,6 @@ fn allocate_membership_gen(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> 
     )
     .map_err(sql_err)?;
     Ok(next)
-}
-
-fn remove_room_on_tx(
-    tx: &rusqlite::Transaction<'_>,
-    room_key: &str,
-) -> DomainResult<(usize, Vec<String>)> {
-    let staged_paths = collect_room_outbox_media_paths_on(tx, room_key)?;
-    let deleted_rooms = tx
-        .execute("DELETE FROM rooms WHERE id = ?1", params![room_key])
-        .map_err(sql_err)?;
-    tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
-        .map_err(sql_err)?;
-    tx.execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
-        .map_err(sql_err)?;
-    tx.execute(
-        "DELETE FROM thread_drafts WHERE room_id = ?1",
-        params![room_key],
-    )
-    .map_err(sql_err)?;
-    tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
-        .map_err(sql_err)?;
-    delete_room_sync_state_on(tx, room_key)?;
-    tx.execute(
-        "DELETE FROM room_pending_receipts WHERE room_id = ?1",
-        params![room_key],
-    )
-    .map_err(sql_err)?;
-    tx.execute(
-        "DELETE FROM room_event_timestamps WHERE room_id = ?1",
-        params![room_key],
-    )
-    .map_err(sql_err)?;
-    tx.execute(
-        "DELETE FROM room_missing_events WHERE room_id = ?1",
-        params![room_key],
-    )
-    .map_err(sql_err)?;
-    tx.execute(
-        "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
-        params![room_key],
-    )
-    .map_err(sql_err)?;
-    Ok((deleted_rooms, staged_paths))
 }
 
 fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> DomainResult<()> {
@@ -14062,26 +14024,5 @@ mod tests {
                 .unwrap()
                 .is_archived
         );
-
-        // `remove_room_locally_fenced` deletes ONLY when `membership_gen` matches, leaving a
-        // replacement membership row intact after a concurrent departure + rejoin.
-        let current_gen = store
-            .room_membership_gen(only_archived.id)
-            .unwrap()
-            .unwrap();
-        assert!(
-            store
-                .remove_room_locally_fenced(only_archived.id, current_gen + 1)
-                .unwrap()
-                .is_none()
-        );
-        assert!(store.get_room(only_archived.id).unwrap().is_some());
-        assert!(
-            store
-                .remove_room_locally_fenced(only_archived.id, current_gen)
-                .unwrap()
-                .is_some()
-        );
-        assert!(store.get_room(only_archived.id).unwrap().is_none());
     }
 }
