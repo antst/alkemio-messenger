@@ -11975,7 +11975,11 @@ final class MessengerStoreTests: XCTestCase {
         let earlierVsLiteralSels = MentionParser.reconstructSelections(from: earlierVsLiteralItem)
         XCTAssertEqual(
             earlierVsLiteralSels,
-            [SelectedMention(target: .preservedLink(url: antiSpoofUrl), token: "https://example.com/docs", location: 6)],
+            [
+                SelectedMention(target: .preservedLink(url: antiSpoofUrl), token: "https://example.com/docs", location: 6),
+                SelectedMention(target: .preservedLink(url: "https://example.com/docs"), token: "https://example.com/docs", location: 43),
+                SelectedMention(target: .preservedLink(url: antiSpoofUrl), token: antiSpoofUrl, location: 69)
+            ],
             "Anti-spoof matcher must pick the earlier raw URL at offset 6 over a later literal expanded label"
         )
 
@@ -13004,6 +13008,108 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertTrue(
             semicolonApostropheExtract.preservedLinks.isEmpty,
             "Extending https://example.com/name' with ;v=2 must reject stale preservedLink on submit"
+        )
+
+        // Round 26 #2: Bold/styled HTML URL whose label equals its href
+        // (`bodyPlain: "**https://example.com/docs**"`,
+        // `bodyHtml: "<strong><a href=\"https://example.com/docs\">https://example.com/docs</a></strong>"`)
+        // MUST still reconstruct `.preservedLink` so unrelated edits keep the hyperlink inside `**...**`.
+        let boldSameHrefUrl = "https://example.com/docs"
+        let boldSameHrefItem = FfiTimelineItem(
+            id: "evt-edit-bold-same-href-url",
+            matrixEventId: "$evt-edit-bold-same-href-url",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_717,
+            bodyPlain: "**\(boldSameHrefUrl)**",
+            bodyHtml: "<strong><a href=\"\(boldSameHrefUrl)\">\(boldSameHrefUrl)</a></strong>",
+            richBlocks: [],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let boldSameHrefSels = MentionParser.reconstructSelections(from: boldSameHrefItem)
+        XCTAssertEqual(
+            boldSameHrefSels,
+            [SelectedMention(target: .preservedLink(url: boldSameHrefUrl), token: boldSameHrefUrl, location: 2)],
+            "Bold HTML anchor with label == href must still emit .preservedLink"
+        )
+        let boldSameHrefEditedSels = MentionParser.reconcileSelections(
+            boldSameHrefSels,
+            from: "**\(boldSameHrefUrl)**",
+            to: "**\(boldSameHrefUrl)**!",
+            edit: TextEditRange(replacedRange: 28..<28, replacementLength: 1)
+        )
+        let boldSameHrefExtract = MentionParser.extractMentions(
+            in: "**\(boldSameHrefUrl)**!",
+            members: [],
+            selections: boldSameHrefEditedSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            boldSameHrefExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 2, endUtf8: 26, url: boldSameHrefUrl)],
+            "Unrelated edit on **https://example.com/docs** must keep preservedLink intact"
+        )
+
+        // Round 26 #1: Semicolon-separated quoted URLs (`'https://example.com/a';'https://example.com/b'`)
+        // must preserve BOTH links across an unrelated edit.
+        let semiQuotedA = "https://example.com/a"
+        let semiQuotedB = "https://example.com/b"
+        let semiQuotedPlain = "'\(semiQuotedA)';'\(semiQuotedB)'"
+        let semiQuotedItem = FfiTimelineItem(
+            id: "evt-edit-semicolon-quoted-urls",
+            matrixEventId: "$evt-edit-semicolon-quoted-urls",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_718,
+            bodyPlain: semiQuotedPlain,
+            bodyHtml: "'<a href=\"\(semiQuotedA)\">\(semiQuotedA)</a>';'<a href=\"\(semiQuotedB)\">\(semiQuotedB)</a>'",
+            richBlocks: [],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let semiQuotedSels = MentionParser.reconstructSelections(from: semiQuotedItem)
+        let semiQuotedEditedSels = MentionParser.reconcileSelections(
+            semiQuotedSels,
+            from: semiQuotedPlain,
+            to: "\(semiQuotedPlain)!",
+            edit: TextEditRange(replacedRange: semiQuotedPlain.count..<semiQuotedPlain.count, replacementLength: 1)
+        )
+        let semiQuotedExtract = MentionParser.extractMentions(
+            in: "\(semiQuotedPlain)!",
+            members: [],
+            selections: semiQuotedEditedSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            semiQuotedExtract.preservedLinks,
+            [
+                FfiLinkSpan(startUtf8: 1, endUtf8: 22, url: semiQuotedA),
+                FfiLinkSpan(startUtf8: 25, endUtf8: 46, url: semiQuotedB)
+            ],
+            "Semicolon-separated quoted URLs must preserve both links across an unrelated edit"
         )
 
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):

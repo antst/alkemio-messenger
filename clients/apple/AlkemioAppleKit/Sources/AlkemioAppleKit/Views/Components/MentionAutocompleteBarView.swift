@@ -915,8 +915,8 @@ public enum MentionParser {
         // When HTML is present, ask Rust to collapse nested style runs inside each `<a>...</a>`
         // into a single `.link` span (keeping separate adjacent same-URL `<a>` elements distinct)
         // so edit reconstruction has exact 1-to-1 anchor boundaries without heuristics.
-        let blocks: [FfiRichBlock] =
-            (item.bodyHtml?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        let hasHtml = item.bodyHtml?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let blocks: [FfiRichBlock] = hasHtml
             ? parseMessageBlocksForEdit(plain: item.bodyPlain, html: item.bodyHtml)
             : item.richBlocks
 
@@ -1213,6 +1213,12 @@ public enum MentionParser {
                     advanceCursor(past: s, excludeFromRoomMention: true)
                 case .link(let label, let urlString),
                      .styledLink(let label, let urlString, _, _, _, _):
+                    let isStyled: Bool
+                    if case .styledLink = span {
+                        isStyled = true
+                    } else {
+                        isStyled = false
+                    }
                     let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
                     let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1361,11 +1367,11 @@ public enum MentionParser {
                             )
                         )
                     } else {
-                        // Rust's bare-URL auto-linker only auto-links exact lowercase `http://`
-                        // and `https://` URLs that do not end with punctuation `trim_trailing_url_punctuation`
-                        // would strip (`.`, `,`, `!`, `?`, `;`, `:`, `)`, `]`) and contain no
-                        // delimiter/whitespace characters. Otherwise preserve the exact anchor via
-                        // `.preservedLink` so edits never truncate `https://example.com/story!`.
+                        // Always preserve real HTML anchors and styled links (Rust intentionally
+                        // does NOT auto-link bare URLs inside `**...**` / `*...*` / `~~...~~` /
+                        // `<u>...</u>`, so skipping `.preservedLink` on HTML/styled URLs would
+                        // strip the hyperlink on unrelated edits). Only plain-text (`!hasHtml &&
+                        // !isStyled`) bare auto-linked URLs skip `.preservedLink`.
                         let trailingTrimChars: Set<Character> = [".", ",", "!", "?", ";", ":", ")", "]"]
                         let invalidBareChars: Set<Character> = ["<", ">", "\"", "'"]
                         let hasTrimmedTail = trimmedUrl.last.map { trailingTrimChars.contains($0) } ?? false
@@ -1374,7 +1380,7 @@ public enum MentionParser {
                             && (trimmedUrl.hasPrefix("https://") || trimmedUrl.hasPrefix("http://"))
                             && !hasTrimmedTail
                             && !hasForbiddenBareChar
-                        if !isBareAutoLinkedHttpUrl {
+                        if hasHtml || isStyled || !isBareAutoLinkedHttpUrl {
                             claim(range)
                             let target: SelectedMention.Target = isSafeLinkURL(trimmedUrl)
                                 ? .preservedLink(url: trimmedUrl)
