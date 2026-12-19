@@ -173,10 +173,16 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
             let ns = orig_to_norm[start_byte];
             let ne = orig_to_norm[end_byte];
             let idx = prose_collector.intervals.partition_point(|&(s, _)| s <= ns);
-            let in_interval = idx > 0
-                && prose_collector.intervals[idx - 1].0 <= ns
-                && ne <= prose_collector.intervals[idx - 1].1;
-            if !in_interval {
+            let Some(&(iv_s, iv_e)) = idx
+                .checked_sub(1)
+                .and_then(|k| prose_collector.intervals.get(k))
+            else {
+                return false;
+            };
+            if iv_s > ns || ne > iv_e {
+                return false;
+            }
+            if !is_valid_single_token_url_range(&normalized[iv_s..iv_e], ns - iv_s, ne - iv_s) {
                 return false;
             }
             let starts_inside_url = {
@@ -1852,11 +1858,14 @@ fn push_styled_text_with_mentions(
         if ms >= inner_start && me <= inner_end {
             let rel_s = ms - inner_start;
             let rel_e = me - inner_start;
-            if rel_s > local_cursor {
-                spans.push(style.into_span(inner[local_cursor..rel_s].to_string()));
+            if is_valid_single_token_url_range(inner, rel_s, rel_e) {
+                if rel_s > local_cursor {
+                    spans.push(style.into_span(inner[local_cursor..rel_s].to_string()));
+                }
+                spans
+                    .push(style.into_styled_link(inner[rel_s..rel_e].to_string(), url.to_string()));
+                local_cursor = rel_e;
             }
-            spans.push(style.into_styled_link(inner[rel_s..rel_e].to_string(), url.to_string()));
-            local_cursor = rel_e;
             *mention_cursor += 1;
         } else if me <= inner_end {
             *mention_cursor += 1;
@@ -1982,7 +1991,10 @@ fn push_autolinked_text_with_mentions(
                 let ends_inside_url = bare_urls
                     .get(bu_end_idx)
                     .is_some_and(|&(u_s, u_t)| u_s < rel_e && rel_e < u_t);
-                if !starts_inside_url && !ends_inside_url {
+                if !starts_inside_url
+                    && !ends_inside_url
+                    && is_valid_single_token_url_range(text, rel_s, rel_e)
+                {
                     while bu_idx < bare_urls.len() && bare_urls[bu_idx].1 <= rel_s {
                         let (u_s, u_t) = bare_urls[bu_idx];
                         if u_s > cursor {
@@ -2035,6 +2047,35 @@ fn push_autolinked_text_with_mentions(
     if cursor < text.len() {
         push_text_span(spans, text[cursor..].to_string());
     }
+}
+
+/// Returns `false` if `text[rel_s..rel_e]` is a single-token safe URL (`http://`, `https://`,
+/// or `mailto:` with no whitespace) that is truncated inside a longer URL token in `text`
+/// (e.g. `https://example.com/docs` inside `**https://example.com/docs/next**` or
+/// `mailto:alice@example.com` inside `mailto:alice@example.com?subject=Review`).
+/// Because `text` is already the parsed prose or styled-inner slice (outside closing `**`, `*`,
+/// `~~`, `</u>`, code spans, and spoilers), styled URLs preceded by inline code like
+/// `` `**` **https://example.com/docs** `` are validated with exact CommonMark accuracy.
+fn is_valid_single_token_url_range(text: &str, rel_s: usize, rel_e: usize) -> bool {
+    let slice = &text[rel_s..rel_e];
+    if slice.chars().any(char::is_whitespace) || !is_safe_link_url(slice) {
+        return true;
+    }
+    if rel_s > 0
+        && text[..rel_s]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric())
+    {
+        return false;
+    }
+    let after = &text[rel_s..];
+    let raw_len = after
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+        .unwrap_or(after.len());
+    let trimmed_len = trim_trailing_url_punctuation(&after[..raw_len]).len();
+    let span_len = rel_e - rel_s;
+    span_len >= trimmed_len && span_len <= raw_len
 }
 
 /// Trims trailing sentence punctuation and unbalanced closing parens/brackets in strict O(L).
@@ -4306,6 +4347,60 @@ mod tests {
         let ext_stale_end = "See https://example.com/docs".len();
         assert_eq!(
             check_markdown_prose_ranges(extended, &[(ext_start, ext_stale_end)]),
+            vec![false]
+        );
+
+        // Inline code containing `**` before a bold-wrapped URL MUST NOT confuse closing `**`
+        // handling: Rust's CommonMark parser isolates the bold inner slice cleanly, accepting
+        // `https://example.com/docs` and rejecting `https://example.com/docs` when extended to
+        // `/next`, as well as rejecting `mailto:` extended with `?subject=Review`.
+        let code_then_bold = "`**` **https://example.com/docs**";
+        let cb_start = code_then_bold.find("https://example.com/docs").unwrap();
+        let cb_end = cb_start + "https://example.com/docs".len();
+        assert_eq!(
+            check_markdown_prose_ranges(code_then_bold, &[(cb_start, cb_end)]),
+            vec![true]
+        );
+        let cb_html = format_message_markdown_with_mention_ranges(
+            code_then_bold,
+            &[MentionRangeTarget {
+                start_byte: cb_start,
+                end_byte: cb_end,
+                matrix_to_url: "https://target.example/bold".into(),
+            }],
+        )
+        .expect("html expected");
+        assert_eq!(
+            cb_html,
+            "<p><code>**</code> <strong><a href=\"https://target.example/bold\">https://example.com/docs</a></strong></p>"
+        );
+
+        let code_then_bold_ext = "`**` **https://example.com/docs/next**";
+        let cbe_start = code_then_bold_ext.find("https://example.com/docs").unwrap();
+        let cbe_end = cbe_start + "https://example.com/docs".len();
+        assert_eq!(
+            check_markdown_prose_ranges(code_then_bold_ext, &[(cbe_start, cbe_end)]),
+            vec![false]
+        );
+        let cbe_html = format_message_markdown_with_mention_ranges(
+            code_then_bold_ext,
+            &[MentionRangeTarget {
+                start_byte: cbe_start,
+                end_byte: cbe_end,
+                matrix_to_url: "https://target.example/bold".into(),
+            }],
+        )
+        .expect("html expected");
+        assert_eq!(
+            cbe_html,
+            "<p><code>**</code> <strong>https://example.com/docs/next</strong></p>"
+        );
+
+        let mailto_ext = "Email mailto:alice@example.com?subject=Review";
+        let me_start = mailto_ext.find("mailto:alice@example.com").unwrap();
+        let me_end = me_start + "mailto:alice@example.com".len();
+        assert_eq!(
+            check_markdown_prose_ranges(mailto_ext, &[(me_start, me_end)]),
             vec![false]
         );
     }
