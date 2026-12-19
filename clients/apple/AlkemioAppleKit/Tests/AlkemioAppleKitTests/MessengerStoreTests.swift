@@ -15419,6 +15419,50 @@ final class MessengerStoreTests: XCTestCase {
             "Stale DM open must not hijack selection from newer group creation"
         )
 
+        // Closing New Chat sheet must cancel an in-flight DM open even if the sheet is reopened.
+        store.showNewChatSheet = true
+        var dismissedDmContinuation: CheckedContinuation<String, Error>?
+        var dismissedDmStartedWaiter: CheckedContinuation<Bool, Never>?
+        var dismissedDmExitedEarly = false
+        mock.openOrCreateDirectHook = { _ in
+            try await withCheckedThrowingContinuation { cont in
+                dismissedDmContinuation = cont
+                dismissedDmStartedWaiter?.resume(returning: true)
+                dismissedDmStartedWaiter = nil
+            }
+        }
+        let dismissedDmTask = Task {
+            defer {
+                dismissedDmExitedEarly = true
+                dismissedDmStartedWaiter?.resume(returning: false)
+                dismissedDmStartedWaiter = nil
+            }
+            return await store.startDirectMessage(with: "peer-dismissed")
+        }
+        if dismissedDmContinuation == nil && !dismissedDmExitedEarly {
+            let started = await withCheckedContinuation { cont in
+                dismissedDmStartedWaiter = cont
+            }
+            XCTAssertTrue(started)
+        }
+        // Dismiss and immediately reopen the sheet before the slow DM resolves.
+        store.showNewChatSheet = false
+        store.showNewChatSheet = true
+        dismissedDmContinuation?.resume(returning: "dm-peer-dismissed")
+        dismissedDmContinuation = nil
+        let dismissedDmResult = await dismissedDmTask.value
+        XCTAssertFalse(dismissedDmResult, "Closing New Chat must cancel an in-flight DM open even after reopening")
+        XCTAssertEqual(store.selectedRoomId, "group-Design")
+        store.showNewChatSheet = false
+
+        // Defense-in-depth banner sanitizer preserves human copy and strips raw protocol errors.
+        store.handleCoreEvent(.error(message: "Message couldn't be sent. Try again."))
+        XCTAssertEqual(store.errorBanner, "Message couldn't be sent. Try again.")
+        store.handleCoreEvent(.error(message: "HTTP 503 Service Unavailable <!doctype html>"))
+        XCTAssertEqual(store.errorBanner, "Something went wrong. Try again.")
+        store.handleCoreEvent(.error(message: "M_FORBIDDEN: not allowed"))
+        XCTAssertEqual(store.errorBanner, "Something went wrong. Try again.")
+
         await store.signOut()
     }
 }

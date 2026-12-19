@@ -31,7 +31,10 @@ public struct NewChatSheet: View {
                 Text(mode == .person ? "New Chat" : "New Group")
                     .font(.headline)
                 Spacer()
-                Button("Close") { dismiss() }
+                Button("Close") {
+                    store.cancelNewChatActions()
+                    dismiss()
+                }
                     .keyboardShortcut(.cancelAction)
             }
 

@@ -276,7 +276,13 @@ public final class MessengerStore {
     public var isSearching: Bool = false
 
     public var showQuickSwitcher: Bool = false
-    public var showNewChatSheet: Bool = false
+    public var showNewChatSheet: Bool = false {
+        didSet {
+            if !showNewChatSheet {
+                newChatActionEpoch &+= 1
+            }
+        }
+    }
     public var showSettingsSheet: Bool = false
     public var showActorProfileSheet: Bool = false
 
@@ -1464,7 +1470,7 @@ public final class MessengerStore {
                 )
             }
         case .error(let message):
-            errorBanner = message
+            errorBanner = UserFacingError.sanitizeBannerMessage(message)
         }
     }
 
@@ -1705,9 +1711,6 @@ public final class MessengerStore {
         if latestUnreadCount == 0 {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
-        pendingUnreadOpenAwaitingRealSummary = false
-        pendingOpeningRoomId = nil
-        newChatActionEpoch &+= 1
             if !(room?.isMarkedUnread ?? false) {
                 onRoomMarkedRead?(roomId)
             }
@@ -4277,9 +4280,6 @@ public final class MessengerStore {
                 if roomId == selectedRoomId {
                     unreadDividerBeforeEventId = nil
                     pendingUnreadOpenState = nil
-        pendingUnreadOpenAwaitingRealSummary = false
-        pendingOpeningRoomId = nil
-        newChatActionEpoch &+= 1
                 }
                 onRoomMarkedRead?(roomId)
             }
@@ -5153,9 +5153,6 @@ public final class MessengerStore {
                 prependGenerationByItemId.removeAll()
                 unreadDividerBeforeEventId = nil
                 pendingUnreadOpenState = nil
-        pendingUnreadOpenAwaitingRealSummary = false
-        pendingOpeningRoomId = nil
-        newChatActionEpoch &+= 1
                 refreshCachedTimeline(for: roomId)
             }
             refreshCachedRooms()
@@ -5186,6 +5183,12 @@ public final class MessengerStore {
         }
     }
 
+    /// Cancels any in-flight New Chat (`startDirectMessage` / `createGroup`) request so a
+    /// slow response arriving after dismissing the sheet cannot hijack navigation.
+    public func cancelNewChatActions() {
+        newChatActionEpoch &+= 1
+    }
+
     @discardableResult
     public func startDirectMessage(with peerActorId: String) async -> Bool {
         guard let client else { return false }
@@ -5195,13 +5198,13 @@ public final class MessengerStore {
         do {
             let roomId = try await client.openOrCreateDirect(peerActorUuid: peerActorId)
             guard sessionEpoch == capturedEpoch, newChatActionEpoch == capturedActionEpoch else { return false }
-            showNewChatSheet = false
             refreshCachedRooms()
             let isCached = rooms.contains(where: { $0.id == roomId })
                 || allNonArchivedRooms.contains(where: { $0.id == roomId })
                 || allJoinedRoomsById[roomId] != nil
             pendingOpeningRoomId = isCached ? nil : roomId
             selectRoom(roomId)
+            showNewChatSheet = false
             return true
         } catch {
             guard sessionEpoch == capturedEpoch, newChatActionEpoch == capturedActionEpoch else { return false }
@@ -5226,13 +5229,13 @@ public final class MessengerStore {
                 avatarMxc: nil
             )
             guard sessionEpoch == capturedEpoch, newChatActionEpoch == capturedActionEpoch else { return false }
-            showNewChatSheet = false
             refreshCachedRooms()
             let isCached = rooms.contains(where: { $0.id == roomId })
                 || allNonArchivedRooms.contains(where: { $0.id == roomId })
                 || allJoinedRoomsById[roomId] != nil
             pendingOpeningRoomId = isCached ? nil : roomId
             selectRoom(roomId)
+            showNewChatSheet = false
             return true
         } catch {
             guard sessionEpoch == capturedEpoch, newChatActionEpoch == capturedActionEpoch else { return false }

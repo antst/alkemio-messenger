@@ -136,6 +136,35 @@ public enum UserFacingError {
         return String(firstChar).uppercased()
     }
 
+    /// Defense-in-depth sanitizer for error banner strings emitted by `CoreEvent.error`:
+    /// preserves plain human copy while replacing raw protocol/transport diagnostics
+    /// (`HTTP 5xx`, `M_...`, `<!doctype`, `reqwest`, `sqlite`, `FfiError`, etc.) with safe copy.
+    public static func sanitizeBannerMessage(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "Something went wrong. Try again."
+        }
+        let lowered = trimmed.lowercased()
+        let rawDiagnosticMarkers = [
+            "http ",
+            "<!doctype",
+            "<html",
+            "reqwest",
+            "sqlite",
+            "ffierror",
+            "matrix",
+            "homeserver",
+            "oauth",
+            "error sending request",
+            "dns error",
+            "connection refused",
+        ]
+        if rawDiagnosticMarkers.contains(where: { lowered.contains($0) }) || trimmed.contains("M_") {
+            return "Something went wrong. Try again."
+        }
+        return trimmed
+    }
+
     private static func stripTrailingYouSuffix(from name: String) -> String {
         var result = name.trimmingCharacters(in: .whitespacesAndNewlines)
         while result.lowercased().hasSuffix("(you)") {
