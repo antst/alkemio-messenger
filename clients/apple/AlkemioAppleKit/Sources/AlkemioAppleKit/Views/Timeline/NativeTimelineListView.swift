@@ -1143,7 +1143,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 hasRequestedAutoPaginateForCurrentEntries = false
                 hasDeferredReadReceiptWhileInactive = false
                 isUserLiveScrolling = false
-                lastScrollToMessageId = newParent.scrollToMessageId
+                lastScrollToMessageId = nil
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                 heightCache.removeAll()
                 heightMeasurementEntryById.removeAll()
@@ -1336,8 +1336,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
             // 2. Explicit jump to message (search / reply jump)
             if let targetId = newParent.scrollToMessageId, targetId != lastScrollToMessageId {
-                lastScrollToMessageId = targetId
                 if let idx = entryIndex(forMessageId: targetId) {
+                    lastScrollToMessageId = targetId
                     snappedUnreadDividerForRoomId = newParent.roomId
                     invalidateInFlightAnimations()
                     let rect = tv.rect(ofRow: idx)
@@ -1368,6 +1368,9 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                         if abs(sv.contentView.bounds.origin.y - latestTargetY) > 0.5 {
                             self.setOffsetY(latestTargetY, animated: false)
                             self.reportViewportStateIfChanged()
+                        }
+                        if self.isCurrentlyAtBottom() {
+                            self.notifyReachedBottom()
                         }
                     }
                     reportViewportStateIfChanged()
@@ -1543,6 +1546,10 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 setOffsetY(targetY, animated: false)
                 hasCompletedInitialPositioning = true
                 reportViewportStateIfChanged()
+                if isCurrentlyAtBottom() {
+                    notifyReachedBottom()
+                }
+                triggerOlderHistoryIfNeeded()
                 return
             }
             if let dividerId = parent.unreadDividerBeforeEventId,
@@ -2077,33 +2084,39 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 setOffsetY(targetY, animated: animated) { [weak self] finished in
                     guard let self,
                           let cv = self.collectionView,
-                          animated && finished && !self.isUserInteractingWithScrollView(),
+                          finished && !self.isUserInteractingWithScrollView(),
                           let currentIdx = self.entryIndex(forMessageId: targetId)
                     else { return }
-                    let currentPath = IndexPath(item: currentIdx, section: 0)
-                    cv.layoutIfNeeded()
-                    let isRealized = cv.cellForItem(at: currentPath) != nil
-                    let currentAttr = cv.layoutAttributesForItem(at: currentPath)
-                    let currentBounds = self.scrollBounds()
-                    let refreshedTargetY = currentAttr.map {
-                        TimelineViewportPlanner.centeredMessageOffsetY(
-                            targetRowMidY: $0.frame.midY,
-                            viewportHeight: currentBounds.viewportHeight,
-                            minOffsetY: currentBounds.minOffsetY,
-                            maxOffsetY: currentBounds.maxOffsetY
-                        )
-                    }
-                    let isOffTarget = refreshedTargetY.map { abs(cv.contentOffset.y - $0) > 4.0 } ?? true
-                    if !isRealized || isOffTarget {
-                        UIView.performWithoutAnimation {
-                            CATransaction.begin()
-                            CATransaction.setDisableActions(true)
-                            self.withProgrammaticScroll {
-                                cv.scrollToItem(at: currentPath, at: .centeredVertically, animated: false)
-                                cv.layoutIfNeeded()
-                            }
-                            CATransaction.commit()
+                    if animated {
+                        let currentPath = IndexPath(item: currentIdx, section: 0)
+                        cv.layoutIfNeeded()
+                        let isRealized = cv.cellForItem(at: currentPath) != nil
+                        let currentAttr = cv.layoutAttributesForItem(at: currentPath)
+                        let currentBounds = self.scrollBounds()
+                        let refreshedTargetY = currentAttr.map {
+                            TimelineViewportPlanner.centeredMessageOffsetY(
+                                targetRowMidY: $0.frame.midY,
+                                viewportHeight: currentBounds.viewportHeight,
+                                minOffsetY: currentBounds.minOffsetY,
+                                maxOffsetY: currentBounds.maxOffsetY
+                            )
                         }
+                        let isOffTarget = refreshedTargetY.map { abs(cv.contentOffset.y - $0) > 4.0 } ?? true
+                        if !isRealized || isOffTarget {
+                            UIView.performWithoutAnimation {
+                                CATransaction.begin()
+                                CATransaction.setDisableActions(true)
+                                self.withProgrammaticScroll {
+                                    cv.scrollToItem(at: currentPath, at: .centeredVertically, animated: false)
+                                    cv.layoutIfNeeded()
+                                }
+                                CATransaction.commit()
+                            }
+                        }
+                    }
+                    self.reportViewportStateIfChanged()
+                    if self.isCurrentlyAtBottom() {
+                        self.notifyReachedBottom()
                     }
                 }
             } else {
@@ -2112,6 +2125,9 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     cv.layoutIfNeeded()
                 }
                 reportViewportStateIfChanged()
+                if isCurrentlyAtBottom() {
+                    notifyReachedBottom()
+                }
             }
         }
 
@@ -2201,7 +2217,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 snappedUnreadDividerForRoomId = nil
                 hasRequestedAutoPaginateForCurrentEntries = false
                 hasDeferredReadReceiptWhileInactive = false
-                lastScrollToMessageId = newParent.scrollToMessageId
+                lastScrollToMessageId = nil
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
             } else if TimelineViewportPlanner.shouldResetAutoPaginateLatch(
                 structureChanged: structureChanged,
@@ -2274,15 +2290,16 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                                 self.notifyReachedBottom()
                             }
                         }
-                    } else if let targetId = newParent.scrollToMessageId, targetId != lastScrollToMessageId {
+                    } else if let targetId = newParent.scrollToMessageId,
+                              targetId != lastScrollToMessageId,
+                              entryIndex(forMessageId: targetId) != nil
+                    {
                         // 2. Explicit jump to message (search / reply jump)
                         lastScrollToMessageId = targetId
-                        if entryIndex(forMessageId: targetId) != nil {
-                            snappedUnreadDividerForRoomId = newParent.roomId
-                            invalidateInFlightAnimations()
-                            pendingAnimatedAction = { [weak self] in
-                                self?.scrollToMessage(messageId: targetId, animated: true)
-                            }
+                        snappedUnreadDividerForRoomId = newParent.roomId
+                        invalidateInFlightAnimations()
+                        pendingAnimatedAction = { [weak self] in
+                            self?.scrollToMessage(messageId: targetId, animated: true)
                         }
                     } else {
                         if newParent.scrollToMessageId == nil {
@@ -2462,7 +2479,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     cv.layoutIfNeeded()
                 }
                 hasCompletedInitialPositioning = true
-                return false
+                return isCurrentlyAtBottom()
             }
             if let dividerId = parent.unreadDividerBeforeEventId,
                let idx = entryIndex(forMessageId: dividerId)
