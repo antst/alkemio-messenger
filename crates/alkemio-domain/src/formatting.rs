@@ -2093,25 +2093,35 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             continue;
         };
 
-        // Ensure URL is not glued to an alphanumeric prefix (e.g. `foohttps://...`).
+        let is_mailto = !is_autolink_http
+            && colon_pos >= 6
+            && bytes[colon_pos - 6..colon_pos].eq_ignore_ascii_case(b"mailto");
+
+        // Ensure URL is not glued to an ASCII alphanumeric prefix (e.g. `foohttps://...`),
+        // while still allowing non-ASCII prefixes such as CJK text (`参照https://...`).
         let valid_boundary = pos == 0
             || !text[..pos]
                 .chars()
                 .next_back()
-                .is_some_and(|c| c.is_alphanumeric());
+                .is_some_and(|c| c.is_ascii_alphanumeric());
         if !valid_boundary {
             scan = colon_pos + 1;
             continue;
         }
 
         let after = &text[pos..];
+        // For `mailto:` allow internal apostrophes (e.g. `mailto:o'connor@example.com`),
+        // trimming only trailing closing `'` via `trim_trailing_url_punctuation_inner`.
         let raw_end = after
             .find(|c: char| {
-                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '<' | '>' | '"')
+                    || (!is_mailto && c == '\'')
             })
             .unwrap_or(after.len());
         let raw_url = &after[..raw_end];
-        let trimmed_url = trim_trailing_url_punctuation(raw_url);
+        let trimmed_url = trim_trailing_url_punctuation_inner(raw_url, is_mailto);
         if trimmed_url.len() > scheme_len && is_safe_link_url(trimmed_url) {
             let trimmed_end = pos + trimmed_url.len();
             out.push((pos, trimmed_end, is_autolink_http));
@@ -2124,7 +2134,7 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
 }
 
 /// Trims trailing sentence punctuation and unbalanced closing parens/brackets in strict O(L).
-fn trim_trailing_url_punctuation(raw: &str) -> &str {
+fn trim_trailing_url_punctuation_inner(raw: &str, strip_trailing_single_quote: bool) -> &str {
     let mut open_paren = 0usize;
     let mut close_paren = 0usize;
     let mut open_bracket = 0usize;
@@ -2144,6 +2154,7 @@ fn trim_trailing_url_punctuation(raw: &str) -> &str {
         let ch = raw[..end].chars().next_back().unwrap();
         let strip = match ch {
             '.' | ',' | '!' | '?' | ';' | ':' => true,
+            '\'' if strip_trailing_single_quote => true,
             ')' if close_paren > open_paren => {
                 close_paren -= 1;
                 true
@@ -4498,6 +4509,44 @@ mod tests {
         assert_eq!(
             ste_html,
             "<p><strong>Guide https://example.com/docs/next</strong></p>"
+        );
+
+        // Apostrophes inside `mailto:` addresses (e.g. `mailto:o'connor@example.com?subject=Review`)
+        // MUST reject the stale unextended prefix while keeping single-quoted `'mailto:o'connor@example.com'` valid.
+        let apo_ext = "Email mailto:o'connor@example.com?subject=Review";
+        let ae_s = apo_ext.find("mailto:").unwrap();
+        let ae_stale_e = ae_s + "mailto:o'connor@example.com".len();
+        let ae_full_e = apo_ext.len();
+        assert_eq!(
+            check_markdown_prose_ranges(apo_ext, &[(ae_s, ae_stale_e), (ae_s, ae_full_e)]),
+            vec![false, true]
+        );
+        let apo_quoted = "Email 'mailto:o'connor@example.com'.";
+        let aq_s = apo_quoted.find("mailto:").unwrap();
+        let aq_e = aq_s + "mailto:o'connor@example.com".len();
+        assert_eq!(
+            check_markdown_prose_ranges(apo_quoted, &[(aq_s, aq_e)]),
+            vec![true]
+        );
+
+        // Bare URLs immediately after non-ASCII / CJK text (`参照https://example.com/docs`)
+        // MUST still auto-link cleanly.
+        let cjk_blocks = parse_message_blocks(&MessageBody {
+            plain: "参照https://example.com/docs".into(),
+            html: None,
+            mentions: crate::Mentions::default(),
+        });
+        assert_eq!(
+            cjk_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("参照".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/docs".into(),
+                        url: "https://example.com/docs".into(),
+                    },
+                ],
+            }]
         );
     }
 }
