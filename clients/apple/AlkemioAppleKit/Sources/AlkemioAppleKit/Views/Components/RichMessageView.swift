@@ -229,10 +229,26 @@ public struct RichMessageView: View {
                     result += attr
                 }
             case .link(let label, let urlString):
-                var attr = AttributedString(label)
+                let parsedURL = URL(string: urlString)
+                let isUserMention: Bool = {
+                    guard let parsedURL else { return false }
+                    if case .user = MessengerStore.parseMatrixLink(parsedURL) {
+                        return true
+                    }
+                    return false
+                }()
+                let displayLabel = isUserMention
+                    ? " \(label.hasPrefix("@") ? label : "@\(label)") "
+                    : label
+                var attr = AttributedString(displayLabel)
                 attr.foregroundColor = Color.accentColor
-                attr.underlineStyle = .single
-                if let url = URL(string: urlString),
+                if isUserMention {
+                    attr.font = .system(size: fontSize, weight: .semibold)
+                    attr.backgroundColor = Color.accentColor.opacity(0.14)
+                } else {
+                    attr.underlineStyle = .single
+                }
+                if let url = parsedURL,
                    let scheme = url.scheme?.lowercased(),
                    scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "matrix"
                 {

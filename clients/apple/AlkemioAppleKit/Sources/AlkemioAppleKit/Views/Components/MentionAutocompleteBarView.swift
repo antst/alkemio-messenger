@@ -356,61 +356,98 @@ public enum MentionParser {
 /// Inline autocomplete strip above the composer when typing `@name` or `@room`.
 public struct MentionAutocompleteBarView: View {
     public let suggestions: [MentionCandidate]
+    public let selectedIndex: Int
     public let store: MessengerStore
     public let onSelect: (MentionCandidate) -> Void
 
     public init(
         suggestions: [MentionCandidate],
+        selectedIndex: Int = 0,
         store: MessengerStore,
         onSelect: @escaping (MentionCandidate) -> Void
     ) {
         self.suggestions = suggestions
+        self.selectedIndex = selectedIndex
         self.store = store
         self.onSelect = onSelect
     }
 
+    private var clampedSelectedIndex: Int {
+        guard !suggestions.isEmpty else { return 0 }
+        return min(max(selectedIndex, 0), suggestions.count - 1)
+    }
+
     public var body: some View {
         if !suggestions.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(suggestions) { candidate in
-                        Button {
-                            onSelect(candidate)
-                        } label: {
-                            HStack(spacing: 6) {
-                                switch candidate {
-                                case .room:
-                                    Image(systemName: "person.3.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(Color.accentColor)
-                                        .frame(width: 20, height: 20)
-                                        .background(Color.accentColor.opacity(0.14), in: Circle())
-                                    Text("@room")
-                                        .font(.caption.weight(.semibold))
-                                    Text("Notify everyone")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                case .member(let member):
-                                    AvatarView(
-                                        monogram: member.avatarMonogram,
-                                        colorIndex: member.avatarColorIndex,
-                                        avatarMxc: member.avatarMxc,
-                                        size: 20,
-                                        store: store
+            HStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(suggestions.enumerated()), id: \.element.id) { idx, candidate in
+                                let isSelected = idx == clampedSelectedIndex
+                                Button {
+                                    onSelect(candidate)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        switch candidate {
+                                        case .room:
+                                            Image(systemName: "person.3.fill")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(Color.accentColor)
+                                                .frame(width: 20, height: 20)
+                                                .background(Color.accentColor.opacity(0.14), in: Circle())
+                                            Text("@room")
+                                                .font(.caption.weight(.semibold))
+                                            Text("Notify everyone")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        case .member(let member):
+                                            AvatarView(
+                                                monogram: member.avatarMonogram,
+                                                colorIndex: member.avatarColorIndex,
+                                                avatarMxc: member.avatarMxc,
+                                                size: 20,
+                                                store: store
+                                            )
+                                            Text(candidate.insertLabel)
+                                                .font(.caption.weight(isSelected ? .semibold : .medium))
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06),
+                                        in: Capsule()
                                     )
-                                    Text(candidate.insertLabel)
-                                        .font(.caption.weight(.medium))
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                isSelected ? Color.accentColor.opacity(0.55) : Color.clear,
+                                                lineWidth: 1
+                                            )
+                                    )
                                 }
+                                .buttonStyle(.plain)
+                                .id(candidate.id)
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                    }
+                    .onChange(of: clampedSelectedIndex) { _, newIdx in
+                        if suggestions.indices.contains(newIdx) {
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                proxy.scrollTo(suggestions[newIdx].id, anchor: .center)
+                            }
+                        }
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
+                #if os(macOS)
+                Text("↑↓ · Tab/↵")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.trailing, 12)
+                #endif
             }
             .background(Color.primary.opacity(0.02))
             Divider()

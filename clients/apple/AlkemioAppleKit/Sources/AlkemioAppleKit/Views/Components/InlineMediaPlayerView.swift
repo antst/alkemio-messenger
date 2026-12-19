@@ -541,3 +541,249 @@ public struct InlineAudioPlayerView: View {
         duration = 0
     }
 }
+
+/// Pure, unit-testable helper for opening and saving cached Matrix file attachments with their
+/// real filename and extension (since Rust's media cache stores files under opaque UUID keys).
+public enum AttachmentFileActions {
+    /// Sanitizes an untrusted attachment filename so it is safe as a single path component.
+    public static func sanitizedFilename(_ raw: String?, fallbackMimeType: String? = nil) -> String {
+        let trimmed = (raw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+        let cleaned = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if !cleaned.isEmpty {
+            return trimmed
+        }
+        let ext = fallbackExtension(forMimeType: fallbackMimeType)
+        return ext.isEmpty ? "attachment" : "attachment.\(ext)"
+    }
+
+    private static func fallbackExtension(forMimeType mimeType: String?) -> String {
+        switch (mimeType ?? "").lowercased().split(separator: ";").first.map(String.init) ?? "" {
+        case "application/pdf": return "pdf"
+        case "application/vnd.openxmlformats-officedocument.presentationml.presentation": return "pptx"
+        case "application/vnd.openxmlformats-officedocument.wordprocessingml.document": return "docx"
+        case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": return "xlsx"
+        case "application/zip": return "zip"
+        case "text/plain": return "txt"
+        case "text/csv": return "csv"
+        case "image/png": return "png"
+        case "image/jpeg": return "jpg"
+        case "image/webp": return "webp"
+        default: return ""
+        }
+    }
+
+    /// Stages a hardlinked/copied file in a dedicated temp directory with the attachment's real
+    /// filename so macOS opens it in the right application (Preview, PowerPoint, Keynote, etc.)
+    /// with the proper title.
+    public static func stageOpenableCopy(
+        cachedURL: URL,
+        filename: String?,
+        mimeType: String?
+    ) throws -> URL {
+        let safeName = sanitizedFilename(filename, fallbackMimeType: mimeType)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-open", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(safeName)
+        do {
+            try FileManager.default.linkItem(at: cachedURL, to: dest)
+        } catch {
+            try FileManager.default.copyItem(at: cachedURL, to: dest)
+        }
+        return dest
+    }
+
+    #if os(macOS)
+    @MainActor
+    public static func saveAttachmentWithPanel(
+        cachedURL: URL,
+        filename: String?,
+        mimeType: String?
+    ) throws -> Bool {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = sanitizedFilename(filename, fallbackMimeType: mimeType)
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let dest = panel.url else {
+            return false
+        }
+        try MediaLightboxView.saveImageAtomically(from: cachedURL, to: dest)
+        return true
+    }
+    #endif
+}
+
+/// Interactive file attachment card (`.pptx`, `.pdf`, `.docx`, `.zip`, etc.):
+/// click to download and open with the system default app, or click **Save As…** to save to disk.
+public struct FileAttachmentCardView: View {
+    public let mxcUri: String
+    public let filename: String?
+    public let mimeType: String?
+    public let store: MessengerStore
+
+    @State private var isOpening: Bool = false
+    @State private var isSaving: Bool = false
+    @State private var statusError: String?
+
+    public init(
+        mxcUri: String,
+        filename: String?,
+        mimeType: String?,
+        store: MessengerStore
+    ) {
+        self.mxcUri = mxcUri
+        self.filename = filename
+        self.mimeType = mimeType
+        self.store = store
+    }
+
+    private var displayName: String {
+        let trimmed = (filename ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Attachment" : trimmed
+    }
+
+    private var subtitle: String {
+        if let statusError { return statusError }
+        if isOpening { return "Opening…" }
+        if isSaving { return "Saving…" }
+        let ext = (displayName as NSString).pathExtension.uppercased()
+        if !ext.isEmpty {
+            return "\(ext) file · Click to open"
+        }
+        let mime = (mimeType ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return mime.isEmpty ? "Click to open" : mime
+    }
+
+    public var body: some View {
+        HStack(spacing: 10) {
+            Button {
+                openAttachment()
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        if isOpening {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "doc.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .frame(width: 24, height: 24)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(displayName)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(statusError == nil ? Color.secondary : Color.red)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isOpening || isSaving)
+            .help("Download and open \(displayName)")
+
+            #if os(macOS)
+            Button {
+                saveAttachmentAs()
+            } label: {
+                if isSaving {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 24, height: 24)
+                } else {
+                    Image(systemName: "arrow.down.to.line")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(isOpening || isSaving)
+            .help("Save As…")
+            #endif
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func openAttachment() {
+        guard !isOpening, !isSaving else { return }
+        statusError = nil
+        isOpening = true
+        let capturedEpoch = store.sessionEpoch
+        let targetUri = mxcUri
+        Task { @MainActor in
+            defer { isOpening = false }
+            let cached = store.cachedMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
+            let localURL: URL?
+            if let cached {
+                localURL = cached
+            } else {
+                localURL = await store.resolveMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
+            }
+            guard store.sessionEpoch == capturedEpoch else { return }
+            guard let localURL else {
+                statusError = "Download failed"
+                return
+            }
+            do {
+                let openURL = try AttachmentFileActions.stageOpenableCopy(
+                    cachedURL: localURL,
+                    filename: filename,
+                    mimeType: mimeType
+                )
+                #if os(macOS)
+                NSWorkspace.shared.open(openURL)
+                #endif
+            } catch {
+                statusError = "Unable to open file"
+            }
+        }
+    }
+
+    #if os(macOS)
+    private func saveAttachmentAs() {
+        guard !isOpening, !isSaving else { return }
+        statusError = nil
+        isSaving = true
+        let capturedEpoch = store.sessionEpoch
+        let targetUri = mxcUri
+        Task { @MainActor in
+            defer { isSaving = false }
+            let cached = store.cachedMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
+            let localURL: URL?
+            if let cached {
+                localURL = cached
+            } else {
+                localURL = await store.resolveMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
+            }
+            guard store.sessionEpoch == capturedEpoch else { return }
+            guard let localURL else {
+                statusError = "Download failed"
+                return
+            }
+            do {
+                _ = try AttachmentFileActions.saveAttachmentWithPanel(
+                    cachedURL: localURL,
+                    filename: filename,
+                    mimeType: mimeType
+                )
+            } catch {
+                statusError = "Save failed"
+            }
+        }
+    }
+    #endif
+}

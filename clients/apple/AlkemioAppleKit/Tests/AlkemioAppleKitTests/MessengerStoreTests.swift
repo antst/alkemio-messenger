@@ -10341,6 +10341,124 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testProdPolishFileAttachmentStagingMentionKeyboardNavigationAndThreadMentions() async throws {
+        // 1. Attachment filename sanitization & openable temp-file staging (.pptx / .pdf)
+        XCTAssertEqual(
+            AttachmentFileActions.sanitizedFilename("server-and-client-show-and-tell.pptx"),
+            "server-and-client-show-and-tell.pptx"
+        )
+        XCTAssertEqual(
+            AttachmentFileActions.sanitizedFilename("../../evil:name.pdf"),
+            ".._.._evil_name.pdf"
+        )
+        XCTAssertEqual(
+            AttachmentFileActions.sanitizedFilename(
+                "   ",
+                fallbackMimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            ),
+            "attachment.pptx"
+        )
+        XCTAssertEqual(
+            AttachmentFileActions.sanitizedFilename("...", fallbackMimeType: "application/pdf"),
+            "attachment.pdf"
+        )
+
+        let tempCacheFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opaque-cache-\(UUID().uuidString)")
+        try Data("pptx-payload".utf8).write(to: tempCacheFile)
+        defer { try? FileManager.default.removeItem(at: tempCacheFile) }
+        let stagedOpenURL = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: tempCacheFile,
+            filename: "how-server-go-works.pdf",
+            mimeType: "application/pdf"
+        )
+        defer { try? FileManager.default.removeItem(at: stagedOpenURL.deletingLastPathComponent()) }
+        XCTAssertEqual(stagedOpenURL.lastPathComponent, "how-server-go-works.pdf")
+        XCTAssertEqual(try Data(contentsOf: stagedOpenURL), Data("pptx-payload".utf8))
+
+        // 2. Composer `@mention` keyboard navigation resolution
+        XCTAssertEqual(
+            ComposerAutocompleteKeyAction.resolve(keyCode: 126, charactersIgnoringModifiers: nil, modifiers: [], hasMarkedText: false),
+            .moveUp
+        )
+        XCTAssertEqual(
+            ComposerAutocompleteKeyAction.resolve(keyCode: 125, charactersIgnoringModifiers: nil, modifiers: [], hasMarkedText: false),
+            .moveDown
+        )
+        XCTAssertEqual(
+            ComposerAutocompleteKeyAction.resolve(keyCode: 48, charactersIgnoringModifiers: "\t", modifiers: [], hasMarkedText: false),
+            .accept
+        )
+        XCTAssertEqual(
+            ComposerAutocompleteKeyAction.resolve(keyCode: 36, charactersIgnoringModifiers: "\r", modifiers: [], hasMarkedText: false),
+            .accept
+        )
+        XCTAssertEqual(
+            ComposerAutocompleteKeyAction.resolve(keyCode: 53, charactersIgnoringModifiers: nil, modifiers: [], hasMarkedText: false),
+            .dismiss
+        )
+        XCTAssertEqual(
+            ComposerAutocompleteKeyAction.resolve(keyCode: 48, charactersIgnoringModifiers: "\t", modifiers: [], hasMarkedText: true),
+            .none,
+            "Active IME composition must never be intercepted by autocomplete"
+        )
+        XCTAssertEqual(
+            ComposerAutocompleteKeyAction.resolve(keyCode: 36, charactersIgnoringModifiers: "\r", modifiers: [.shift], hasMarkedText: false),
+            .none,
+            "Shift+Return must not accept autocomplete"
+        )
+
+        // 3. Thread composer `@mention` selection binds and transmits m.mentions
+        let mockClient = MockAlkemioClient()
+        let roomId = "room-thread-mention"
+        let rootId = "evt-root-1"
+        let peer = FfiRoomMember(
+            actorId: "actor-polina",
+            matrixUserId: "@actor-polina:alkem.io",
+            displayName: "Polina Boneva",
+            avatarMxc: nil,
+            role: .member,
+            presence: .online
+        )
+        mockClient.rooms = [
+            FfiRoomSummary(
+                id: roomId,
+                matrixRoomId: "!\(roomId):alkem.io",
+                kind: .group,
+                title: "Team",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: rootId,
+                lastMessagePreview: "Root",
+                lastMessageTsMs: 1_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+        mockClient.members = [peer]
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-polish-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        await store.signIn(with: AppConnectionConfig())
+        store.selectRoom(roomId)
+        await store.loadMembers(for: roomId)
+        store.openThread(rootMessageId: rootId)
+        store.onThreadComposerTextChanged("Hi @Pol")
+        let query = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.threadComposerText))
+        store.applyThreadMention(.member(peer), query: query, rootId: rootId)
+        XCTAssertEqual(store.threadComposerText, "Hi @Polina Boneva ")
+        await store.sendThreadReply()
+        XCTAssertEqual(mockClient.sentMentions.last?.userIds, ["actor-polina"])
+        await store.signOut()
+    }
 }
 
 @MainActor

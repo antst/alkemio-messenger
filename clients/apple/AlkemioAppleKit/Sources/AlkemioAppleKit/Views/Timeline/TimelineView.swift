@@ -20,6 +20,8 @@ public struct TimelineView: View {
     @State private var scrollToBottomTrigger: UInt64 = 0
     @State private var pendingDeleteTarget: (item: FfiTimelineItem, sessionEpoch: UInt64)?
     @State private var pendingResetTarget: (roomId: String, sessionEpoch: UInt64)?
+    @State private var selectedMentionIndex: Int = 0
+    @State private var dismissedMentionQuery: String?
 
     public init(store: MessengerStore) {
         self.store = store
@@ -547,14 +549,26 @@ public struct TimelineView: View {
             }
 
             // Inline `@mention` autocomplete (room members + `@room`)
-            if let mentionQuery = MentionParser.trailingMentionQuery(in: store.composerText) {
-                let suggestions = MentionParser.candidates(
+            let activeMentionQuery = MentionParser.trailingMentionQuery(in: store.composerText)
+            let activeMentionSuggestions: [MentionCandidate] = {
+                guard let mentionQuery = activeMentionQuery,
+                      dismissedMentionQuery != mentionQuery.query
+                else { return [] }
+                return MentionParser.candidates(
                     for: mentionQuery.query,
                     members: store.roomMembers,
                     myActorId: store.myActorId,
                     allowRoomMention: store.selectedRoom?.kind != .direct
                 )
-                MentionAutocompleteBarView(suggestions: suggestions, store: store) { candidate in
+            }()
+            if let mentionQuery = activeMentionQuery, !activeMentionSuggestions.isEmpty {
+                MentionAutocompleteBarView(
+                    suggestions: activeMentionSuggestions,
+                    selectedIndex: selectedMentionIndex,
+                    store: store
+                ) { candidate in
+                    selectedMentionIndex = 0
+                    dismissedMentionQuery = nil
                     store.applyMention(candidate, query: mentionQuery)
                 }
             }
@@ -634,6 +648,38 @@ public struct TimelineView: View {
                         onPasteAttachments: { pasted in
                             store.stagePastedAttachments(pasted)
                         },
+                        onAutocompleteKey: { acAction in
+                            guard let mentionQuery = MentionParser.trailingMentionQuery(in: store.composerText),
+                                  dismissedMentionQuery != mentionQuery.query
+                            else { return false }
+                            let suggestions = MentionParser.candidates(
+                                for: mentionQuery.query,
+                                members: store.roomMembers,
+                                myActorId: store.myActorId,
+                                allowRoomMention: store.selectedRoom?.kind != .direct
+                            )
+                            guard !suggestions.isEmpty else { return false }
+                            switch acAction {
+                            case .moveUp:
+                                selectedMentionIndex = (selectedMentionIndex - 1 + suggestions.count) % suggestions.count
+                                return true
+                            case .moveDown:
+                                selectedMentionIndex = (selectedMentionIndex + 1) % suggestions.count
+                                return true
+                            case .accept:
+                                let idx = min(max(selectedMentionIndex, 0), suggestions.count - 1)
+                                selectedMentionIndex = 0
+                                dismissedMentionQuery = nil
+                                store.applyMention(suggestions[idx], query: mentionQuery)
+                                return true
+                            case .dismiss:
+                                dismissedMentionQuery = mentionQuery.query
+                                selectedMentionIndex = 0
+                                return true
+                            case .none:
+                                return false
+                            }
+                        },
                         onUpArrowInEmptyComposer: {
                             store.beginEditLastOwnMessage()
                         },
@@ -642,6 +688,13 @@ public struct TimelineView: View {
                         }
                     ) {
                         Task { await store.submitComposerMessage() }
+                    }
+                    .onChange(of: store.composerText) { _, newText in
+                        let currentQuery = MentionParser.trailingMentionQuery(in: newText)?.query
+                        if currentQuery != dismissedMentionQuery {
+                            dismissedMentionQuery = nil
+                        }
+                        selectedMentionIndex = 0
                     }
 
                     Button {
@@ -1216,6 +1269,25 @@ struct MessageRowView: View {
                     onQuoteReply: { snippet in store.beginQuotedReply(to: item, quote: snippet) },
                     onForward: { store.forwardMessageTarget = item },
                     onOpenThread: { store.openThread(rootMessageId: item.id) },
+                    onSaveAttachment: item.mediaMxcUri.map { mxc in
+                        {
+                            let capturedEpoch = store.sessionEpoch
+                            Task { @MainActor in
+                                let localURL: URL?
+                                if let cached = store.cachedMediaURL(mxcUri: mxc, thumbWidth: nil, thumbHeight: nil) {
+                                    localURL = cached
+                                } else {
+                                    localURL = await store.resolveMediaURL(mxcUri: mxc, thumbWidth: nil, thumbHeight: nil)
+                                }
+                                guard store.sessionEpoch == capturedEpoch, let localURL else { return }
+                                _ = try? AttachmentFileActions.saveAttachmentWithPanel(
+                                    cachedURL: localURL,
+                                    filename: item.mediaFilename,
+                                    mimeType: item.mediaMimeType
+                                )
+                            }
+                        }
+                    },
                     onEdit: { store.beginEdit(item: item) },
                     onDelete: onRequestDelete
                 )
@@ -1471,23 +1543,12 @@ struct MessageRowView: View {
                     store: store
                 )
             } else {
-                HStack(spacing: 8) {
-                    Image(systemName: "doc.fill")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.mediaFilename ?? "Attachment")
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                        if !mime.isEmpty {
-                            Text(mime)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(10)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                FileAttachmentCardView(
+                    mxcUri: mxcUri,
+                    filename: item.mediaFilename,
+                    mimeType: item.mediaMimeType,
+                    store: store
+                )
             }
         }
     }
@@ -1544,6 +1605,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     let onQuoteReply: (String) -> Void
     let onForward: () -> Void
     let onOpenThread: () -> Void
+    let onSaveAttachment: (() -> Void)?
     let onEdit: () -> Void
     let onDelete: () -> Void
 
@@ -1572,6 +1634,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         private var onQuoteReply: ((String) -> Void)?
         private var onForward: (() -> Void)?
         private var onOpenThread: (() -> Void)?
+        private var onSaveAttachment: (() -> Void)?
         private var onEdit: (() -> Void)?
         private var onDelete: (() -> Void)?
 
@@ -1589,6 +1652,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             onQuoteReply = parent.onQuoteReply
             onForward = parent.onForward
             onOpenThread = parent.onOpenThread
+            onSaveAttachment = parent.onSaveAttachment
             onEdit = parent.onEdit
             onDelete = parent.onDelete
         }
@@ -1745,6 +1809,12 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             threadItem.target = self
             menu.addItem(threadItem)
 
+            if onSaveAttachment != nil {
+                let saveItem = NSMenuItem(title: "Save Attachment As…", action: #selector(triggerSaveAttachment(_:)), keyEquivalent: "")
+                saveItem.target = self
+                menu.addItem(saveItem)
+            }
+
             if canEdit {
                 let editItem = NSMenuItem(title: "Edit", action: #selector(triggerEdit(_:)), keyEquivalent: "")
                 editItem.target = self
@@ -1799,6 +1869,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         @objc private func triggerReply(_ sender: Any?) { onReply?() }
         @objc private func triggerForward(_ sender: Any?) { onForward?() }
         @objc private func triggerOpenThread(_ sender: Any?) { onOpenThread?() }
+        @objc private func triggerSaveAttachment(_ sender: Any?) { onSaveAttachment?() }
         @objc private func triggerEdit(_ sender: Any?) { onEdit?() }
         @objc private func triggerDelete(_ sender: Any?) { onDelete?() }
     }

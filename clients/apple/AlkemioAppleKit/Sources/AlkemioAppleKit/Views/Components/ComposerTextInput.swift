@@ -35,6 +35,46 @@ public struct ComposerKeyModifiers: OptionSet, Equatable, Sendable {
     #endif
 }
 
+/// Pure, unit-testable keyboard navigation actions for active inline autocomplete popups
+/// (`@mention` / `:emoji:`): `↑`/`↓` move selection, `Tab`/`Return`/`Enter` accept, `Esc` dismiss.
+public enum ComposerAutocompleteKeyAction: Equatable, Sendable {
+    case moveUp
+    case moveDown
+    case accept
+    case dismiss
+    case none
+
+    public static func resolve(
+        keyCode: UInt16,
+        charactersIgnoringModifiers: String?,
+        modifiers: ComposerKeyModifiers,
+        hasMarkedText: Bool
+    ) -> ComposerAutocompleteKeyAction {
+        guard !hasMarkedText, modifiers.isEmpty else {
+            return .none
+        }
+        // macOS virtual key codes: 126 = Up, 125 = Down, 48 = Tab, 53 = Escape, 36/76 = Return/Enter
+        switch keyCode {
+        case 126:
+            return .moveUp
+        case 125:
+            return .moveDown
+        case 48:
+            return .accept
+        case 53:
+            return .dismiss
+        default:
+            if ComposerKeyAction.isReturnOrEnterKey(
+                keyCode: keyCode,
+                charactersIgnoringModifiers: charactersIgnoringModifiers
+            ) {
+                return .accept
+            }
+            return .none
+        }
+    }
+}
+
 /// Pure, unit-testable Telegram composer navigation/cancel shortcuts (`↑` in empty composer, `Esc`).
 public enum ComposerShortcutAction: Equatable, Sendable {
     case editLastMessage
@@ -354,6 +394,7 @@ public struct ComposerTextInput: View {
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
+    let onAutocompleteKey: ((ComposerAutocompleteKeyAction) -> Bool)?
     let onUpArrowInEmptyComposer: (() -> Bool)?
     let onEscape: (() -> Bool)?
     let onSend: () -> Void
@@ -374,6 +415,7 @@ public struct ComposerTextInput: View {
         onTextChanged: ((String) -> Void)? = nil,
         onTextEdited: ((String, TextEditRange?) -> Void)? = nil,
         onPasteAttachments: (([PastedAttachment]) -> Void)? = nil,
+        onAutocompleteKey: ((ComposerAutocompleteKeyAction) -> Bool)? = nil,
         onUpArrowInEmptyComposer: (() -> Bool)? = nil,
         onEscape: (() -> Bool)? = nil,
         onSend: @escaping () -> Void
@@ -390,6 +432,7 @@ public struct ComposerTextInput: View {
         self.onTextChanged = onTextChanged
         self.onTextEdited = onTextEdited
         self.onPasteAttachments = onPasteAttachments
+        self.onAutocompleteKey = onAutocompleteKey
         self.onUpArrowInEmptyComposer = onUpArrowInEmptyComposer
         self.onEscape = onEscape
         self.onSend = onSend
@@ -421,6 +464,7 @@ public struct ComposerTextInput: View {
                 onTextChanged: onTextChanged,
                 onTextEdited: onTextEdited,
                 onPasteAttachments: onPasteAttachments,
+                onAutocompleteKey: onAutocompleteKey,
                 onUpArrowInEmptyComposer: onUpArrowInEmptyComposer,
                 onEscape: onEscape,
                 onSend: onSend
@@ -484,6 +528,7 @@ private final class AlkemioComposerNSTextView: NSTextView {
     var sendKeyBehavior: SendKeyBehavior = .enter
     var onSend: (() -> Void)?
     var onPasteAttachments: (([PastedAttachment]) -> Void)?
+    var onAutocompleteKey: ((ComposerAutocompleteKeyAction) -> Bool)?
     var onUpArrowInEmptyComposer: (() -> Bool)?
     var onEscape: (() -> Bool)?
 
@@ -493,6 +538,18 @@ private final class AlkemioComposerNSTextView: NSTextView {
             return super.performKeyEquivalent(with: event)
         }
         let modifiers = ComposerKeyModifiers(nsEventFlags: event.modifierFlags)
+        let acAction = ComposerAutocompleteKeyAction.resolve(
+            keyCode: event.keyCode,
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+            modifiers: modifiers,
+            hasMarkedText: hasMarkedText()
+        )
+        if acAction != .none,
+           (acAction == .moveUp || acAction == .moveDown || !event.isARepeat),
+           onAutocompleteKey?(acAction) == true
+        {
+            return true
+        }
         let action = ComposerKeyAction.resolve(
             isReturnOrEnterKey: ComposerKeyAction.isReturnOrEnterKey(
                 keyCode: event.keyCode,
@@ -534,6 +591,18 @@ private final class AlkemioComposerNSTextView: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         let modifiers = ComposerKeyModifiers(nsEventFlags: event.modifierFlags)
+        let acAction = ComposerAutocompleteKeyAction.resolve(
+            keyCode: event.keyCode,
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+            modifiers: modifiers,
+            hasMarkedText: hasMarkedText()
+        )
+        if acAction != .none,
+           (acAction == .moveUp || acAction == .moveDown || !event.isARepeat),
+           onAutocompleteKey?(acAction) == true
+        {
+            return
+        }
         let shortcut = ComposerShortcutAction.resolve(
             keyCode: event.keyCode,
             modifiers: modifiers,
@@ -876,6 +945,7 @@ private struct MacComposerTextView: NSViewRepresentable {
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
     let onPasteAttachments: (([PastedAttachment]) -> Void)?
+    let onAutocompleteKey: ((ComposerAutocompleteKeyAction) -> Bool)?
     let onUpArrowInEmptyComposer: (() -> Bool)?
     let onEscape: (() -> Bool)?
     let onSend: () -> Void
@@ -942,6 +1012,7 @@ private struct MacComposerTextView: NSViewRepresentable {
         textView.sendKeyBehavior = sendKeyBehavior
         textView.onSend = onSend
         textView.onPasteAttachments = onPasteAttachments
+        textView.onAutocompleteKey = onAutocompleteKey
         textView.onUpArrowInEmptyComposer = onUpArrowInEmptyComposer
         textView.onEscape = onEscape
         textView.string = text
@@ -964,6 +1035,7 @@ private struct MacComposerTextView: NSViewRepresentable {
         textView.sendKeyBehavior = sendKeyBehavior
         textView.onSend = onSend
         textView.onPasteAttachments = onPasteAttachments
+        textView.onAutocompleteKey = onAutocompleteKey
         textView.onUpArrowInEmptyComposer = onUpArrowInEmptyComposer
         textView.onEscape = onEscape
         let desiredFont = NSFont.systemFont(ofSize: fontSize)

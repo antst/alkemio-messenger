@@ -3714,6 +3714,37 @@ public final class MessengerStore {
         pendingMentionsByScope[scope, default: []].append(selection)
     }
 
+    /// Applies an autocomplete mention selection into the thread composer, binding the selection
+    /// to its exact character occurrence in `threadComposerText`.
+    public func applyThreadMention(_ candidate: MentionCandidate, query: MentionQuery, rootId: String) {
+        guard let roomId = selectedRoomId else { return }
+        let tokenOffset = threadComposerText.distance(from: threadComposerText.startIndex, to: query.range.lowerBound)
+        let queryEndOffset = threadComposerText.distance(from: threadComposerText.startIndex, to: query.range.upperBound)
+        let replacement = "@\(candidate.insertLabel) "
+        let updated = MentionParser.applyingMention(candidate, to: threadComposerText, query: query)
+        onThreadComposerTextChanged(
+            updated,
+            edit: TextEditRange(
+                replacedRange: tokenOffset..<queryEndOffset,
+                replacementLength: replacement.count
+            )
+        )
+        let target: SelectedMention.Target
+        switch candidate {
+        case .room:
+            target = .room
+        case .member(let member):
+            target = .actor(member.actorId)
+        }
+        let selection = SelectedMention(
+            target: target,
+            token: "@\(candidate.insertLabel)",
+            location: tokenOffset
+        )
+        let scope = stagingScopeKey(roomId: roomId, threadRootId: rootId)
+        pendingMentionsByScope[scope, default: []].append(selection)
+    }
+
     /// Extracts canonical `m.mentions` (`user_ids` + `room`) for an outgoing message or edit.
     public func resolveMentions(
         in text: String,

@@ -8,6 +8,8 @@ public struct InspectorView: View {
     @Bindable var store: MessengerStore
     @State private var showThreadEmojiPicker: Bool = false
     @State private var threadInsertion: ComposerInsertionRequest?
+    @State private var selectedThreadMentionIndex: Int = 0
+    @State private var dismissedThreadMentionQuery: String?
     @State private var showThreadFileImporter: Bool = false
     @State private var pendingThreadPickerTarget: (roomId: String, rootId: String, sessionEpoch: UInt64)?
     @State private var isEditingRoomName: Bool = false
@@ -151,6 +153,26 @@ public struct InspectorView: View {
                 Divider()
             }
 
+            if let mentionQuery = MentionParser.trailingMentionQuery(in: store.threadComposerText),
+               dismissedThreadMentionQuery != mentionQuery.query
+            {
+                let suggestions = MentionParser.candidates(
+                    for: mentionQuery.query,
+                    members: store.roomMembers,
+                    myActorId: store.myActorId,
+                    allowRoomMention: store.selectedRoom?.kind != .direct
+                )
+                MentionAutocompleteBarView(
+                    suggestions: suggestions,
+                    selectedIndex: selectedThreadMentionIndex,
+                    store: store
+                ) { candidate in
+                    selectedThreadMentionIndex = 0
+                    dismissedThreadMentionQuery = nil
+                    store.applyThreadMention(candidate, query: mentionQuery, rootId: rootId)
+                }
+            }
+
             if let shortcode = EmojiCatalog.trailingShortcodeQuery(in: store.threadComposerText) {
                 EmojiShortcodeBarView(
                     suggestions: EmojiCatalog.shared.search(query: shortcode.query, limit: 8)
@@ -235,9 +257,48 @@ public struct InspectorView: View {
                                 targetRoomId: roomId,
                                 threadRootId: rootId
                             )
+                        },
+                        onAutocompleteKey: { acAction in
+                            guard let mentionQuery = MentionParser.trailingMentionQuery(in: store.threadComposerText),
+                                  dismissedThreadMentionQuery != mentionQuery.query
+                            else { return false }
+                            let suggestions = MentionParser.candidates(
+                                for: mentionQuery.query,
+                                members: store.roomMembers,
+                                myActorId: store.myActorId,
+                                allowRoomMention: store.selectedRoom?.kind != .direct
+                            )
+                            guard !suggestions.isEmpty else { return false }
+                            switch acAction {
+                            case .moveUp:
+                                selectedThreadMentionIndex = (selectedThreadMentionIndex - 1 + suggestions.count) % suggestions.count
+                                return true
+                            case .moveDown:
+                                selectedThreadMentionIndex = (selectedThreadMentionIndex + 1) % suggestions.count
+                                return true
+                            case .accept:
+                                let idx = min(max(selectedThreadMentionIndex, 0), suggestions.count - 1)
+                                selectedThreadMentionIndex = 0
+                                dismissedThreadMentionQuery = nil
+                                store.applyThreadMention(suggestions[idx], query: mentionQuery, rootId: rootId)
+                                return true
+                            case .dismiss:
+                                dismissedThreadMentionQuery = mentionQuery.query
+                                selectedThreadMentionIndex = 0
+                                return true
+                            case .none:
+                                return false
+                            }
                         }
                     ) {
                         Task { await store.sendThreadReply() }
+                    }
+                    .onChange(of: store.threadComposerText) { _, newText in
+                        let currentQuery = MentionParser.trailingMentionQuery(in: newText)?.query
+                        if currentQuery != dismissedThreadMentionQuery {
+                            dismissedThreadMentionQuery = nil
+                        }
+                        selectedThreadMentionIndex = 0
                     }
 
                     Button {
@@ -822,18 +883,42 @@ public struct InspectorView: View {
                                 }
                                 .buttonStyle(.plain)
                             } else {
-                                VStack(spacing: 4) {
-                                    Image(systemName: "doc.fill")
-                                        .font(.title2)
-                                        .foregroundStyle(Color.accentColor)
-                                    Text(item.mediaFilename ?? "File")
-                                        .font(.caption2)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.center)
+                                Button {
+                                    let capturedEpoch = store.sessionEpoch
+                                    Task { @MainActor in
+                                        let localURL: URL?
+                                        if let cached = store.cachedMediaURL(mxcUri: mxc, thumbWidth: nil, thumbHeight: nil) {
+                                            localURL = cached
+                                        } else {
+                                            localURL = await store.resolveMediaURL(mxcUri: mxc, thumbWidth: nil, thumbHeight: nil)
+                                        }
+                                        guard store.sessionEpoch == capturedEpoch, let localURL else { return }
+                                        if let openURL = try? AttachmentFileActions.stageOpenableCopy(
+                                            cachedURL: localURL,
+                                            filename: item.mediaFilename,
+                                            mimeType: item.mediaMimeType
+                                        ) {
+                                            #if os(macOS)
+                                            NSWorkspace.shared.open(openURL)
+                                            #endif
+                                        }
+                                    }
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        Image(systemName: "doc.fill")
+                                            .font(.title2)
+                                            .foregroundStyle(Color.accentColor)
+                                        Text(item.mediaFilename ?? "File")
+                                            .font(.caption2)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.center)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 80)
+                                    .padding(8)
+                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                                 }
-                                .frame(maxWidth: .infinity, minHeight: 80)
-                                .padding(8)
-                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                                .buttonStyle(.plain)
+                                .help("Download and open \(item.mediaFilename ?? "File")")
                             }
                         }
                     }

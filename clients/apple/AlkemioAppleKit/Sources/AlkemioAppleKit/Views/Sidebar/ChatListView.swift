@@ -1,5 +1,8 @@
 import AlkemioFFI
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 /// Telegram-pure flat Conversations sidebar (280–320px): Search trigger, filter pills
 /// (`All | Unread | DM | Groups`), pinned rooms, inline red `Draft:` indicator, and muted vs.
@@ -7,6 +10,7 @@ import SwiftUI
 public struct ChatListView: View {
     @Bindable var store: MessengerStore
     @State private var localFilterQuery: String = ""
+    @FocusState private var isSearchFocused: Bool
 
     public init(store: MessengerStore) {
         self.store = store
@@ -32,7 +36,12 @@ public struct ChatListView: View {
                     TextField("Search chats (⌘K)", text: $localFilterQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
+                        .focused($isSearchFocused)
+                        .autocorrectionDisabled(true)
                         .disableWritingToolsIfAvailable()
+                        #if os(iOS)
+                        .textContentType(.none)
+                        #endif
                     if !localFilterQuery.isEmpty {
                         Button {
                             localFilterQuery = ""
@@ -60,6 +69,21 @@ public struct ChatListView: View {
             .padding(.horizontal, 12)
             .padding(.top, 12)
             .padding(.bottom, 8)
+            .onAppear {
+                // Prevent macOS from auto-focusing the sidebar search field at launch, which
+                // spawns macOS 27's floating AutoFill/Suggestions `SPRoundedWindow` overlay.
+                isSearchFocused = false
+                #if os(macOS)
+                DispatchQueue.main.async {
+                    if localFilterQuery.isEmpty,
+                       let window = NSApp.keyWindow,
+                       window.firstResponder is NSTextView
+                    {
+                        window.makeFirstResponder(nil)
+                    }
+                }
+                #endif
+            }
 
             // Telegram-style folder/filter pills
             ScrollView(.horizontal, showsIndicators: false) {
