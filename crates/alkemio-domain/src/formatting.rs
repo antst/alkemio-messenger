@@ -402,10 +402,10 @@ fn split_lines_with_offsets(normalized: &str) -> Vec<(usize, &str)> {
 fn project_lines_mentions<'a>(
     lines: &[(usize, &str)],
     norm_mentions: &[(usize, usize, &'a str)],
+    m_cursor: &mut usize,
 ) -> (String, Vec<(usize, usize, &'a str)>) {
     let mut joined = String::new();
     let mut projected = Vec::new();
-    let mut m_cursor = 0usize;
     for (idx, &(line_start, line_text)) in lines.iter().enumerate() {
         if idx > 0 {
             joined.push('\n');
@@ -413,12 +413,11 @@ fn project_lines_mentions<'a>(
         let joined_line_start = joined.len();
         joined.push_str(line_text);
         let line_end = line_start + line_text.len();
-        while m_cursor < norm_mentions.len() && norm_mentions[m_cursor].1 <= line_start {
-            m_cursor += 1;
+        while *m_cursor < norm_mentions.len() && norm_mentions[*m_cursor].1 <= line_start {
+            *m_cursor += 1;
         }
-        let mut scan = m_cursor;
-        while scan < norm_mentions.len() && norm_mentions[scan].0 < line_end {
-            let (ms, me, url) = norm_mentions[scan];
+        while *m_cursor < norm_mentions.len() && norm_mentions[*m_cursor].0 < line_end {
+            let (ms, me, url) = norm_mentions[*m_cursor];
             if ms >= line_start && me <= line_end {
                 projected.push((
                     joined_line_start + (ms - line_start),
@@ -426,11 +425,39 @@ fn project_lines_mentions<'a>(
                     url,
                 ));
             }
-            scan += 1;
+            if me <= line_end {
+                *m_cursor += 1;
+            } else {
+                break;
+            }
         }
-        m_cursor = scan;
     }
     (joined, projected)
+}
+
+fn project_single_line_mentions<'a>(
+    line_start: usize,
+    line_len: usize,
+    norm_mentions: &[(usize, usize, &'a str)],
+    m_cursor: &mut usize,
+) -> Vec<(usize, usize, &'a str)> {
+    let line_end = line_start + line_len;
+    while *m_cursor < norm_mentions.len() && norm_mentions[*m_cursor].1 <= line_start {
+        *m_cursor += 1;
+    }
+    let mut projected = Vec::new();
+    while *m_cursor < norm_mentions.len() && norm_mentions[*m_cursor].0 < line_end {
+        let (ms, me, url) = norm_mentions[*m_cursor];
+        if ms >= line_start && me <= line_end {
+            projected.push((ms - line_start, me - line_start, url));
+        }
+        if me <= line_end {
+            *m_cursor += 1;
+        } else {
+            break;
+        }
+    }
+    projected
 }
 
 fn parse_markdown_document_with_mentions(
@@ -461,6 +488,7 @@ fn parse_markdown_document_with_mentions(
     let mut blocks = Vec::new();
     let mut prose_lines: Vec<(usize, &str)> = Vec::new();
     let mut has_explicit_markup = false;
+    let mut norm_mention_cursor = 0usize;
     let mut i = 0;
 
     while i < lines.len() {
@@ -488,6 +516,7 @@ fn parse_markdown_document_with_mentions(
                         &mut blocks,
                         &mut prose_lines,
                         &norm_mentions,
+                        &mut norm_mention_cursor,
                         &mut has_explicit_markup,
                     );
                     let code = lines[i + 1..end]
@@ -512,6 +541,7 @@ fn parse_markdown_document_with_mentions(
                 &mut blocks,
                 &mut prose_lines,
                 &norm_mentions,
+                &mut norm_mention_cursor,
                 &mut has_explicit_markup,
             );
             let mut quote_lines: Vec<(usize, &str)> = Vec::new();
@@ -523,7 +553,8 @@ fn parse_markdown_document_with_mentions(
                     break;
                 }
             }
-            let (joined, quote_mentions) = project_lines_mentions(&quote_lines, &norm_mentions);
+            let (joined, quote_mentions) =
+                project_lines_mentions(&quote_lines, &norm_mentions, &mut norm_mention_cursor);
             let (spans, _) = parse_inline_markdown_with_mentions(&joined, &quote_mentions);
             if !spans.is_empty() {
                 blocks.push(RichBlock::Quote { spans });
@@ -538,13 +569,18 @@ fn parse_markdown_document_with_mentions(
                 &mut blocks,
                 &mut prose_lines,
                 &norm_mentions,
+                &mut norm_mention_cursor,
                 &mut has_explicit_markup,
             );
             let mut items = Vec::new();
             while i < lines.len() {
                 if let Some((delta, item_text)) = strip_bullet_prefix_with_offset(lines[i].1) {
-                    let (_, item_mentions) =
-                        project_lines_mentions(&[(lines[i].0 + delta, item_text)], &norm_mentions);
+                    let item_mentions = project_single_line_mentions(
+                        lines[i].0 + delta,
+                        item_text.len(),
+                        &norm_mentions,
+                        &mut norm_mention_cursor,
+                    );
                     let (spans, _) = parse_inline_markdown_with_mentions(item_text, &item_mentions);
                     if !spans.is_empty() {
                         items.push(spans);
@@ -567,13 +603,18 @@ fn parse_markdown_document_with_mentions(
                 &mut blocks,
                 &mut prose_lines,
                 &norm_mentions,
+                &mut norm_mention_cursor,
                 &mut has_explicit_markup,
             );
             let mut items = Vec::new();
             while i < lines.len() {
                 if let Some((_, delta, item_text)) = strip_ordered_prefix_with_offset(lines[i].1) {
-                    let (_, item_mentions) =
-                        project_lines_mentions(&[(lines[i].0 + delta, item_text)], &norm_mentions);
+                    let item_mentions = project_single_line_mentions(
+                        lines[i].0 + delta,
+                        item_text.len(),
+                        &norm_mentions,
+                        &mut norm_mention_cursor,
+                    );
                     let (spans, _) = parse_inline_markdown_with_mentions(item_text, &item_mentions);
                     if !spans.is_empty() {
                         items.push(spans);
@@ -601,6 +642,7 @@ fn parse_markdown_document_with_mentions(
         &mut blocks,
         &mut prose_lines,
         &norm_mentions,
+        &mut norm_mention_cursor,
         &mut has_explicit_markup,
     );
     ParsedMarkdown {
@@ -717,6 +759,7 @@ fn flush_prose_lines(
     blocks: &mut Vec<RichBlock>,
     prose_lines: &mut Vec<(usize, &str)>,
     norm_mentions: &[(usize, usize, &str)],
+    norm_mention_cursor: &mut usize,
     has_explicit_markup: &mut bool,
 ) {
     if prose_lines.is_empty() {
@@ -731,8 +774,11 @@ fn flush_prose_lines(
         .iter()
         .rposition(|&(_, l)| !l.is_empty())
         .unwrap_or(first);
-    let (joined, prose_mentions) =
-        project_lines_mentions(&prose_lines[first..=last], norm_mentions);
+    let (joined, prose_mentions) = project_lines_mentions(
+        &prose_lines[first..=last],
+        norm_mentions,
+        norm_mention_cursor,
+    );
     prose_lines.clear();
     let (spans, explicit) = parse_inline_markdown_with_mentions(&joined, &prose_mentions);
     if explicit {
@@ -3198,5 +3244,31 @@ mod tests {
                 "<blockquote><p>Hi <a href=\"{anna_url}\">@Anna</a></p></blockquote><ul><li>Ping <a href=\"{anna_smith_url}\">@Anna Smith</a></li></ul><ol><li>Also <a href=\"{anna_url}\">@Anna</a></li></ol>"
             )
         );
+
+        // Finding #3 (Round 3): 5,000-item bullet list with 1 mention per item MUST stay strictly O(N + M).
+        let mut big_list = String::new();
+        let mut big_ranges = Vec::with_capacity(5_000);
+        for idx in 0..5_000 {
+            if idx > 0 {
+                big_list.push('\n');
+            }
+            big_list.push_str("- Ping ");
+            let start = big_list.len();
+            big_list.push_str("@Anna");
+            let end = big_list.len();
+            big_ranges.push(MentionRangeTarget {
+                start_byte: start,
+                end_byte: end,
+                matrix_to_url: anna_url.into(),
+            });
+        }
+        let t_list = std::time::Instant::now();
+        let big_html = format_message_markdown_with_mention_ranges(&big_list, &big_ranges).unwrap();
+        assert!(
+            t_list.elapsed() < std::time::Duration::from_secs(1),
+            "5k-item mention list took too long: {:?}",
+            t_list.elapsed()
+        );
+        assert_eq!(big_html.matches(anna_url).count(), 5_000);
     }
 }
