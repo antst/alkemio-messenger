@@ -274,6 +274,7 @@ impl MatrixAdapter {
         let typing_map = self.typing_by_room.clone();
         let typing_dirty = self.typing_dirty_rooms.clone();
         let codec = self.codec.clone();
+        let my_typing_actor_id = self.my_actor_id;
         client.add_event_handler(move |ev: SyncTypingEvent, room: Room| {
             let typing_map = typing_map.clone();
             let typing_dirty = typing_dirty.clone();
@@ -287,6 +288,7 @@ impl MatrixAdapter {
                     .user_ids
                     .iter()
                     .filter_map(|u| codec.parse_user(u.as_str()).ok())
+                    .filter(|&actor_id| actor_id != my_typing_actor_id)
                     .collect();
                 typing_map.write().await.insert(room_id, actors);
                 typing_dirty.lock().await.insert(room_id);

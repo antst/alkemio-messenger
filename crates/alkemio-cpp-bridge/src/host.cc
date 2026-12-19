@@ -14,8 +14,8 @@ CppSecureStoreOpResult cpp_secure_store_get(const CppSecureStoreHost &host,
     std::string error;
     res.ok = host.get_value(std::string(key.data(), key.size()), found, value, error);
     res.found = found;
-    res.value = rust::String(value);
-    res.error_message = rust::String(error);
+    res.value = rust::String::lossy(value);
+    res.error_message = rust::String::lossy(error);
     return res;
 }
 
@@ -28,7 +28,7 @@ CppSecureStoreOpResult cpp_secure_store_set(const CppSecureStoreHost &host,
                             std::string(value.data(), value.size()),
                             error);
     res.found = false;
-    res.error_message = rust::String(error);
+    res.error_message = rust::String::lossy(error);
     return res;
 }
 
@@ -38,12 +38,12 @@ CppSecureStoreOpResult cpp_secure_store_remove(const CppSecureStoreHost &host,
     std::string error;
     res.ok = host.remove_value(std::string(key.data(), key.size()), error);
     res.found = false;
-    res.error_message = rust::String(error);
+    res.error_message = rust::String::lossy(error);
     return res;
 }
 
 rust::String cpp_secure_store_writer_scope_id(const CppSecureStoreHost &host) {
-    return rust::String(host.writer_scope_id());
+    return rust::String::lossy(host.writer_scope_id());
 }
 
 namespace {

@@ -3980,12 +3980,22 @@ impl MessengerEngine {
     pub async fn mark_folder_read(&self, folder_id: ChatFolderId) -> DomainResult<u32> {
         let rooms = self.cached_conversations(&ChatFilter::Folder { id: folder_id }, false)?;
         let mut marked = 0u32;
+        let mut first_err: Option<DomainError> = None;
         for room in rooms {
-            if (room.unread_count > 0 || room.is_marked_unread)
-                && self.mark_room_as_read(room.id).await?
-            {
-                marked = marked.saturating_add(1);
+            if room.unread_count > 0 || room.is_marked_unread {
+                match self.mark_room_as_read(room.id).await {
+                    Ok(true) => marked = marked.saturating_add(1),
+                    Ok(false) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(marked)
     }

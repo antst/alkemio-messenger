@@ -678,14 +678,17 @@ struct PendingLoopbackLogin {
 }
 
 pub struct CppAlkemioClient {
-    rt: tokio::runtime::Runtime,
-    engine: Arc<MessengerEngine>,
+    // Declare `engine` and async channels BEFORE `rt` so Rust's declaration drop order
+    // tears down engine state before shutting down the Tokio runtime even if C++ drops
+    // the handle without calling `shutdown()`.
     events_rx: tokio::sync::Mutex<CoreEventReceiver>,
+    pending_loopback: Mutex<Option<PendingLoopbackLogin>>,
+    active_loopback_cancel: Mutex<Option<(u64, watch::Sender<bool>)>>,
     shutdown_tx: watch::Sender<bool>,
     _shutdown_rx: watch::Receiver<bool>,
     next_loopback_id: AtomicU64,
-    pending_loopback: Mutex<Option<PendingLoopbackLogin>>,
-    active_loopback_cancel: Mutex<Option<(u64, watch::Sender<bool>)>>,
+    engine: Arc<MessengerEngine>,
+    rt: tokio::runtime::Runtime,
 }
 
 impl Drop for CppAlkemioClient {
