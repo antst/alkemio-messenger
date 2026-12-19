@@ -11715,6 +11715,164 @@ final class MessengerStoreTests: XCTestCase {
             "Wrapping [Alex](...) in **...** makes it literal bold text, so checkMarkdownLinkRanges must drop alex2Id"
         )
 
+        // Round 13 #1: Unique room member `Alex` with `**[@Alex](matrix.to…)**` must claim its
+        // Markdown-syntax span even when ineligible so hand-typed fallback cannot re-add `alex2Id`!
+        let boldWrappedAtMdPlain = "See **[@Alex](\(profileURL))**"
+        let loneAtMdPlain = "See [@Alex](\(profileURL))"
+        let loneAtMdItem = FfiTimelineItem(
+            id: "evt-edit-lone-at-md-link",
+            matrixEventId: "$evt-edit-lone-at-md-link",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_700,
+            bodyPlain: loneAtMdPlain,
+            bodyHtml: "See <a href=\"\(profileURL)\">@Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "@Alex", url: profileURL),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let loneAtMdSels = MentionParser.reconstructSelections(from: loneAtMdItem)
+        let boldWrappedAtMdSels = MentionParser.reconcileSelections(
+            MentionParser.reconcileSelections(
+                loneAtMdSels,
+                from: loneAtMdPlain,
+                to: "See **[@Alex](\(profileURL))",
+                edit: TextEditRange(replacedRange: 4..<4, replacementLength: 2)
+            ),
+            from: "See **[@Alex](\(profileURL))",
+            to: boldWrappedAtMdPlain,
+            edit: TextEditRange(replacedRange: (loneAtMdPlain.count + 2)..<(loneAtMdPlain.count + 2), replacementLength: 2)
+        )
+        let boldWrappedAtMdExtract = MentionParser.extractMentions(
+            in: boldWrappedAtMdPlain,
+            members: [alex2],
+            selections: boldWrappedAtMdSels,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            boldWrappedAtMdExtract.userIds.isEmpty && boldWrappedAtMdExtract.mentionSpans.isEmpty,
+            "Ineligible **[@Alex](...)** must claim its span so hand-typed fallback cannot re-mention unique member Alex"
+        )
+
+        // Round 13 #2: Adjacent distinct anchors `[.link("Read", url), .styledLink("this", url, bold: true)]`
+        // in `bodyPlain = "Read this"` must NOT collapse into non-matching `"Readthis"`; BOTH links
+        // must be preserved in `preservedLinks`.
+        let adjacentDistinctStyledItem = FfiTimelineItem(
+            id: "evt-edit-adjacent-distinct-styled",
+            matrixEventId: "$evt-edit-adjacent-distinct-styled",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_701,
+            bodyPlain: "Read this",
+            bodyHtml: "<a href=\"https://example.com\">Read </a><strong><a href=\"https://example.com\">this</a></strong>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .link(label: "Read", url: "https://example.com"),
+                    .styledLink(label: "this", url: "https://example.com", bold: true, italic: false, underline: false, strikethrough: false),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let adjacentDistinctSels = MentionParser.reconstructSelections(from: adjacentDistinctStyledItem)
+        let adjacentDistinctExtract = MentionParser.extractMentions(
+            in: "Read this!",
+            members: [],
+            selections: MentionParser.reconcileSelections(
+                adjacentDistinctSels,
+                from: "Read this",
+                to: "Read this!",
+                edit: TextEditRange(replacedRange: 9..<9, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            adjacentDistinctExtract.preservedLinks,
+            [
+                FfiLinkSpan(startUtf8: 0, endUtf8: 4, url: "https://example.com"),
+                FfiLinkSpan(startUtf8: 5, endUtf8: 9, url: "https://example.com"),
+            ],
+            "Adjacent distinct anchors 'Read' and bold 'this' must both survive in preservedLinks"
+        )
+
+        // Round 13 #3: Anti-spoof-expanded URL label `"https://example.com/docs (https://example.com/docs?lang=en)"`
+        // must strip the `" (\(url))"` suffix to match `"https://example.com/docs"` in `bodyPlain`
+        // and preserve `?lang=en` in `preservedLinks`.
+        let antiSpoofUrl = "https://example.com/docs?lang=en"
+        let antiSpoofItem = FfiTimelineItem(
+            id: "evt-edit-antispoof-link",
+            matrixEventId: "$evt-edit-antispoof-link",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_702,
+            bodyPlain: "Check https://example.com/docs today",
+            bodyHtml: "Check <a href=\"\(antiSpoofUrl)\">https://example.com/docs</a> today",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Check "),
+                    .link(label: "https://example.com/docs (\(antiSpoofUrl))", url: antiSpoofUrl),
+                    .text(text: " today"),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let antiSpoofSels = MentionParser.reconstructSelections(from: antiSpoofItem)
+        let antiSpoofExtract = MentionParser.extractMentions(
+            in: "Check https://example.com/docs today!",
+            members: [],
+            selections: MentionParser.reconcileSelections(
+                antiSpoofSels,
+                from: "Check https://example.com/docs today",
+                to: "Check https://example.com/docs today!",
+                edit: TextEditRange(replacedRange: 36..<36, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            antiSpoofExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 6, endUtf8: 30, url: antiSpoofUrl)],
+            "Anti-spoof-expanded URL label must preserve full destination (?lang=en) across edits"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the

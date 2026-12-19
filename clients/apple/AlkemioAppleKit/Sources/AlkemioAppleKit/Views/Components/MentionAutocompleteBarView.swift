@@ -329,7 +329,19 @@ public enum MentionParser {
         at location: Int,
         in chars: [Character]
     ) -> Bool {
-        if case .preservedActor(_, _, _, _, isMarkdownSyntax: true) = sel.target {
+        let isMarkdownLiteral: Bool = {
+            if case .preservedActor(_, _, _, _, isMarkdownSyntax: true) = sel.target {
+                return true
+            }
+            if case .literal = sel.target,
+               sel.token.hasPrefix("["),
+               sel.token.hasSuffix(")")
+            {
+                return true
+            }
+            return false
+        }()
+        if isMarkdownLiteral {
             let tokenChars = Array(sel.token)
             guard location >= 0, !tokenChars.isEmpty, location + tokenChars.count <= chars.count else {
                 return false
@@ -471,8 +483,21 @@ public enum MentionParser {
         var preservedActorGroups: [UUID: (actorId: String, required: Int, items: [(span: Range<Int>, url: String, isMarkdownSyntax: Bool)])] = [:]
         var preservedActorGroupOrder: [UUID] = []
         for (idx, sel) in validSelections.enumerated() {
-            guard idx < selectionEligibilityFlags.count, selectionEligibilityFlags[idx] else { continue }
             let span = sel.location..<sel.endLocation
+            guard idx < selectionEligibilityFlags.count, selectionEligibilityFlags[idx] else {
+                // Even when a Markdown-syntax link or `.literal` binding becomes ineligible
+                // (e.g. wrapped in `**[@Alex](...)**`), still claim its span so step 2
+                // hand-typed fallback cannot re-promote `@Alex` into a mention!
+                switch sel.target {
+                case .preservedActor(_, _, _, _, isMarkdownSyntax: true), .literal:
+                    if !isClaimed(span) {
+                        claimedRanges.append(span)
+                    }
+                default:
+                    break
+                }
+                continue
+            }
             guard !isClaimed(span) else { continue }
             switch sel.target {
             case .actor(let actorId):
@@ -880,34 +905,56 @@ public enum MentionParser {
                     //    single `<a>`, two adjacent identical-style spans must be separate links).
                     var label = firstInfo.label
                     let firstTrimmed = firstInfo.label.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let firstIsMarkdownLink: Bool = {
-                        guard !firstTrimmed.isEmpty else { return false }
-                        let isMatrixUser = URL(string: urlString)
-                            .flatMap { MessengerStore.parseMatrixLink($0) }
-                            .map { if case .user = $0 { return true }; return false } ?? false
-                        guard let range = findLinkOccurrence(
+                    let isMatrixUserForCoalesce = URL(string: urlString)
+                        .flatMap { MessengerStore.parseMatrixLink($0) }
+                        .map { if case .user = $0 { return true }; return false } ?? false
+                    let firstStandaloneRange: Range<Int>? = firstTrimmed.isEmpty
+                        ? nil
+                        : findLinkOccurrence(
                             token: firstTrimmed,
                             from: searchCursor,
-                            caseInsensitive: isMatrixUser
-                        ) else {
-                            return false
-                        }
-                        return markdownLinkRange(wrapping: range, url: urlString) != nil
-                    }()
+                            caseInsensitive: isMatrixUserForCoalesce
+                        )
+                    let firstIsMarkdownLink = firstStandaloneRange.flatMap {
+                        markdownLinkRange(wrapping: $0, url: urlString)
+                    } != nil
                     if !firstIsMarkdownLink {
+                        // Tentatively gather consecutive same-URL spans with differing styles, and
+                        // ONLY commit coalescing if the combined label actually matches in
+                        // `bodyPlain` (at a location `<=` any standalone match of `firstTrimmed`,
+                        // or when `firstTrimmed` alone has no match like `"down"` in `"download"`).
+                        // This prevents two adjacent distinct anchors `<a href="u">Read </a><strong><a href="u">this</a></strong>`
+                        // from collapsing into non-matching `"Readthis"`.
+                        var candidateLabel = firstInfo.label
+                        var candidateEndIdx = spanIdx
                         var lastStyle = firstInfo.style
-                        while spanIdx < spans.count,
-                              let nextInfo = linkSpanInfo(spans[spanIdx]),
+                        while candidateEndIdx < spans.count,
+                              let nextInfo = linkSpanInfo(spans[candidateEndIdx]),
                               nextInfo.url == urlString,
                               nextInfo.style != lastStyle
                         {
-                            label += nextInfo.label
+                            candidateLabel += nextInfo.label
                             lastStyle = nextInfo.style
-                            spanIdx += 1
+                            candidateEndIdx += 1
+                        }
+                        if candidateEndIdx > spanIdx {
+                            let candidateTrimmed = candidateLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !candidateTrimmed.isEmpty,
+                               let combinedRange = findLinkOccurrence(
+                                   token: candidateTrimmed,
+                                   from: searchCursor,
+                                   caseInsensitive: isMatrixUserForCoalesce
+                               ),
+                               firstStandaloneRange == nil || combinedRange.lowerBound <= firstStandaloneRange!.lowerBound
+                            {
+                                label = candidateLabel
+                                spanIdx = candidateEndIdx
+                            }
                         }
                     }
                     let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
+                    let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
                     let parsedMatrix = URL(string: urlString).flatMap { MessengerStore.parseMatrixLink($0) }
                     let isMatrixUserLink: Bool
                     let mentionedActorId: String?
@@ -922,6 +969,7 @@ public enum MentionParser {
                     // Match the link label in `bodyPlain` without skipping ahead over an earlier
                     // non-`@` profile link to consume a later `@Name` mention.
                     var matchedRange: Range<Int>?
+                    var effectiveTrimmed = trimmed
                     if !trimmed.hasPrefix("@") {
                         if let range = findLinkOccurrence(
                             token: trimmed,
@@ -977,12 +1025,32 @@ public enum MentionParser {
                         )
                     }
 
+                    // Strip Rust's anti-spoof `" (\(url))"` suffix if `trimmed` failed to match
+                    // directly in `bodyPlain` (e.g. `<a href="https://example.com/docs?lang=en">https://example.com/docs</a>`
+                    // renders as `"https://example.com/docs (https://example.com/docs?lang=en)"`).
+                    if matchedRange == nil {
+                        let antiSpoofSuffix = " (\(trimmedUrl))"
+                        if trimmed.hasSuffix(antiSpoofSuffix) {
+                            let rawLabel = String(trimmed.dropLast(antiSpoofSuffix.count))
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !rawLabel.isEmpty,
+                               let rawRange = findLinkOccurrence(
+                                   token: rawLabel,
+                                   from: searchCursor,
+                                   caseInsensitive: false
+                               )
+                            {
+                                matchedRange = rawRange
+                                effectiveTrimmed = rawLabel
+                            }
+                        }
+                    }
+
                     guard let range = matchedRange else {
                         advanceCursor(past: label, excludeFromRoomMention: true)
                         continue
                     }
 
-                    let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
                     if let mdRange = markdownLinkRange(wrapping: range, url: urlString) {
                         if let actorId = mentionedActorId {
                             let key = actorId.lowercased()
@@ -996,6 +1064,14 @@ public enum MentionParser {
                                     token: String(chars[mdRange]),
                                     location: mdRange.lowerBound,
                                     isMarkdownSyntax: true
+                                )
+                            )
+                        } else {
+                            selections.append(
+                                SelectedMention(
+                                    target: .literal,
+                                    token: String(chars[mdRange]),
+                                    location: mdRange.lowerBound
                                 )
                             )
                         }
@@ -1033,7 +1109,7 @@ public enum MentionParser {
                         let invalidBareChars: Set<Character> = ["<", ">", "\"", "'"]
                         let hasTrimmedTail = trimmedUrl.last.map { trailingTrimChars.contains($0) } ?? false
                         let hasForbiddenBareChar = trimmedUrl.contains { $0.isWhitespace || invalidBareChars.contains($0) }
-                        let isBareAutoLinkedHttpUrl = (trimmed == trimmedUrl)
+                        let isBareAutoLinkedHttpUrl = (effectiveTrimmed == trimmedUrl)
                             && (trimmedUrl.hasPrefix("https://") || trimmedUrl.hasPrefix("http://"))
                             && !hasTrimmedTail
                             && !hasForbiddenBareChar
