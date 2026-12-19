@@ -4508,6 +4508,7 @@ impl MessengerEngine {
         target: MessageId,
     ) -> DomainResult<Vec<ReactionSender>> {
         let rt = self.require_runtime().await?;
+        let sender_fence = rt.store.snapshot_reaction_sender_fence(room_id, target)?;
         let mut rt_cancel = rt.cancel_tx.subscribe();
         let mut engine_cancel = self.shutdown_tx.subscribe();
         let raw = tokio::select! {
@@ -4523,14 +4524,29 @@ impl MessengerEngine {
                 ));
             }
         };
+        let sender_entries: Vec<(String, MessageId, ActorId, i64)> = raw
+            .iter()
+            .map(|ev| {
+                (
+                    ev.emoji_key.clone(),
+                    ev.event_id,
+                    ev.sender_id,
+                    ev.timestamp_ms,
+                )
+            })
+            .collect();
+        let mut senders_changed = false;
+        if let Some(fence) = sender_fence
+            && self.ensure_same_runtime(&rt).await.is_ok()
+            && !rt.store.is_retired()
+        {
+            senders_changed = rt
+                .store
+                .set_reaction_senders_for_target_fenced(room_id, target, &sender_entries, fence)
+                .unwrap_or(false);
+        }
         if raw.is_empty() {
-            if self.ensure_same_runtime(&rt).await.is_ok()
-                && !rt.store.is_retired()
-                && rt
-                    .store
-                    .set_reaction_senders_for_target(room_id, target, &[])
-                    .unwrap_or(false)
-            {
+            if senders_changed && self.ensure_same_runtime(&rt).await.is_ok() {
                 let _ = self
                     .events
                     .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
@@ -4539,6 +4555,7 @@ impl MessengerEngine {
         }
         let sender_ids: Vec<ActorId> = raw.iter().map(|ev| ev.sender_id).collect();
         let mut profiles = rt.store.get_actor_profiles(&sender_ids)?;
+        let mut profiles_changed = false;
         if sender_ids.iter().any(|id| !profiles.contains_key(id)) {
             let members_res = tokio::select! {
                 res = rt.matrix.list_members(room_id) => Some(res),
@@ -4562,31 +4579,16 @@ impl MessengerEngine {
                         avatar_mxc: m.avatar_mxc.clone(),
                     })
                     .collect();
-                let _ = rt.store.upsert_actor_profiles(&observed);
-                if let Ok(refreshed) = rt.store.get_actor_profiles(&sender_ids) {
-                    profiles = refreshed;
+                if self.ensure_same_runtime(&rt).await.is_ok() && !rt.store.is_retired() {
+                    profiles_changed = rt.store.upsert_actor_profiles(&observed).unwrap_or(false);
+                    if let Ok(refreshed) = rt.store.get_actor_profiles(&sender_ids) {
+                        profiles = refreshed;
+                    }
                 }
             }
         }
 
-        let sender_entries: Vec<(String, MessageId, ActorId, i64)> = raw
-            .iter()
-            .map(|ev| {
-                (
-                    ev.emoji_key.clone(),
-                    ev.event_id,
-                    ev.sender_id,
-                    ev.timestamp_ms,
-                )
-            })
-            .collect();
-        if self.ensure_same_runtime(&rt).await.is_ok()
-            && !rt.store.is_retired()
-            && rt
-                .store
-                .set_reaction_senders_for_target(room_id, target, &sender_entries)
-                .unwrap_or(false)
-        {
+        if (senders_changed || profiles_changed) && self.ensure_same_runtime(&rt).await.is_ok() {
             let _ = self
                 .events
                 .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
@@ -4698,6 +4700,7 @@ impl MessengerEngine {
         let _toggle_guard = toggle_lock.lock().await;
         self.ensure_same_runtime(&rt).await?;
 
+        let sender_fence = rt.store.snapshot_reaction_sender_fence(room_id, target)?;
         let all_reactions = rt.matrix.fetch_reaction_events(room_id, target).await?;
         self.ensure_same_runtime(&rt).await?;
         let my_reactions: Vec<(String, MessageId)> = all_reactions
@@ -4719,9 +4722,14 @@ impl MessengerEngine {
         let _ = rt
             .store
             .set_my_reactions_for_target(room_id, target, &my_reactions);
-        let _ = rt
-            .store
-            .set_reaction_senders_for_target(room_id, target, &all_sender_entries);
+        if let Some(fence) = sender_fence {
+            let _ = rt.store.set_reaction_senders_for_target_fenced(
+                room_id,
+                target,
+                &all_sender_entries,
+                fence,
+            );
+        }
 
         let matching_ids: Vec<MessageId> = my_reactions
             .iter()

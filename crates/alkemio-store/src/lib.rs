@@ -180,6 +180,13 @@ CREATE TABLE IF NOT EXISTS room_reaction_senders (
 CREATE INDEX IF NOT EXISTS idx_room_reaction_senders_target
     ON room_reaction_senders (room_id, target_event_id, emoji_key, timestamp_ms);
 
+CREATE TABLE IF NOT EXISTS room_reaction_sender_revs (
+    room_id TEXT NOT NULL,
+    target_event_id TEXT NOT NULL,
+    sender_rev INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (room_id, target_event_id)
+);
+
 CREATE TABLE IF NOT EXISTS room_event_write_revs (
     room_id TEXT NOT NULL,
     event_id TEXT NOT NULL,
@@ -1533,6 +1540,7 @@ impl LocalStore {
                 params![room_key, event_key],
             )
             .map_err(sql_err)?;
+            bump_reaction_sender_rev_for_event_on(&tx, &room_key, &event_key)?;
             tx.execute(
                 "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
                 params![room_key, event_key],
@@ -1889,8 +1897,43 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Captures `(membership_gen, sender_rev)` for `(room_id, target_id)` before fetching
+    /// `/relations/{target}/m.annotation/m.reaction`, returning `None` if `room_id` is absent.
+    pub fn snapshot_reaction_sender_fence(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+    ) -> DomainResult<Option<(i64, i64)>> {
+        let conn = self.lock()?;
+        let room_key = room_id.0.to_string();
+        let target_key = target_id.0.to_string();
+        let Some(mgen): Option<i64> = conn
+            .query_row(
+                "SELECT membership_gen FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        let rev: i64 = conn
+            .query_row(
+                "SELECT sender_rev FROM room_reaction_sender_revs WHERE room_id = ?1 AND target_event_id = ?2",
+                params![room_key, target_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(0);
+        Ok(Some((mgen, rev)))
+    }
+
     /// Records observed reaction sender metadata (from live sync or `send_reaction`/`toggle_reaction`)
     /// so `ReactionGroup.preview_senders` hydrates instant hover tooltips without refetching.
+    /// Skips departed/absent rooms and bumps `room_reaction_sender_revs` so an older in-flight
+    /// `/relations` snapshot cannot overwrite newly observed senders.
     pub fn record_observed_reactions(
         &self,
         observations: &[ObservedReactionSender],
@@ -1905,7 +1948,17 @@ impl LocalStore {
             let target_key = obs.target_event_id.0.to_string();
             let rxn_key = obs.reaction_event_id.0.to_string();
             let sender_key = obs.sender_id.0.to_string();
-            if is_event_redacted_on(&tx, &room_key, &rxn_key)?
+            let room_exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM rooms WHERE id = ?1",
+                    params![room_key],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(sql_err)?
+                .is_some();
+            if !room_exists
+                || is_event_redacted_on(&tx, &room_key, &rxn_key)?
                 || is_event_redacted_on(&tx, &room_key, &target_key)?
             {
                 continue;
@@ -1930,24 +1983,51 @@ impl LocalStore {
                 ],
             )
             .map_err(sql_err)?;
+            bump_reaction_sender_rev_on(&tx, &room_key, &target_key)?;
         }
         tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
     /// Replaces cached reaction sender rows for `(room_id, target_id)` with an authoritative
-    /// `/relations/{target}/m.annotation/m.reaction` snapshot (respecting persisted redaction
-    /// tombstones). Returns `true` if the cached sender set changed.
-    pub fn set_reaction_senders_for_target(
+    /// `/relations/{target}/m.annotation/m.reaction` snapshot ONLY when `(membership_gen, sender_rev)`
+    /// still matches `expected_fence` (protecting against concurrent room reset/departure AND
+    /// newer Sliding Sync/redaction/toggle observations). Returns `true` if cached rows changed.
+    pub fn set_reaction_senders_for_target_fenced(
         &self,
         room_id: RoomId,
         target_id: MessageId,
         entries: &[(String, MessageId, ActorId, i64)],
+        expected_fence: (i64, i64),
     ) -> DomainResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let target_key = target_id.0.to_string();
+
+        let current_gen: Option<i64> = tx
+            .query_row(
+                "SELECT membership_gen FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if current_gen != Some(expected_fence.0) {
+            return Ok(false);
+        }
+        let current_rev: i64 = tx
+            .query_row(
+                "SELECT sender_rev FROM room_reaction_sender_revs WHERE room_id = ?1 AND target_event_id = ?2",
+                params![room_key, target_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(0);
+        if current_rev != expected_fence.1 {
+            return Ok(false);
+        }
 
         let existing: Vec<(String, String, String, i64)> = {
             let mut stmt = tx
@@ -2003,6 +2083,7 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         }
+        bump_reaction_sender_rev_on(&tx, &room_key, &target_key)?;
         tx.commit().map_err(sql_err)?;
         Ok(true)
     }
@@ -2013,19 +2094,22 @@ impl LocalStore {
         room_id: RoomId,
         reaction_event_id: MessageId,
     ) -> DomainResult<()> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
         let ev_key = reaction_event_id.0.to_string();
-        conn.execute(
+        bump_reaction_sender_rev_for_event_on(&tx, &room_key, &ev_key)?;
+        tx.execute(
             "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
             params![room_key, ev_key],
         )
         .map_err(sql_err)?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
             params![room_key, ev_key],
         )
         .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
@@ -2052,6 +2136,7 @@ impl LocalStore {
             params![room_key, rxn_key],
         )
         .map_err(sql_err)?;
+        bump_reaction_sender_rev_for_event_on(&tx, &room_key, &rxn_key)?;
         tx.execute(
             "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
             params![room_key, rxn_key],
@@ -7199,6 +7284,7 @@ fn upsert_message_with_edit_and_source_on(
             params![room_key, event_key],
         )
         .map_err(sql_err)?;
+        bump_reaction_sender_rev_for_event_on(conn, &room_key, &event_key)?;
         conn.execute(
             "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
             params![room_key, event_key],
@@ -7513,6 +7599,58 @@ fn outbox_state_key(state: OutboxState) -> &'static str {
     }
 }
 
+fn bump_reaction_sender_rev_on(
+    conn: &Connection,
+    room_key: &str,
+    target_key: &str,
+) -> DomainResult<()> {
+    conn.execute(
+        r#"
+        INSERT INTO room_reaction_sender_revs (room_id, target_event_id, sender_rev)
+        VALUES (?1, ?2, 1)
+        ON CONFLICT(room_id, target_event_id) DO UPDATE SET
+            sender_rev = room_reaction_sender_revs.sender_rev + 1
+        "#,
+        params![room_key, target_key],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn bump_reaction_sender_rev_for_event_on(
+    conn: &Connection,
+    room_key: &str,
+    event_key: &str,
+) -> DomainResult<()> {
+    let mut targets: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT target_event_id FROM room_reaction_senders WHERE room_id = ?1 AND reaction_event_id = ?2
+                 UNION
+                 SELECT target_event_id FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2
+                 UNION
+                 SELECT target_event_id FROM room_relation_targets WHERE room_id = ?1 AND relation_event_id = ?2",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![room_key, event_key], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?;
+        for target in rows.filter_map(Result::ok) {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    if !targets.iter().any(|t| t == event_key) {
+        targets.push(event_key.to_string());
+    }
+    for target_key in targets {
+        bump_reaction_sender_rev_on(conn, room_key, &target_key)?;
+    }
+    Ok(())
+}
+
 fn allocate_draft_rev(tx: &rusqlite::Transaction<'_>) -> DomainResult<u64> {
     let current: u64 = tx
         .query_row(
@@ -7581,6 +7719,11 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
     .map_err(sql_err)?;
     tx.execute(
         "DELETE FROM room_reaction_senders WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_reaction_sender_revs WHERE room_id = ?1",
         params![room_key],
     )
     .map_err(sql_err)?;
@@ -7768,6 +7911,7 @@ fn mark_redacted_reactions_on(
             params![room_key, rxn_key],
         )
         .map_err(sql_err)?;
+        bump_reaction_sender_rev_for_event_on(conn, room_key, &rxn_key)?;
         conn.execute(
             "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND reaction_event_id = ?2",
             params![room_key, rxn_key],
@@ -7827,6 +7971,7 @@ fn apply_single_redaction_on(
         params![room_key, event_key],
     )
     .map_err(sql_err)?;
+    bump_reaction_sender_rev_for_event_on(conn, room_key, &event_key)?;
     conn.execute(
         "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
         params![room_key, event_key],
@@ -14390,6 +14535,9 @@ mod tests {
             ])
             .unwrap();
 
+        store
+            .upsert_room(&sample_room(room_id.0, RoomKind::Group, false, 1_000, 0))
+            .unwrap();
         let mut msg = sample_sent(room_id, msg_id, "Hello!");
         msg.sender_id = maya;
         msg.reactions = vec![
@@ -14429,15 +14577,28 @@ mod tests {
             ("👍".into(), noah_rxn, noah, 400),
             ("❤️".into(), heart_rxn, liam, 250),
         ];
+        let fence1 = store
+            .snapshot_reaction_sender_fence(room_id, msg_id)
+            .unwrap()
+            .unwrap();
         assert!(
             store
-                .set_reaction_senders_for_target(room_id, msg_id, &snapshot)
+                .set_reaction_senders_for_target_fenced(room_id, msg_id, &snapshot, fence1)
                 .unwrap()
         );
-        // Identical snapshot returns false (no redundant UI refresh).
+        // Replaying with stale fence1 returns false; identical snapshot with fresh fence returns false.
         assert!(
             !store
-                .set_reaction_senders_for_target(room_id, msg_id, &snapshot)
+                .set_reaction_senders_for_target_fenced(room_id, msg_id, &snapshot, fence1)
+                .unwrap()
+        );
+        let fence2 = store
+            .snapshot_reaction_sender_fence(room_id, msg_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !store
+                .set_reaction_senders_for_target_fenced(room_id, msg_id, &snapshot, fence2)
                 .unwrap()
         );
         let hydrated = store.get_message(room_id, msg_id).unwrap().unwrap();
@@ -14447,18 +14608,78 @@ mod tests {
         );
         assert_eq!(hydrated.reactions[1].preview_senders, vec!["Liam Patel"]);
 
-        // Redacting Maya's reaction immediately drops her from preview_senders and lets Noah promote.
-        store.record_reaction_redaction(room_id, maya_rxn).unwrap();
-        // A delayed replay of the old snapshot must not resurrect redacted Maya.
+        // Simulate a newer Sliding Sync reaction arriving while an older `/relations` lookup was
+        // in flight: the older snapshot (`fence2`) MUST be rejected and NEVER erase the new sender!
+        let live_rxn = MessageId(Uuid::new_v4());
+        store
+            .record_observed_reactions(&[ObservedReactionSender {
+                room_id,
+                target_event_id: msg_id,
+                emoji_key: "❤️".into(),
+                reaction_event_id: live_rxn,
+                sender_id: noah,
+                timestamp_ms: 500,
+            }])
+            .unwrap();
         assert!(
             !store
-                .set_reaction_senders_for_target(room_id, msg_id, &snapshot)
-                .unwrap()
+                .set_reaction_senders_for_target_fenced(room_id, msg_id, &snapshot, fence2)
+                .unwrap(),
+            "delayed /relations snapshot must not overwrite newer Sliding Sync reaction"
         );
+        let after_live = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert_eq!(
+            after_live.reactions[1].preview_senders,
+            vec!["Liam Patel", "Noah Kim"]
+        );
+
+        // Redacting Maya's reaction immediately drops her from preview_senders and lets Noah promote.
+        store.record_reaction_redaction(room_id, maya_rxn).unwrap();
+        // Even with a fresh fence, a delayed replay of the old snapshot must not resurrect redacted Maya.
+        let fence3 = store
+            .snapshot_reaction_sender_fence(room_id, msg_id)
+            .unwrap()
+            .unwrap();
+        let _ = store
+            .set_reaction_senders_for_target_fenced(room_id, msg_id, &snapshot, fence3)
+            .unwrap();
         let after_redact = store.get_message(room_id, msg_id).unwrap().unwrap();
         assert_eq!(
             after_redact.reactions[0].preview_senders,
             vec!["You", "Liam Patel", "Noah Kim"]
+        );
+
+        // Departing & rejoining bumps `membership_gen`, rejecting any delayed snapshot from the
+        // previous membership so departed/reset rooms are never repopulated.
+        let pre_depart_fence = store
+            .snapshot_reaction_sender_fence(room_id, msg_id)
+            .unwrap()
+            .unwrap();
+        store.remove_room_locally(room_id).unwrap();
+        assert!(
+            !store
+                .set_reaction_senders_for_target_fenced(
+                    room_id,
+                    msg_id,
+                    &snapshot,
+                    pre_depart_fence
+                )
+                .unwrap(),
+            "delayed /relations snapshot must not repopulate a departed room"
+        );
+        store
+            .upsert_room(&sample_room(room_id.0, RoomKind::Group, false, 2_000, 0))
+            .unwrap();
+        assert!(
+            !store
+                .set_reaction_senders_for_target_fenced(
+                    room_id,
+                    msg_id,
+                    &snapshot,
+                    pre_depart_fence
+                )
+                .unwrap(),
+            "delayed /relations snapshot from previous membership_gen must be rejected after rejoin"
         );
     }
 }

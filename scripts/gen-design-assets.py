@@ -907,6 +907,54 @@ def generate_kotlin_assets(tokens: dict, strings_doc: dict, commands_doc: dict, 
         lines.append(f"    const val {k}: Float = {v}f")
     lines.append("}")
     lines.append("")
+    lines.append("data class ClarityTypeToken(")
+    lines.append("    val sizeSp: Float,")
+    lines.append("    val lineHeightSp: Float,")
+    lines.append("    val weight: Int,")
+    lines.append("    val monospaced: Boolean,")
+    lines.append("    val monospacedDigits: Boolean,")
+    lines.append(")")
+    lines.append("")
+    weight_map = {"regular": 400, "medium": 500, "semibold": 600, "bold": 700}
+    lines.append("object ClarityTypography {")
+    for scale in ("desktop", "mobile"):
+        obj_name = scale[0].upper() + scale[1:]
+        lines.append(f"    object {obj_name} {{")
+        for k, spec in tokens["typography"][scale].items():
+            lines.append(
+                f"        val {k}: ClarityTypeToken = ClarityTypeToken("
+                f"sizeSp = {spec['size']}f, lineHeightSp = {spec['lineHeight']}f, "
+                f"weight = {weight_map[spec['weight']]}, "
+                f"monospaced = {'true' if spec['monospaced'] else 'false'}, "
+                f"monospacedDigits = {'true' if spec['monospacedDigits'] else 'false'})"
+            )
+        lines.append("    }")
+    lines.append("}")
+    lines.append("")
+    lines.append("data class ClarityShadowToken(")
+    lines.append("    val colorArgb: Long,")
+    lines.append("    val blurDp: Float,")
+    lines.append("    val offsetXDp: Float,")
+    lines.append("    val offsetYDp: Float,")
+    lines.append(")")
+    lines.append("")
+    lines.append("object ClarityElevation {")
+    for k, spec in tokens["elevation"].items():
+        lines.append(
+            f"    val {k}: ClarityShadowToken = ClarityShadowToken("
+            f"colorArgb = {color_to_argb_hex(spec['color'])}L, "
+            f"blurDp = {spec['blur']}f, offsetXDp = {spec['x']}f, offsetYDp = {spec['y']}f)"
+        )
+    lines.append("}")
+    lines.append("")
+    lines.append("object ClarityMotion {")
+    for k, v in tokens["motion"].items():
+        if isinstance(v, int):
+            lines.append(f"    const val {k}: Int = {v}")
+        else:
+            lines.append(f"    const val {k}: Float = {v}f")
+    lines.append("}")
+    lines.append("")
     lines.append("object ClarityStrings {")
     for k, v in strings_doc["strings"].items():
         lines.append(f'    const val {camel_ident(k)}: String = "{escape_kotlin_string(v)}"')
@@ -939,11 +987,57 @@ def generate_kotlin_assets(tokens: dict, strings_doc: dict, commands_doc: dict, 
     return "\n".join(lines)
 
 
+def verify_kotlin_coverage(
+    kotlin_src: str, tokens: dict, strings_doc: dict, commands_doc: dict, icons_doc: dict
+) -> None:
+    """Verifies in-memory generated Kotlin covers every Clarity token section and key."""
+    required_objects = (
+        "object ClarityColors {",
+        "object ClaritySpace {",
+        "object ClarityRadius {",
+        "object ClarityAvatar {",
+        "object ClarityLayout {",
+        "object ClarityTypography {",
+        "object Desktop {",
+        "object Mobile {",
+        "object ClarityElevation {",
+        "object ClarityMotion {",
+        "object ClarityStrings {",
+        "object ClarityIcons {",
+        "object ClarityCommands {",
+    )
+    for marker in required_objects:
+        if marker not in kotlin_src:
+            raise ValueError(f"Generated Kotlin missing {marker!r}")
+    for k in tokens["colors"]["light"]:
+        if f"const val {k}: Long =" not in kotlin_src:
+            raise ValueError(f"Generated Kotlin missing color token {k!r}")
+    for scale in ("desktop", "mobile"):
+        for k in tokens["typography"][scale]:
+            if f"val {k}: ClarityTypeToken =" not in kotlin_src:
+                raise ValueError(f"Generated Kotlin missing typography.{scale}.{k!r}")
+    for k in tokens["elevation"]:
+        if f"val {k}: ClarityShadowToken =" not in kotlin_src:
+            raise ValueError(f"Generated Kotlin missing elevation.{k!r}")
+    for k in tokens["motion"]:
+        if f"const val {k}:" not in kotlin_src:
+            raise ValueError(f"Generated Kotlin missing motion.{k!r}")
+    for k in strings_doc["strings"]:
+        if f"const val {camel_ident(k)}: String =" not in kotlin_src:
+            raise ValueError(f"Generated Kotlin missing string {k!r}")
+    for sem in icons_doc["icons"]:
+        if f"const val {camel_ident(sem)}: String =" not in kotlin_src:
+            raise ValueError(f"Generated Kotlin missing icon {sem!r}")
+    for c in commands_doc["commands"]:
+        if f'ClarityCommand("{escape_kotlin_string(c["id"])}"' not in kotlin_src:
+            raise ValueError(f"Generated Kotlin missing command {c['id']!r}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate or verify Alkemio Clarity design assets.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--write", action="store_true", help="Generate/overwrite all design outputs.")
-    group.add_argument("--check", action="store_true", help="Verify tracked generated files are up to date.")
+    group.add_argument("--check", action="store_true", help="Verify tracked generated files are up to date (read-only).")
     args = parser.parse_args()
 
     tokens = json.loads(TOKENS_PATH.read_text(encoding="utf-8"))
@@ -963,10 +1057,10 @@ def main() -> int:
         QML_OUT_DIR / "ClarityCommands.qml": generate_qml_commands(commands_doc),
         QML_OUT_DIR / "ClarityIcons.qml": generate_qml_icons(icons_doc),
     }
+    kotlin_src = generate_kotlin_assets(tokens, strings_doc, commands_doc, icons_doc)
+    verify_kotlin_coverage(kotlin_src, tokens, strings_doc, commands_doc, icons_doc)
     ephemeral_outputs: dict[Path, str] = {
-        KOTLIN_OUT_DIR / "AlkemioClarityTokens.kt": generate_kotlin_assets(
-            tokens, strings_doc, commands_doc, icons_doc
-        ),
+        KOTLIN_OUT_DIR / "AlkemioClarityTokens.kt": kotlin_src,
     }
 
     if args.write:
@@ -978,15 +1072,12 @@ def main() -> int:
         )
         return 0
 
-    # --check mode: verify tracked files match generated content byte-for-byte, and write Kotlin output check
+    # --check mode is strictly read-only: verify tracked Swift/QML outputs byte-for-byte and
+    # Kotlin full-section coverage in memory without writing to disk.
     stale: list[Path] = []
     for path, expected in tracked_outputs.items():
         if not path.exists() or path.read_text(encoding="utf-8") != expected:
             stale.append(path)
-    # Also materialize Kotlin target output to prove Kotlin generation succeeds cleanly.
-    for path, content in ephemeral_outputs.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
 
     if stale:
         print("ERROR: Generated design assets are out of date. Run: python3 scripts/gen-design-assets.py --write", file=sys.stderr)
@@ -996,7 +1087,7 @@ def main() -> int:
 
     print(
         f"design assets OK: {len(tokens['colors']['light'])} colors × 4 themes, "
-        f"{len(icons_doc['icons'])} Lucide icons, {len(tracked_outputs)} tracked Swift/QML files + Kotlin verified."
+        f"{len(icons_doc['icons'])} Lucide icons, {len(tracked_outputs)} tracked Swift/QML files + Kotlin full coverage verified."
     )
     return 0
 
