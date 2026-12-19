@@ -379,6 +379,9 @@ pub struct FfiReactionGroup {
     pub count: u32,
     pub reacted_by_me: bool,
     pub my_reaction_event_id: Option<String>,
+    /// Up to 3 display names (e.g. `"You"`, `"Maya Lin"`) hydrated from cached reaction senders.
+    #[uniffi(default = [])]
+    pub preview_senders: Vec<String>,
 }
 
 impl From<ReactionGroup> for FfiReactionGroup {
@@ -388,6 +391,7 @@ impl From<ReactionGroup> for FfiReactionGroup {
             count: r.count,
             reacted_by_me: r.reacted_by_me,
             my_reaction_event_id: r.my_reaction_event_id.map(|id| id.0.to_string()),
+            preview_senders: r.preview_senders,
         }
     }
 }

@@ -111,6 +111,22 @@ pub struct ReactionGroup {
     pub count: u32,
     pub reacted_by_me: bool,
     pub my_reaction_event_id: Option<MessageId>,
+    /// Up to 3 display names (e.g. `"You"`, `"Maya Lin"`, `"Liam Patel"`) hydrated from
+    /// cached reaction sender observations so hover tooltips render instantly without a fetch.
+    #[serde(default)]
+    pub preview_senders: Vec<String>,
+}
+
+/// Observed reaction sender metadata persisted locally so `ReactionGroup.preview_senders`
+/// can hydrate instant hover tooltips from live sync, `toggle_reaction`, and `/relations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedReactionSender {
+    pub room_id: RoomId,
+    pub target_event_id: MessageId,
+    pub emoji_key: String,
+    pub reaction_event_id: MessageId,
+    pub sender_id: ActorId,
+    pub timestamp_ms: i64,
 }
 
 /// Individual reaction event returned by `GET /relations/{event}/m.annotation/m.reaction`

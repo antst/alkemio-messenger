@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check clippy test check bindings-swift bindings-kotlin bindings-check design-check ci
+.PHONY: fmt fmt-check clippy test check bindings-swift bindings-kotlin bindings-check design-gen design-check ci
 
 fmt:
 	cargo fmt --all
@@ -33,7 +33,11 @@ bindings-kotlin:
 
 bindings-check: bindings-swift bindings-kotlin
 
+design-gen:
+	python3 scripts/gen-design-assets.py --write
+
 design-check:
 	python3 scripts/check-design-catalogues.py
+	python3 scripts/gen-design-assets.py --check
 
 ci: fmt-check clippy test bindings-check design-check

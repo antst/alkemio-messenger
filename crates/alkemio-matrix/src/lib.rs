@@ -8,9 +8,9 @@ use alkemio_auth::TokenProvider;
 use alkemio_domain::{
     ActorId, AuthSession, DeviceId, DomainError, DomainResult, IncomingCall,
     LiveKitJoinCredentials, MatrixIdCodec, MediaVariant, MessageBody, MessageId,
-    ObservedActorProfile, PresenceState, RoomCapabilities, RoomId, RoomKind, RoomMember,
-    RoomMemberRole, RoomSummary, SearchResults, SyncStatus, TimelineItem, TimelinePage,
-    UserDirectoryEntry, compute_avatar_color_index, compute_avatar_monogram,
+    ObservedActorProfile, ObservedReactionSender, PresenceState, RoomCapabilities, RoomId,
+    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SyncStatus, TimelineItem,
+    TimelinePage, UserDirectoryEntry, compute_avatar_color_index, compute_avatar_monogram,
     compute_group_avatar_monogram,
 };
 use futures_util::{StreamExt, pin_mut};
@@ -59,6 +59,9 @@ pub struct SyncUpdateBatch {
     /// Actor display names and Matrix `mxc://` avatars observed from Sliding Sync `heroes`
     /// and `m.room.member` events so `alkemio-store` hydrates timeline senders immediately.
     pub observed_profiles: Vec<ObservedActorProfile>,
+    /// Live unredacted `m.reaction` events observed in Sliding Sync so `alkemio-store` can
+    /// hydrate `ReactionGroup.preview_senders` immediately without an extra `/relations` fetch.
+    pub observed_reactions: Vec<ObservedReactionSender>,
     /// Fresh incoming call ring notifications (`org.matrix.msc4075.rtc.notification` /
     /// `m.call.notify`) from other users observed during this sync tick.
     pub incoming_calls: Vec<IncomingCall>,
@@ -127,6 +130,8 @@ pub struct MatrixAdapter {
     pending_redacted_reactions: Arc<AsyncMutex<Vec<(RoomId, MessageId)>>>,
     /// Collects actor profile observations from live `m.room.member` events.
     pending_observed_profiles: Arc<AsyncMutex<Vec<ObservedActorProfile>>>,
+    /// Collects live unredacted `m.reaction` sender observations for instant tooltip previews.
+    pending_observed_reactions: Arc<AsyncMutex<Vec<ObservedReactionSender>>>,
     /// Collects fresh incoming call notifications from peers.
     pending_incoming_calls: Arc<AsyncMutex<Vec<IncomingCall>>>,
     /// Collects incoming call declines from peers.
@@ -213,6 +218,7 @@ impl MatrixAdapter {
             pending_redactions: Arc::new(AsyncMutex::new(Vec::new())),
             pending_redacted_reactions: Arc::new(AsyncMutex::new(Vec::new())),
             pending_observed_profiles: Arc::new(AsyncMutex::new(Vec::new())),
+            pending_observed_reactions: Arc::new(AsyncMutex::new(Vec::new())),
             pending_incoming_calls: Arc::new(AsyncMutex::new(Vec::new())),
             pending_call_declines: Arc::new(AsyncMutex::new(Vec::new())),
             seen_call_notify_events: Arc::new(AsyncMutex::new(HashSet::new())),
@@ -350,6 +356,7 @@ impl MatrixAdapter {
         let pending_redactions = self.pending_redactions.clone();
         let pending_redacted_reactions = self.pending_redacted_reactions.clone();
         let pending_observed_profiles = self.pending_observed_profiles.clone();
+        let pending_observed_reactions = self.pending_observed_reactions.clone();
         let pending_incoming_calls = self.pending_incoming_calls.clone();
         let pending_call_declines = self.pending_call_declines.clone();
         let seen_call_notify_events = self.seen_call_notify_events.clone();
@@ -362,6 +369,7 @@ impl MatrixAdapter {
             let pending_redactions = pending_redactions.clone();
             let pending_redacted_reactions = pending_redacted_reactions.clone();
             let pending_observed_profiles = pending_observed_profiles.clone();
+            let pending_observed_reactions = pending_observed_reactions.clone();
             let pending_incoming_calls = pending_incoming_calls.clone();
             let pending_call_declines = pending_call_declines.clone();
             let seen_call_notify_events = seen_call_notify_events.clone();
@@ -492,6 +500,42 @@ impl MatrixAdapter {
                         .lock()
                         .await
                         .push((room_id, ev_id));
+                } else if event_type == Some("m.reaction")
+                    && let Some(rel) = val.get("content").and_then(|c| c.get("m.relates_to"))
+                    && rel.get("rel_type").and_then(Value::as_str) == Some("m.annotation")
+                    && let Some(emoji_key) = rel
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && let Some(target_event_id) = rel
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| codec.parse_event(s).ok())
+                    && let Some(reaction_event_id) = val
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| codec.parse_event(s).ok())
+                    && let Some(sender_id) = val
+                        .get("sender")
+                        .and_then(Value::as_str)
+                        .and_then(|s| codec.parse_user(s).ok())
+                {
+                    let timestamp_ms = val
+                        .get("origin_server_ts")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    pending_observed_reactions
+                        .lock()
+                        .await
+                        .push(ObservedReactionSender {
+                            room_id,
+                            target_event_id,
+                            emoji_key: emoji_key.to_string(),
+                            reaction_event_id,
+                            sender_id,
+                            timestamp_ms,
+                        });
                 }
                 if event_type == Some("m.room.message")
                     && (val
@@ -937,6 +981,14 @@ impl MatrixAdapter {
                                             .filter(|(rid, _)| joined_set.contains(rid))
                                             .collect()
                                     };
+                                    let observed_reactions: Vec<ObservedReactionSender> = {
+                                        let mut guard =
+                                            self.pending_observed_reactions.lock().await;
+                                        guard
+                                            .drain(..)
+                                            .filter(|obs| joined_set.contains(&obs.room_id))
+                                            .collect()
+                                    };
                                     let incoming_calls: Vec<IncomingCall> = {
                                         let mut guard = self.pending_incoming_calls.lock().await;
                                         guard
@@ -989,6 +1041,7 @@ impl MatrixAdapter {
                                         redacted_reactions,
                                         peer_read_events_by_room,
                                         observed_profiles,
+                                        observed_reactions,
                                         incoming_calls,
                                         call_declines,
                                         pre_tick_reset_epochs,

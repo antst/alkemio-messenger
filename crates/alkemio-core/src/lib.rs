@@ -15,12 +15,12 @@ use alkemio_domain::{
     ActorId, ActorKind, ActorProfile, AgentKind, AuthSession, ChatFilter, DeviceId, DomainError,
     DomainResult, Draft, HierarchyNode, HierarchyScope, IncomingCall, LiveKitJoinCredentials,
     MatrixIdCodec, MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions,
-    MessageBody, MessageContent, MessageId, ObservedActorProfile, OutboxItem, OutboxPayload,
-    OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo, PushTransport,
-    ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults,
-    SendState, SyncStatus, TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview,
-    UserDirectoryEntry, ViewerProfile, compute_avatar_color_index, compute_avatar_monogram,
-    format_message_markdown, format_message_markdown_with_mention_ranges,
+    MessageBody, MessageContent, MessageId, ObservedActorProfile, ObservedReactionSender,
+    OutboxItem, OutboxPayload, OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo,
+    PushTransport, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
+    SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage, UpdateActorProfileInput,
+    UrlPreview, UserDirectoryEntry, ViewerProfile, compute_avatar_color_index,
+    compute_avatar_monogram, format_message_markdown, format_message_markdown_with_mention_ranges,
 };
 
 mod url_preview;
@@ -3246,6 +3246,11 @@ impl MessengerEngine {
                             {
                                 warn!(error = %err, "failed to record relation target links");
                             }
+                            if let Err(err) =
+                                store_inner.record_observed_reactions(&batch.observed_reactions)
+                            {
+                                warn!(error = %err, "failed to record observed reaction senders");
+                            }
                             match store_inner.record_redacted_reactions(&batch.redacted_reactions) {
                                 Ok(mutated_rooms) => {
                                     for room_id in mutated_rooms {
@@ -4519,6 +4524,17 @@ impl MessengerEngine {
             }
         };
         if raw.is_empty() {
+            if self.ensure_same_runtime(&rt).await.is_ok()
+                && !rt.store.is_retired()
+                && rt
+                    .store
+                    .set_reaction_senders_for_target(room_id, target, &[])
+                    .unwrap_or(false)
+            {
+                let _ = self
+                    .events
+                    .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
+            }
             return Ok(Vec::new());
         }
         let sender_ids: Vec<ActorId> = raw.iter().map(|ev| ev.sender_id).collect();
@@ -4551,6 +4567,29 @@ impl MessengerEngine {
                     profiles = refreshed;
                 }
             }
+        }
+
+        let sender_entries: Vec<(String, MessageId, ActorId, i64)> = raw
+            .iter()
+            .map(|ev| {
+                (
+                    ev.emoji_key.clone(),
+                    ev.event_id,
+                    ev.sender_id,
+                    ev.timestamp_ms,
+                )
+            })
+            .collect();
+        if self.ensure_same_runtime(&rt).await.is_ok()
+            && !rt.store.is_retired()
+            && rt
+                .store
+                .set_reaction_senders_for_target(room_id, target, &sender_entries)
+                .unwrap_or(false)
+        {
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
         }
 
         Ok(raw
@@ -4592,6 +4631,16 @@ impl MessengerEngine {
             .send_reaction_with_txn(room_id, Uuid::new_v4(), target, key)
             .await?;
         let _ = rt.store.record_my_reaction(room_id, target, key, rxn_id);
+        let _ = rt
+            .store
+            .record_observed_reactions(&[ObservedReactionSender {
+                room_id,
+                target_event_id: target,
+                emoji_key: key.to_string(),
+                reaction_event_id: rxn_id,
+                sender_id: rt.actor_id,
+                timestamp_ms: now_ms(),
+            }]);
         Ok(rxn_id)
     }
 
@@ -4649,11 +4698,30 @@ impl MessengerEngine {
         let _toggle_guard = toggle_lock.lock().await;
         self.ensure_same_runtime(&rt).await?;
 
-        let my_reactions = rt.matrix.fetch_my_reaction_events(room_id, target).await?;
+        let all_reactions = rt.matrix.fetch_reaction_events(room_id, target).await?;
         self.ensure_same_runtime(&rt).await?;
+        let my_reactions: Vec<(String, MessageId)> = all_reactions
+            .iter()
+            .filter(|ev| ev.sender_id == rt.actor_id)
+            .map(|ev| (ev.emoji_key.clone(), ev.event_id))
+            .collect();
+        let all_sender_entries: Vec<(String, MessageId, ActorId, i64)> = all_reactions
+            .iter()
+            .map(|ev| {
+                (
+                    ev.emoji_key.clone(),
+                    ev.event_id,
+                    ev.sender_id,
+                    ev.timestamp_ms,
+                )
+            })
+            .collect();
         let _ = rt
             .store
             .set_my_reactions_for_target(room_id, target, &my_reactions);
+        let _ = rt
+            .store
+            .set_reaction_senders_for_target(room_id, target, &all_sender_entries);
 
         let matching_ids: Vec<MessageId> = my_reactions
             .iter()
@@ -4677,6 +4745,16 @@ impl MessengerEngine {
             let _ = rt
                 .store
                 .record_my_reaction(room_id, target, trimmed, rxn_id);
+            let _ = rt
+                .store
+                .record_observed_reactions(&[ObservedReactionSender {
+                    room_id,
+                    target_event_id: target,
+                    emoji_key: trimmed.to_string(),
+                    reaction_event_id: rxn_id,
+                    sender_id: rt.actor_id,
+                    timestamp_ms: now_ms(),
+                }]);
             Some(rxn_id)
         };
 

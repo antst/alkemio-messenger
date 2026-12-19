@@ -312,6 +312,7 @@ fn decode_reactions(
                 count,
                 reacted_by_me: my_id.is_some(),
                 my_reaction_event_id: my_id,
+                preview_senders: Vec::new(),
             })
         })
         .collect()

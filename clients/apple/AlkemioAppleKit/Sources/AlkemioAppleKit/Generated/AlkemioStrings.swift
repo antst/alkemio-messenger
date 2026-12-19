@@ -1,0 +1,328 @@
+// GENERATED FILE — DO NOT EDIT BY HAND.
+// Source: design/tokens.json, design/strings.json, design/commands.json, design/icons.json
+// Regenerate with: python3 scripts/gen-design-assets.py --write
+
+import Foundation
+
+/// Shared human-first Clarity copy generated from `design/strings.json`.
+public enum ClarityStrings {
+    public static let appName = "Alkemio"
+    public static let navChats = "Chats"
+    public static let navSpaces = "Spaces"
+    public static let navActivity = "Activity"
+    public static let navCalendar = "Calendar"
+    public static let navSettings = "Settings"
+    public static let filterAll = "All"
+    public static let filterUnread = "Unread"
+    public static let filterPeople = "People"
+    public static let filterGroups = "Groups"
+    public static let filterArchived = "Archived"
+    public static let signinTitle = "Welcome to Alkemio"
+    public static let signinSubtitle = "Sign in to chat with the people and communities you work with."
+    public static let signinPrimaryButton = "Sign in to Alkemio"
+    public static let signinBrowserHint = "We'll open your browser to sign in securely."
+    public static let signinWaiting = "Finish signing in in your browser…"
+    public static let signinReopenBrowser = "Reopen browser"
+    public static let signinCancel = "Cancel"
+    public static let signinChangeServer = "Change server…"
+    public static let signinServerChip = "Server: {host}"
+    public static let signinServerDefaultLabel = "Alkemio (default)"
+    public static let signinServerCustomLabel = "Custom…"
+    public static let signinServerPlaceholder = "https://alkem.io"
+    public static let signinRestoring = "Opening your chats…"
+    public static let signinRestoringSlow = "Taking longer than usual"
+    public static let signinSignOut = "Sign out"
+    public static let chatlistSearchPlaceholder = "Search"
+    public static let chatlistNewChat = "New Chat"
+    public static let chatlistEmptyAll = "No chats yet"
+    public static let chatlistEmptyAllCta = "Start a Chat"
+    public static let chatlistEmptyUnread = "No unread chats"
+    public static let chatlistEmptyPeople = "No people chats yet"
+    public static let chatlistEmptyGroups = "No groups yet"
+    public static let chatlistDraftPrefix = "Draft:"
+    public static let chatlistInCall = "Call in progress"
+    public static let chatlistTyping = "typing…"
+    public static let newChatTitle = "New Chat"
+    public static let newChatSearchPlaceholder = "Search people"
+    public static let newChatNewGroup = "New Group"
+    public static let newChatGroupNamePlaceholder = "Group name"
+    public static let newChatGroupTopicPlaceholder = "Description (optional)"
+    public static let newChatCreate = "Create"
+    public static let newChatCreating = "Creating…"
+    public static let newChatNoResults = "No one found for \"{query}\""
+    public static let headerChatInfo = "Chat Info"
+    public static let headerSearchInChat = "Search in Chat"
+    public static let headerVoiceCall = "Voice Call"
+    public static let headerVideoCall = "Video Call"
+    public static let headerPeopleCount = "{count} people"
+    public static let headerOnline = "Online"
+    public static let headerUnknownPerson = "Unknown person"
+    public static let timelineNewMessages = "New messages"
+    public static let timelineSayHello = "Say hello to start the conversation."
+    public static let timelineEdited = "(edited)"
+    public static let timelineReplyTo = "Reply to {name}"
+    public static let timelineEditMessage = "Edit message"
+    public static let timelineDropToAttach = "Drop to attach"
+    public static let timelineDropToChat = "to {chat}"
+    public static let timelineReactions = "Reactions…"
+    public static let timelineViewReactions = "View Reactions"
+    public static let timelineReactionsAll = "All"
+    public static let timelineReactionsEmpty = "No reactions yet"
+    public static let timelineReactionsAdd = "Add reaction"
+    public static let timelineReactionsTooltipTwo = "{first} and {second}"
+    public static let timelineReactionsTooltipThree = "{first}, {second} and {third}"
+    public static let timelineReactionsTooltipOthers = "{first}, {second} and {count} others"
+    public static let timelineReactionsLoadError = "Couldn't load reactions"
+    public static let timelineRetry = "Retry"
+    public static let timelineReply = "Reply"
+    public static let timelineMoreActions = "More actions"
+    public static let timelineDeleteMessage = "Delete Message"
+    public static let timelineCopyMessage = "Copy Message"
+    public static let timelineForwardMessage = "Forward…"
+    public static let composerPlaceholderChat = "Message {name}"
+    public static let composerPlaceholderThread = "Reply in thread"
+    public static let composerPlaceholderCaption = "Add a caption…"
+    public static let composerEveryoneLabel = "Everyone in this chat"
+    public static let composerNoOneFound = "No one found"
+    public static let composerAttachPhotoVideo = "Photo or Video"
+    public static let composerAttachFile = "File"
+    public static let mediaVoiceMessage = "Voice message"
+    public static let mediaAudioMessage = "Audio"
+    public static let mediaShowInFolder = "Show in Folder"
+    public static let mediaShowInChat = "Show in Chat"
+    public static let mediaSave = "Save"
+    public static let mediaSaveAs = "Save As…"
+    public static let mediaCopyImage = "Copy Image"
+    public static let mediaShare = "Share"
+    public static let mediaOpenWith = "Open With…"
+    public static let mediaFit = "Fit"
+    public static let mediaActualSize = "100%"
+    public static let mediaZoomIn = "Zoom In"
+    public static let mediaZoomOut = "Zoom Out"
+    public static let mediaPrevious = "Previous"
+    public static let mediaNext = "Next"
+    public static let mediaPositionCounter = "{index} of {total}"
+    public static let mediaLoadError = "Couldn't load this image"
+    public static let inspectorThread = "Thread"
+    public static let inspectorChatInfo = "Chat Info"
+    public static let inspectorSearch = "Search"
+    public static let inspectorClose = "Close"
+    public static let inspectorNoReplies = "No replies yet"
+    public static let inspectorAddPeople = "Add People"
+    public static let inspectorBannedPeople = "Banned people"
+    public static let inspectorLeaveGroup = "Leave Group"
+    public static let inspectorShared = "Shared"
+    public static let inspectorSharedMedia = "Media"
+    public static let inspectorSharedFiles = "Files"
+    public static let inspectorSharedLinks = "Links"
+    public static let profileAiAssistant = "AI assistant"
+    public static let profileOrganization = "Organization"
+    public static let profileMessage = "Message"
+    public static let profileCall = "Call"
+    public static let profileChangePhoto = "Change"
+    public static let profileChoosePhoto = "Choose Photo…"
+    public static let profileRemovePhoto = "Remove Photo"
+    public static let profileEdit = "Edit Profile…"
+    public static let quickSwitcherPlaceholder = "Jump to a chat or search"
+    public static let quickSwitcherRecent = "Recent"
+    public static let quickSwitcherSearchMessages = "Search messages for \"{query}\""
+    public static let quickSwitcherFooterHint = "↵ Open · ↑↓ Navigate · esc Close"
+    public static let settingsTitle = "Settings"
+    public static let settingsTabGeneral = "General"
+    public static let settingsTabNotifications = "Notifications & Sounds"
+    public static let settingsTabFolders = "Folders"
+    public static let settingsTabPrivacy = "Privacy & Account"
+    public static let settingsTabAccount = "Account"
+    public static let settingsTabAdvanced = "Advanced"
+    public static let settingsAlkemioServer = "Alkemio server"
+    public static let settingsConnectionConnected = "Connected"
+    public static let settingsConnectionConnecting = "Connecting…"
+    public static let settingsConnectionReconnecting = "Reconnecting…"
+    public static let settingsConnectionOffline = "Offline"
+    public static let settingsSignOutTitle = "Sign out of Alkemio?"
+    public static let settingsSignOutMessage = "You'll need to sign in again to see your chats on this device."
+    public static let callsLocalYou = "You"
+    public static let callsBackToChat = "Back to chat"
+    public static let callsLeave = "Leave"
+    public static let callsIncoming = "{name} is calling…"
+    public static let callsInterrupted = "The call was interrupted. Reconnecting…"
+    public static let callsJoinFailed = "Couldn't join the call. Try again."
+    public static let callsScreenPermission = "Alkemio can't see your screens yet."
+    public static let callsSharingStatus = "Sharing: {title}"
+    public static let errorOffline = "You're offline. We'll keep trying."
+    public static let errorUnavailable = "Alkemio is temporarily unavailable. Try again in a moment."
+    public static let errorUnauthenticated = "You've been signed out. Sign in again to continue."
+    public static let errorSecondFactorRequired = "Two-factor verification is required. Please verify your Alkemio account."
+    public static let errorForbidden = "You don't have permission to do that."
+    public static let errorNotFound = "That chat or message is no longer available."
+    public static let errorRateLimited = "Slow down a little. Try again in {seconds} seconds."
+    public static let errorInvalidInput = "That didn't work. Check what you entered and try again."
+    public static let errorStorage = "Alkemio couldn't save locally. Check your free disk space."
+    public static let errorUnknown = "Something went wrong. Try again."
+    public static let errorCopyDetails = "Copy details"
+
+    public static let allByKey: [String: String] = [
+        "app.name": "Alkemio",
+        "nav.chats": "Chats",
+        "nav.spaces": "Spaces",
+        "nav.activity": "Activity",
+        "nav.calendar": "Calendar",
+        "nav.settings": "Settings",
+        "filter.all": "All",
+        "filter.unread": "Unread",
+        "filter.people": "People",
+        "filter.groups": "Groups",
+        "filter.archived": "Archived",
+        "signin.title": "Welcome to Alkemio",
+        "signin.subtitle": "Sign in to chat with the people and communities you work with.",
+        "signin.primary_button": "Sign in to Alkemio",
+        "signin.browser_hint": "We'll open your browser to sign in securely.",
+        "signin.waiting": "Finish signing in in your browser…",
+        "signin.reopen_browser": "Reopen browser",
+        "signin.cancel": "Cancel",
+        "signin.change_server": "Change server…",
+        "signin.server_chip": "Server: {host}",
+        "signin.server_default_label": "Alkemio (default)",
+        "signin.server_custom_label": "Custom…",
+        "signin.server_placeholder": "https://alkem.io",
+        "signin.restoring": "Opening your chats…",
+        "signin.restoring_slow": "Taking longer than usual",
+        "signin.sign_out": "Sign out",
+        "chatlist.search_placeholder": "Search",
+        "chatlist.new_chat": "New Chat",
+        "chatlist.empty_all": "No chats yet",
+        "chatlist.empty_all_cta": "Start a Chat",
+        "chatlist.empty_unread": "No unread chats",
+        "chatlist.empty_people": "No people chats yet",
+        "chatlist.empty_groups": "No groups yet",
+        "chatlist.draft_prefix": "Draft:",
+        "chatlist.in_call": "Call in progress",
+        "chatlist.typing": "typing…",
+        "new_chat.title": "New Chat",
+        "new_chat.search_placeholder": "Search people",
+        "new_chat.new_group": "New Group",
+        "new_chat.group_name_placeholder": "Group name",
+        "new_chat.group_topic_placeholder": "Description (optional)",
+        "new_chat.create": "Create",
+        "new_chat.creating": "Creating…",
+        "new_chat.no_results": "No one found for \"{query}\"",
+        "header.chat_info": "Chat Info",
+        "header.search_in_chat": "Search in Chat",
+        "header.voice_call": "Voice Call",
+        "header.video_call": "Video Call",
+        "header.people_count": "{count} people",
+        "header.online": "Online",
+        "header.unknown_person": "Unknown person",
+        "timeline.new_messages": "New messages",
+        "timeline.say_hello": "Say hello to start the conversation.",
+        "timeline.edited": "(edited)",
+        "timeline.reply_to": "Reply to {name}",
+        "timeline.edit_message": "Edit message",
+        "timeline.drop_to_attach": "Drop to attach",
+        "timeline.drop_to_chat": "to {chat}",
+        "timeline.reactions": "Reactions…",
+        "timeline.view_reactions": "View Reactions",
+        "timeline.reactions_all": "All",
+        "timeline.reactions_empty": "No reactions yet",
+        "timeline.reactions_add": "Add reaction",
+        "timeline.reactions_tooltip_two": "{first} and {second}",
+        "timeline.reactions_tooltip_three": "{first}, {second} and {third}",
+        "timeline.reactions_tooltip_others": "{first}, {second} and {count} others",
+        "timeline.reactions_load_error": "Couldn't load reactions",
+        "timeline.retry": "Retry",
+        "timeline.reply": "Reply",
+        "timeline.more_actions": "More actions",
+        "timeline.delete_message": "Delete Message",
+        "timeline.copy_message": "Copy Message",
+        "timeline.forward_message": "Forward…",
+        "composer.placeholder_chat": "Message {name}",
+        "composer.placeholder_thread": "Reply in thread",
+        "composer.placeholder_caption": "Add a caption…",
+        "composer.everyone_label": "Everyone in this chat",
+        "composer.no_one_found": "No one found",
+        "composer.attach_photo_video": "Photo or Video",
+        "composer.attach_file": "File",
+        "media.voice_message": "Voice message",
+        "media.audio_message": "Audio",
+        "media.show_in_folder": "Show in Folder",
+        "media.show_in_chat": "Show in Chat",
+        "media.save": "Save",
+        "media.save_as": "Save As…",
+        "media.copy_image": "Copy Image",
+        "media.share": "Share",
+        "media.open_with": "Open With…",
+        "media.fit": "Fit",
+        "media.actual_size": "100%",
+        "media.zoom_in": "Zoom In",
+        "media.zoom_out": "Zoom Out",
+        "media.previous": "Previous",
+        "media.next": "Next",
+        "media.position_counter": "{index} of {total}",
+        "media.load_error": "Couldn't load this image",
+        "inspector.thread": "Thread",
+        "inspector.chat_info": "Chat Info",
+        "inspector.search": "Search",
+        "inspector.close": "Close",
+        "inspector.no_replies": "No replies yet",
+        "inspector.add_people": "Add People",
+        "inspector.banned_people": "Banned people",
+        "inspector.leave_group": "Leave Group",
+        "inspector.shared": "Shared",
+        "inspector.shared_media": "Media",
+        "inspector.shared_files": "Files",
+        "inspector.shared_links": "Links",
+        "profile.ai_assistant": "AI assistant",
+        "profile.organization": "Organization",
+        "profile.message": "Message",
+        "profile.call": "Call",
+        "profile.change_photo": "Change",
+        "profile.choose_photo": "Choose Photo…",
+        "profile.remove_photo": "Remove Photo",
+        "profile.edit": "Edit Profile…",
+        "quick_switcher.placeholder": "Jump to a chat or search",
+        "quick_switcher.recent": "Recent",
+        "quick_switcher.search_messages": "Search messages for \"{query}\"",
+        "quick_switcher.footer_hint": "↵ Open · ↑↓ Navigate · esc Close",
+        "settings.title": "Settings",
+        "settings.tab_general": "General",
+        "settings.tab_notifications": "Notifications & Sounds",
+        "settings.tab_folders": "Folders",
+        "settings.tab_privacy": "Privacy & Account",
+        "settings.tab_account": "Account",
+        "settings.tab_advanced": "Advanced",
+        "settings.alkemio_server": "Alkemio server",
+        "settings.connection_connected": "Connected",
+        "settings.connection_connecting": "Connecting…",
+        "settings.connection_reconnecting": "Reconnecting…",
+        "settings.connection_offline": "Offline",
+        "settings.sign_out_title": "Sign out of Alkemio?",
+        "settings.sign_out_message": "You'll need to sign in again to see your chats on this device.",
+        "calls.local_you": "You",
+        "calls.back_to_chat": "Back to chat",
+        "calls.leave": "Leave",
+        "calls.incoming": "{name} is calling…",
+        "calls.interrupted": "The call was interrupted. Reconnecting…",
+        "calls.join_failed": "Couldn't join the call. Try again.",
+        "calls.screen_permission": "Alkemio can't see your screens yet.",
+        "calls.sharing_status": "Sharing: {title}",
+        "error.offline": "You're offline. We'll keep trying.",
+        "error.unavailable": "Alkemio is temporarily unavailable. Try again in a moment.",
+        "error.unauthenticated": "You've been signed out. Sign in again to continue.",
+        "error.second_factor_required": "Two-factor verification is required. Please verify your Alkemio account.",
+        "error.forbidden": "You don't have permission to do that.",
+        "error.not_found": "That chat or message is no longer available.",
+        "error.rate_limited": "Slow down a little. Try again in {seconds} seconds.",
+        "error.invalid_input": "That didn't work. Check what you entered and try again.",
+        "error.storage": "Alkemio couldn't save locally. Check your free disk space.",
+        "error.unknown": "Something went wrong. Try again.",
+        "error.copy_details": "Copy details",
+    ]
+
+    public static func format(_ template: String, _ values: [String: String]) -> String {
+        var out = template
+        for (key, value) in values {
+            out = out.replacingOccurrences(of: "{\(key)}", with: value)
+        }
+        return out
+    }
+}

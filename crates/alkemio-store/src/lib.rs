@@ -9,9 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alkemio_domain::{
     ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
     HierarchyNode, HierarchyScope, MediaVariant, MessageBody, MessageContent, MessageId,
-    ObservedActorProfile, OutboxItem, OutboxPayload, OutboxState, ReactionGroup, RoomId, RoomKind,
-    RoomSummary, SendState, TimelineItem, UrlPreview, compute_avatar_color_index,
-    compute_avatar_monogram, compute_group_avatar_monogram, format_preview_text,
+    ObservedActorProfile, ObservedReactionSender, OutboxItem, OutboxPayload, OutboxState,
+    ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, TimelineItem, UrlPreview,
+    compute_avatar_color_index, compute_avatar_monogram, compute_group_avatar_monogram,
+    format_preview_text,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -165,6 +166,19 @@ CREATE TABLE IF NOT EXISTS room_my_reactions (
 
 CREATE INDEX IF NOT EXISTS idx_room_my_reactions_target
     ON room_my_reactions (room_id, target_event_id);
+
+CREATE TABLE IF NOT EXISTS room_reaction_senders (
+    room_id TEXT NOT NULL,
+    target_event_id TEXT NOT NULL,
+    emoji_key TEXT NOT NULL,
+    reaction_event_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (room_id, reaction_event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_room_reaction_senders_target
+    ON room_reaction_senders (room_id, target_event_id, emoji_key, timestamp_ms);
 
 CREATE TABLE IF NOT EXISTS room_event_write_revs (
     room_id TEXT NOT NULL,
@@ -1519,6 +1533,11 @@ impl LocalStore {
                 params![room_key, event_key],
             )
             .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
+                params![room_key, event_key],
+            )
+            .map_err(sql_err)?;
 
             let cached_msg: Option<String> = tx
                 .query_row(
@@ -1870,6 +1889,124 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Records observed reaction sender metadata (from live sync or `send_reaction`/`toggle_reaction`)
+    /// so `ReactionGroup.preview_senders` hydrates instant hover tooltips without refetching.
+    pub fn record_observed_reactions(
+        &self,
+        observations: &[ObservedReactionSender],
+    ) -> DomainResult<()> {
+        if observations.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        for obs in observations {
+            let room_key = obs.room_id.0.to_string();
+            let target_key = obs.target_event_id.0.to_string();
+            let rxn_key = obs.reaction_event_id.0.to_string();
+            let sender_key = obs.sender_id.0.to_string();
+            if is_event_redacted_on(&tx, &room_key, &rxn_key)?
+                || is_event_redacted_on(&tx, &room_key, &target_key)?
+            {
+                continue;
+            }
+            tx.execute(
+                r#"
+                INSERT INTO room_reaction_senders (room_id, target_event_id, emoji_key, reaction_event_id, sender_id, timestamp_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(room_id, reaction_event_id) DO UPDATE SET
+                    target_event_id = excluded.target_event_id,
+                    emoji_key = excluded.emoji_key,
+                    sender_id = excluded.sender_id,
+                    timestamp_ms = excluded.timestamp_ms
+                "#,
+                params![
+                    room_key,
+                    target_key,
+                    obs.emoji_key,
+                    rxn_key,
+                    sender_key,
+                    obs.timestamp_ms
+                ],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Replaces cached reaction sender rows for `(room_id, target_id)` with an authoritative
+    /// `/relations/{target}/m.annotation/m.reaction` snapshot (respecting persisted redaction
+    /// tombstones). Returns `true` if the cached sender set changed.
+    pub fn set_reaction_senders_for_target(
+        &self,
+        room_id: RoomId,
+        target_id: MessageId,
+        entries: &[(String, MessageId, ActorId, i64)],
+    ) -> DomainResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let target_key = target_id.0.to_string();
+
+        let existing: Vec<(String, String, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT emoji_key, reaction_event_id, sender_id, timestamp_ms
+                     FROM room_reaction_senders
+                     WHERE room_id = ?1 AND target_event_id = ?2
+                     ORDER BY reaction_event_id ASC",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![room_key, target_key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(sql_err)?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let mut next: Vec<(String, String, String, i64)> = Vec::with_capacity(entries.len());
+        if !is_event_redacted_on(&tx, &room_key, &target_key)? {
+            for (emoji_key, rxn_id, sender_id, ts_ms) in entries {
+                let rxn_key = rxn_id.0.to_string();
+                if is_event_redacted_on(&tx, &room_key, &rxn_key)? {
+                    continue;
+                }
+                next.push((emoji_key.clone(), rxn_key, sender_id.0.to_string(), *ts_ms));
+            }
+        }
+        next.sort_by(|a, b| a.1.cmp(&b.1));
+        next.dedup_by(|a, b| a.1 == b.1);
+
+        if existing == next {
+            return Ok(false);
+        }
+
+        tx.execute(
+            "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND target_event_id = ?2",
+            params![room_key, target_key],
+        )
+        .map_err(sql_err)?;
+        for (emoji_key, rxn_key, sender_key, ts_ms) in &next {
+            tx.execute(
+                r#"
+                INSERT INTO room_reaction_senders (room_id, target_event_id, emoji_key, reaction_event_id, sender_id, timestamp_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(room_id, reaction_event_id) DO UPDATE SET
+                    target_event_id = excluded.target_event_id,
+                    emoji_key = excluded.emoji_key,
+                    sender_id = excluded.sender_id,
+                    timestamp_ms = excluded.timestamp_ms
+                "#,
+                params![room_key, target_key, emoji_key, rxn_key, sender_key, ts_ms],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(true)
+    }
+
     /// Removes a specific reaction event owned by the current user from `room_my_reactions`.
     pub fn remove_my_reaction_by_event_id(
         &self,
@@ -1877,9 +2014,16 @@ impl LocalStore {
         reaction_event_id: MessageId,
     ) -> DomainResult<()> {
         let conn = self.lock()?;
+        let room_key = room_id.0.to_string();
+        let ev_key = reaction_event_id.0.to_string();
         conn.execute(
             "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
-            params![room_id.0.to_string(), reaction_event_id.0.to_string()],
+            params![room_key, ev_key],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
+            params![room_key, ev_key],
         )
         .map_err(sql_err)?;
         Ok(())
@@ -1910,6 +2054,11 @@ impl LocalStore {
         .map_err(sql_err)?;
         tx.execute(
             "DELETE FROM room_my_reactions WHERE room_id = ?1 AND reaction_event_id = ?2",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND reaction_event_id = ?2",
             params![room_key, rxn_key],
         )
         .map_err(sql_err)?;
@@ -2010,6 +2159,7 @@ impl LocalStore {
                     count: 1,
                     reacted_by_me: true,
                     my_reaction_event_id: Some(rxn_id),
+                    preview_senders: Vec::new(),
                 });
             }
         } else if let Some(idx) = item.reactions.iter().position(|g| g.key == emoji_key) {
@@ -7049,6 +7199,11 @@ fn upsert_message_with_edit_and_source_on(
             params![room_key, event_key],
         )
         .map_err(sql_err)?;
+        conn.execute(
+            "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
+            params![room_key, event_key],
+        )
+        .map_err(sql_err)?;
         let now = now_ms();
         preview_cleared =
             clear_room_preview_if_matching_on(conn, &room_key, effective_item.id, now)?;
@@ -7425,6 +7580,11 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
     )
     .map_err(sql_err)?;
     tx.execute(
+        "DELETE FROM room_reaction_senders WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
         "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
         params![room_key],
     )
@@ -7609,6 +7769,11 @@ fn mark_redacted_reactions_on(
         )
         .map_err(sql_err)?;
         conn.execute(
+            "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND reaction_event_id = ?2",
+            params![room_key, rxn_key],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
             "UPDATE room_relation_targets SET is_reaction = 1 WHERE room_id = ?1 AND relation_event_id = ?2",
             params![room_key, rxn_key],
         )
@@ -7659,6 +7824,11 @@ fn apply_single_redaction_on(
     }
     conn.execute(
         "DELETE FROM room_my_reactions WHERE room_id = ?1 AND target_event_id = ?2",
+        params![room_key, event_key],
+    )
+    .map_err(sql_err)?;
+    conn.execute(
+        "DELETE FROM room_reaction_senders WHERE room_id = ?1 AND (reaction_event_id = ?2 OR target_event_id = ?2)",
         params![room_key, event_key],
     )
     .map_err(sql_err)?;
@@ -8554,11 +8724,90 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
         }
     }
 
+    type CachedReactionRow = (String, MessageId, ActorId);
+    let mut rxn_senders_by_target: HashMap<(RoomId, MessageId), Vec<CachedReactionRow>> =
+        HashMap::new();
+    let mut my_rxn_event_ids: HashSet<MessageId> = HashSet::new();
+    if items.iter().any(|it| !it.reactions.is_empty()) {
+        let mut rxn_stmt = conn
+            .prepare(
+                r#"
+                SELECT s.emoji_key, s.reaction_event_id, s.sender_id
+                FROM room_reaction_senders s
+                LEFT JOIN room_redacted_events r
+                    ON r.room_id = s.room_id AND r.event_id = s.reaction_event_id
+                WHERE s.room_id = ?1 AND s.target_event_id = ?2 AND r.event_id IS NULL
+                ORDER BY s.timestamp_ms ASC, s.reaction_event_id ASC
+                "#,
+            )
+            .map_err(sql_err)?;
+        let mut my_rxn_stmt = conn
+            .prepare(
+                r#"
+                SELECT m.reaction_event_id
+                FROM room_my_reactions m
+                LEFT JOIN room_redacted_events r
+                    ON r.room_id = m.room_id AND r.event_id = m.reaction_event_id
+                WHERE m.room_id = ?1 AND m.target_event_id = ?2 AND r.event_id IS NULL
+                "#,
+            )
+            .map_err(sql_err)?;
+        for item in items.iter() {
+            if item.reactions.is_empty() {
+                continue;
+            }
+            let key = (item.room_id, item.id);
+            if rxn_senders_by_target.contains_key(&key) {
+                continue;
+            }
+            let room_key = item.room_id.0.to_string();
+            let target_key = item.id.0.to_string();
+            for rxn in &item.reactions {
+                if let Some(my_id) = rxn.my_reaction_event_id {
+                    my_rxn_event_ids.insert(my_id);
+                }
+            }
+            let my_rows = my_rxn_stmt
+                .query_map(params![room_key, target_key], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for id_str in my_rows.filter_map(Result::ok) {
+                if let Ok(u) = Uuid::parse_str(&id_str) {
+                    my_rxn_event_ids.insert(MessageId(u));
+                }
+            }
+            let rows = rxn_stmt
+                .query_map(params![room_key, target_key], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(sql_err)?;
+            let parsed: Vec<(String, MessageId, ActorId)> = rows
+                .filter_map(Result::ok)
+                .filter_map(|(emoji, rxn_str, sender_str)| {
+                    Some((
+                        emoji,
+                        MessageId(Uuid::parse_str(&rxn_str).ok()?),
+                        ActorId(Uuid::parse_str(&sender_str).ok()?),
+                    ))
+                })
+                .collect();
+            rxn_senders_by_target.insert(key, parsed);
+        }
+    }
+
     let mut actor_ids = Vec::with_capacity(items.len() + resolved_reply_authors.len());
     for item in items.iter() {
         actor_ids.push(item.sender_id);
     }
     actor_ids.extend(resolved_reply_authors.values().copied());
+    for entries in rxn_senders_by_target.values() {
+        for (_, _, sender_id) in entries {
+            actor_ids.push(*sender_id);
+        }
+    }
     let profiles = load_actor_profiles_on(conn, &actor_ids)?;
 
     for item in items.iter_mut() {
@@ -8588,6 +8837,56 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
                 && profile.display_name.is_some()
             {
                 reply.sender_name = profile.display_name.clone();
+            }
+        }
+
+        if !item.reactions.is_empty() {
+            let target_entries = rxn_senders_by_target.get(&(item.room_id, item.id));
+            let self_actor_id: Option<ActorId> = target_entries.and_then(|entries| {
+                entries.iter().find_map(|(_, rxn_id, sender_id)| {
+                    if my_rxn_event_ids.contains(rxn_id) {
+                        Some(*sender_id)
+                    } else {
+                        None
+                    }
+                })
+            });
+            for rxn in &mut item.reactions {
+                let cap = (rxn.count as usize).min(3);
+                let mut preview: Vec<String> = Vec::with_capacity(cap);
+                if cap > 0 {
+                    if rxn.reacted_by_me {
+                        preview.push("You".to_string());
+                    }
+                    if let Some(entries) = target_entries {
+                        let mut seen_senders: HashSet<ActorId> = HashSet::new();
+                        if rxn.reacted_by_me
+                            && let Some(me) = self_actor_id
+                        {
+                            seen_senders.insert(me);
+                        }
+                        for (emoji, rxn_id, sender_id) in entries {
+                            if preview.len() >= cap {
+                                break;
+                            }
+                            if emoji != &rxn.key || my_rxn_event_ids.contains(rxn_id) {
+                                continue;
+                            }
+                            if !seen_senders.insert(*sender_id) {
+                                continue;
+                            }
+                            if let Some(name) = profiles
+                                .get(sender_id)
+                                .and_then(|p| p.display_name.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                preview.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+                rxn.preview_senders = preview;
             }
         }
     }
@@ -10516,6 +10815,7 @@ mod tests {
             count: 2,
             reacted_by_me: false,
             my_reaction_event_id: None,
+            preview_senders: Vec::new(),
         }];
         let thread_sanitized = store
             .sanitize_timeline_items_with_edits(
@@ -10557,6 +10857,7 @@ mod tests {
             count: 3,
             reacted_by_me: false,
             my_reaction_event_id: None,
+            preview_senders: Vec::new(),
         }];
         let _ = store
             .complete_room_reconcile(RoomReconcileCommit {
@@ -10974,12 +11275,14 @@ mod tests {
                 count: 1,
                 reacted_by_me: true,
                 my_reaction_event_id: Some(rxn_keep_peer),
+                preview_senders: Vec::new(),
             },
             ReactionGroup {
                 key: "❤️".into(),
                 count: 1,
                 reacted_by_me: true,
                 my_reaction_event_id: Some(rxn_drop_zero),
+                preview_senders: Vec::new(),
             },
         ];
         let _ = store
@@ -11029,6 +11332,7 @@ mod tests {
             count: 2,
             reacted_by_me: true,
             my_reaction_event_id: Some(rxn_keep_peer),
+            preview_senders: Vec::new(),
         }];
         let FencedBatchOutcome {
             items: delayed_out, ..
@@ -11059,6 +11363,7 @@ mod tests {
             count: 2,
             reacted_by_me: true,
             my_reaction_event_id: Some(unreact_rxn_id),
+            preview_senders: Vec::new(),
         }];
         let _ = store
             .upsert_messages_batch(std::slice::from_ref(&unreact_msg))
@@ -11155,6 +11460,7 @@ mod tests {
             count: 2,
             reacted_by_me: true,
             my_reaction_event_id: Some(sp_rxn_event_id),
+            preview_senders: Vec::new(),
         }];
         let sp_seed = store.snapshot_room_read_fence(room_id).unwrap();
         let _ = store
@@ -11177,6 +11483,7 @@ mod tests {
             count: 1,
             reacted_by_me: false,
             my_reaction_event_id: None,
+            preview_senders: Vec::new(),
         }];
         let FencedBatchOutcome {
             items: cur_sp_out, ..
@@ -11210,6 +11517,7 @@ mod tests {
             count: 2,
             reacted_by_me: true,
             my_reaction_event_id: Some(sp_rxn_event_id),
+            preview_senders: Vec::new(),
         }];
         let FencedBatchOutcome {
             items: older_sp_out,
@@ -11253,12 +11561,14 @@ mod tests {
                 count: 1,
                 reacted_by_me: true,
                 my_reaction_event_id: Some(bf_rxn_id_1),
+                preview_senders: Vec::new(),
             },
             ReactionGroup {
                 key: "❤️".into(),
                 count: 1,
                 reacted_by_me: true,
                 my_reaction_event_id: Some(bf_rxn_id_2),
+                preview_senders: Vec::new(),
             },
         ];
         let _ = store
@@ -11287,6 +11597,7 @@ mod tests {
             count: 1,
             reacted_by_me: false,
             my_reaction_event_id: None,
+            preview_senders: Vec::new(),
         }];
         let _ = store
             .complete_room_reconcile_with_edit_work(
@@ -11330,6 +11641,7 @@ mod tests {
             count: 1,
             reacted_by_me: true,
             my_reaction_event_id: Some(ov_rxn_id),
+            preview_senders: Vec::new(),
         }];
         let _ = store
             .upsert_messages_batch(std::slice::from_ref(&ov_cached))
@@ -11358,6 +11670,7 @@ mod tests {
             count: 3,
             reacted_by_me: false,
             my_reaction_event_id: None,
+            preview_senders: Vec::new(),
         }];
         let _ = store
             .upsert_messages_batch_fenced(
@@ -11377,6 +11690,7 @@ mod tests {
             count: 1,
             reacted_by_me: false,
             my_reaction_event_id: None,
+            preview_senders: Vec::new(),
         }];
         let _ = store
             .complete_room_reconcile_with_edit_work(
@@ -11434,6 +11748,7 @@ mod tests {
             count: 4,
             reacted_by_me: false,
             my_reaction_event_id: None,
+            preview_senders: Vec::new(),
         }];
         ew_fg_fresh_rxn.thread_summary = Some(alkemio_domain::ThreadSummary {
             reply_count: 1,
@@ -11459,6 +11774,7 @@ mod tests {
             count: 1,
             reacted_by_me: false,
             my_reaction_event_id: None,
+            preview_senders: Vec::new(),
         }];
         ew_resolved.thread_summary = None;
         let _ = store
@@ -14023,6 +14339,126 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .is_archived
+        );
+    }
+
+    #[test]
+    fn reaction_preview_senders_hydrate_you_first_peers_cap_and_redactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let msg_id = MessageId(Uuid::new_v4());
+        let me = ActorId(Uuid::new_v4());
+        let maya = ActorId(Uuid::new_v4());
+        let liam = ActorId(Uuid::new_v4());
+        let noah = ActorId(Uuid::new_v4());
+        let nameless = ActorId(Uuid::new_v4());
+
+        let my_rxn = MessageId(Uuid::new_v4());
+        let maya_rxn = MessageId(Uuid::new_v4());
+        let liam_rxn = MessageId(Uuid::new_v4());
+        let noah_rxn = MessageId(Uuid::new_v4());
+        let nameless_rxn = MessageId(Uuid::new_v4());
+
+        store
+            .upsert_actor_profiles(&[
+                ObservedActorProfile {
+                    actor_id: me,
+                    display_name: Some("Anton".into()),
+                    avatar_mxc: None,
+                },
+                ObservedActorProfile {
+                    actor_id: maya,
+                    display_name: Some("Maya Lin".into()),
+                    avatar_mxc: None,
+                },
+                ObservedActorProfile {
+                    actor_id: liam,
+                    display_name: Some("Liam Patel".into()),
+                    avatar_mxc: None,
+                },
+                ObservedActorProfile {
+                    actor_id: noah,
+                    display_name: Some("Noah Kim".into()),
+                    avatar_mxc: None,
+                },
+                ObservedActorProfile {
+                    actor_id: nameless,
+                    display_name: Some("   ".into()),
+                    avatar_mxc: None,
+                },
+            ])
+            .unwrap();
+
+        let mut msg = sample_sent(room_id, msg_id, "Hello!");
+        msg.sender_id = maya;
+        msg.reactions = vec![
+            ReactionGroup {
+                key: "👍".into(),
+                count: 5,
+                reacted_by_me: true,
+                my_reaction_event_id: Some(my_rxn),
+                preview_senders: Vec::new(),
+            },
+            ReactionGroup {
+                key: "❤️".into(),
+                count: 2,
+                reacted_by_me: false,
+                my_reaction_event_id: None,
+                preview_senders: Vec::new(),
+            },
+        ];
+        store.upsert_message(&msg).unwrap();
+        store
+            .record_my_reaction(room_id, msg_id, "👍", my_rxn)
+            .unwrap();
+
+        // Even before any peer sender rows exist, own reaction immediately previews as ["You"].
+        let initial = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert_eq!(initial.reactions[0].preview_senders, vec!["You"]);
+        assert!(initial.reactions[1].preview_senders.is_empty());
+
+        // Authoritative snapshot caches all senders, skips blank/nameless actors (never raw UUID),
+        // puts "You" first without duplicating "Anton", and caps at 3 names.
+        let heart_rxn = MessageId(Uuid::new_v4());
+        let snapshot = vec![
+            ("👍".into(), maya_rxn, maya, 100),
+            ("👍".into(), nameless_rxn, nameless, 150),
+            ("👍".into(), my_rxn, me, 200),
+            ("👍".into(), liam_rxn, liam, 300),
+            ("👍".into(), noah_rxn, noah, 400),
+            ("❤️".into(), heart_rxn, liam, 250),
+        ];
+        assert!(
+            store
+                .set_reaction_senders_for_target(room_id, msg_id, &snapshot)
+                .unwrap()
+        );
+        // Identical snapshot returns false (no redundant UI refresh).
+        assert!(
+            !store
+                .set_reaction_senders_for_target(room_id, msg_id, &snapshot)
+                .unwrap()
+        );
+        let hydrated = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert_eq!(
+            hydrated.reactions[0].preview_senders,
+            vec!["You", "Maya Lin", "Liam Patel"]
+        );
+        assert_eq!(hydrated.reactions[1].preview_senders, vec!["Liam Patel"]);
+
+        // Redacting Maya's reaction immediately drops her from preview_senders and lets Noah promote.
+        store.record_reaction_redaction(room_id, maya_rxn).unwrap();
+        // A delayed replay of the old snapshot must not resurrect redacted Maya.
+        assert!(
+            !store
+                .set_reaction_senders_for_target(room_id, msg_id, &snapshot)
+                .unwrap()
+        );
+        let after_redact = store.get_message(room_id, msg_id).unwrap().unwrap();
+        assert_eq!(
+            after_redact.reactions[0].preview_senders,
+            vec!["You", "Liam Patel", "Noah Kim"]
         );
     }
 }

@@ -27,8 +27,8 @@ pub use hierarchy::{
 pub use ids::{ActorId, DeviceId, MatrixIdCodec, MediaId, MessageId, RoomId};
 pub use message::{
     CallSummary, MediaAttachment, MentionSpan, Mentions, MessageBody, MessageContent,
-    PreservedLinkSpan, ReactionGroup, ReactionSender, ReplyPreview, SearchHit, SearchResults,
-    SendState, ThreadSummary, TimelineItem, TimelinePage,
+    ObservedReactionSender, PreservedLinkSpan, ReactionGroup, ReactionSender, ReplyPreview,
+    SearchHit, SearchResults, SendState, ThreadSummary, TimelineItem, TimelinePage,
 };
 pub use ops::{
     CallParticipant, Draft, HierarchyScope, IncomingCall, LiveKitJoinCredentials, MediaVariant,
