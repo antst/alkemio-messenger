@@ -252,8 +252,8 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
 
 /// Checks each UTF-8 byte range `[start_byte..end_byte)` in `plain` against the authoritative
 /// Markdown parser and returns `true` iff the range matches an **exact** live Markdown
-/// `[label](url)` link (strictly outside fenced code blocks, inline code, spoilers, and flat
-/// styled spans such as `**[label](url)**` where the bracket syntax renders literally).
+/// `[label](url)` link (including links inside styled spans such as `**[label](url)**`, and
+/// strictly outside fenced code blocks, inline code, and `||spoilers||`).
 pub fn check_markdown_link_ranges(plain: &str, ranges: &[(usize, usize)]) -> Vec<bool> {
     if ranges.is_empty() {
         return Vec::new();
@@ -1658,15 +1658,14 @@ fn parse_non_code_inline(
                             prose_out.as_deref_mut(),
                         );
                     }
-                    if let Some(out) = prose_out.as_deref_mut() {
-                        out.intervals
-                            .push((base_offset + content_start, base_offset + close));
-                    }
                     push_styled_text_with_mentions(
                         &mut spans,
-                        inner,
-                        base_offset + content_start,
+                        text,
+                        content_start,
+                        close,
+                        base_offset,
                         HtmlStyle::Bold,
+                        &mut index,
                         mentions,
                         mention_cursor,
                         prose_out.as_deref_mut(),
@@ -1702,15 +1701,14 @@ fn parse_non_code_inline(
                             prose_out.as_deref_mut(),
                         );
                     }
-                    if let Some(out) = prose_out.as_deref_mut() {
-                        out.intervals
-                            .push((base_offset + content_start, base_offset + close));
-                    }
                     push_styled_text_with_mentions(
                         &mut spans,
-                        inner,
-                        base_offset + content_start,
+                        text,
+                        content_start,
+                        close,
+                        base_offset,
                         HtmlStyle::Strikethrough,
+                        &mut index,
                         mentions,
                         mention_cursor,
                         prose_out.as_deref_mut(),
@@ -1744,15 +1742,14 @@ fn parse_non_code_inline(
                             prose_out.as_deref_mut(),
                         );
                     }
-                    if let Some(out) = prose_out.as_deref_mut() {
-                        out.intervals
-                            .push((base_offset + content_start, base_offset + close));
-                    }
                     push_styled_text_with_mentions(
                         &mut spans,
-                        inner,
-                        base_offset + content_start,
+                        text,
+                        content_start,
+                        close,
+                        base_offset,
                         HtmlStyle::Underline,
+                        &mut index,
                         mentions,
                         mention_cursor,
                         prose_out.as_deref_mut(),
@@ -1795,15 +1792,14 @@ fn parse_non_code_inline(
                             prose_out.as_deref_mut(),
                         );
                     }
-                    if let Some(out) = prose_out.as_deref_mut() {
-                        out.intervals
-                            .push((base_offset + content_start, base_offset + close));
-                    }
                     push_styled_text_with_mentions(
                         &mut spans,
-                        inner,
-                        base_offset + content_start,
+                        text,
+                        content_start,
+                        close,
+                        base_offset,
                         HtmlStyle::Italic,
+                        &mut index,
                         mentions,
                         mention_cursor,
                         prose_out.as_deref_mut(),
@@ -1820,75 +1816,32 @@ fn parse_non_code_inline(
 
         // 6. Markdown link: `[label](https://...)` (amortized O(1) range checks via DelimiterIndex)
         if bytes[i] == b'[' {
-            let label_start = i + 1;
-            if let Some(bracket_pos) = DelimiterIndex::next_pos(
-                &index.close_bracket_open_paren,
-                &mut index.c_bracket_paren,
-                label_start,
-            ) {
-                let has_nl = DelimiterIndex::any_in_range(
-                    &index.newlines,
-                    &mut index.c_newlines_link,
-                    label_start,
-                    bracket_pos,
-                );
-                let has_nested_open = DelimiterIndex::any_in_range(
-                    &index.open_brackets,
-                    &mut index.c_open_brackets,
-                    label_start,
-                    bracket_pos,
-                );
-                let label = &text[label_start..bracket_pos];
-                if !label.is_empty() && !has_nl && !has_nested_open {
-                    let url_start = bracket_pos + 2;
-                    if let Some(paren_pos) = DelimiterIndex::next_pos(
-                        &index.close_paren,
-                        &mut index.c_close_paren,
-                        url_start,
-                    ) {
-                        let has_invalid = DelimiterIndex::any_in_range(
-                            &index.invalid_url_chars,
-                            &mut index.c_invalid_url_chars,
-                            url_start,
-                            paren_pos,
-                        );
-                        if !has_invalid {
-                            let url = &text[url_start..paren_pos];
-                            let url_bytes = url.as_bytes();
-                            let has_safe_scheme = (url_bytes.len() > 8
-                                && url_bytes[..8].eq_ignore_ascii_case(b"https://"))
-                                || (url_bytes.len() > 7
-                                    && url_bytes[..7].eq_ignore_ascii_case(b"http://"))
-                                || (url_bytes.len() > 7
-                                    && url_bytes[..7].eq_ignore_ascii_case(b"mailto:"));
-                            if has_safe_scheme {
-                                if i > plain_start {
-                                    push_autolinked_text_with_mentions(
-                                        &mut spans,
-                                        &text[plain_start..i],
-                                        base_offset + plain_start,
-                                        mentions,
-                                        mention_cursor,
-                                        &mut has_explicit,
-                                        prose_out.as_deref_mut(),
-                                    );
-                                }
-                                if let Some(out) = prose_out.as_deref_mut() {
-                                    out.markdown_link_spans
-                                        .push((base_offset + i, base_offset + paren_pos + 1));
-                                }
-                                spans.push(InlineSpan::Link {
-                                    label: format_anti_spoof_label(label, url),
-                                    url: url.to_string(),
-                                });
-                                has_explicit = true;
-                                i = paren_pos + 1;
-                                plain_start = i;
-                                continue;
-                            }
-                        }
-                    }
+            if let Some((label, url, link_end)) =
+                try_parse_markdown_link_at(text, &mut index, i, bytes.len())
+            {
+                if i > plain_start {
+                    push_autolinked_text_with_mentions(
+                        &mut spans,
+                        &text[plain_start..i],
+                        base_offset + plain_start,
+                        mentions,
+                        mention_cursor,
+                        &mut has_explicit,
+                        prose_out.as_deref_mut(),
+                    );
                 }
+                if let Some(out) = prose_out.as_deref_mut() {
+                    out.markdown_link_spans
+                        .push((base_offset + i, base_offset + link_end));
+                }
+                spans.push(InlineSpan::Link {
+                    label: format_anti_spoof_label(label, url),
+                    url: url.to_string(),
+                });
+                has_explicit = true;
+                i = link_end;
+                plain_start = i;
+                continue;
             }
             i += 1;
             continue;
@@ -1912,7 +1865,125 @@ fn parse_non_code_inline(
     (spans, has_explicit)
 }
 
+fn try_parse_markdown_link_at<'a>(
+    text: &'a str,
+    index: &mut DelimiterIndex,
+    open_bracket: usize,
+    limit: usize,
+) -> Option<(&'a str, &'a str, usize)> {
+    let label_start = open_bracket + 1;
+    let bracket_pos = DelimiterIndex::next_pos(
+        &index.close_bracket_open_paren,
+        &mut index.c_bracket_paren,
+        label_start,
+    )?;
+    if bracket_pos >= limit {
+        return None;
+    }
+    let has_nl = DelimiterIndex::any_in_range(
+        &index.newlines,
+        &mut index.c_newlines_link,
+        label_start,
+        bracket_pos,
+    );
+    let has_nested_open = DelimiterIndex::any_in_range(
+        &index.open_brackets,
+        &mut index.c_open_brackets,
+        label_start,
+        bracket_pos,
+    );
+    let label = &text[label_start..bracket_pos];
+    if label.is_empty() || has_nl || has_nested_open {
+        return None;
+    }
+    let url_start = bracket_pos + 2;
+    let paren_pos =
+        DelimiterIndex::next_pos(&index.close_paren, &mut index.c_close_paren, url_start)?;
+    if paren_pos >= limit {
+        return None;
+    }
+    let has_invalid = DelimiterIndex::any_in_range(
+        &index.invalid_url_chars,
+        &mut index.c_invalid_url_chars,
+        url_start,
+        paren_pos,
+    );
+    if has_invalid {
+        return None;
+    }
+    let url = &text[url_start..paren_pos];
+    let url_bytes = url.as_bytes();
+    let has_safe_scheme = (url_bytes.len() > 8 && url_bytes[..8].eq_ignore_ascii_case(b"https://"))
+        || (url_bytes.len() > 7 && url_bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (url_bytes.len() > 7 && url_bytes[..7].eq_ignore_ascii_case(b"mailto:"));
+    if !has_safe_scheme {
+        return None;
+    }
+    Some((label, url, paren_pos + 1))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_styled_text_with_mentions(
+    spans: &mut Vec<InlineSpan>,
+    text: &str,
+    content_start: usize,
+    close: usize,
+    base_offset: usize,
+    style: HtmlStyle,
+    index: &mut DelimiterIndex,
+    mentions: &[(usize, usize, &str)],
+    mention_cursor: &mut usize,
+    mut prose_out: Option<&mut ProseCollector>,
+) {
+    let bytes = text.as_bytes();
+    let mut seg_start = content_start;
+    let mut j = content_start;
+    while j < close {
+        if bytes[j] == b'[' {
+            if let Some((label, url, link_end)) = try_parse_markdown_link_at(text, index, j, close)
+            {
+                if j > seg_start {
+                    push_styled_plain_segment(
+                        spans,
+                        &text[seg_start..j],
+                        base_offset + seg_start,
+                        style,
+                        mentions,
+                        mention_cursor,
+                        prose_out.as_deref_mut(),
+                    );
+                }
+                if let Some(out) = prose_out.as_deref_mut() {
+                    out.markdown_link_spans
+                        .push((base_offset + j, base_offset + link_end));
+                }
+                spans.push(
+                    style.into_styled_link(format_anti_spoof_label(label, url), url.to_string()),
+                );
+                j = link_end;
+                seg_start = j;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        let ch = text[j..close].chars().next().unwrap();
+        j += ch.len_utf8();
+    }
+    if seg_start < close {
+        push_styled_plain_segment(
+            spans,
+            &text[seg_start..close],
+            base_offset + seg_start,
+            style,
+            mentions,
+            mention_cursor,
+            prose_out,
+        );
+    }
+}
+
+fn push_styled_plain_segment(
     spans: &mut Vec<InlineSpan>,
     inner: &str,
     inner_start: usize,
@@ -1927,6 +1998,7 @@ fn push_styled_text_with_mentions(
         Vec::new()
     };
     if let Some(out) = prose_out {
+        out.intervals.push((inner_start, inner_start + inner.len()));
         for &(u_s, u_t, _) in &url_tokens {
             out.bare_url_spans
                 .push((inner_start + u_s, inner_start + u_t));
@@ -2184,7 +2256,13 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
         }
 
         let after = &text[pos..];
-        let starts_after_single_quote = pos > 0 && text.as_bytes()[pos - 1] == b'\'';
+        let starts_after_single_quote = {
+            let mut k = pos;
+            while k > 0 && matches!(text.as_bytes()[k - 1], b'(' | b'[') {
+                k -= 1;
+            }
+            k > 0 && text.as_bytes()[k - 1] == b'\''
+        };
         // Allow internal apostrophes inside URLs & `mailto:` addresses (e.g.
         // `https://example.com/o'connor/next`, `https://example.com/?q=o';https://other.example/path`,
         // `'https://example.com/o'/next'`, `mailto:o'connor@example.com?subject=Review`).
@@ -2209,7 +2287,10 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
                     Some('.' | ',' | ';' | ':' | '!' | '?') => {
                         let rest = &after_quote[1..];
                         let followed_by_hard_delim = rest.chars().next().is_none_or(is_hard_delim);
-                        let sep_target = rest.strip_prefix('\'').unwrap_or(rest);
+                        let sep_target = rest
+                            .strip_prefix('\'')
+                            .unwrap_or(rest)
+                            .trim_start_matches(['(', '[']);
                         let sep_before_url = (sep_target.len() > 8
                             && sep_target.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
                             || (sep_target.len() > 7
@@ -2259,7 +2340,7 @@ fn trim_trailing_url_punctuation(raw: &str) -> &str {
     while end > 0 {
         let ch = raw[..end].chars().next_back().unwrap();
         let strip = match ch {
-            '.' | ',' | '!' | '?' | ';' | ':' => true,
+            '.' | ',' | '!' | '?' | ';' | ':' | '\'' => true,
             ')' if close_paren > open_paren => {
                 close_paren -= 1;
                 true
@@ -4411,10 +4492,11 @@ mod tests {
         assert_eq!(prose_flags, vec![true]);
         assert!(!parsed_urls.is_empty());
 
-        // Exact whole-span Markdown link matches ONLY in `check_markdown_link_ranges` (not inside
-        // bold `**[Alex](url)**`, inline code, or substrings like `@room`), while
-        // `check_markdown_prose_ranges` keeps Markdown link syntax excluded from plain prose.
-        let md_doc = "See [Alex](https://matrix.to/#/@a:alkem.io) and `[Alex](https://matrix.to/#/@a:alkem.io)` and **[Alex](https://matrix.to/#/@a:alkem.io)** and [@room](https://example.com)";
+        // Exact whole-span Markdown link matches in `check_markdown_link_ranges` (both plain and
+        // inside styled spans like `**[Alex](url)**`, NOT inside inline code, spoilers, or
+        // substrings like `@room`), while `check_markdown_prose_ranges` keeps Markdown link syntax
+        // excluded from plain prose.
+        let md_doc = "See [Alex](https://matrix.to/#/@a:alkem.io) and `[Alex](https://matrix.to/#/@a:alkem.io)` and **[Alex](https://matrix.to/#/@a:alkem.io)** and ||[Alex](https://matrix.to/#/@a:alkem.io)|| and [@room](https://example.com)";
         let md_token = "[Alex](https://matrix.to/#/@a:alkem.io)";
         let live_md_start = md_doc.find(md_token).unwrap();
         let live_md_end = live_md_start + md_token.len();
@@ -4422,6 +4504,8 @@ mod tests {
         let code_md_end = code_md_start + md_token.len();
         let bold_md_start = md_doc[code_md_end..].find(md_token).unwrap() + code_md_end;
         let bold_md_end = bold_md_start + md_token.len();
+        let spoiler_md_start = md_doc[bold_md_end..].find(md_token).unwrap() + bold_md_end;
+        let spoiler_md_end = spoiler_md_start + md_token.len();
         let room_sub_start = md_doc.find("@room").unwrap();
         assert_eq!(
             check_markdown_link_ranges(
@@ -4430,20 +4514,39 @@ mod tests {
                     (live_md_start, live_md_end),
                     (code_md_start, code_md_end),
                     (bold_md_start, bold_md_end),
+                    (spoiler_md_start, spoiler_md_end),
                     (room_sub_start, room_sub_start + "@room".len()),
                 ]
             ),
-            vec![true, false, false, false]
+            vec![true, false, true, false, false]
         );
         assert_eq!(
             check_markdown_prose_ranges(
                 md_doc,
                 &[
                     (live_md_start, live_md_end),
+                    (bold_md_start, bold_md_end),
                     (room_sub_start, room_sub_start + "@room".len()),
                 ]
             ),
-            vec![false, false]
+            vec![false, false, false]
+        );
+        assert_eq!(
+            format_message_markdown_with_mention_ranges(
+                "**[Docs](https://example.com/docs)**!",
+                &[]
+            ),
+            Some("<p><strong><a href=\"https://example.com/docs\">Docs</a></strong>!</p>".into())
+        );
+        assert_eq!(
+            format_message_markdown_with_mention_ranges(
+                "*[Docs](https://example.com/docs)* ~~[Docs](https://example.com/docs)~~ <u>[Docs](https://example.com/docs)</u>",
+                &[]
+            ),
+            Some(
+                "<p><em><a href=\"https://example.com/docs\">Docs</a></em> <del><a href=\"https://example.com/docs\">Docs</a></del> <u><a href=\"https://example.com/docs\">Docs</a></u></p>"
+                    .into()
+            )
         );
 
         // Closing an inner style (`<strong><em><strong>x</strong>y</em></strong>`) restores `em`
@@ -4907,6 +5010,56 @@ mod tests {
                     label: unquoted_semi_scheme.into(),
                     url: unquoted_semi_scheme.into(),
                 }],
+            }]
+        );
+        // Quoted URLs wrapped in parens (`'(https://example.com/docs)'`,
+        // `'See (https://example.com/docs)'`, `'(https://example.com/a)';'(https://example.com/b)'`)
+        // MUST strip trailing `)'` and link the clean URL.
+        assert_eq!(
+            parse_message_blocks_for_edit("'(https://example.com/docs)'", None),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("'(".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/docs".into(),
+                        url: "https://example.com/docs".into(),
+                    },
+                    InlineSpan::Text(")'".into()),
+                ],
+            }]
+        );
+        assert_eq!(
+            parse_message_blocks_for_edit("'See (https://example.com/docs)'", None),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("'See (".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/docs".into(),
+                        url: "https://example.com/docs".into(),
+                    },
+                    InlineSpan::Text(")'".into()),
+                ],
+            }]
+        );
+        assert_eq!(
+            parse_message_blocks_for_edit(
+                "'(https://example.com/a)';'(https://example.com/b)'",
+                None
+            ),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("'(".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/a".into(),
+                        url: "https://example.com/a".into(),
+                    },
+                    InlineSpan::Text(")';'(".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/b".into(),
+                        url: "https://example.com/b".into(),
+                    },
+                    InlineSpan::Text(")'".into()),
+                ],
             }]
         );
 
