@@ -6,10 +6,11 @@ use std::time::Duration;
 use alkemio_auth::{LoopbackCallbackServer, OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
 use alkemio_domain::{
-    ActorId, ChatFilter, DomainError, DomainResult, Draft, MediaVariant, Mentions, MessageBody,
-    MessageContent, MessageId, PresenceState, ReactionGroup, ReactionSender, RoomId, RoomKind,
-    RoomMember, RoomMemberRole, RoomSummary, SendState, SyncStatus, TimelineItem,
-    UserDirectoryEntry,
+    ActorId, BadgeSummary, ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary,
+    DomainError, DomainResult, Draft, MediaVariant, MessageBody, MessageContent, MessageId,
+    PresenceState, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RoomId,
+    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SendState, SyncStatus, TimelineItem,
+    UserDirectoryEntry, compute_timeline_presentation,
 };
 use cxx::UniquePtr;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -177,6 +178,7 @@ pub mod ffi {
         pub has_last_message_ts: bool,
         pub last_message_ts_ms: i64,
         pub typing_actor_ids: Vec<String>,
+        pub typing_names: Vec<String>,
         pub is_pinned: bool,
         pub is_muted: bool,
         pub is_archived: bool,
@@ -187,6 +189,7 @@ pub mod ffi {
         pub is_virtual_contributor: bool,
         pub active_call_id: String,
         pub active_call_participants: Vec<String>,
+        pub folder_ids: Vec<String>,
         pub can_edit_info: bool,
         pub can_invite: bool,
         pub can_kick_ban: bool,
@@ -226,6 +229,65 @@ pub mod ffi {
         pub thread_reply_count: u32,
         pub reactions: Vec<CppReactionGroup>,
         pub send_state: CppSendState,
+        pub is_grouped_with_previous: bool,
+        pub starts_new_day_utc: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppChatFolderKind {
+        All,
+        Unread,
+        People,
+        Groups,
+        Custom,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppChatFolder {
+        pub id: String,
+        pub kind: CppChatFolderKind,
+        pub title: String,
+        pub icon_emoji: String,
+        pub position: u32,
+        pub is_hidden: bool,
+        pub shows_unread_count: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppChatFolderSummary {
+        pub folder: CppChatFolder,
+        pub chat_count: u32,
+        pub unread_chat_count: u32,
+        pub muted_unread_chat_count: u32,
+        pub mention_count: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBadgeSummary {
+        pub unread_chats: u32,
+        pub unread_messages: u32,
+        pub mentions: u32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppQuickSwitcherKind {
+        Chat,
+        Folder,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppQuickSwitcherItem {
+        pub kind: CppQuickSwitcherKind,
+        pub id: String,
+        pub title: String,
+        pub subtitle: String,
+        pub avatar_mxc: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+        pub icon_emoji: String,
+        pub unread_count: u32,
+        pub is_muted: bool,
+        pub match_score: u32,
     }
 
     #[derive(Debug, Clone)]
@@ -255,6 +317,7 @@ pub mod ffi {
         SessionChanged,
         SyncStatusChanged,
         RoomsUpdated,
+        ChatFoldersChanged,
         TimelineUpdated,
         OutboxUpdated,
         CallStateChanged,
@@ -332,6 +395,49 @@ pub mod ffi {
         pub error: CppError,
     }
 
+    #[derive(Debug, Clone)]
+    pub struct CppBadgeSummaryResult {
+        pub badge: CppBadgeSummary,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppUpdateChatFolderPatch {
+        pub folder_id: String,
+        pub title: String,
+        pub update_title: bool,
+        pub icon_emoji: String,
+        pub update_icon: bool,
+        pub is_hidden: bool,
+        pub update_hidden: bool,
+        pub shows_unread_count: bool,
+        pub update_shows_unread: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppChatFolderResult {
+        pub folder: CppChatFolder,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppChatFoldersResult {
+        pub folders: Vec<CppChatFolderSummary>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppQuickSwitcherResult {
+        pub items: Vec<CppQuickSwitcherItem>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppU32Result {
+        pub value: u32,
+        pub error: CppError,
+    }
+
     unsafe extern "C++" {
         include!("alkemio_cpp_bridge_host.h");
 
@@ -376,6 +482,42 @@ pub mod ffi {
             filter: CppChatFilterKind,
             include_archived: bool,
         ) -> CppRoomsResult;
+        fn cached_conversations_in_folder(
+            self: &CppAlkemioClient,
+            folder_id: &str,
+            include_archived: bool,
+        ) -> CppRoomsResult;
+        fn badge_summary(self: &CppAlkemioClient) -> CppBadgeSummaryResult;
+        fn list_chat_folders(self: &CppAlkemioClient) -> CppChatFoldersResult;
+        fn quick_switcher_search(
+            self: &CppAlkemioClient,
+            query: &str,
+            limit: u32,
+        ) -> CppQuickSwitcherResult;
+        fn create_chat_folder(
+            self: &CppAlkemioClient,
+            title: &str,
+            icon_emoji: &str,
+            room_ids: &[String],
+        ) -> CppChatFolderResult;
+        fn update_chat_folder(
+            self: &CppAlkemioClient,
+            patch: &CppUpdateChatFolderPatch,
+        ) -> CppChatFolderResult;
+        fn delete_chat_folder(self: &CppAlkemioClient, folder_id: &str) -> CppUnitResult;
+        fn reorder_chat_folders(self: &CppAlkemioClient, ordered_ids: &[String]) -> CppUnitResult;
+        fn set_chat_folder_membership(
+            self: &CppAlkemioClient,
+            folder_id: &str,
+            room_id: &str,
+            is_member: bool,
+        ) -> CppUnitResult;
+        fn mark_folder_read(self: &CppAlkemioClient, folder_id: &str) -> CppU32Result;
+        fn set_presence(
+            self: &CppAlkemioClient,
+            state: CppPresenceState,
+            status_msg: &str,
+        ) -> CppUnitResult;
         fn cached_timeline(self: &CppAlkemioClient, room_id: &str, limit: u32)
         -> CppTimelineResult;
         fn list_members(self: &CppAlkemioClient, room_id: &str) -> CppMembersResult;
@@ -637,10 +779,85 @@ fn empty_login_request() -> ffi::CppLoginRequest {
 }
 
 fn plain_message_body(plain: &str) -> MessageBody {
-    MessageBody {
-        plain: plain.to_string(),
-        html: None,
-        mentions: Mentions::default(),
+    MessageBody::plain(plain)
+}
+
+fn empty_chat_folder() -> ffi::CppChatFolder {
+    ffi::CppChatFolder {
+        id: String::new(),
+        kind: ffi::CppChatFolderKind::Custom,
+        title: String::new(),
+        icon_emoji: String::new(),
+        position: 0,
+        is_hidden: false,
+        shows_unread_count: true,
+    }
+}
+
+fn map_folder_kind(kind: ChatFolderKind) -> ffi::CppChatFolderKind {
+    match kind {
+        ChatFolderKind::All => ffi::CppChatFolderKind::All,
+        ChatFolderKind::Unread => ffi::CppChatFolderKind::Unread,
+        ChatFolderKind::People => ffi::CppChatFolderKind::People,
+        ChatFolderKind::Groups => ffi::CppChatFolderKind::Groups,
+        ChatFolderKind::Custom => ffi::CppChatFolderKind::Custom,
+    }
+}
+
+fn map_chat_folder(f: ChatFolder) -> ffi::CppChatFolder {
+    ffi::CppChatFolder {
+        id: f.id.0,
+        kind: map_folder_kind(f.kind),
+        title: f.title.unwrap_or_default(),
+        icon_emoji: f.icon_emoji.unwrap_or_default(),
+        position: f.position,
+        is_hidden: f.is_hidden,
+        shows_unread_count: f.shows_unread_count,
+    }
+}
+
+fn map_chat_folder_summary(s: ChatFolderSummary) -> ffi::CppChatFolderSummary {
+    ffi::CppChatFolderSummary {
+        folder: map_chat_folder(s.folder),
+        chat_count: s.chat_count,
+        unread_chat_count: s.unread_chat_count,
+        muted_unread_chat_count: s.muted_unread_chat_count,
+        mention_count: s.mention_count,
+    }
+}
+
+fn map_badge_summary(b: BadgeSummary) -> ffi::CppBadgeSummary {
+    ffi::CppBadgeSummary {
+        unread_chats: b.unread_chats,
+        unread_messages: b.unread_messages,
+        mentions: b.mentions,
+    }
+}
+
+fn map_quick_switcher_item(i: QuickSwitcherItem) -> ffi::CppQuickSwitcherItem {
+    ffi::CppQuickSwitcherItem {
+        kind: match i.kind {
+            QuickSwitcherKind::Chat => ffi::CppQuickSwitcherKind::Chat,
+            QuickSwitcherKind::Folder => ffi::CppQuickSwitcherKind::Folder,
+        },
+        id: i.id,
+        title: i.title,
+        subtitle: i.subtitle.unwrap_or_default(),
+        avatar_mxc: i.avatar_mxc.unwrap_or_default(),
+        avatar_monogram: i.avatar_monogram,
+        avatar_color_index: i.avatar_color_index,
+        icon_emoji: i.icon_emoji.unwrap_or_default(),
+        unread_count: i.unread_count,
+        is_muted: i.is_muted,
+        match_score: i.match_score,
+    }
+}
+
+fn unmap_presence(state: ffi::CppPresenceState) -> PresenceState {
+    match state {
+        ffi::CppPresenceState::Online => PresenceState::Online,
+        ffi::CppPresenceState::Unavailable => PresenceState::Unavailable,
+        _ => PresenceState::Offline,
     }
 }
 
@@ -777,6 +994,7 @@ fn map_room_summary(r: RoomSummary) -> ffi::CppRoomSummary {
             .into_iter()
             .map(|a| a.0.to_string())
             .collect(),
+        typing_names: r.typing_names,
         is_pinned: r.is_pinned,
         is_muted: r.is_muted,
         is_archived: r.is_archived,
@@ -786,7 +1004,10 @@ fn map_room_summary(r: RoomSummary) -> ffi::CppRoomSummary {
             .direct_peer_id
             .map(|id| id.0.to_string())
             .unwrap_or_default(),
-        peer_presence: ffi::CppPresenceState::Offline,
+        peer_presence: r
+            .peer_presence
+            .map(map_presence)
+            .unwrap_or(ffi::CppPresenceState::Offline),
         is_virtual_contributor: r.is_virtual_contributor,
         active_call_id: r.active_call_id.unwrap_or_default(),
         active_call_participants: r
@@ -794,6 +1015,7 @@ fn map_room_summary(r: RoomSummary) -> ffi::CppRoomSummary {
             .into_iter()
             .map(|a| a.0.to_string())
             .collect(),
+        folder_ids: r.folder_ids.into_iter().map(|id| id.0).collect(),
         can_edit_info: r.capabilities.can_edit_info,
         can_invite: r.capabilities.can_invite,
         can_kick_ban: r.capabilities.can_kick_ban,
@@ -991,7 +1213,23 @@ fn map_timeline_item(t: TimelineItem) -> ffi::CppTimelineItem {
         thread_reply_count: t.thread_summary.map(|s| s.reply_count).unwrap_or(0),
         reactions: t.reactions.into_iter().map(map_reaction_group).collect(),
         send_state: map_send_state(t.send_state),
+        is_grouped_with_previous: false,
+        starts_new_day_utc: false,
     }
+}
+
+fn map_timeline_items_with_presentation(items: Vec<TimelineItem>) -> Vec<ffi::CppTimelineItem> {
+    let presentations = compute_timeline_presentation(&items);
+    items
+        .into_iter()
+        .zip(presentations)
+        .map(|(item, pres)| {
+            let mut mapped = map_timeline_item(item);
+            mapped.is_grouped_with_previous = pres.is_grouped_with_previous;
+            mapped.starts_new_day_utc = pres.starts_new_day_utc;
+            mapped
+        })
+        .collect()
 }
 
 fn extract_caption(caption: Option<MessageBody>) -> (String, Vec<String>, bool) {
@@ -1060,6 +1298,10 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
         CoreEvent::RoomsUpdated(rooms) => Some(ffi::CppCoreEvent {
             kind: ffi::CppCoreEventKind::RoomsUpdated,
             rooms: rooms.into_iter().map(map_room_summary).collect(),
+            ..base
+        }),
+        CoreEvent::ChatFoldersChanged => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::ChatFoldersChanged,
             ..base
         }),
         CoreEvent::TimelineUpdated { room_id } => Some(ffi::CppCoreEvent {
@@ -1414,6 +1656,243 @@ impl CppAlkemioClient {
         }
     }
 
+    pub fn cached_conversations_in_folder(
+        &self,
+        folder_id: &str,
+        include_archived: bool,
+    ) -> ffi::CppRoomsResult {
+        let filter = ChatFilter::Folder {
+            id: ChatFolderId(folder_id.trim().to_string()),
+        };
+        match self.engine.cached_conversations(&filter, include_archived) {
+            Ok(rooms) => ffi::CppRoomsResult {
+                rooms: rooms.into_iter().map(map_room_summary).collect(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppRoomsResult {
+                rooms: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn badge_summary(&self) -> ffi::CppBadgeSummaryResult {
+        match self.engine.badge_summary() {
+            Ok(badge) => ffi::CppBadgeSummaryResult {
+                badge: map_badge_summary(badge),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppBadgeSummaryResult {
+                badge: ffi::CppBadgeSummary {
+                    unread_chats: 0,
+                    unread_messages: 0,
+                    mentions: 0,
+                },
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn list_chat_folders(&self) -> ffi::CppChatFoldersResult {
+        match self.engine.list_chat_folders() {
+            Ok(folders) => ffi::CppChatFoldersResult {
+                folders: folders.into_iter().map(map_chat_folder_summary).collect(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppChatFoldersResult {
+                folders: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn quick_switcher_search(&self, query: &str, limit: u32) -> ffi::CppQuickSwitcherResult {
+        match self.engine.quick_switcher_search(query, limit as usize) {
+            Ok(items) => ffi::CppQuickSwitcherResult {
+                items: items.into_iter().map(map_quick_switcher_item).collect(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppQuickSwitcherResult {
+                items: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn create_chat_folder(
+        &self,
+        title: &str,
+        icon_emoji: &str,
+        room_ids: &[String],
+    ) -> ffi::CppChatFolderResult {
+        let mut parsed_rooms = Vec::with_capacity(room_ids.len());
+        for raw in room_ids {
+            match parse_uuid(raw, "room_id") {
+                Ok(u) => parsed_rooms.push(RoomId(u)),
+                Err(err) => {
+                    return ffi::CppChatFolderResult {
+                        folder: empty_chat_folder(),
+                        error: map_error(err),
+                    };
+                }
+            }
+        }
+        let icon_opt = if icon_emoji.trim().is_empty() {
+            None
+        } else {
+            Some(icon_emoji.trim().to_string())
+        };
+        match self.rt.block_on(self.engine.create_chat_folder(
+            title.to_string(),
+            icon_opt,
+            parsed_rooms,
+        )) {
+            Ok(folder) => ffi::CppChatFolderResult {
+                folder: map_chat_folder(folder),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppChatFolderResult {
+                folder: empty_chat_folder(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn update_chat_folder(
+        &self,
+        patch: &ffi::CppUpdateChatFolderPatch,
+    ) -> ffi::CppChatFolderResult {
+        let title_patch = if patch.update_title {
+            Some(patch.title.clone())
+        } else {
+            None
+        };
+        let icon_patch = if patch.update_icon {
+            let trimmed = patch.icon_emoji.trim();
+            Some(if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            })
+        } else {
+            None
+        };
+        let hidden_patch = if patch.update_hidden {
+            Some(patch.is_hidden)
+        } else {
+            None
+        };
+        let unread_patch = if patch.update_shows_unread {
+            Some(patch.shows_unread_count)
+        } else {
+            None
+        };
+        match self.rt.block_on(self.engine.update_chat_folder(
+            ChatFolderId(patch.folder_id.trim().to_string()),
+            title_patch,
+            icon_patch,
+            hidden_patch,
+            unread_patch,
+        )) {
+            Ok(folder) => ffi::CppChatFolderResult {
+                folder: map_chat_folder(folder),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppChatFolderResult {
+                folder: empty_chat_folder(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn delete_chat_folder(&self, folder_id: &str) -> ffi::CppUnitResult {
+        match self.rt.block_on(
+            self.engine
+                .delete_chat_folder(ChatFolderId(folder_id.trim().to_string())),
+        ) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn reorder_chat_folders(&self, ordered_ids: &[String]) -> ffi::CppUnitResult {
+        let ids = ordered_ids
+            .iter()
+            .map(|s| ChatFolderId(s.trim().to_string()))
+            .collect();
+        match self.rt.block_on(self.engine.reorder_chat_folders(ids)) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn set_chat_folder_membership(
+        &self,
+        folder_id: &str,
+        room_id: &str,
+        is_member: bool,
+    ) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.set_chat_folder_membership(
+            ChatFolderId(folder_id.trim().to_string()),
+            room_uuid,
+            is_member,
+        )) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn mark_folder_read(&self, folder_id: &str) -> ffi::CppU32Result {
+        match self.rt.block_on(
+            self.engine
+                .mark_folder_read(ChatFolderId(folder_id.trim().to_string())),
+        ) {
+            Ok(count) => ffi::CppU32Result {
+                value: count,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppU32Result {
+                value: 0,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn set_presence(
+        &self,
+        state: ffi::CppPresenceState,
+        status_msg: &str,
+    ) -> ffi::CppUnitResult {
+        let msg = if status_msg.trim().is_empty() {
+            None
+        } else {
+            Some(status_msg.trim())
+        };
+        match self
+            .rt
+            .block_on(self.engine.set_presence(unmap_presence(state), msg))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
     pub fn cached_timeline(&self, room_id: &str, limit: u32) -> ffi::CppTimelineResult {
         let room_uuid = match parse_uuid(room_id, "room_id") {
             Ok(u) => RoomId(u),
@@ -1426,7 +1905,7 @@ impl CppAlkemioClient {
         };
         match self.engine.cached_timeline(room_uuid, None, limit as usize) {
             Ok(items) => ffi::CppTimelineResult {
-                items: items.into_iter().map(map_timeline_item).collect(),
+                items: map_timeline_items_with_presentation(items),
                 error: no_error(),
             },
             Err(err) => ffi::CppTimelineResult {

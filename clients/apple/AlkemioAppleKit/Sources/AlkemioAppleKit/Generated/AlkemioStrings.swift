@@ -56,6 +56,8 @@ public enum ClarityStrings {
     public static let headerVideoCall = "Video Call"
     public static let headerPeopleCount = "{count} people"
     public static let headerOnline = "Online"
+    public static let headerAway = "Away"
+    public static let headerOffline = "Offline"
     public static let headerUnknownPerson = "Unknown person"
     public static let timelineNewMessages = "New messages"
     public static let timelineSayHello = "Say hello to start the conversation."
@@ -125,8 +127,28 @@ public enum ClarityStrings {
     public static let profileEdit = "Edit Profile…"
     public static let quickSwitcherPlaceholder = "Jump to a chat or search"
     public static let quickSwitcherRecent = "Recent"
+    public static let quickSwitcherChats = "Chats"
+    public static let quickSwitcherFolders = "Folders"
     public static let quickSwitcherSearchMessages = "Search messages for \"{query}\""
     public static let quickSwitcherFooterHint = "↵ Open · ↑↓ Navigate · esc Close"
+    public static let foldersAll = "All"
+    public static let foldersUnread = "Unread"
+    public static let foldersPeople = "People"
+    public static let foldersGroups = "Groups"
+    public static let foldersNewFolder = "New Folder"
+    public static let foldersEditFolder = "Edit Folder"
+    public static let foldersDeleteFolder = "Delete Folder"
+    public static let foldersDeleteFolderConfirm = "Chats stay in your list; only the folder is removed."
+    public static let foldersAddToFolder = "Add to Folder"
+    public static let foldersRemoveFromFolder = "Remove from Folder"
+    public static let foldersMarkAllRead = "Mark Folder as Read"
+    public static let foldersNamePlaceholder = "Folder name"
+    public static let foldersSelectChats = "Included Chats"
+    public static let foldersEmptyTitle = "No chats in this folder"
+    public static let foldersEmptyBody = "Right-click any chat to add it here."
+    public static let foldersMoreFolders = "More folders"
+    public static let foldersShowUnreadCount = "Show unread count"
+    public static let foldersHideFolder = "Hide from bar"
     public static let settingsTitle = "Settings"
     public static let settingsTabGeneral = "General"
     public static let settingsTabNotifications = "Notifications & Sounds"
@@ -212,6 +234,8 @@ public enum ClarityStrings {
         "header.video_call": "Video Call",
         "header.people_count": "{count} people",
         "header.online": "Online",
+        "header.away": "Away",
+        "header.offline": "Offline",
         "header.unknown_person": "Unknown person",
         "timeline.new_messages": "New messages",
         "timeline.say_hello": "Say hello to start the conversation.",
@@ -281,8 +305,28 @@ public enum ClarityStrings {
         "profile.edit": "Edit Profile…",
         "quick_switcher.placeholder": "Jump to a chat or search",
         "quick_switcher.recent": "Recent",
+        "quick_switcher.chats": "Chats",
+        "quick_switcher.folders": "Folders",
         "quick_switcher.search_messages": "Search messages for \"{query}\"",
         "quick_switcher.footer_hint": "↵ Open · ↑↓ Navigate · esc Close",
+        "folders.all": "All",
+        "folders.unread": "Unread",
+        "folders.people": "People",
+        "folders.groups": "Groups",
+        "folders.new_folder": "New Folder",
+        "folders.edit_folder": "Edit Folder",
+        "folders.delete_folder": "Delete Folder",
+        "folders.delete_folder_confirm": "Chats stay in your list; only the folder is removed.",
+        "folders.add_to_folder": "Add to Folder",
+        "folders.remove_from_folder": "Remove from Folder",
+        "folders.mark_all_read": "Mark Folder as Read",
+        "folders.name_placeholder": "Folder name",
+        "folders.select_chats": "Included Chats",
+        "folders.empty_title": "No chats in this folder",
+        "folders.empty_body": "Right-click any chat to add it here.",
+        "folders.more_folders": "More folders",
+        "folders.show_unread_count": "Show unread count",
+        "folders.hide_folder": "Hide from bar",
         "settings.title": "Settings",
         "settings.tab_general": "General",
         "settings.tab_notifications": "Notifications & Sounds",

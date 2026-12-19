@@ -35,6 +35,16 @@ pub struct MessageBody {
     pub mentions: Mentions,
 }
 
+impl MessageBody {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            plain: text.into(),
+            html: None,
+            mentions: Mentions::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaAttachment {
     pub mxc_uri: String,

@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
-    ActorId, BreadcrumbItem, ChatFilter, ContainerKind, DomainError, DomainResult, Draft,
+    ActorId, BUILTIN_FOLDER_ALL, BUILTIN_FOLDER_GROUPS, BUILTIN_FOLDER_PEOPLE,
+    BUILTIN_FOLDER_UNREAD, BadgeSummary, BreadcrumbItem, ChatFilter, ChatFolder, ChatFolderId,
+    ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft,
     HierarchyNode, HierarchyScope, MediaVariant, MessageBody, MessageContent, MessageId,
     ObservedActorProfile, ObservedReactionSender, OutboxItem, OutboxPayload, OutboxState,
-    ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, TimelineItem, UrlPreview,
-    compute_avatar_color_index, compute_avatar_monogram, compute_group_avatar_monogram,
-    format_preview_text,
+    PresenceState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
+    UrlPreview, compute_avatar_color_index, compute_avatar_monogram, compute_badge_summary,
+    compute_group_avatar_monogram, format_preview_text,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -185,6 +187,37 @@ CREATE TABLE IF NOT EXISTS room_reaction_sender_revs (
     target_event_id TEXT NOT NULL,
     sender_rev INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (room_id, target_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS chat_folders (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT,
+    icon_emoji TEXT,
+    position INTEGER NOT NULL,
+    is_hidden INTEGER NOT NULL DEFAULT 0,
+    shows_unread_count INTEGER NOT NULL DEFAULT 1,
+    revision INTEGER NOT NULL DEFAULT 1,
+    tombstone INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS chat_folder_members (
+    folder_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    sort_order REAL,
+    pending_op TEXT,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (folder_id, room_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_folder_members_room
+    ON chat_folder_members (room_id);
+
+CREATE TABLE IF NOT EXISTS actor_presence (
+    actor_id TEXT PRIMARY KEY,
+    presence TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS room_event_write_revs (
@@ -420,6 +453,33 @@ pub enum GuardedRoomSyncOutcome {
     NeedsGuards(Vec<RoomId>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredFolderDefinition {
+    pub id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_emoji: Option<String>,
+    pub position: u32,
+    #[serde(default)]
+    pub is_hidden: bool,
+    #[serde(default = "default_shows_unread_count")]
+    pub shows_unread_count: bool,
+    #[serde(default = "default_folder_revision")]
+    pub revision: u64,
+    #[serde(default)]
+    pub tombstone: bool,
+}
+
+fn default_shows_unread_count() -> bool {
+    true
+}
+
+fn default_folder_revision() -> u64 {
+    1
+}
+
 /// TDLib-inspired account-scoped SQLite state & LRU media cache for `alkemio-core`.
 /// Enables instant (<16ms) paint of chat lists, timelines, threads, drafts,
 /// multi-level Space/Forum scopes, and crash-safe optimistic send queues.
@@ -480,6 +540,7 @@ impl LocalStore {
             ));
         }
         conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
+        seed_builtin_chat_folders_on(&conn)?;
         ensure_column(
             &conn,
             "rooms",
@@ -1092,6 +1153,11 @@ impl LocalStore {
                     .map_err(sql_err)?;
                 tx.execute("DELETE FROM thread_drafts WHERE room_id = ?1", params![id])
                     .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM chat_folder_members WHERE room_id = ?1",
+                    params![id],
+                )
+                .map_err(sql_err)?;
                 delete_room_sync_state_on(&tx, id)?;
                 tx.execute(
                     "DELETE FROM room_pending_receipts WHERE room_id = ?1",
@@ -1374,6 +1440,7 @@ impl LocalStore {
                 )
                 .map_err(sql_err)?;
             }
+            reconcile_room_folder_tags_on(&tx, &room_key, &room.folder_ids, now)?;
         }
 
         tx.commit().map_err(sql_err)?;
@@ -3332,6 +3399,11 @@ impl LocalStore {
             params![room_key],
         )
         .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM chat_folder_members WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
         tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
             .map_err(sql_err)?;
         delete_room_sync_state_on(&tx, &room_key)?;
@@ -3432,6 +3504,11 @@ impl LocalStore {
             .map_err(sql_err)?;
         tx.execute(
             "DELETE FROM thread_drafts WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM chat_folder_members WHERE room_id = ?1",
             params![room_key],
         )
         .map_err(sql_err)?;
@@ -4268,6 +4345,577 @@ impl LocalStore {
         let reset_epoch = self.room_reset_epoch.load(Ordering::SeqCst);
         let rooms = list_conversations_on(&conn, filter, include_archived)?;
         Ok((reset_epoch, rooms))
+    }
+
+    // ---- Presence, Badge Summary & Custom Chat Folders ----
+
+    pub fn upsert_actor_presence(&self, updates: &[(ActorId, PresenceState)]) -> DomainResult<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_ms();
+        for (actor_id, presence) in updates {
+            tx.execute(
+                r#"
+                INSERT INTO actor_presence (actor_id, presence, updated_at_ms)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(actor_id) DO UPDATE SET
+                    presence = excluded.presence,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![actor_id.0.to_string(), presence_to_db(*presence), now],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn badge_summary(&self) -> DomainResult<BadgeSummary> {
+        let conn = self.lock()?;
+        let rooms = list_conversations_on(&conn, &ChatFilter::All, false)?;
+        Ok(compute_badge_summary(&rooms))
+    }
+
+    pub fn list_chat_folders(&self) -> DomainResult<Vec<ChatFolderSummary>> {
+        let conn = self.lock()?;
+        let folders = load_active_chat_folders_on(&conn)?;
+        let all_non_archived = list_conversations_on(&conn, &ChatFilter::All, false)?;
+        // Also fetch non-conversation rooms that belong to any custom folder (Space-ready).
+        let extra_folder_rooms = load_non_conversation_folder_rooms_on(&conn)?;
+
+        let mut out = Vec::with_capacity(folders.len());
+        for folder in folders {
+            let mut chat_count = 0u32;
+            let mut unread_chat_count = 0u32;
+            let mut muted_unread_chat_count = 0u32;
+            let mut mention_count = 0u32;
+
+            let iter = all_non_archived.iter().chain(extra_folder_rooms.iter());
+            for room in iter {
+                if room.is_archived {
+                    continue;
+                }
+                let matches = match folder.kind {
+                    ChatFolderKind::All => room.kind.is_conversation(),
+                    ChatFolderKind::Unread => {
+                        room.kind.is_conversation()
+                            && (room.unread_count > 0
+                                || room.highlight_count > 0
+                                || room.is_marked_unread)
+                    }
+                    ChatFolderKind::People => room.kind == RoomKind::Direct,
+                    ChatFolderKind::Groups => room.kind == RoomKind::Group,
+                    ChatFolderKind::Custom => room.folder_ids.contains(&folder.id),
+                };
+                if !matches {
+                    continue;
+                }
+                chat_count = chat_count.saturating_add(1);
+                let has_unread = room.unread_count > 0 || room.is_marked_unread;
+                if has_unread {
+                    if room.is_muted {
+                        muted_unread_chat_count = muted_unread_chat_count.saturating_add(1);
+                    } else {
+                        unread_chat_count = unread_chat_count.saturating_add(1);
+                    }
+                }
+                if !room.is_muted {
+                    mention_count = mention_count.saturating_add(room.highlight_count);
+                }
+            }
+
+            out.push(ChatFolderSummary {
+                folder,
+                chat_count,
+                unread_chat_count,
+                muted_unread_chat_count,
+                mention_count,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn create_chat_folder(
+        &self,
+        id: ChatFolderId,
+        title: String,
+        icon_emoji: Option<String>,
+        room_ids: &[RoomId],
+    ) -> DomainResult<ChatFolder> {
+        let trimmed_title = title.trim().to_string();
+        if trimmed_title.is_empty() {
+            return Err(DomainError::InvalidId(
+                "folder title must not be empty".into(),
+            ));
+        }
+        if id.is_builtin() || !ChatFolderId::is_valid_custom_id(&id.0) {
+            return Err(DomainError::InvalidId(format!(
+                "invalid custom folder id: {}",
+                id.0
+            )));
+        }
+        let icon_clean = icon_emoji.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        });
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let next_pos: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position) + 1, 4) FROM chat_folders WHERE tombstone = 0",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        let now = now_ms();
+        tx.execute(
+            r#"
+            INSERT INTO chat_folders
+                (id, kind, title, icon_emoji, position, is_hidden, shows_unread_count, revision, tombstone, updated_at_ms)
+            VALUES (?1, 'custom', ?2, ?3, ?4, 0, 1, 1, 0, ?5)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                icon_emoji = excluded.icon_emoji,
+                position = excluded.position,
+                is_hidden = 0,
+                tombstone = 0,
+                revision = chat_folders.revision + 1,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![id.0, trimmed_title, icon_clean, next_pos, now],
+        )
+        .map_err(sql_err)?;
+
+        for room_id in room_ids {
+            tx.execute(
+                r#"
+                INSERT INTO chat_folder_members (folder_id, room_id, pending_op, updated_at_ms)
+                VALUES (?1, ?2, 'add', ?3)
+                ON CONFLICT(folder_id, room_id) DO UPDATE SET
+                    pending_op = 'add',
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![id.0, room_id.0.to_string(), now],
+            )
+            .map_err(sql_err)?;
+        }
+
+        tx.commit().map_err(sql_err)?;
+        Ok(ChatFolder {
+            id,
+            kind: ChatFolderKind::Custom,
+            title: Some(trimmed_title),
+            icon_emoji: icon_clean,
+            position: next_pos.max(0) as u32,
+            is_hidden: false,
+            shows_unread_count: true,
+        })
+    }
+
+    pub fn update_chat_folder(
+        &self,
+        id: &ChatFolderId,
+        title: Option<String>,
+        icon_emoji: Option<Option<String>>,
+        is_hidden: Option<bool>,
+        shows_unread_count: Option<bool>,
+    ) -> DomainResult<ChatFolder> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let existing = load_chat_folder_by_id_on(&tx, &id.0)?
+            .ok_or_else(|| DomainError::NotFound(format!("chat folder not found: {}", id.0)))?;
+
+        if existing.kind == ChatFolderKind::All && is_hidden == Some(true) {
+            return Err(DomainError::InvalidConfig(
+                "cannot hide the All chats folder".into(),
+            ));
+        }
+
+        let new_title = if existing.kind == ChatFolderKind::Custom {
+            match title {
+                Some(t) => {
+                    let trimmed = t.trim().to_string();
+                    if trimmed.is_empty() {
+                        return Err(DomainError::InvalidId(
+                            "folder title must not be empty".into(),
+                        ));
+                    }
+                    Some(trimmed)
+                }
+                None => existing.title.clone(),
+            }
+        } else {
+            None
+        };
+
+        let new_icon = match icon_emoji {
+            Some(opt) => opt.and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }),
+            None => existing.icon_emoji.clone(),
+        };
+        let new_hidden = is_hidden.unwrap_or(existing.is_hidden);
+        let new_shows_unread = shows_unread_count.unwrap_or(existing.shows_unread_count);
+        let now = now_ms();
+
+        tx.execute(
+            r#"
+            UPDATE chat_folders
+            SET title = ?1,
+                icon_emoji = ?2,
+                is_hidden = ?3,
+                shows_unread_count = ?4,
+                revision = revision + 1,
+                updated_at_ms = ?5
+            WHERE id = ?6 AND tombstone = 0
+            "#,
+            params![
+                new_title,
+                new_icon,
+                new_hidden as i64,
+                new_shows_unread as i64,
+                now,
+                id.0
+            ],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+
+        Ok(ChatFolder {
+            id: existing.id,
+            kind: existing.kind,
+            title: new_title,
+            icon_emoji: new_icon,
+            position: existing.position,
+            is_hidden: new_hidden,
+            shows_unread_count: new_shows_unread,
+        })
+    }
+
+    /// Marks a custom folder tombstoned (so stale devices never resurrect it from leftover room
+    /// tags), clears its memberships, and returns the room IDs whose tags should be removed.
+    pub fn delete_chat_folder(&self, id: &ChatFolderId) -> DomainResult<Vec<RoomId>> {
+        if id.is_builtin() {
+            return Err(DomainError::Forbidden(
+                "built-in folders cannot be deleted".into(),
+            ));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let member_room_ids: Vec<RoomId> = {
+            let mut stmt = tx
+                .prepare("SELECT room_id FROM chat_folder_members WHERE folder_id = ?1")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![id.0], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            let mut ids = Vec::new();
+            for raw in rows {
+                let s = raw.map_err(sql_err)?;
+                if let Ok(uuid) = Uuid::parse_str(&s) {
+                    ids.push(RoomId(uuid));
+                }
+            }
+            ids
+        };
+        let now = now_ms();
+        let updated = tx
+            .execute(
+                r#"
+                UPDATE chat_folders
+                SET tombstone = 1,
+                    revision = revision + 1,
+                    updated_at_ms = ?1
+                WHERE id = ?2 AND kind = 'custom' AND tombstone = 0
+                "#,
+                params![now, id.0],
+            )
+            .map_err(sql_err)?;
+        if updated == 0 {
+            return Err(DomainError::NotFound(format!(
+                "chat folder not found: {}",
+                id.0
+            )));
+        }
+        tx.execute(
+            "DELETE FROM chat_folder_members WHERE folder_id = ?1",
+            params![id.0],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(member_room_ids)
+    }
+
+    pub fn reorder_chat_folders(&self, ordered_ids: &[ChatFolderId]) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_ms();
+        let mut pos: i64 = 0;
+        let mut seen = HashSet::new();
+        for id in ordered_ids {
+            if !seen.insert(id.0.clone()) {
+                continue;
+            }
+            let updated = tx
+                .execute(
+                    r#"
+                    UPDATE chat_folders
+                    SET position = ?1, revision = revision + 1, updated_at_ms = ?2
+                    WHERE id = ?3 AND tombstone = 0
+                    "#,
+                    params![pos, now, id.0],
+                )
+                .map_err(sql_err)?;
+            if updated > 0 {
+                pos += 1;
+            }
+        }
+        // Keep any remaining active folders deterministically ordered after the supplied list.
+        let remaining: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM chat_folders WHERE tombstone = 0 ORDER BY position ASC")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+        };
+        for id in remaining {
+            if seen.contains(&id) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE chat_folders SET position = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![pos, now, id],
+            )
+            .map_err(sql_err)?;
+            pos += 1;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Optimistically marks a local folder membership write as pending (`'add'` or `'remove'`)
+    /// so concurrent Sliding Sync ticks cannot overwrite it before the Matrix tag request settles.
+    /// Returns whether `room_id` was previously a member.
+    pub fn begin_chat_folder_membership(
+        &self,
+        folder_id: &ChatFolderId,
+        room_id: RoomId,
+        is_member: bool,
+    ) -> DomainResult<bool> {
+        if folder_id.is_builtin() {
+            return Err(DomainError::InvalidConfig(
+                "cannot edit membership of a built-in folder".into(),
+            ));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let exists = load_chat_folder_by_id_on(&tx, &folder_id.0)?.is_some();
+        if !exists {
+            return Err(DomainError::NotFound(format!(
+                "chat folder not found: {}",
+                folder_id.0
+            )));
+        }
+        let room_key = room_id.0.to_string();
+        let prev_op: Option<Option<String>> = tx
+            .query_row(
+                "SELECT pending_op FROM chat_folder_members WHERE folder_id = ?1 AND room_id = ?2",
+                params![folder_id.0, room_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let previous_was_member = match prev_op {
+            Some(Some(op)) if op == "remove" => false,
+            Some(_) => true,
+            None => false,
+        };
+        let now = now_ms();
+        let pending = if is_member { "add" } else { "remove" };
+        tx.execute(
+            r#"
+            INSERT INTO chat_folder_members (folder_id, room_id, pending_op, updated_at_ms)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(folder_id, room_id) DO UPDATE SET
+                pending_op = excluded.pending_op,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![folder_id.0, room_key, pending, now],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(previous_was_member)
+    }
+
+    pub fn finish_chat_folder_membership(
+        &self,
+        folder_id: &ChatFolderId,
+        room_id: RoomId,
+        is_member: bool,
+        succeeded: bool,
+        previous_was_member: bool,
+    ) -> DomainResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let now = now_ms();
+        let effective_member = if succeeded {
+            is_member
+        } else {
+            previous_was_member
+        };
+        if effective_member {
+            tx.execute(
+                r#"
+                INSERT INTO chat_folder_members (folder_id, room_id, pending_op, updated_at_ms)
+                VALUES (?1, ?2, NULL, ?3)
+                ON CONFLICT(folder_id, room_id) DO UPDATE SET
+                    pending_op = NULL,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![folder_id.0, room_key, now],
+            )
+            .map_err(sql_err)?;
+        } else {
+            tx.execute(
+                "DELETE FROM chat_folder_members WHERE folder_id = ?1 AND room_id = ?2",
+                params![folder_id.0, room_key],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn export_chat_folder_definitions(&self) -> DomainResult<Vec<StoredFolderDefinition>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT id, kind, title, icon_emoji, position, is_hidden, shows_unread_count, revision, tombstone
+                FROM chat_folders
+                ORDER BY position ASC, id ASC
+                "#,
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(StoredFolderDefinition {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    title: r.get(2)?,
+                    icon_emoji: r.get(3)?,
+                    position: r.get::<_, i64>(4)?.max(0) as u32,
+                    is_hidden: r.get::<_, i64>(5)? != 0,
+                    shows_unread_count: r.get::<_, i64>(6)? != 0,
+                    revision: r.get::<_, i64>(7)?.max(0) as u64,
+                    tombstone: r.get::<_, i64>(8)? != 0,
+                })
+            })
+            .map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+    }
+
+    /// Merges remote folder definitions (`io.alkemio.chat_folders`) using highest-revision-wins
+    /// (with tombstones winning ties so deleted folders never resurrect). Returns `true` if any
+    /// local row changed.
+    pub fn import_chat_folder_definitions(
+        &self,
+        defs: &[StoredFolderDefinition],
+    ) -> DomainResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_ms();
+        let mut changed = false;
+        for def in defs {
+            let id = ChatFolderId(def.id.clone());
+            if !id.is_builtin() && !ChatFolderId::is_valid_custom_id(&id.0) {
+                continue;
+            }
+            let existing: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT revision, tombstone FROM chat_folders WHERE id = ?1",
+                    params![def.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let apply = match existing {
+                None => true,
+                Some((local_rev, local_tomb)) => {
+                    let remote_rev = def.revision as i64;
+                    remote_rev > local_rev
+                        || (remote_rev == local_rev && def.tombstone && local_tomb == 0)
+                }
+            };
+            if !apply {
+                continue;
+            }
+            let safe_hidden = if def.id == BUILTIN_FOLDER_ALL {
+                false
+            } else {
+                def.is_hidden
+            };
+            let safe_tombstone = if id.is_builtin() {
+                false
+            } else {
+                def.tombstone
+            };
+            tx.execute(
+                r#"
+                INSERT INTO chat_folders
+                    (id, kind, title, icon_emoji, position, is_hidden, shows_unread_count, revision, tombstone, updated_at_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(id) DO UPDATE SET
+                    kind = excluded.kind,
+                    title = excluded.title,
+                    icon_emoji = excluded.icon_emoji,
+                    position = excluded.position,
+                    is_hidden = excluded.is_hidden,
+                    shows_unread_count = excluded.shows_unread_count,
+                    revision = excluded.revision,
+                    tombstone = excluded.tombstone,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![
+                    def.id,
+                    if id.is_builtin() {
+                        def.id.as_str()
+                    } else {
+                        "custom"
+                    },
+                    if id.is_builtin() {
+                        None
+                    } else {
+                        def.title.as_deref()
+                    },
+                    def.icon_emoji.as_deref(),
+                    i64::from(def.position),
+                    safe_hidden as i64,
+                    def.shows_unread_count as i64,
+                    def.revision as i64,
+                    safe_tombstone as i64,
+                    now,
+                ],
+            )
+            .map_err(sql_err)?;
+            if safe_tombstone {
+                tx.execute(
+                    "DELETE FROM chat_folder_members WHERE folder_id = ?1",
+                    params![def.id],
+                )
+                .map_err(sql_err)?;
+            }
+            changed = true;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(changed)
     }
 
     // ---- Messages & Threads ----
@@ -6750,48 +7398,409 @@ fn evict_media_lru_sql(
     Ok(paths_to_unlink)
 }
 
+fn presence_to_db(p: PresenceState) -> &'static str {
+    match p {
+        PresenceState::Online => "online",
+        PresenceState::Unavailable => "unavailable",
+        PresenceState::Offline => "offline",
+    }
+}
+
+fn presence_from_db(raw: &str) -> PresenceState {
+    match raw {
+        "online" => PresenceState::Online,
+        "unavailable" => PresenceState::Unavailable,
+        _ => PresenceState::Offline,
+    }
+}
+
+fn seed_builtin_chat_folders_on(conn: &Connection) -> DomainResult<()> {
+    let builtins = [
+        (BUILTIN_FOLDER_ALL, "all", 0i64),
+        (BUILTIN_FOLDER_UNREAD, "unread", 1i64),
+        (BUILTIN_FOLDER_PEOPLE, "people", 2i64),
+        (BUILTIN_FOLDER_GROUPS, "groups", 3i64),
+    ];
+    for (id, kind, pos) in builtins {
+        conn.execute(
+            r#"
+            INSERT OR IGNORE INTO chat_folders
+                (id, kind, title, icon_emoji, position, is_hidden, shows_unread_count, revision, tombstone, updated_at_ms)
+            VALUES (?1, ?2, NULL, NULL, ?3, 0, 1, 1, 0, 0)
+            "#,
+            params![id, kind, pos],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn load_chat_folder_by_id_on(conn: &Connection, id: &str) -> DomainResult<Option<ChatFolder>> {
+    conn.query_row(
+        r#"
+        SELECT id, kind, title, icon_emoji, position, is_hidden, shows_unread_count
+        FROM chat_folders
+        WHERE id = ?1 AND tombstone = 0
+        "#,
+        params![id],
+        |r| {
+            Ok(ChatFolder {
+                id: ChatFolderId(r.get(0)?),
+                kind: ChatFolderKind::from_db_str(&r.get::<_, String>(1)?),
+                title: r.get(2)?,
+                icon_emoji: r.get(3)?,
+                position: r.get::<_, i64>(4)?.max(0) as u32,
+                is_hidden: r.get::<_, i64>(5)? != 0,
+                shows_unread_count: r.get::<_, i64>(6)? != 0,
+            })
+        },
+    )
+    .optional()
+    .map_err(sql_err)
+}
+
+fn load_active_chat_folders_on(conn: &Connection) -> DomainResult<Vec<ChatFolder>> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT id, kind, title, icon_emoji, position, is_hidden, shows_unread_count
+            FROM chat_folders
+            WHERE tombstone = 0
+            ORDER BY position ASC, id ASC
+            "#,
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(ChatFolder {
+                id: ChatFolderId(r.get(0)?),
+                kind: ChatFolderKind::from_db_str(&r.get::<_, String>(1)?),
+                title: r.get(2)?,
+                icon_emoji: r.get(3)?,
+                position: r.get::<_, i64>(4)?.max(0) as u32,
+                is_hidden: r.get::<_, i64>(5)? != 0,
+                shows_unread_count: r.get::<_, i64>(6)? != 0,
+            })
+        })
+        .map_err(sql_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+}
+
+fn reconcile_room_folder_tags_on(
+    tx: &rusqlite::Transaction<'_>,
+    room_key: &str,
+    server_folder_ids: &[ChatFolderId],
+    now: i64,
+) -> DomainResult<()> {
+    let tombstoned: HashSet<String> = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM chat_folders WHERE tombstone = 1")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?;
+        rows.collect::<Result<HashSet<_>, _>>().map_err(sql_err)?
+    };
+    let existing_members: HashMap<String, Option<String>> = {
+        let mut stmt = tx
+            .prepare("SELECT folder_id, pending_op FROM chat_folder_members WHERE room_id = ?1")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![room_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(sql_err)?;
+        rows.collect::<Result<HashMap<_, _>, _>>()
+            .map_err(sql_err)?
+    };
+
+    let mut server_active = HashSet::new();
+    for folder_id in server_folder_ids {
+        if folder_id.is_builtin()
+            || !ChatFolderId::is_valid_custom_id(&folder_id.0)
+            || tombstoned.contains(&folder_id.0)
+        {
+            continue;
+        }
+        server_active.insert(folder_id.0.clone());
+
+        // Ensure a local custom folder definition exists even if synced via room tag before
+        // `io.alkemio.chat_folders` (`server-go#348`) definitions arrive.
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM chat_folders WHERE id = ?1",
+                params![folder_id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if exists.is_none() {
+            let next_pos: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(position) + 1, 4) FROM chat_folders WHERE tombstone = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(sql_err)?;
+            let fallback_title = fallback_folder_title_from_id(&folder_id.0);
+            tx.execute(
+                r#"
+                INSERT OR IGNORE INTO chat_folders
+                    (id, kind, title, icon_emoji, position, is_hidden, shows_unread_count, revision, tombstone, updated_at_ms)
+                VALUES (?1, 'custom', ?2, NULL, ?3, 0, 1, 1, 0, ?4)
+                "#,
+                params![folder_id.0, fallback_title, next_pos, now],
+            )
+            .map_err(sql_err)?;
+        }
+
+        if existing_members
+            .get(&folder_id.0)
+            .and_then(|op| op.as_deref())
+            == Some("remove")
+        {
+            continue;
+        }
+        tx.execute(
+            r#"
+            INSERT INTO chat_folder_members (folder_id, room_id, pending_op, updated_at_ms)
+            VALUES (?1, ?2, NULL, ?3)
+            ON CONFLICT(folder_id, room_id) DO UPDATE SET
+                pending_op = NULL,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![folder_id.0, room_key, now],
+        )
+        .map_err(sql_err)?;
+    }
+
+    for (folder_id, pending_op) in existing_members {
+        if server_active.contains(&folder_id) {
+            continue;
+        }
+        if pending_op.as_deref() == Some("add") {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM chat_folder_members WHERE folder_id = ?1 AND room_id = ?2",
+            params![folder_id, room_key],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn fallback_folder_title_from_id(raw: &str) -> String {
+    let cleaned = raw.replace(['-', '_'], " ");
+    let mut chars = cleaned.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "Folder".to_string(),
+    }
+}
+
+fn load_room_folder_memberships_map_on(
+    conn: &Connection,
+) -> DomainResult<HashMap<String, Vec<ChatFolderId>>> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT m.room_id, m.folder_id
+            FROM chat_folder_members m
+            INNER JOIN chat_folders f ON f.id = m.folder_id
+            WHERE f.tombstone = 0
+              AND (m.pending_op IS NULL OR m.pending_op != 'remove')
+            ORDER BY f.position ASC, f.id ASC
+            "#,
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(sql_err)?;
+    let mut map: HashMap<String, Vec<ChatFolderId>> = HashMap::new();
+    for item in rows {
+        let (room_id, folder_id) = item.map_err(sql_err)?;
+        map.entry(room_id)
+            .or_default()
+            .push(ChatFolderId(folder_id));
+    }
+    Ok(map)
+}
+
+fn load_actor_presence_map_on(conn: &Connection) -> DomainResult<HashMap<String, PresenceState>> {
+    let mut stmt = conn
+        .prepare("SELECT actor_id, presence FROM actor_presence")
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                presence_from_db(&r.get::<_, String>(1)?),
+            ))
+        })
+        .map_err(sql_err)?;
+    rows.collect::<Result<HashMap<_, _>, _>>().map_err(sql_err)
+}
+
+fn load_actor_display_names_map_on(conn: &Connection) -> DomainResult<HashMap<String, String>> {
+    let mut stmt = conn
+        .prepare("SELECT actor_id, display_name FROM actor_profiles WHERE display_name IS NOT NULL AND TRIM(display_name) != ''")
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(sql_err)?;
+    rows.collect::<Result<HashMap<_, _>, _>>().map_err(sql_err)
+}
+
+fn hydrate_room_row_on(
+    conn: &Connection,
+    room: &mut RoomSummary,
+    draft_json: Option<String>,
+    folder_map: &HashMap<String, Vec<ChatFolderId>>,
+    presence_map: &HashMap<String, PresenceState>,
+    actor_names: &HashMap<String, String>,
+) -> DomainResult<()> {
+    if room.avatar_monogram.is_empty() {
+        room.avatar_monogram = match room.kind {
+            RoomKind::Group => compute_group_avatar_monogram(&[], &room.title),
+            _ => compute_avatar_monogram(&room.title),
+        };
+        room.avatar_color_index = compute_avatar_color_index(&room.id.0.to_string());
+    }
+    if let Some(dj) = draft_json {
+        let draft: Draft = serde_json::from_str(&dj).map_err(ser_err)?;
+        room.draft_text = Some(draft.text);
+    }
+    apply_direct_peer_kind_on(conn, room)?;
+    let room_key = room.id.0.to_string();
+    room.folder_ids = folder_map.get(&room_key).cloned().unwrap_or_default();
+    if room.kind == RoomKind::Direct
+        && let Some(peer_id) = room.direct_peer_id
+    {
+        room.peer_presence = presence_map
+            .get(&peer_id.0.to_string())
+            .copied()
+            .or(room.peer_presence);
+    }
+    room.typing_names = room
+        .typing_actors
+        .iter()
+        .filter_map(|actor_id| actor_names.get(&actor_id.0.to_string()).cloned())
+        .collect();
+    Ok(())
+}
+
+fn load_non_conversation_folder_rooms_on(conn: &Connection) -> DomainResult<Vec<RoomSummary>> {
+    let folder_map = load_room_folder_memberships_map_on(conn)?;
+    let presence_map = load_actor_presence_map_on(conn)?;
+    let actor_names = load_actor_display_names_map_on(conn)?;
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT DISTINCT r.summary_json, d.draft_json
+            FROM rooms r
+            INNER JOIN chat_folder_members m ON m.room_id = r.id
+            INNER JOIN chat_folders f ON f.id = m.folder_id
+            LEFT JOIN drafts d ON d.room_id = r.id
+            WHERE r.kind NOT IN ('direct', 'group')
+              AND r.is_archived = 0
+              AND f.tombstone = 0
+              AND (m.pending_op IS NULL OR m.pending_op != 'remove')
+            "#,
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(sql_err)?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (summary_json, draft_json) = item.map_err(sql_err)?;
+        let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
+        hydrate_room_row_on(
+            conn,
+            &mut room,
+            draft_json,
+            &folder_map,
+            &presence_map,
+            &actor_names,
+        )?;
+        out.push(room);
+    }
+    Ok(out)
+}
+
 fn list_conversations_on(
     conn: &Connection,
     filter: &ChatFilter,
     include_archived: bool,
 ) -> DomainResult<Vec<RoomSummary>> {
-    let mut stmt = conn
-        .prepare(
-            r#"
-            SELECT r.summary_json, d.draft_json
-            FROM rooms r
-            LEFT JOIN drafts d ON d.room_id = r.id
-            WHERE r.kind IN ('direct', 'group')
-              AND (?1 = 1 OR r.is_archived = 0)
-            ORDER BY r.is_pinned DESC, COALESCE(r.last_message_ts_ms, 0) DESC
-            "#,
-        )
-        .map_err(sql_err)?;
+    let custom_folder_id: Option<&ChatFolderId> = match filter {
+        ChatFilter::Folder { id } if !id.is_builtin() => Some(id),
+        _ => None,
+    };
 
-    let rows = stmt
-        .query_map(params![include_archived as i64], |row| {
-            let summary_json: String = row.get(0)?;
-            let draft_json: Option<String> = row.get(1)?;
-            Ok((summary_json, draft_json))
-        })
-        .map_err(sql_err)?;
+    let folder_map = load_room_folder_memberships_map_on(conn)?;
+    let presence_map = load_actor_presence_map_on(conn)?;
+    let actor_names = load_actor_display_names_map_on(conn)?;
 
+    let sql = if custom_folder_id.is_some() {
+        // Custom folders lift the `direct`/`group` restriction so Space rooms can be pinned into
+        // a personal folder cleanly (Alkemio Clarity §6.8).
+        r#"
+        SELECT r.summary_json, d.draft_json
+        FROM rooms r
+        INNER JOIN chat_folder_members m ON m.room_id = r.id
+        INNER JOIN chat_folders f ON f.id = m.folder_id
+        LEFT JOIN drafts d ON d.room_id = r.id
+        WHERE m.folder_id = ?2
+          AND f.tombstone = 0
+          AND (m.pending_op IS NULL OR m.pending_op != 'remove')
+          AND (?1 = 1 OR r.is_archived = 0)
+        ORDER BY r.is_pinned DESC, COALESCE(r.last_message_ts_ms, 0) DESC
+        "#
+    } else {
+        r#"
+        SELECT r.summary_json, d.draft_json
+        FROM rooms r
+        LEFT JOIN drafts d ON d.room_id = r.id
+        WHERE r.kind IN ('direct', 'group')
+          AND (?1 = 1 OR r.is_archived = 0)
+        ORDER BY r.is_pinned DESC, COALESCE(r.last_message_ts_ms, 0) DESC
+        "#
+    };
+
+    let mut stmt = conn.prepare(sql).map_err(sql_err)?;
     let mut rooms = Vec::new();
-    for item in rows {
-        let (summary_json, draft_json) = item.map_err(sql_err)?;
+    let collect_row = |row: &rusqlite::Row<'_>| {
+        let summary_json: String = row.get(0)?;
+        let draft_json: Option<String> = row.get(1)?;
+        Ok((summary_json, draft_json))
+    };
+
+    let raw_rows: Vec<(String, Option<String>)> = if let Some(fid) = custom_folder_id {
+        stmt.query_map(params![include_archived as i64, fid.0], collect_row)
+            .map_err(sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_err)?
+    } else {
+        stmt.query_map(params![include_archived as i64], collect_row)
+            .map_err(sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_err)?
+    };
+
+    for (summary_json, draft_json) in raw_rows {
         let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
-        if room.avatar_monogram.is_empty() {
-            room.avatar_monogram = match room.kind {
-                RoomKind::Group => compute_group_avatar_monogram(&[], &room.title),
-                _ => compute_avatar_monogram(&room.title),
-            };
-            room.avatar_color_index = compute_avatar_color_index(&room.id.0.to_string());
-        }
-        if let Some(dj) = draft_json {
-            let draft: Draft = serde_json::from_str(&dj).map_err(ser_err)?;
-            room.draft_text = Some(draft.text);
-        }
-        apply_direct_peer_kind_on(conn, &mut room)?;
+        hydrate_room_row_on(
+            conn,
+            &mut room,
+            draft_json,
+            &folder_map,
+            &presence_map,
+            &actor_names,
+        )?;
         let keep = match filter {
             ChatFilter::All => true,
             ChatFilter::Unread => {
@@ -6799,7 +7808,15 @@ fn list_conversations_on(
             }
             ChatFilter::Direct => room.kind == RoomKind::Direct,
             ChatFilter::Groups => room.kind == RoomKind::Group,
-            ChatFilter::CustomFolder { .. } => true,
+            ChatFilter::Folder { id } => match id.0.as_str() {
+                BUILTIN_FOLDER_ALL => true,
+                BUILTIN_FOLDER_UNREAD => {
+                    room.unread_count > 0 || room.highlight_count > 0 || room.is_marked_unread
+                }
+                BUILTIN_FOLDER_PEOPLE => room.kind == RoomKind::Direct,
+                BUILTIN_FOLDER_GROUPS => room.kind == RoomKind::Group,
+                _ => room.folder_ids.contains(id),
+            },
         };
         if keep {
             rooms.push(room);
@@ -7723,7 +8740,7 @@ fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> 
     )
     .map_err(sql_err)?;
     tx.execute(
-        "DELETE FROM room_reaction_sender_revs WHERE room_id = ?1",
+        "UPDATE room_reaction_sender_revs SET sender_rev = sender_rev + 1 WHERE room_id = ?1",
         params![room_key],
     )
     .map_err(sql_err)?;
@@ -9080,6 +10097,7 @@ mod tests {
             last_message_preview: None,
             last_message_ts_ms: Some(ts),
             typing_actors: vec![],
+            typing_names: vec![],
             is_pinned: pinned,
             is_muted: false,
             is_archived: false,
@@ -9095,6 +10113,7 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
+            folder_ids: vec![],
             context: None,
             capabilities: RoomCapabilities::default(),
         }
@@ -9545,6 +10564,7 @@ mod tests {
                 last_message_preview: None,
                 last_message_ts_ms: None,
                 typing_actors: vec![],
+                typing_names: vec![],
                 is_pinned: false,
                 is_muted: false,
                 is_archived: false,
@@ -9560,6 +10580,7 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
+                folder_ids: vec![],
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -14680,6 +15701,159 @@ mod tests {
                 )
                 .unwrap(),
             "delayed /relations snapshot from previous membership_gen must be rejected after rejoin"
+        );
+    }
+
+    #[test]
+    fn chat_folders_filter_summaries_pending_fence_tombstones_presence_and_sender_rev_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+
+        let peer_a = ActorId(Uuid::new_v4());
+        let dm_id = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let space_room_id = Uuid::new_v4();
+
+        let mut dm = sample_room(dm_id, RoomKind::Direct, false, 3_000, 2);
+        dm.direct_peer_id = Some(peer_a);
+        dm.typing_actors = vec![peer_a];
+        dm.highlight_count = 1;
+
+        let mut group = sample_room(group_id, RoomKind::Group, false, 2_000, 4);
+        group.is_muted = true;
+
+        let space_room = sample_room(space_room_id, RoomKind::Updates, false, 1_000, 1);
+
+        store.upsert_room(&dm).unwrap();
+        store.upsert_room(&group).unwrap();
+        store.upsert_room(&space_room).unwrap();
+
+        // Presence + typing_names hydration
+        store
+            .upsert_actor_profiles(&[ObservedActorProfile {
+                actor_id: peer_a,
+                display_name: Some("Maya Lin".into()),
+                avatar_mxc: None,
+            }])
+            .unwrap();
+        store
+            .upsert_actor_presence(&[(peer_a, PresenceState::Online)])
+            .unwrap();
+
+        let all_chats = store.list_conversations(&ChatFilter::All, false).unwrap();
+        assert_eq!(all_chats.len(), 2, "Updates room excluded from default All");
+        let hydrated_dm = all_chats.iter().find(|r| r.id == RoomId(dm_id)).unwrap();
+        assert_eq!(hydrated_dm.peer_presence, Some(PresenceState::Online));
+        assert_eq!(hydrated_dm.typing_names, vec!["Maya Lin".to_string()]);
+
+        // Badge summary excludes muted group and non-conversation Updates room.
+        assert_eq!(
+            store.badge_summary().unwrap(),
+            BadgeSummary {
+                unread_chats: 1,
+                unread_messages: 2,
+                mentions: 1,
+            }
+        );
+
+        // Create custom folder including DM, muted Group, AND Space Updates room!
+        let folder_id = ChatFolderId("clients".into());
+        let folder = store
+            .create_chat_folder(
+                folder_id.clone(),
+                "Clients".into(),
+                Some("💼".into()),
+                &[RoomId(dm_id), RoomId(group_id), RoomId(space_room_id)],
+            )
+            .unwrap();
+        assert_eq!(folder.title.as_deref(), Some("Clients"));
+
+        // Pending 'add' survives a Sliding Sync tick that has not yet echoed the tag back!
+        store
+            .sync_rooms(&[dm.clone(), group.clone(), space_room.clone()])
+            .unwrap();
+        let in_clients = store
+            .list_conversations(
+                &ChatFilter::Folder {
+                    id: folder_id.clone(),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            in_clients.len(),
+            3,
+            "pending 'add' must survive sync_rooms AND Space room must be included in custom folder"
+        );
+
+        // Folder summaries compute unmuted vs muted counts accurately.
+        let summaries = store.list_chat_folders().unwrap();
+        let clients_summary = summaries
+            .iter()
+            .find(|s| s.folder.id == folder_id)
+            .expect("Clients folder summary");
+        assert_eq!(clients_summary.chat_count, 3);
+        assert_eq!(clients_summary.unread_chat_count, 2); // dm + space_room
+        assert_eq!(clients_summary.muted_unread_chat_count, 1); // muted group
+        assert_eq!(clients_summary.mention_count, 1);
+
+        // Pending 'remove' prevents sync_rooms with stale tag from resurrecting membership.
+        let prev = store
+            .begin_chat_folder_membership(&folder_id, RoomId(dm_id), false)
+            .unwrap();
+        assert!(prev);
+        let mut dm_with_stale_tag = dm.clone();
+        dm_with_stale_tag.folder_ids = vec![folder_id.clone()];
+        store
+            .sync_rooms(&[dm_with_stale_tag.clone(), group.clone(), space_room.clone()])
+            .unwrap();
+        let after_pending_remove = store
+            .list_conversations(
+                &ChatFilter::Folder {
+                    id: folder_id.clone(),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!after_pending_remove.iter().any(|r| r.id == RoomId(dm_id)));
+
+        // Deleting a folder tombstones it so stale server room tags NEVER resurrect it.
+        let removed_members = store.delete_chat_folder(&folder_id).unwrap();
+        assert!(!removed_members.is_empty());
+        store
+            .sync_rooms(&[dm_with_stale_tag, group.clone(), space_room.clone()])
+            .unwrap();
+        let summaries_after_delete = store.list_chat_folders().unwrap();
+        assert!(
+            !summaries_after_delete
+                .iter()
+                .any(|s| s.folder.id == folder_id)
+        );
+
+        // Sender rev monotonicity across clear_room_sync_state (zero ABA reset to 0).
+        let msg_id = MessageId(Uuid::new_v4());
+        store
+            .record_observed_reactions(&[ObservedReactionSender {
+                room_id: RoomId(dm_id),
+                reaction_event_id: MessageId(Uuid::new_v4()),
+                target_event_id: msg_id,
+                emoji_key: "👍".into(),
+                sender_id: peer_a,
+                timestamp_ms: 100,
+            }])
+            .unwrap();
+        let fence_before = store
+            .snapshot_reaction_sender_fence(RoomId(dm_id), msg_id)
+            .unwrap()
+            .unwrap();
+        store.clear_room_sync_state(RoomId(dm_id)).unwrap();
+        let fence_after = store
+            .snapshot_reaction_sender_fence(RoomId(dm_id), msg_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            fence_after.1 > fence_before.1,
+            "clear_room_sync_state must monotonically bump sender_rev instead of resetting to 0"
         );
     }
 }

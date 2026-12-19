@@ -1981,3 +1981,92 @@ async fn get_direct_rooms_reads_m_direct_account_data_and_treats_404_as_empty() 
         assert_eq!(req.auth.as_deref(), Some("Bearer tok-direct"));
     }
 }
+
+#[tokio::test]
+async fn custom_folder_tags_and_chat_folders_account_data_contracts() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let room = RoomId(Uuid::new_v4());
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if ((req.method == "PUT" || req.method == "DELETE")
+            && req.path.contains("/tags/u.alkemio.folder.clients"))
+            || (req.method == "PUT" && req.path.ends_with("/account_data/io.alkemio.chat_folders"))
+        {
+            (200, "application/json", b"{}".to_vec())
+        } else if req.method == "GET" && req.path.ends_with("/account_data/io.alkemio.chat_folders") {
+            (
+                200,
+                "application/json",
+                br#"{"version":1,"folders":[{"id":"clients","kind":"custom","title":"Clients","position":4}]}"#.to_vec(),
+            )
+        } else {
+            (404, "application/json", br#"{"errcode":"M_NOT_FOUND","error":"not found"}"#.to_vec())
+        }
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-folders".into())),
+    );
+    let ops = alkemio_matrix::rooms::RoomOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: me,
+    };
+
+    ops.set_room_tag(room, "u.alkemio.folder.clients", Some(0.5))
+        .await
+        .unwrap();
+    ops.delete_room_tag(room, "u.alkemio.folder.clients")
+        .await
+        .unwrap();
+    ops.put_user_account_data(
+        "io.alkemio.chat_folders",
+        &json!({"version": 1, "folders": [{"id": "clients", "kind": "custom", "title": "Clients", "position": 4}]}),
+    )
+    .await
+    .unwrap();
+    let fetched = ops
+        .get_user_account_data("io.alkemio.chat_folders")
+        .await
+        .unwrap()
+        .expect("chat folders doc");
+    assert_eq!(fetched["version"], 1);
+    assert!(
+        ops.get_user_account_data("io.alkemio.nonexistent")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    assert_eq!(reqs[0].method, "PUT");
+    assert!(reqs[0].path.ends_with("/tags/u.alkemio.folder.clients"));
+    assert_eq!(reqs[0].auth.as_deref(), Some("Bearer tok-folders"));
+    let tag_body: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(tag_body, json!({"order": 0.5}));
+
+    assert_eq!(reqs[1].method, "DELETE");
+    assert!(reqs[1].path.ends_with("/tags/u.alkemio.folder.clients"));
+    assert_eq!(reqs[1].auth.as_deref(), Some("Bearer tok-folders"));
+
+    assert_eq!(reqs[2].method, "PUT");
+    assert!(
+        reqs[2]
+            .path
+            .ends_with("/account_data/io.alkemio.chat_folders")
+    );
+    assert_eq!(reqs[2].auth.as_deref(), Some("Bearer tok-folders"));
+
+    assert_eq!(reqs[3].method, "GET");
+    assert!(
+        reqs[3]
+            .path
+            .ends_with("/account_data/io.alkemio.chat_folders")
+    );
+    assert_eq!(reqs[3].auth.as_deref(), Some("Bearer tok-folders"));
+}

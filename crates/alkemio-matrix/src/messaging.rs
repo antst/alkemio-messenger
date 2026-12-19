@@ -504,6 +504,7 @@ impl<'a> MessagingOps<'a> {
                     .and_then(|c| c.get("m.relates_to"))
                     .and_then(|r| r.get("key"))
                     .and_then(Value::as_str)
+                    .map(str::trim)
                     .filter(|k| !k.is_empty())
                 else {
                     continue;

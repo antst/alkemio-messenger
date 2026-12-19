@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::RoomId;
+use crate::{ChatFolderId, RoomId};
 
 /// Multi-level Alkemio container types projected above rooms.
 /// Present in the domain model from Day 1 so UI navigation trees and breadcrumbs
@@ -52,7 +52,7 @@ pub enum ChatFilter {
     Unread,
     Direct,
     Groups,
-    CustomFolder { tag: String, title: String },
+    Folder { id: ChatFolderId },
 }
 
 /// Top-level navigation rail / tab-bar sections.

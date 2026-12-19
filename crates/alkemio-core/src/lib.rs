@@ -12,15 +12,17 @@ use alkemio_auth::{
     TokenProvider,
 };
 use alkemio_domain::{
-    ActorId, ActorKind, ActorProfile, AgentKind, AuthSession, ChatFilter, DeviceId, DomainError,
-    DomainResult, Draft, HierarchyNode, HierarchyScope, IncomingCall, LiveKitJoinCredentials,
+    ActorId, ActorKind, ActorProfile, AgentKind, AuthSession, BadgeSummary, ChatFilter, ChatFolder,
+    ChatFolderId, ChatFolderSummary, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
+    HierarchyScope, IncomingCall, LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE,
     MatrixIdCodec, MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions,
     MessageBody, MessageContent, MessageId, ObservedActorProfile, ObservedReactionSender,
     OutboxItem, OutboxPayload, OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo,
-    PushTransport, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
-    SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage, UpdateActorProfileInput,
-    UrlPreview, UserDirectoryEntry, ViewerProfile, compute_avatar_color_index,
-    compute_avatar_monogram, format_message_markdown, format_message_markdown_with_mention_ranges,
+    PushTransport, QuickSwitcherItem, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole,
+    RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
+    UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
+    compute_avatar_color_index, compute_avatar_monogram, format_message_markdown,
+    format_message_markdown_with_mention_ranges, rank_quick_switcher_items,
 };
 
 mod url_preview;
@@ -29,6 +31,7 @@ use alkemio_matrix::{MatrixAdapter, SendMediaRequest, fetch_whoami};
 use alkemio_store::{
     EditRefreshCommitOutcome, FullyReadRecheckCommitOutcome, LocalEditOutcome, LocalStore,
     OutboxDraftClear, PendingEditRefresh, ReceiptTargetLookup, ReconcileCommitOutcome,
+    StoredFolderDefinition,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
@@ -58,6 +61,7 @@ pub enum CoreEvent {
     },
     SyncStatusChanged(SyncStatus),
     RoomsUpdated(Vec<RoomSummary>),
+    ChatFoldersChanged,
     TimelineUpdated {
         room_id: RoomId,
     },
@@ -3822,6 +3826,231 @@ impl MessengerEngine {
             .list_conversations(filter, include_archived)
     }
 
+    pub fn badge_summary(&self) -> DomainResult<BadgeSummary> {
+        self.require_store()?.badge_summary()
+    }
+
+    pub fn list_chat_folders(&self) -> DomainResult<Vec<ChatFolderSummary>> {
+        self.require_store()?.list_chat_folders()
+    }
+
+    pub fn quick_switcher_search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> DomainResult<Vec<QuickSwitcherItem>> {
+        let store = self.require_store()?;
+        let rooms = store.list_conversations(&ChatFilter::All, true)?;
+        let folders = store.list_chat_folders()?;
+        Ok(rank_quick_switcher_items(query, &rooms, &folders, limit))
+    }
+
+    pub async fn create_chat_folder(
+        &self,
+        title: String,
+        icon_emoji: Option<String>,
+        room_ids: Vec<RoomId>,
+    ) -> DomainResult<ChatFolder> {
+        let rt = self.require_runtime().await?;
+        let raw_id = format!("f_{}", Uuid::new_v4().simple());
+        let folder_id = ChatFolderId(raw_id);
+        let folder =
+            rt.store
+                .create_chat_folder(folder_id.clone(), title, icon_emoji, &room_ids)?;
+
+        self.emit_rooms_and_folders_for_runtime(&rt).await;
+
+        let mut first_err: Option<DomainError> = None;
+        for room_id in room_ids {
+            match rt
+                .matrix
+                .set_room_folder_tag(room_id, &folder_id, true)
+                .await
+            {
+                Ok(()) => {
+                    let _ = rt
+                        .store
+                        .finish_chat_folder_membership(&folder_id, room_id, true, true, false);
+                }
+                Err(err) => {
+                    let _ = rt
+                        .store
+                        .finish_chat_folder_membership(&folder_id, room_id, true, false, false);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        self.push_chat_folders_to_server_best_effort(&rt).await;
+        self.emit_rooms_and_folders_for_runtime(&rt).await;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(folder)
+    }
+
+    pub async fn update_chat_folder(
+        &self,
+        folder_id: ChatFolderId,
+        title: Option<String>,
+        icon_emoji: Option<Option<String>>,
+        is_hidden: Option<bool>,
+        shows_unread_count: Option<bool>,
+    ) -> DomainResult<ChatFolder> {
+        let rt = self.require_runtime().await?;
+        let updated = rt.store.update_chat_folder(
+            &folder_id,
+            title,
+            icon_emoji,
+            is_hidden,
+            shows_unread_count,
+        )?;
+        self.push_chat_folders_to_server_best_effort(&rt).await;
+        self.emit_rooms_and_folders_for_runtime(&rt).await;
+        Ok(updated)
+    }
+
+    pub async fn delete_chat_folder(&self, folder_id: ChatFolderId) -> DomainResult<()> {
+        let rt = self.require_runtime().await?;
+        let former_rooms = rt.store.delete_chat_folder(&folder_id)?;
+        self.emit_rooms_and_folders_for_runtime(&rt).await;
+
+        for room_id in former_rooms {
+            if let Err(err) = rt
+                .matrix
+                .set_room_folder_tag(room_id, &folder_id, false)
+                .await
+            {
+                debug!(
+                    ?room_id,
+                    folder = %folder_id.0,
+                    ?err,
+                    "best-effort cleanup of deleted folder room tag failed"
+                );
+            }
+        }
+        self.push_chat_folders_to_server_best_effort(&rt).await;
+        self.emit_rooms_and_folders_for_runtime(&rt).await;
+        Ok(())
+    }
+
+    pub async fn reorder_chat_folders(&self, ordered_ids: Vec<ChatFolderId>) -> DomainResult<()> {
+        let rt = self.require_runtime().await?;
+        rt.store.reorder_chat_folders(&ordered_ids)?;
+        self.push_chat_folders_to_server_best_effort(&rt).await;
+        self.emit_rooms_and_folders_for_runtime(&rt).await;
+        Ok(())
+    }
+
+    pub async fn set_chat_folder_membership(
+        &self,
+        folder_id: ChatFolderId,
+        room_id: RoomId,
+        is_member: bool,
+    ) -> DomainResult<()> {
+        let rt = self.require_runtime().await?;
+        let previous = rt
+            .store
+            .begin_chat_folder_membership(&folder_id, room_id, is_member)?;
+        self.emit_rooms_and_folders_for_runtime(&rt).await;
+
+        match rt
+            .matrix
+            .set_room_folder_tag(room_id, &folder_id, is_member)
+            .await
+        {
+            Ok(()) => {
+                rt.store.finish_chat_folder_membership(
+                    &folder_id, room_id, is_member, true, previous,
+                )?;
+                self.emit_rooms_and_folders_for_runtime(&rt).await;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = rt
+                    .store
+                    .finish_chat_folder_membership(&folder_id, room_id, is_member, false, previous);
+                self.emit_rooms_and_folders_for_runtime(&rt).await;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn mark_folder_read(&self, folder_id: ChatFolderId) -> DomainResult<u32> {
+        let rooms = self.cached_conversations(&ChatFilter::Folder { id: folder_id }, false)?;
+        let mut marked = 0u32;
+        for room in rooms {
+            if (room.unread_count > 0 || room.is_marked_unread)
+                && self.mark_room_as_read(room.id).await?
+            {
+                marked = marked.saturating_add(1);
+            }
+        }
+        Ok(marked)
+    }
+
+    /// Best-effort sync of cross-device folder definitions (`io.alkemio.chat_folders`,
+    /// tracked by `alkem-io/server-go#348`). Silently tolerates HTTP 404 before server support
+    /// deploys while keeping local definitions and room tags fully functional.
+    pub async fn sync_chat_folders_from_server(&self) -> DomainResult<bool> {
+        let rt = self.require_runtime().await?;
+        let Some(doc) = rt
+            .matrix
+            .get_user_account_data(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Some(raw_folders) = doc.get("folders") else {
+            return Ok(false);
+        };
+        let defs: Vec<StoredFolderDefinition> =
+            serde_json::from_value(raw_folders.clone()).unwrap_or_default();
+        if defs.is_empty() {
+            return Ok(false);
+        }
+        let changed = rt.store.import_chat_folder_definitions(&defs)?;
+        if changed {
+            self.emit_rooms_and_folders_for_runtime(&rt).await;
+        }
+        Ok(changed)
+    }
+
+    async fn push_chat_folders_to_server_best_effort(&self, rt: &Arc<ActiveRuntime>) {
+        let Ok(defs) = rt.store.export_chat_folder_definitions() else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "version": 1,
+            "folders": defs,
+        });
+        if let Err(err) = rt
+            .matrix
+            .put_user_account_data(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, &payload)
+            .await
+        {
+            debug!(
+                ?err,
+                "best-effort io.alkemio.chat_folders account_data write skipped (awaits server-go#348)"
+            );
+        }
+    }
+
+    async fn emit_rooms_and_folders_for_runtime(&self, rt: &Arc<ActiveRuntime>) {
+        if self.ensure_same_runtime(rt).await.is_err() {
+            return;
+        }
+        if let Ok((epoch, rooms)) = rt.store.list_conversations_fenced(&ChatFilter::All, true) {
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, epoch, rooms);
+        }
+        let _ = self
+            .events
+            .send_for_session(rt.session_epoch, CoreEvent::ChatFoldersChanged);
+    }
+
     pub fn cached_timeline(
         &self,
         room_id: RoomId,
@@ -6098,6 +6327,9 @@ impl MessengerEngine {
                 avatar_mxc: m.avatar_mxc.clone(),
             })
             .collect();
+        let presences: Vec<(ActorId, PresenceState)> =
+            members.iter().map(|m| (m.actor_id, m.presence)).collect();
+        let _ = rt.store.upsert_actor_presence(&presences);
         if rt.store.upsert_actor_profiles(&observed).unwrap_or(false)
             && self.ensure_same_runtime(&rt).await.is_ok()
         {
@@ -10572,6 +10804,7 @@ mod tests {
                 last_message_preview: Some("hi".into()),
                 last_message_ts_ms: Some(1000),
                 typing_actors: vec![],
+                typing_names: Vec::new(),
                 is_pinned: false,
                 is_muted: false,
                 is_archived: false,
@@ -10587,6 +10820,7 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
+                folder_ids: Vec::new(),
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -10805,6 +11039,7 @@ mod tests {
             last_message_preview: None,
             last_message_ts_ms: None,
             typing_actors: vec![],
+            typing_names: Vec::new(),
             is_pinned: false,
             is_muted: false,
             is_archived: false,
@@ -10820,6 +11055,7 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
+            folder_ids: Vec::new(),
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -10887,6 +11123,7 @@ mod tests {
             last_message_preview: None,
             last_message_ts_ms: None,
             typing_actors: vec![],
+            typing_names: Vec::new(),
             is_pinned: false,
             is_muted: false,
             is_archived: false,
@@ -10913,6 +11150,7 @@ mod tests {
                     call_id: "call-1".into(),
                 },
             ],
+            folder_ids: Vec::new(),
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -11081,6 +11319,7 @@ mod tests {
                 last_message_preview: None,
                 last_message_ts_ms: None,
                 typing_actors: vec![],
+                typing_names: Vec::new(),
                 is_pinned: false,
                 is_muted: false,
                 is_archived: false,
@@ -11096,6 +11335,7 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
+                folder_ids: Vec::new(),
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -11340,6 +11580,7 @@ mod tests {
             last_message_preview: None,
             last_message_ts_ms: ts,
             typing_actors: vec![],
+            typing_names: Vec::new(),
             is_pinned: false,
             is_muted: false,
             is_archived: false,
@@ -11355,6 +11596,7 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
+            folder_ids: Vec::new(),
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -11664,6 +11906,7 @@ mod tests {
                 last_message_preview: Some("hello".into()),
                 last_message_ts_ms: Some(1_000),
                 typing_actors: vec![],
+                typing_names: Vec::new(),
                 is_pinned: false,
                 is_muted: false,
                 is_archived: false,
@@ -11679,6 +11922,7 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
+                folder_ids: Vec::new(),
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             };
@@ -12042,6 +12286,7 @@ mod tests {
             last_message_preview: preview.map(str::to_string),
             last_message_ts_ms: preview.map(|_| 1_000),
             typing_actors: vec![],
+            typing_names: Vec::new(),
             is_pinned: false,
             is_muted: false,
             is_archived: false,
@@ -12057,6 +12302,7 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
+            folder_ids: Vec::new(),
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -12885,6 +13131,7 @@ mod tests {
             last_message_preview: None,
             last_message_ts_ms: Some(1_000),
             typing_actors: vec![],
+            typing_names: Vec::new(),
             is_pinned: false,
             is_muted: false,
             is_archived: false,
@@ -12900,6 +13147,7 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
+            folder_ids: Vec::new(),
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -13202,6 +13450,7 @@ mod tests {
             last_message_preview: None,
             last_message_ts_ms: Some(1_000),
             typing_actors: vec![],
+            typing_names: Vec::new(),
             is_pinned: false,
             is_muted: false,
             is_archived: false,
@@ -13217,6 +13466,7 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
+            folder_ids: Vec::new(),
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -13497,6 +13747,7 @@ mod tests {
                 last_message_preview: None,
                 last_message_ts_ms: Some(1_000),
                 typing_actors: vec![],
+                typing_names: Vec::new(),
                 is_pinned: false,
                 is_muted: false,
                 is_archived: false,
@@ -13512,6 +13763,7 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
+                folder_ids: Vec::new(),
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -13833,6 +14085,7 @@ mod tests {
             last_message_preview: None,
             last_message_ts_ms: Some(1_000),
             typing_actors: vec![],
+            typing_names: Vec::new(),
             is_pinned: false,
             is_muted: false,
             is_archived: archived,
@@ -13848,6 +14101,7 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
+            folder_ids: Vec::new(),
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };

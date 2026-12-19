@@ -1281,6 +1281,20 @@ impl MatrixAdapter {
         let (active_call_id, active_call_participants, active_call_memberships) =
             self.extract_active_call_state(room).await;
 
+        let mut folder_ids: Vec<alkemio_domain::ChatFolderId> = room
+            .tags()
+            .await
+            .ok()
+            .flatten()
+            .map(|tags| {
+                tags.keys()
+                    .filter_map(|tag| alkemio_domain::folder_id_from_tag(tag.as_ref()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        folder_ids.sort();
+        folder_ids.dedup();
+
         Some((
             RoomSummary {
                 id,
@@ -1297,6 +1311,7 @@ impl MatrixAdapter {
                 last_message_preview: preview.map(|p| p.preview),
                 last_message_ts_ms,
                 typing_actors,
+                typing_names: Vec::new(),
                 is_pinned: room.is_favourite(),
                 is_muted: false,
                 is_archived: room.is_low_priority(),
@@ -1312,6 +1327,7 @@ impl MatrixAdapter {
                 active_call_id,
                 active_call_participants,
                 active_call_memberships,
+                folder_ids,
                 context: None,
                 capabilities,
             },
@@ -1777,6 +1793,39 @@ impl MatrixAdapter {
         } else {
             self.rooms().delete_room_tag(room_id, "m.lowpriority").await
         }
+    }
+
+    pub async fn set_room_folder_tag(
+        &self,
+        room_id: RoomId,
+        folder_id: &alkemio_domain::ChatFolderId,
+        is_member: bool,
+    ) -> DomainResult<()> {
+        let tag = alkemio_domain::folder_tag_for_id(folder_id).ok_or_else(|| {
+            DomainError::InvalidId(format!("invalid custom folder id: {}", folder_id.0))
+        })?;
+        if is_member {
+            self.rooms().set_room_tag(room_id, &tag, Some(0.5)).await
+        } else {
+            self.rooms().delete_room_tag(room_id, &tag).await
+        }
+    }
+
+    pub async fn get_user_account_data(
+        &self,
+        event_type: &str,
+    ) -> DomainResult<Option<serde_json::Value>> {
+        self.rooms().get_user_account_data(event_type).await
+    }
+
+    pub async fn put_user_account_data(
+        &self,
+        event_type: &str,
+        content: &serde_json::Value,
+    ) -> DomainResult<()> {
+        self.rooms()
+            .put_user_account_data(event_type, content)
+            .await
     }
 
     pub async fn upload_media(

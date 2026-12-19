@@ -1,5 +1,6 @@
 pub mod avatar;
 pub mod error;
+pub mod folders;
 pub mod formatting;
 pub mod hierarchy;
 pub mod ids;
@@ -15,6 +16,14 @@ pub use avatar::{
     compute_group_avatar_monogram,
 };
 pub use error::{DomainError, DomainResult};
+pub use folders::{
+    BUILTIN_FOLDER_ALL, BUILTIN_FOLDER_GROUPS, BUILTIN_FOLDER_PEOPLE, BUILTIN_FOLDER_UNREAD,
+    BadgeSummary, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary,
+    MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, MATRIX_FOLDER_TAG_PREFIX, MediaKind, QuickSwitcherItem,
+    QuickSwitcherKind, TIMELINE_GROUPING_WINDOW_MS, TimelinePresentation, compute_badge_summary,
+    compute_timeline_presentation, folder_id_from_tag, folder_tag_for_id,
+    rank_quick_switcher_items,
+};
 pub use formatting::{
     InlineSpan, MentionRangeTarget, RichBlock, check_markdown_link_ranges,
     check_markdown_prose_ranges, format_message_markdown,

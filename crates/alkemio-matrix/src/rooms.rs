@@ -445,6 +445,38 @@ impl<'a> RoomOps<'a> {
         Ok(())
     }
 
+    /// Reads a user-level Matrix account data document (`GET /_matrix/client/v3/user/{userId}/account_data/{eventType}`).
+    /// Returns `Ok(None)` cleanly on HTTP 404 (not set or not yet supported by server).
+    pub async fn get_user_account_data(&self, event_type: &str) -> DomainResult<Option<Value>> {
+        let user = self.codec.format_user(self.my_actor_id);
+        let path = format!(
+            "/_matrix/client/v3/user/{}/account_data/{}",
+            encode_seg(&user),
+            encode_seg(event_type)
+        );
+        match self.http.get_json::<Value>(&path).await {
+            Ok(v) => Ok(Some(v)),
+            Err(DomainError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Writes a user-level Matrix account data document (`PUT /_matrix/client/v3/user/{userId}/account_data/{eventType}`).
+    pub async fn put_user_account_data(
+        &self,
+        event_type: &str,
+        content: &Value,
+    ) -> DomainResult<()> {
+        let user = self.codec.format_user(self.my_actor_id);
+        let path = format!(
+            "/_matrix/client/v3/user/{}/account_data/{}",
+            encode_seg(&user),
+            encode_seg(event_type)
+        );
+        let _: Value = self.http.put_json(&path, content).await?;
+        Ok(())
+    }
+
     /// Reads the server-issued Matrix profile (`GET /_matrix/client/v3/profile/{userId}`),
     /// returning `(displayname, avatar_url)` where `avatar_url` carries `server-go`'s exact
     /// Matrix media locator ID (`mxc://<server_name>/<avatar_locator_id>`).

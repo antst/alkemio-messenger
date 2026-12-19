@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ActorId, MessageId, RoomContext, RoomId};
+use crate::{ActorId, ChatFolderId, MessageId, RoomContext, RoomId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoomKind {
@@ -70,6 +70,10 @@ pub struct RoomSummary {
     pub last_message_preview: Option<String>,
     pub last_message_ts_ms: Option<i64>,
     pub typing_actors: Vec<ActorId>,
+    /// Resolved display names for `typing_actors` hydrated from `actor_profiles` so UI shells
+    /// render `"Maya is typing…"` without per-shell actor lookups.
+    #[serde(default)]
+    pub typing_names: Vec<String>,
     pub is_pinned: bool,
     pub is_muted: bool,
     pub is_archived: bool,
@@ -114,6 +118,10 @@ pub struct RoomSummary {
     /// `actor_id`, state `event_id`, and `call_id` together for strict incoming-ring validation.
     #[serde(default)]
     pub active_call_memberships: Vec<ActiveCallMembership>,
+    /// Custom chat folder IDs this room currently belongs to (`u.alkemio.folder.<id>` tags +
+    /// local pending membership operations).
+    #[serde(default)]
+    pub folder_ids: Vec<ChatFolderId>,
     pub context: Option<RoomContext>,
     pub capabilities: RoomCapabilities,
 }

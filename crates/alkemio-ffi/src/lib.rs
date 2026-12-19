@@ -5,15 +5,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alkemio_auth::{OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
 use alkemio_domain::{
-    ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile, AgentKind, BreadcrumbItem,
-    ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode, HierarchyScope,
-    InlineSpan, LiveKitJoinCredentials, MediaVariant, MentionSpan, Mentions, MessageBody,
+    ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile, AgentKind, BadgeSummary,
+    BreadcrumbItem, ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary,
+    ContainerKind, DomainError, DomainResult, Draft, HierarchyNode, HierarchyScope, InlineSpan,
+    LiveKitJoinCredentials, MediaKind, MediaVariant, MentionSpan, Mentions, MessageBody,
     MessageContent, MessageId, OutboxItem, PresenceState, PreservedLinkSpan, PushTransport,
-    ReactionGroup, ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole,
-    RoomSummary, SearchHit, SendState, SyncStatus, TimelineItem, UpdateActorProfileInput,
-    UrlPreview, UserDirectoryEntry, check_markdown_link_ranges as domain_check_link_ranges,
-    check_markdown_prose_ranges as domain_check_prose_ranges, parse_message_blocks,
-    parse_message_blocks_for_edit as domain_parse_blocks_for_edit,
+    QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RichBlock, RoomId,
+    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchHit, SendState, SyncStatus,
+    TimelineItem, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry,
+    check_markdown_link_ranges as domain_check_link_ranges,
+    check_markdown_prose_ranges as domain_check_prose_ranges, compute_timeline_presentation,
+    parse_message_blocks, parse_message_blocks_for_edit as domain_parse_blocks_for_edit,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -178,6 +180,7 @@ pub enum FfiCoreEvent {
     RoomsUpdated {
         rooms: Vec<FfiRoomSummary>,
     },
+    ChatFoldersChanged,
     TimelineUpdated {
         room_id: String,
     },
@@ -225,7 +228,7 @@ pub enum FfiChatFilter {
     Unread,
     Direct,
     Groups,
-    CustomFolder { tag: String, title: String },
+    Folder { id: String },
 }
 
 impl From<FfiChatFilter> for ChatFilter {
@@ -235,7 +238,163 @@ impl From<FfiChatFilter> for ChatFilter {
             FfiChatFilter::Unread => Self::Unread,
             FfiChatFilter::Direct => Self::Direct,
             FfiChatFilter::Groups => Self::Groups,
-            FfiChatFilter::CustomFolder { tag, title } => Self::CustomFolder { tag, title },
+            FfiChatFilter::Folder { id } => Self::Folder {
+                id: ChatFolderId(id),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiChatFolderKind {
+    All,
+    Unread,
+    People,
+    Groups,
+    Custom,
+}
+
+impl From<ChatFolderKind> for FfiChatFolderKind {
+    fn from(k: ChatFolderKind) -> Self {
+        match k {
+            ChatFolderKind::All => Self::All,
+            ChatFolderKind::Unread => Self::Unread,
+            ChatFolderKind::People => Self::People,
+            ChatFolderKind::Groups => Self::Groups,
+            ChatFolderKind::Custom => Self::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiChatFolder {
+    pub id: String,
+    pub kind: FfiChatFolderKind,
+    pub title: Option<String>,
+    pub icon_emoji: Option<String>,
+    pub position: u32,
+    pub is_hidden: bool,
+    pub shows_unread_count: bool,
+}
+
+impl From<ChatFolder> for FfiChatFolder {
+    fn from(f: ChatFolder) -> Self {
+        Self {
+            id: f.id.0,
+            kind: f.kind.into(),
+            title: f.title,
+            icon_emoji: f.icon_emoji,
+            position: f.position,
+            is_hidden: f.is_hidden,
+            shows_unread_count: f.shows_unread_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiChatFolderSummary {
+    pub folder: FfiChatFolder,
+    pub chat_count: u32,
+    pub unread_chat_count: u32,
+    pub muted_unread_chat_count: u32,
+    pub mention_count: u32,
+}
+
+impl From<ChatFolderSummary> for FfiChatFolderSummary {
+    fn from(s: ChatFolderSummary) -> Self {
+        Self {
+            folder: s.folder.into(),
+            chat_count: s.chat_count,
+            unread_chat_count: s.unread_chat_count,
+            muted_unread_chat_count: s.muted_unread_chat_count,
+            mention_count: s.mention_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBadgeSummary {
+    pub unread_chats: u32,
+    pub unread_messages: u32,
+    pub mentions: u32,
+}
+
+impl From<BadgeSummary> for FfiBadgeSummary {
+    fn from(b: BadgeSummary) -> Self {
+        Self {
+            unread_chats: b.unread_chats,
+            unread_messages: b.unread_messages,
+            mentions: b.mentions,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMediaKind {
+    Image,
+    Video,
+    Audio,
+    VoiceNote,
+    File,
+}
+
+impl FfiMediaKind {
+    fn from_domain(kind: MediaKind) -> Option<Self> {
+        match kind {
+            MediaKind::None => None,
+            MediaKind::Image => Some(Self::Image),
+            MediaKind::Video => Some(Self::Video),
+            MediaKind::Audio => Some(Self::Audio),
+            MediaKind::VoiceNote => Some(Self::VoiceNote),
+            MediaKind::File => Some(Self::File),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiQuickSwitcherKind {
+    Chat,
+    Folder,
+}
+
+impl From<QuickSwitcherKind> for FfiQuickSwitcherKind {
+    fn from(k: QuickSwitcherKind) -> Self {
+        match k {
+            QuickSwitcherKind::Chat => Self::Chat,
+            QuickSwitcherKind::Folder => Self::Folder,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiQuickSwitcherItem {
+    pub kind: FfiQuickSwitcherKind,
+    pub id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub avatar_mxc: Option<String>,
+    pub avatar_monogram: String,
+    pub avatar_color_index: u8,
+    pub icon_emoji: Option<String>,
+    pub unread_count: u32,
+    pub is_muted: bool,
+    pub match_score: u32,
+}
+
+impl From<QuickSwitcherItem> for FfiQuickSwitcherItem {
+    fn from(i: QuickSwitcherItem) -> Self {
+        Self {
+            kind: i.kind.into(),
+            id: i.id,
+            title: i.title,
+            subtitle: i.subtitle,
+            avatar_mxc: i.avatar_mxc,
+            avatar_monogram: i.avatar_monogram,
+            avatar_color_index: i.avatar_color_index,
+            icon_emoji: i.icon_emoji,
+            unread_count: i.unread_count,
+            is_muted: i.is_muted,
+            match_score: i.match_score,
         }
     }
 }
@@ -738,6 +897,16 @@ pub struct FfiTimelineItem {
     pub media_mxc_uri: Option<String>,
     pub media_mime_type: Option<String>,
     pub media_filename: Option<String>,
+    #[uniffi(default = None)]
+    pub media_kind: Option<FfiMediaKind>,
+    #[uniffi(default = None)]
+    pub media_width: Option<u32>,
+    #[uniffi(default = None)]
+    pub media_height: Option<u32>,
+    #[uniffi(default = None)]
+    pub media_size_bytes: Option<u64>,
+    #[uniffi(default = None)]
+    pub media_duration_ms: Option<u64>,
     pub is_voice_note: bool,
     pub is_redacted: bool,
     pub is_edited: bool,
@@ -748,10 +917,29 @@ pub struct FfiTimelineItem {
     pub send_state: FfiSendState,
     pub local_echo_id: Option<String>,
     pub server_ts_observed: bool,
+    #[uniffi(default = false)]
+    pub is_grouped_with_previous: bool,
+    #[uniffi(default = false)]
+    pub starts_new_day_utc: bool,
 }
 
 impl From<TimelineItem> for FfiTimelineItem {
     fn from(t: TimelineItem) -> Self {
+        let media_kind = FfiMediaKind::from_domain(MediaKind::from_content(&t.content));
+        let (media_width, media_height, media_size_bytes, media_duration_ms) = match &t.content {
+            MessageContent::Image { media, .. }
+            | MessageContent::Video { media, .. }
+            | MessageContent::Audio { media, .. }
+            | MessageContent::File { media, .. } => (
+                media.width,
+                media.height,
+                media.size_bytes,
+                media.duration_ms,
+            ),
+            MessageContent::Text(_) | MessageContent::Call(_) | MessageContent::Redacted => {
+                (None, None, None, None)
+            }
+        };
         let (
             body_plain,
             body_html,
@@ -910,6 +1098,11 @@ impl From<TimelineItem> for FfiTimelineItem {
             media_mxc_uri,
             media_mime_type,
             media_filename,
+            media_kind,
+            media_width,
+            media_height,
+            media_size_bytes,
+            media_duration_ms,
             is_voice_note,
             is_redacted,
             is_edited: t.is_edited,
@@ -920,8 +1113,24 @@ impl From<TimelineItem> for FfiTimelineItem {
             send_state: t.send_state.into(),
             local_echo_id: t.local_echo_id.map(|id| id.0.to_string()),
             server_ts_observed: t.server_ts_observed,
+            is_grouped_with_previous: false,
+            starts_new_day_utc: false,
         }
     }
+}
+
+fn map_timeline_items_with_presentation(items: Vec<TimelineItem>) -> Vec<FfiTimelineItem> {
+    let presentations = compute_timeline_presentation(&items);
+    items
+        .into_iter()
+        .zip(presentations)
+        .map(|(item, pres)| {
+            let mut ffi_item = FfiTimelineItem::from(item);
+            ffi_item.is_grouped_with_previous = pres.is_grouped_with_previous;
+            ffi_item.starts_new_day_utc = pres.starts_new_day_utc;
+            ffi_item
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -992,11 +1201,15 @@ pub struct FfiRoomSummary {
     pub last_message_preview: Option<String>,
     pub last_message_ts_ms: Option<i64>,
     pub typing_actor_ids: Vec<String>,
+    #[uniffi(default = [])]
+    pub typing_names: Vec<String>,
     pub is_pinned: bool,
     pub is_muted: bool,
     pub is_archived: bool,
     pub is_marked_unread: bool,
     pub draft_text: Option<String>,
+    #[uniffi(default = None)]
+    pub peer_presence: Option<FfiPresenceState>,
     pub fully_read_event_id: Option<String>,
     pub fully_read_up_to_ts_ms: Option<i64>,
     pub peer_read_event_id: Option<String>,
@@ -1011,6 +1224,8 @@ pub struct FfiRoomSummary {
     pub active_call_id: Option<String>,
     pub active_call_participants: Vec<String>,
     pub active_call_memberships: Vec<FfiActiveCallMembership>,
+    #[uniffi(default = [])]
+    pub folder_ids: Vec<String>,
 }
 
 impl From<RoomSummary> for FfiRoomSummary {
@@ -1034,11 +1249,13 @@ impl From<RoomSummary> for FfiRoomSummary {
                 .into_iter()
                 .map(|a| a.0.to_string())
                 .collect(),
+            typing_names: r.typing_names,
             is_pinned: r.is_pinned,
             is_muted: r.is_muted,
             is_archived: r.is_archived,
             is_marked_unread: r.is_marked_unread,
             draft_text: r.draft_text,
+            peer_presence: r.peer_presence.map(Into::into),
             fully_read_event_id: r.fully_read_event_id.map(|id| id.0.to_string()),
             fully_read_up_to_ts_ms: r.fully_read_up_to_ts_ms,
             peer_read_event_id: r.peer_read_event_id.map(|id| id.0.to_string()),
@@ -1061,6 +1278,7 @@ impl From<RoomSummary> for FfiRoomSummary {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            folder_ids: r.folder_ids.into_iter().map(|id| id.0).collect(),
         }
     }
 }
@@ -1476,6 +1694,116 @@ impl AlkemioClient {
         Ok(rooms.into_iter().map(Into::into).collect())
     }
 
+    pub fn badge_summary(&self) -> Result<FfiBadgeSummary, FfiError> {
+        Ok(self.engine.badge_summary()?.into())
+    }
+
+    pub fn list_chat_folders(&self) -> Result<Vec<FfiChatFolderSummary>, FfiError> {
+        Ok(self
+            .engine
+            .list_chat_folders()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn quick_switcher_search(
+        &self,
+        query: String,
+        limit: u32,
+    ) -> Result<Vec<FfiQuickSwitcherItem>, FfiError> {
+        Ok(self
+            .engine
+            .quick_switcher_search(&query, limit as usize)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn create_chat_folder(
+        &self,
+        title: String,
+        icon_emoji: Option<String>,
+        room_uuids: Vec<String>,
+    ) -> Result<FfiChatFolder, FfiError> {
+        let room_ids = room_uuids
+            .iter()
+            .map(|raw| parse_uuid(raw, "room_uuid").map(RoomId))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self
+            .engine
+            .create_chat_folder(title, icon_emoji, room_ids)
+            .await?
+            .into())
+    }
+
+    pub async fn update_chat_folder(
+        &self,
+        folder_id: String,
+        title: Option<String>,
+        icon_emoji: Option<String>,
+        clear_icon: bool,
+        is_hidden: Option<bool>,
+        shows_unread_count: Option<bool>,
+    ) -> Result<FfiChatFolder, FfiError> {
+        let icon_patch = if clear_icon {
+            Some(None)
+        } else {
+            icon_emoji.map(Some)
+        };
+        Ok(self
+            .engine
+            .update_chat_folder(
+                ChatFolderId(folder_id),
+                title,
+                icon_patch,
+                is_hidden,
+                shows_unread_count,
+            )
+            .await?
+            .into())
+    }
+
+    pub async fn delete_chat_folder(&self, folder_id: String) -> Result<(), FfiError> {
+        self.engine
+            .delete_chat_folder(ChatFolderId(folder_id))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reorder_chat_folders(
+        &self,
+        ordered_folder_ids: Vec<String>,
+    ) -> Result<(), FfiError> {
+        let ids = ordered_folder_ids.into_iter().map(ChatFolderId).collect();
+        self.engine.reorder_chat_folders(ids).await?;
+        Ok(())
+    }
+
+    pub async fn set_chat_folder_membership(
+        &self,
+        folder_id: String,
+        room_uuid: String,
+        is_member: bool,
+    ) -> Result<(), FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        self.engine
+            .set_chat_folder_membership(ChatFolderId(folder_id), room_id, is_member)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_folder_read(&self, folder_id: String) -> Result<u32, FfiError> {
+        Ok(self
+            .engine
+            .mark_folder_read(ChatFolderId(folder_id))
+            .await?)
+    }
+
+    pub async fn sync_chat_folders_from_server(&self) -> Result<bool, FfiError> {
+        Ok(self.engine.sync_chat_folders_from_server().await?)
+    }
+
     pub fn cached_timeline(
         &self,
         room_uuid: String,
@@ -1486,7 +1814,7 @@ impl AlkemioClient {
         let items = self
             .engine
             .cached_timeline(room_id, before_ts_ms, limit as usize)?;
-        Ok(items.into_iter().map(Into::into).collect())
+        Ok(map_timeline_items_with_presentation(items))
     }
 
     pub fn cached_message(
@@ -2306,6 +2634,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
         CoreEvent::RoomsUpdated(rooms) => Some(FfiCoreEvent::RoomsUpdated {
             rooms: rooms.into_iter().map(Into::into).collect(),
         }),
+        CoreEvent::ChatFoldersChanged => Some(FfiCoreEvent::ChatFoldersChanged),
         CoreEvent::TimelineUpdated { room_id } => Some(FfiCoreEvent::TimelineUpdated {
             room_id: room_id.0.to_string(),
         }),
