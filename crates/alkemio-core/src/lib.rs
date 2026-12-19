@@ -12808,14 +12808,19 @@ mod tests {
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
         *engine.before_media_stage_blocking.lock().unwrap() = Some((arrived_tx, resume_rx));
         let eng_fwd = engine.clone();
-        let fwd_task = tokio::spawn(async move {
+        let mut fwd_task = tokio::spawn(async move {
             eng_fwd
                 .forward_message(room_src, cached_msg_id, room_dst)
                 .await
         });
 
         // Deterministic signal: `open_cached_media` has returned the open FD and staging has not run yet.
-        arrived_rx.await.unwrap();
+        tokio::select! {
+            res = arrived_rx => res.expect("forward_message must reach pre-staging barrier"),
+            early = &mut fwd_task => {
+                panic!("cached forward_message exited before reaching pre-staging barrier: {early:?}");
+            }
+        }
         let evictor_path_1 = store
             .put_cached_media(&evictor_mxc_1, MediaVariant::Original, &evictor_payload)
             .unwrap();
@@ -12838,13 +12843,18 @@ mod tests {
         let (resume2_tx, resume2_rx) = tokio::sync::oneshot::channel();
         *engine.before_media_stage_blocking.lock().unwrap() = Some((arrived2_tx, resume2_rx));
         let eng_fwd2 = engine.clone();
-        let fwd_task2 = tokio::spawn(async move {
+        let mut fwd_task2 = tokio::spawn(async move {
             eng_fwd2
                 .forward_message(room_src, uncached_msg_id, room_dst)
                 .await
         });
 
-        arrived2_rx.await.unwrap();
+        tokio::select! {
+            res = arrived2_rx => res.expect("uncached forward_message must reach pre-staging barrier"),
+            early = &mut fwd_task2 => {
+                panic!("uncached forward_message exited before reaching pre-staging barrier: {early:?}");
+            }
+        }
         let uncached_cached_path = store
             .get_cached_media(&uncached_mxc, MediaVariant::Original)
             .unwrap()
