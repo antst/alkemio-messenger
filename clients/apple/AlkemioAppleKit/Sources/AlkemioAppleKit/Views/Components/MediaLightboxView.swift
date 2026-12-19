@@ -184,8 +184,8 @@ public struct MediaLightboxView: View {
     /// Atomically saves `sourceURL` to `destinationURL` by copying to a sibling temp file first
     /// and swapping via `replaceItemAt`, so an existing file at `destinationURL` is NEVER deleted
     /// if `sourceURL` was evicted from cache or the copy fails.
-    public static func saveImageAtomically(from sourceURL: URL, to destinationURL: URL) throws {
-        let fm = FileManager.default
+    public nonisolated static func saveImageAtomically(from sourceURL: URL, to destinationURL: URL) throws {
+        let fm = FileManager()
         let parentDir = destinationURL.deletingLastPathComponent()
         let tempURL = parentDir.appendingPathComponent(".alkemio-save-\(UUID().uuidString).tmp")
         do {
@@ -199,6 +199,14 @@ public struct MediaLightboxView: View {
             try? fm.removeItem(at: tempURL)
             throw error
         }
+    }
+
+    /// Off-main-actor async wrapper around `saveImageAtomically(from:to:)` so large exports never
+    /// block `@MainActor`.
+    public nonisolated static func saveImageAtomicallyAsync(from sourceURL: URL, to destinationURL: URL) async throws {
+        try await Task.detached(priority: .utility) {
+            try saveImageAtomically(from: sourceURL, to: destinationURL)
+        }.value
     }
 
     #if os(macOS)
@@ -220,11 +228,13 @@ public struct MediaLightboxView: View {
         panel.nameFieldStringValue = media.filename
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dest = panel.url else { return }
-        do {
-            try Self.saveImageAtomically(from: localURL, to: dest)
-            saveError = nil
-        } catch {
-            saveError = "Save failed: \(error.localizedDescription)"
+        Task { @MainActor in
+            do {
+                try await Self.saveImageAtomicallyAsync(from: localURL, to: dest)
+                saveError = nil
+            } catch {
+                saveError = "Save failed: \(error.localizedDescription)"
+            }
         }
     }
     #endif

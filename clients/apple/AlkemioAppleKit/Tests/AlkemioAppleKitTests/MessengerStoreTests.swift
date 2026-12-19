@@ -13772,9 +13772,37 @@ final class MessengerStoreTests: XCTestCase {
             "Tearing down scopeA must NOT delete scopeB's staged files"
         )
 
-        // Round 44 #1–#2: Zero-TOCTOU 0o555 dir + atomic rename reclamation, intermediate 545ace7
-        // sidecar reclamation (unmodified reclaimed, modified preserved), and 22abeaf UUID-only
-        // legacy root reclamation gated on `hasOtherRunningAppInstances == false`.
+        // Round 45 #4: Concurrent opens on the same attachment publish atomically via `.stage-*`
+        // -> `rename`, with all 4 concurrent callers succeeding and reusing the same primary path.
+        let concurrentScope = UUID().uuidString
+        defer { forceRemoveTree(AttachmentFileActions.stagedOpenRootDirectory(scopeId: concurrentScope)) }
+        let concurrentURLs = try await withThrowingTaskGroup(of: URL.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    try await AttachmentFileActions.stageOpenableCopyAsync(
+                        cachedURL: sampleSource,
+                        filename: "Concurrent.pdf",
+                        mimeType: "application/pdf",
+                        contentKey: "mxc://alkem.io/r45-concurrent",
+                        scopeId: concurrentScope
+                    )
+                }
+            }
+            var results: [URL] = []
+            for try await url in group {
+                results.append(url)
+            }
+            return results
+        }
+        XCTAssertEqual(concurrentURLs.count, 4)
+        XCTAssertEqual(
+            Set(concurrentURLs.map { $0.resolvingSymlinksInPath() }).count,
+            1,
+            "All 4 concurrent opens must succeed and reuse the exact same primary staged path"
+        )
+
+        // Round 45 #2, #3, #5: Verify-after-rename zero-TOCTOU sweep, exact `545ace7` writable
+        // 64-hex URI-hash sidecar format, and PID-only reclamation (no unsafe non-PID sweep).
         let pidSweepBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("alkemio-pid-sweep-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: pidSweepBase, withIntermediateDirectories: true)
@@ -13792,23 +13820,26 @@ final class MessengerStoreTests: XCTestCase {
         _ = Darwin.chmod(deadFile.path, 0o444)
         _ = Darwin.chmod(deadVerifiedLeaf.path, 0o555)
 
-        // 2. Dead-PID directory with intermediate 545ace7 `.alkemio-sha256` sidecar (unmodified vs modified).
+        // 2. Dead-PID directory with exact `545ace7` format: writable 0o755 dir named with a 64-hex
+        // URI/filename hash (different from content digest!) containing `.alkemio-sha256` + 0o444 file.
         let deadSidecarDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999993-sidecar", isDirectory: true)
-        let cleanSidecarLeaf = deadSidecarDir.appendingPathComponent("legacy-key-clean", isDirectory: true)
+        let cleanUriHash = SHA256.hash(data: Data("mxc://alkem.io/clean|clean.pdf".utf8)).map { String(format: "%02x", $0) }.joined()
+        let cleanSidecarLeaf = deadSidecarDir.appendingPathComponent(cleanUriHash, isDirectory: true)
         try FileManager.default.createDirectory(at: cleanSidecarLeaf, withIntermediateDirectories: true)
         let cleanSidecarFile = cleanSidecarLeaf.appendingPathComponent("clean.pdf")
         try oldContent.write(to: cleanSidecarFile)
         try oldDigest.write(to: cleanSidecarLeaf.appendingPathComponent(".alkemio-sha256"), atomically: true, encoding: .utf8)
         _ = Darwin.chmod(cleanSidecarFile.path, 0o444)
-        _ = Darwin.chmod(cleanSidecarLeaf.path, 0o555)
+        _ = Darwin.chmod(cleanSidecarLeaf.path, 0o755)
 
-        let dirtySidecarLeaf = deadSidecarDir.appendingPathComponent("legacy-key-dirty", isDirectory: true)
+        let dirtyUriHash = SHA256.hash(data: Data("mxc://alkem.io/dirty|dirty.pdf".utf8)).map { String(format: "%02x", $0) }.joined()
+        let dirtySidecarLeaf = deadSidecarDir.appendingPathComponent(dirtyUriHash, isDirectory: true)
         try FileManager.default.createDirectory(at: dirtySidecarLeaf, withIntermediateDirectories: true)
         let dirtySidecarFile = dirtySidecarLeaf.appendingPathComponent("dirty.pdf")
         try Data("edited-sidecar-bytes".utf8).write(to: dirtySidecarFile)
         try oldDigest.write(to: dirtySidecarLeaf.appendingPathComponent(".alkemio-sha256"), atomically: true, encoding: .utf8)
         _ = Darwin.chmod(dirtySidecarFile.path, 0o444)
-        _ = Darwin.chmod(dirtySidecarLeaf.path, 0o555)
+        _ = Darwin.chmod(dirtySidecarLeaf.path, 0o755)
 
         // 3. Dead-PID directory with invalid (non-64-hex, no sidecar) subdir -> MUST be preserved fail-closed.
         let deadUnverifiedDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999992-unverified", isDirectory: true)
@@ -13819,11 +13850,11 @@ final class MessengerStoreTests: XCTestCase {
         _ = Darwin.chmod(unverifiedFile.path, 0o444)
         _ = Darwin.chmod(invalidLeaf.path, 0o555)
 
-        // 4. Live-PID dir (untouched) and legacy 22abeaf UUID-only dir (skipped when other instances run, reclaimed when none run).
+        // 4. Live-PID dir and non-PID dir -> MUST NEVER be touched by orphan sweep.
         let liveDir = pidSweepBase.appendingPathComponent("alkemio-open-pid\(livePid)-live", isDirectory: true)
-        let legacyUuidDir = pidSweepBase.appendingPathComponent("alkemio-open-\(UUID().uuidString)", isDirectory: true)
-        for dir in [liveDir, legacyUuidDir] {
-            let leaf = dir.appendingPathComponent("legacy-leaf", isDirectory: true)
+        let nonPidUuidDir = pidSweepBase.appendingPathComponent("alkemio-open-\(UUID().uuidString)", isDirectory: true)
+        for dir in [liveDir, nonPidUuidDir] {
+            let leaf = dir.appendingPathComponent(oldDigest, isDirectory: true)
             try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: true)
             let f = leaf.appendingPathComponent("file.pdf")
             try oldContent.write(to: f)
@@ -13831,27 +13862,16 @@ final class MessengerStoreTests: XCTestCase {
             _ = Darwin.chmod(leaf.path, 0o555)
         }
 
-        // Pass 1: `hasOtherRunningAppInstances == true` -> legacy UUID dir MUST be skipped!
         AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs(
             in: pidSweepBase,
-            isProcessAlive: { $0 == livePid },
-            hasOtherRunningAppInstances: { true }
+            isProcessAlive: { $0 == livePid }
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: deadDir.path), "Dead-PID dir with verified unmodified file must be swept")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: cleanSidecarFile.path), "Unmodified 545ace7 sidecar dir must be reclaimed")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: dirtySidecarFile.path), "Modified 545ace7 sidecar dir must be preserved")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cleanSidecarFile.path), "Unmodified writable 64-hex URI-hash 545ace7 sidecar dir must be reclaimed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dirtySidecarFile.path), "Modified 545ace7 sidecar dir must be preserved at original path")
         XCTAssertTrue(FileManager.default.fileExists(atPath: unverifiedFile.path), "Subdir without valid 64-hex digest or sidecar must be preserved fail-closed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: liveDir.path), "Live-PID staging dir must be untouched")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyUuidDir.path), "Legacy UUID dir must be skipped when other app instances are running")
-
-        // Pass 2: `hasOtherRunningAppInstances == false` -> read-only legacy UUID dir IS reclaimed!
-        AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs(
-            in: pidSweepBase,
-            isProcessAlive: { $0 == livePid },
-            hasOtherRunningAppInstances: { false }
-        )
-        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyUuidDir.path), "Read-only legacy UUID dir must be reclaimed when no other app instances are running")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: liveDir.path), "Live-PID staging dir must remain untouched")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nonPidUuidDir.path), "Non-PID staging dir must NEVER be deleted by orphan sweep")
         #endif
 
         // Round 40 #3: Transient failure of unfiltered non-archived cache read under a narrowed
@@ -14058,7 +14078,9 @@ final class MessengerStoreTests: XCTestCase {
         )
         restoreMock.logoutError = nil
 
-        // Switching rooms while logout is suspended is still cleared when teardown commits.
+        // Switching rooms while logout is suspended is still cleared when teardown commits,
+        // and `stagingScopeId` rotates so a delayed sweep of the old scope never touches the next session.
+        let priorScopeId = restoreStore.stagingScopeId
         let logoutGate = AsyncGate()
         restoreMock.logoutGate = logoutGate
         let signOutTask = Task { await restoreStore.signOut() }
@@ -14070,6 +14092,11 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNil(
             persistedSelections.last?.0,
             "Committed sign-out teardown must clear any room persisted before or during suspended logout"
+        )
+        XCTAssertNotEqual(
+            restoreStore.stagingScopeId,
+            priorScopeId,
+            "Local session teardown must rotate stagingScopeId for the next session"
         )
 
         // Cross-homeserver isolation: if startup restore fails on Server A and the user signs in

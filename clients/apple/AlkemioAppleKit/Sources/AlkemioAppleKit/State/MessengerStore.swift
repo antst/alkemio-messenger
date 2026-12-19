@@ -504,9 +504,13 @@ public final class MessengerStore {
             ?? threadItems.first(where: { $0.id == rootId })
     }
 
-    /// Unique per-instance scope identifier for temporary staged attachment copies (PID-prefixed
-    /// so dead-process crash leftovers can be swept without touching live peer instances).
-    public let stagingScopeId: String = "pid\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
+    private static func makeStagingScopeId() -> String {
+        "pid\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
+    }
+
+    /// Unique per-session scope identifier for temporary staged attachment copies (PID-prefixed
+    /// and rotated on local session teardown so a delayed sweep never touches the next session).
+    public private(set) var stagingScopeId: String = MessengerStore.makeStagingScopeId()
     /// Invoked whenever the user selects a conversation (or signs out, passing `nil`), keyed by
     /// `connectionConfig.homeserverURL`, so the host app can reopen the last selected chat on launch.
     public var onSelectedRoomChanged: ((String?, String) -> Void)?
@@ -1174,9 +1178,10 @@ public final class MessengerStore {
         notificationSessionToken = UUID().uuidString
         publishDockBadgeIfChanged()
         onClearAllNotifications?()
-        let scopeId = stagingScopeId
+        let previousScopeId = stagingScopeId
+        stagingScopeId = Self.makeStagingScopeId()
         Task.detached(priority: .utility) {
-            AttachmentFileActions.cleanupStagedOpenFiles(scopeId: scopeId)
+            AttachmentFileActions.cleanupStagedOpenFiles(scopeId: previousScopeId)
             AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs()
         }
         onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)

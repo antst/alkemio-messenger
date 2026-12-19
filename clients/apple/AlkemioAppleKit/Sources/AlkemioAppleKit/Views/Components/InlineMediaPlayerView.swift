@@ -668,46 +668,24 @@ public enum AttachmentFileActions {
         return (true, hex)
     }
 
-    private static func atomicallyReclaimDirectory(_ subdir: URL, in root: URL, fm: FileManager) {
-        let reclaimURL = root.appendingPathComponent(".reclaim-\(UUID().uuidString)", isDirectory: true)
-        guard Darwin.rename(subdir.path, reclaimURL.path) == 0 else { return }
-        _ = Darwin.chmod(reclaimURL.path, 0o700)
-        try? fm.removeItem(at: reclaimURL)
-    }
-
     private static func removeEphemeralStagedDir(_ stagedDir: URL) {
         _ = Darwin.chmod(stagedDir.path, 0o700)
         try? FileManager().removeItem(at: stagedDir)
     }
 
-    private static func defaultHasOtherRunningAppInstances() -> Bool {
-        #if os(macOS)
-        guard let bundleId = Bundle.main.bundleIdentifier, !bundleId.isEmpty else {
-            // Fail-closed when unbundled (e.g. CLI/test harness) unless explicitly injected.
-            return true
-        }
-        let myPid = ProcessInfo.processInfo.processIdentifier
-        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
-            .contains { $0.processIdentifier != myPid }
-        #else
-        return false
-        #endif
-    }
-
-    /// Zero-TOCTOU fail-closed sweep of a staged root directory:
-    /// - Verifies each child directory is non-writable (`0o555`) via `lstat`.
-    /// - Enumerates ALL files (including dotfiles like `.env` and `.alkemio-sha256`) with `options: []`.
-    /// - Verifies every file via `open(O_RDONLY | O_NOFOLLOW)` + `fstat` (`S_IFREG`, `(mode & 0o222) == 0`)
-    ///   and streaming SHA-256 against the directory's 64-hex `<contentSHA256>` prefix (or an
-    ///   intermediate `.alkemio-sha256` sidecar from older builds).
-    /// - If every file is verified unmodified while the directory is still `0o555`, atomically
-    ///   `rename`s the directory to `.reclaim-<UUID>` before `chmod 0o700` + delete.
-    /// - Removes `root` only when completely empty.
-    private static func sweepStagedRootPreservingEdits(
-        _ root: URL,
-        fm: FileManager,
-        allowLegacyReadOnlyWithoutDigest: Bool = false
-    ) {
+    /// Mathematically zero-TOCTOU, fail-closed sweep of a staged root directory:
+    /// 1. Pre-checks candidate subdirectories (skipping `.stage-*` and `.reclaim-*`): either
+    ///    contains an intermediate `545ace7` `.alkemio-sha256` sidecar, or is a locked `0o555`
+    ///    content-addressed `<64-hex>[-<nonce>]` directory.
+    /// 2. FIRST atomically `rename`s `root/subdir` -> `root/.reclaim-<UUID>`, disconnecting the
+    ///    pathname so no external editor can race or save a replacement into it.
+    /// 3. SECOND verifies EVERY entry inside `.reclaim-<UUID>` (`options: []`, `O_RDONLY | O_NOFOLLOW`,
+    ///    `fstat` regular & `(mode & 0o222) == 0`, streaming `sha256(fd) == expectedDigest`; plus
+    ///    for non-sidecar dirs that `.reclaim-<UUID>` itself has `(mode & 0o222) == 0`).
+    /// 4. Deletes `.reclaim-<UUID>` (`chmod 0o700` + remove) ONLY when every entry verifies;
+    ///    otherwise atomically `rename`s `.reclaim-<UUID>` straight back to `root/subdir` untouched.
+    /// 5. Removes `root` only when completely empty.
+    private static func sweepStagedRootPreservingEdits(_ root: URL, fm: FileManager) {
         guard fm.fileExists(atPath: root.path) else { return }
         guard let subdirs = try? fm.contentsOfDirectory(
             at: root,
@@ -716,50 +694,60 @@ public enum AttachmentFileActions {
         ) else { return }
         for subdir in subdirs {
             let name = subdir.lastPathComponent
-            if name.hasPrefix(".reclaim-") {
-                _ = Darwin.chmod(subdir.path, 0o700)
-                try? fm.removeItem(at: subdir)
+            if name.hasPrefix(".stage-") || name.hasPrefix(".reclaim-") {
                 continue
             }
-            if !allowLegacyReadOnlyWithoutDigest {
-                guard isNonWritableDirectory(at: subdir.path) else { continue }
-            } else {
-                var st = stat()
-                guard lstat(subdir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+            var st = stat()
+            guard lstat(subdir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+
+            let hasSidecar = fm.fileExists(atPath: subdir.appendingPathComponent(legacySidecarName).path)
+            let contentDigestFromName = parseContentDigestPrefix(name)
+            guard hasSidecar || (contentDigestFromName != nil && (st.st_mode & 0o222) == 0) else {
+                continue
             }
 
-            guard let files = try? fm.contentsOfDirectory(
-                at: subdir,
+            // Step 1: Atomically isolate `subdir` BEFORE reading or hashing any bytes inside it.
+            let reclaimURL = root.appendingPathComponent(".reclaim-\(UUID().uuidString)", isDirectory: true)
+            guard Darwin.rename(subdir.path, reclaimURL.path) == 0 else { continue }
+
+            // Step 2: Verify every entry inside the isolated `.reclaim-*` directory.
+            let allVerified: Bool
+            if let files = try? fm.contentsOfDirectory(
+                at: reclaimURL,
                 includingPropertiesForKeys: nil,
                 options: []
-            ) else { continue }
-
-            let allVerified: Bool
-            if let expectedDigest = parseContentDigestPrefix(name) {
-                allVerified = files.allSatisfy { file in
-                    let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
-                    return check.ok && check.digest == expectedDigest
-                }
-            } else if let sidecarData = try? Data(contentsOf: subdir.appendingPathComponent(legacySidecarName)),
-                      let sidecarStr = String(data: sidecarData, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines),
-                      isValidSHA256Hex(Substring(sidecarStr))
-            {
-                let otherFiles = files.filter { $0.lastPathComponent != legacySidecarName }
-                allVerified = otherFiles.allSatisfy { file in
-                    let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
-                    return check.ok && check.digest == sidecarStr
-                }
-            } else if allowLegacyReadOnlyWithoutDigest {
-                allVerified = files.allSatisfy { file in
-                    verifyReadOnlyRegularFile(at: file.path, computeDigest: false).ok
+            ) {
+                let sidecarURL = reclaimURL.appendingPathComponent(legacySidecarName)
+                if let sidecarData = try? Data(contentsOf: sidecarURL),
+                   let sidecarStr = String(data: sidecarData, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   isValidSHA256Hex(Substring(sidecarStr))
+                {
+                    let otherFiles = files.filter { $0.lastPathComponent != legacySidecarName }
+                    allVerified = otherFiles.allSatisfy { file in
+                        let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
+                        return check.ok && check.digest == sidecarStr
+                    }
+                } else if let expectedDigest = contentDigestFromName,
+                          isNonWritableDirectory(at: reclaimURL.path)
+                {
+                    allVerified = files.allSatisfy { file in
+                        let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
+                        return check.ok && check.digest == expectedDigest
+                    }
+                } else {
+                    allVerified = false
                 }
             } else {
                 allVerified = false
             }
 
+            // Step 3: Commit delete ONLY if all verified; otherwise restore original pathname atomically.
             if allVerified {
-                atomicallyReclaimDirectory(subdir, in: root, fm: fm)
+                _ = Darwin.chmod(reclaimURL.path, 0o700)
+                try? fm.removeItem(at: reclaimURL)
+            } else {
+                _ = Darwin.rename(reclaimURL.path, subdir.path)
             }
         }
         if let remaining = try? fm.contentsOfDirectory(
@@ -788,16 +776,15 @@ public enum AttachmentFileActions {
         }.value
     }
 
-    /// Sweeps orphaned `alkemio-open-pid<pid>-*` and `alkemio-open-ephemeral-pid<pid>-*`
+    /// Sweeps ONLY orphaned `alkemio-open-pid<pid>-*` and `alkemio-open-ephemeral-pid<pid>-*`
     /// staging directories left behind by dead processes (`kill(pid, 0) != 0 && errno == ESRCH`),
-    /// as well as legacy pre-PID UUID/bare staging directories ONLY when no other instance of the
-    /// app is running and only for strictly read-only unmodified files via atomic `.reclaim-*`.
+    /// using zero-TOCTOU fail-closed digest verification (supporting both content-addressed dirs
+    /// and intermediate `.alkemio-sha256` sidecar dirs) and never touching live or non-PID dirs.
     public static func cleanupOrphanedDeadProcessStagingDirs(
         in baseDirectory: URL = FileManager.default.temporaryDirectory,
         isProcessAlive: (pid_t) -> Bool = { pid in
             kill(pid, 0) == 0 || errno != ESRCH
-        },
-        hasOtherRunningAppInstances: (() -> Bool)? = nil
+        }
     ) {
         let fm = FileManager()
         guard let entries = try? fm.contentsOfDirectory(
@@ -805,45 +792,17 @@ public enum AttachmentFileActions {
             includingPropertiesForKeys: nil,
             options: []
         ) else { return }
-        var cachedOtherInstances: Bool?
-        func otherInstancesRunning() -> Bool {
-            if let cached = cachedOtherInstances { return cached }
-            let result = (hasOtherRunningAppInstances ?? defaultHasOtherRunningAppInstances)()
-            cachedOtherInstances = result
-            return result
-        }
+        let prefixes = ["alkemio-open-pid", "alkemio-open-ephemeral-pid"]
         for entry in entries {
             let name = entry.lastPathComponent
-            if name == "alkemio-open" || name == "alkemio-open-ephemeral" {
-                if !otherInstancesRunning() {
-                    sweepStagedRootPreservingEdits(entry, fm: fm, allowLegacyReadOnlyWithoutDigest: true)
-                }
-                continue
-            }
-            let suffix: Substring
-            if name.hasPrefix("alkemio-open-ephemeral-") {
-                suffix = name.dropFirst("alkemio-open-ephemeral-".count)
-            } else if name.hasPrefix("alkemio-open-") {
-                suffix = name.dropFirst("alkemio-open-".count)
-            } else {
-                continue
-            }
-
-            if suffix.hasPrefix("pid") {
-                let pidPart = suffix.dropFirst("pid".count)
-                guard let dashIdx = pidPart.firstIndex(of: "-"),
-                      let pid = pid_t(pidPart[..<dashIdx]),
-                      pid > 0,
-                      !isProcessAlive(pid)
-                else { continue }
-                sweepStagedRootPreservingEdits(entry, fm: fm, allowLegacyReadOnlyWithoutDigest: false)
-            } else if UUID(uuidString: String(suffix)) != nil {
-                // Legacy pre-PID UUID-scoped staging directory: reclaim only when no other app
-                // instance is running and only strictly read-only files.
-                if !otherInstancesRunning() {
-                    sweepStagedRootPreservingEdits(entry, fm: fm, allowLegacyReadOnlyWithoutDigest: true)
-                }
-            }
+            guard let prefix = prefixes.first(where: { name.hasPrefix($0) }) else { continue }
+            let remainder = name.dropFirst(prefix.count)
+            guard let dashIdx = remainder.firstIndex(of: "-"),
+                  let pid = pid_t(remainder[..<dashIdx]),
+                  pid > 0,
+                  !isProcessAlive(pid)
+            else { continue }
+            sweepStagedRootPreservingEdits(entry, fm: fm)
         }
     }
 
@@ -863,8 +822,8 @@ public enum AttachmentFileActions {
 
     /// Stages an isolated read-only (`0o444`) copy inside a read-only (`0o555`) content-addressed
     /// directory encoding the original file's streaming 64-hex SHA-256 (`<contentSHA256>[-<nonce>]/<safeName>`)
-    /// with zero sidecar files so external apps open it with its real filename, cannot race or
-    /// overwrite it in place, and fail-closed cleanup preserves any user-unlocked edited file.
+    /// published atomically via `.stage-<UUID>` -> `rename` so concurrent opens never race,
+    /// external apps cannot overwrite in place, and fail-closed cleanup preserves any edited file.
     public static func stageOpenableCopy(
         cachedURL: URL,
         filename: String?,
@@ -878,17 +837,17 @@ public enum AttachmentFileActions {
         if let contentKey, !contentKey.isEmpty {
             let root = stagedOpenRootDirectory(scopeId: scopeId)
             try fm.createDirectory(at: root, withIntermediateDirectories: true)
-            let dir = root.appendingPathComponent(contentDigest, isDirectory: true)
-            let dest = dir.appendingPathComponent(safeName)
-            if fm.fileExists(atPath: dir.path) {
-                if fm.fileExists(atPath: dest.path),
-                   let existingAttrs = try? fm.attributesOfItem(atPath: dest.path),
-                   (existingAttrs[.type] as? FileAttributeType) == .typeRegular,
-                   fm.contentsEqual(atPath: dest.path, andPath: cachedURL.path)
+            let primaryDir = root.appendingPathComponent(contentDigest, isDirectory: true)
+            let primaryDest = primaryDir.appendingPathComponent(safeName)
+
+            func findExistingMatch() -> URL? {
+                if fm.fileExists(atPath: primaryDest.path),
+                   let attrs = try? fm.attributesOfItem(atPath: primaryDest.path),
+                   (attrs[.type] as? FileAttributeType) == .typeRegular,
+                   fm.contentsEqual(atPath: primaryDest.path, andPath: cachedURL.path)
                 {
-                    return dest
+                    return primaryDest
                 }
-                // Check existing `<contentDigest>-*` fallback directories before allocating a new one.
                 let fallbackPrefix = "\(contentDigest)-"
                 if let siblings = try? fm.contentsOfDirectory(
                     at: root,
@@ -910,17 +869,40 @@ public enum AttachmentFileActions {
                         }
                     }
                 }
-                // Primary dir already exists (e.g. locked 0o555 with a different filename or
-                // externally modified copy): never unlock/mutate it; stage into a fresh fallback dir.
-                let fallbackDir = root.appendingPathComponent("\(contentDigest)-\(UUID().uuidString)", isDirectory: true)
-                try fm.createDirectory(at: fallbackDir, withIntermediateDirectories: true)
-                let fallbackDest = fallbackDir.appendingPathComponent(safeName)
-                try copyReadOnlyAndLockDir(from: cachedURL, to: fallbackDest, in: fallbackDir)
-                return fallbackDest
+                return nil
             }
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            try copyReadOnlyAndLockDir(from: cachedURL, to: dest, in: dir)
-            return dest
+
+            if let existing = findExistingMatch() {
+                return existing
+            }
+
+            // Stage privately into `.stage-<UUID>`, lock to 0o555, then publish atomically via rename.
+            let stageDir = root.appendingPathComponent(".stage-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+            let stagedDest = stageDir.appendingPathComponent(safeName)
+            do {
+                try copyReadOnlyAndLockDir(from: cachedURL, to: stagedDest, in: stageDir)
+            } catch {
+                removeEphemeralStagedDir(stageDir)
+                throw error
+            }
+
+            if Darwin.rename(stageDir.path, primaryDir.path) == 0 {
+                return primaryDest
+            }
+            // Concurrent open published `primaryDir` first (or `primaryDir` holds a modified copy
+            // / different filename with identical bytes): reuse if byte-equal, else publish fallback.
+            if let existing = findExistingMatch() {
+                removeEphemeralStagedDir(stageDir)
+                return existing
+            }
+            let fallbackDir = root.appendingPathComponent("\(contentDigest)-\(UUID().uuidString)", isDirectory: true)
+            if Darwin.rename(stageDir.path, fallbackDir.path) == 0 {
+                return fallbackDir.appendingPathComponent(safeName)
+            }
+            let renameErr = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            removeEphemeralStagedDir(stageDir)
+            throw renameErr
         }
         let dir = ephemeralOpenRootDirectory(scopeId: scopeId)
             .appendingPathComponent("\(contentDigest)-\(UUID().uuidString)", isDirectory: true)
@@ -1019,13 +1001,20 @@ public enum AttachmentFileActions {
             guard store.sessionEpoch == capturedEpoch else { return nil }
             guard let localURL else { return nil }
             do {
-                return try await stageOpenableCopyAsync(
+                let stagedURL = try await stageOpenableCopyAsync(
                     cachedURL: localURL,
                     filename: filename,
                     mimeType: mimeType,
                     contentKey: reuseByContentKey ? mxcUri : nil,
                     scopeId: store.stagingScopeId
                 )
+                guard store.sessionEpoch == capturedEpoch else {
+                    if !reuseByContentKey {
+                        removeEphemeralStagedDir(stagedURL.deletingLastPathComponent())
+                    }
+                    return nil
+                }
+                return stagedURL
             } catch {
                 if attempt == 0 && isFileMissingError(error) {
                     forceResolve = true
@@ -1066,7 +1055,7 @@ public enum AttachmentFileActions {
         guard panel.runModal() == .OK, let dest = panel.url else {
             return false
         }
-        try MediaLightboxView.saveImageAtomically(from: stagedURL, to: dest)
+        try await MediaLightboxView.saveImageAtomicallyAsync(from: stagedURL, to: dest)
         return true
     }
     #elseif canImport(UIKit)
