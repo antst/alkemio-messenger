@@ -368,6 +368,10 @@ public final class MessengerStore {
     /// summary was cached), deferring `markRead` and unread-divider reconciliation until the
     /// first real (`isPlaceholder == false`) summary arrives from sync.
     private var pendingUnreadOpenAwaitingRealSummary: Bool = false
+    /// Set only when `startDirectMessage` or `createGroup` opened a room whose summary has
+    /// not yet arrived from Sliding Sync, so `TimelineView` renders `"Opening chat…"` with a
+    /// Cancel escape hatch instead of spinning on unrelated departed rooms.
+    public private(set) var pendingOpeningRoomId: String?
     /// Unfiltered non-archived rooms snapshot used for Dock badge count & notification diffing
     /// so switching sidebar filter pills (e.g. `Groups` or `Unread`) never skews badge totals.
     private var allNonArchivedRooms: [FfiRoomSummary] = []
@@ -1257,6 +1261,7 @@ public final class MessengerStore {
         unreadDividerBeforeEventId = nil
         pendingUnreadOpenState = nil
         pendingUnreadOpenAwaitingRealSummary = false
+        pendingOpeningRoomId = nil
         pinnedSearchMessage = nil
         threadItems = []
         threadComposerText = ""
@@ -1599,6 +1604,14 @@ public final class MessengerStore {
         for departedId in previousJoinedById.keys where nextJoinedById[departedId] == nil {
             bumpRoomLifetimeEpoch(for: departedId)
             evictThreadDrafts(forRoomId: departedId)
+            if selectedRoomId == departedId && pendingOpeningRoomId != departedId {
+                selectedRoomId = nil
+                roomSelectionEpoch &+= 1
+                timeline = []
+                unreadDividerBeforeEventId = nil
+                pendingUnreadOpenState = nil
+                pendingUnreadOpenAwaitingRealSummary = false
+            }
         }
     }
 
@@ -1615,10 +1628,15 @@ public final class MessengerStore {
     /// Clears the active room's unread divider and delivered notifications when background
     /// sync or deferred pending-receipt reconciliation brings `unreadCount` to 0 without
     /// requiring a second `markRead` call.
+    /// When the active room was opened before its summary arrived from Sliding Sync, this also
+    /// completes initial unread-divider hydration and launches room history/member hydration.
     private func reconcileActiveRoomReadStateFromRoomsSnapshot() {
         guard let roomId = selectedRoomId,
               let room = selectedRoom
         else { return }
+        if pendingOpeningRoomId == roomId {
+            pendingOpeningRoomId = nil
+        }
         let realSummaryArrived = pendingUnreadOpenAwaitingRealSummary
         guard realSummaryArrived
                 || unreadDividerBeforeEventId != nil
@@ -1631,6 +1649,20 @@ public final class MessengerStore {
                 fullyReadEventId: room.fullyReadEventId,
                 fullyReadUpToTsMs: room.fullyReadUpToTsMs
             )
+            composerText = shouldSuppressMainDraft(forRoomId: roomId) ? "" : (room.draftText ?? "")
+            refreshCachedTimeline(for: roomId)
+            reconcileActiveRoomReadState(
+                roomId: roomId,
+                room: room,
+                fallbackFullyReadId: nil
+            )
+            launchRoomHydrationTasks(
+                roomId: roomId,
+                room: room,
+                capturedEpoch: sessionEpoch,
+                capturedSelection: roomSelectionEpoch
+            )
+            return
         }
         reconcileActiveRoomReadState(
             roomId: roomId,
@@ -1649,6 +1681,7 @@ public final class MessengerStore {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
         pendingUnreadOpenAwaitingRealSummary = false
+        pendingOpeningRoomId = nil
             if !(room?.isMarkedUnread ?? false) {
                 onRoomMarkedRead?(roomId)
             }
@@ -1789,6 +1822,9 @@ public final class MessengerStore {
         let initialRoom = rooms.first(where: { $0.id == roomId })
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
             ?? allJoinedRoomsById[roomId]
+        if initialRoom != nil || pendingOpeningRoomId != roomId {
+            pendingOpeningRoomId = nil
+        }
         let initialUnreadCount = initialRoom?.unreadCount ?? 0
         let initialFullyReadEventId = initialRoom?.fullyReadEventId
         let initialFullyReadUpToTsMs = initialRoom?.fullyReadUpToTsMs
@@ -1816,7 +1852,26 @@ public final class MessengerStore {
         let capturedSelection = roomSelectionEpoch
         bannedMembers = []
         isLoadingBannedMembers = false
-        if initialRoom?.kind == .direct {
+        // Only launch history/member hydration once the authoritative `RoomSummary` is cached
+        // in SQLite (with its `membership_gen`), so early `/messages` responses are never
+        // dropped while advancing `historyNextBatch`.
+        if let initialRoom {
+            launchRoomHydrationTasks(
+                roomId: roomId,
+                room: initialRoom,
+                capturedEpoch: capturedEpoch,
+                capturedSelection: capturedSelection
+            )
+        }
+    }
+
+    private func launchRoomHydrationTasks(
+        roomId: String,
+        room: FfiRoomSummary,
+        capturedEpoch: UInt64,
+        capturedSelection: UInt64
+    ) {
+        if room.kind == .direct {
             Task { [weak self] in
                 guard let self, let client = self.client, self.sessionEpoch == capturedEpoch else { return }
                 _ = try? await client.refreshDirectPeerKind(roomUuid: roomId)
@@ -1851,6 +1906,21 @@ public final class MessengerStore {
             // `NativeTimelineListView` (`onReachedBottom` -> `markCurrentRoomReadIfNeeded`) so
             // finishing `hydrateRoomHistory` can never mark an unseen message read if the user
             // scrolled up while history loaded.
+        }
+    }
+
+    /// Cancels an `"Opening chat…"` wait for a newly created/uncached room and returns to the
+    /// normal empty chat canvas.
+    public func cancelPendingRoomOpen() {
+        guard let pendingId = pendingOpeningRoomId else { return }
+        pendingOpeningRoomId = nil
+        if selectedRoomId == pendingId {
+            selectedRoomId = nil
+            roomSelectionEpoch &+= 1
+            timeline = []
+            unreadDividerBeforeEventId = nil
+            pendingUnreadOpenState = nil
+            pendingUnreadOpenAwaitingRealSummary = false
         }
     }
 
@@ -4180,6 +4250,7 @@ public final class MessengerStore {
                     unreadDividerBeforeEventId = nil
                     pendingUnreadOpenState = nil
         pendingUnreadOpenAwaitingRealSummary = false
+        pendingOpeningRoomId = nil
                 }
                 onRoomMarkedRead?(roomId)
             }
@@ -5056,6 +5127,7 @@ public final class MessengerStore {
                 unreadDividerBeforeEventId = nil
                 pendingUnreadOpenState = nil
         pendingUnreadOpenAwaitingRealSummary = false
+        pendingOpeningRoomId = nil
                 refreshCachedTimeline(for: roomId)
             }
             refreshCachedRooms()
@@ -5095,6 +5167,10 @@ public final class MessengerStore {
             guard sessionEpoch == capturedEpoch else { return false }
             showNewChatSheet = false
             refreshCachedRooms()
+            let isCached = rooms.contains(where: { $0.id == roomId })
+                || allNonArchivedRooms.contains(where: { $0.id == roomId })
+                || allJoinedRoomsById[roomId] != nil
+            pendingOpeningRoomId = isCached ? nil : roomId
             selectRoom(roomId)
             return true
         } catch {
@@ -5120,6 +5196,10 @@ public final class MessengerStore {
             guard sessionEpoch == capturedEpoch else { return false }
             showNewChatSheet = false
             refreshCachedRooms()
+            let isCached = rooms.contains(where: { $0.id == roomId })
+                || allNonArchivedRooms.contains(where: { $0.id == roomId })
+                || allJoinedRoomsById[roomId] != nil
+            pendingOpeningRoomId = isCached ? nil : roomId
             selectRoom(roomId)
             return true
         } catch {

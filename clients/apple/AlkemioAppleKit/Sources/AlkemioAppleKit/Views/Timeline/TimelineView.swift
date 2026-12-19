@@ -128,13 +128,18 @@ public struct TimelineView: View {
                     }
                 }
             }
-        } else if store.selectedRoomId != nil {
+        } else if store.selectedRoomId != nil && store.pendingOpeningRoomId == store.selectedRoomId {
             VStack(spacing: 12) {
                 ProgressView()
                     .controlSize(.regular)
                 Text("Opening chat…")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                Button("Cancel") {
+                    store.cancelPendingRoomOpen()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
