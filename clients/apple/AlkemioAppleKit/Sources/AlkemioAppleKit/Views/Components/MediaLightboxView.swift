@@ -241,6 +241,9 @@ public struct MediaLightboxView: View {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EEXIST)
                 }
             case .replaceExisting(let expectedDev, let expectedIno):
+                // Note: XNU has no kernel-atomic inode-conditional rename syscall; pre-commit
+                // `lstat` `(dev, ino)` verification + `replaceItemAt` is Apple's canonical
+                // crash-safe replacement path once the user explicitly approved Replace in NSSavePanel.
                 var st = stat()
                 if lstat(destinationURL.path, &st) == 0 {
                     guard st.st_dev == expectedDev && st.st_ino == expectedIno else {
@@ -331,7 +334,8 @@ public struct MediaLightboxView: View {
         panel.nameFieldStringValue = media.filename
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dest = panel.url else { return }
-        let approvedTarget = targetDelegate.approvedTarget ?? ApprovedSaveTarget.capture(at: dest)
+        // Fail-closed: if panel validation did not record an explicit target, refuse overwrites.
+        let approvedTarget = targetDelegate.approvedTarget ?? .mustNotExist
         Task { @MainActor in
             do {
                 try await Self.saveImageAtomicallyAsync(

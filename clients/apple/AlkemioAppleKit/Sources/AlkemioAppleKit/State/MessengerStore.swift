@@ -511,6 +511,9 @@ public final class MessengerStore {
     /// Unique per-session scope identifier for temporary staged attachment copies (PID-prefixed
     /// and rotated on local session teardown so a delayed sweep never touches the next session).
     public private(set) var stagingScopeId: String = MessengerStore.makeStagingScopeId()
+    /// Most recent detached teardown staging cleanup task (exposed so tests can await sign-out's
+    /// exact teardown sweep deterministically).
+    public private(set) var lastTeardownStagingCleanupTask: Task<Void, Never>?
     /// Invoked whenever the user selects a conversation (or signs out, passing `nil`), keyed by
     /// `connectionConfig.homeserverURL`, so the host app can reopen the last selected chat on launch.
     public var onSelectedRoomChanged: ((String?, String) -> Void)?
@@ -1180,7 +1183,7 @@ public final class MessengerStore {
         onClearAllNotifications?()
         let previousScopeId = stagingScopeId
         stagingScopeId = Self.makeStagingScopeId()
-        Task.detached(priority: .utility) {
+        lastTeardownStagingCleanupTask = Task.detached(priority: .utility) {
             await AttachmentFileActions.cleanupStagedOpenFilesAsync(scopeId: previousScopeId)
             AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs()
         }

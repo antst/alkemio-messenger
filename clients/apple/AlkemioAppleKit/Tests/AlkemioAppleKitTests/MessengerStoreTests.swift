@@ -14032,12 +14032,18 @@ final class MessengerStoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: deadPartialStageDir, withIntermediateDirectories: true)
         try Data("partial".utf8).write(to: deadPartialStageDir.appendingPathComponent("partial.tmp"))
 
-        // Round 48 #4: Simulated crash leaving a two-phase `.delete-<UUID>` dir (already `0o700`)
-        // MUST be cleanly deleted on the next sweep without re-verifying or restoring it.
-        let deadInterruptedDeleteDir = deadResumeDir.appendingPathComponent(".delete-\(UUID().uuidString)", isDirectory: true)
+        // Round 49 #4: Simulated crash leaving a two-phase `.delete-<UUID>__<64-hex>` dir (already
+        // `0o700`) MUST be cleanly deleted ONLY when its contents verify against `<64-hex>`, while
+        // an arbitrary bogus `.delete-unrelated` dir with unverified contents is preserved!
+        let deadInterruptedDeleteDir = deadResumeDir.appendingPathComponent(".delete-\(UUID().uuidString)__\(oldDigest)", isDirectory: true)
         try FileManager.default.createDirectory(at: deadInterruptedDeleteDir, withIntermediateDirectories: true)
-        try Data("half-deleted".utf8).write(to: deadInterruptedDeleteDir.appendingPathComponent("gone.pdf"))
+        try oldContent.write(to: deadInterruptedDeleteDir.appendingPathComponent("gone.pdf"))
         _ = Darwin.chmod(deadInterruptedDeleteDir.path, 0o700)
+
+        let bogusDeleteDir = deadResumeDir.appendingPathComponent(".delete-unrelated", isDirectory: true)
+        try FileManager.default.createDirectory(at: bogusDeleteDir, withIntermediateDirectories: true)
+        let bogusDeleteFile = bogusDeleteDir.appendingPathComponent("keep-me.txt")
+        try Data("unverified-bogus-delete-file".utf8).write(to: bogusDeleteFile)
 
         // Round 48 #3: Symlinks (`alkemio-open-pid999999-link` and `.stage-link`) pointing to an
         // external read-only `0o555` directory MUST NOT alter the target's permissions or contents.
@@ -14101,7 +14107,8 @@ final class MessengerStoreTests: XCTestCase {
             )
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: deadPartialStageDir.path), "Dead-process leftover .stage-* partial staging dir must be swept")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: deadInterruptedDeleteDir.path), "Interrupted two-phase .delete-* dir must be cleaned up on next sweep")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: deadInterruptedDeleteDir.path), "Interrupted two-phase .delete-<UUID>__<64-hex> dir with verified content must be cleaned up on next sweep")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bogusDeleteFile.path), "Bogus .delete-unrelated dir without valid UUID+SHA256 must NOT be deleted")
         XCTAssertTrue(FileManager.default.fileExists(atPath: externalROFile.path), "External target of symlinked dead-PID / .stage-* entry must NEVER be deleted")
         let extAttrs = try FileManager.default.attributesOfItem(atPath: externalRODir.path)
         XCTAssertEqual((extAttrs[.posixPermissions] as? NSNumber)?.int16Value, Int16(0o555), "External symlink target permissions must NEVER be chmodded")
@@ -14383,9 +14390,9 @@ final class MessengerStoreTests: XCTestCase {
             store: lateStore,
             reuseByContentKey: true,
             beforeStageHook: {
-                // Sign out AND wait for teardown's sweep of `retiredScopeId` to finish FIRST!
+                // Sign out AND await sign-out's OWN teardown sweep task to finish FIRST!
                 await lateStore.signOut()
-                await AttachmentFileActions.cleanupStagedOpenFilesAsync(scopeId: retiredScopeId)
+                await lateStore.lastTeardownStagingCleanupTask?.value
             },
             afterStageHook: {
                 // Now verify `stageOpenableCopyAsync` actually published AFTER teardown finished.

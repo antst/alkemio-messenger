@@ -626,27 +626,51 @@ public enum AttachmentFileActions {
         return String(prefix)
     }
 
-    private static func isNonWritableDirectory(at path: String) -> Bool {
+    private static func isNonWritableDirectory(fd: Int32) -> Bool {
         var st = stat()
-        guard lstat(path, &st) == 0 else { return false }
+        guard fstat(fd, &st) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFDIR && (st.st_mode & 0o222) == 0
     }
 
-    /// Opens `path` with `O_RDONLY | O_NOFOLLOW`, verifies via `fstat(fd)` that it is a regular
-    /// non-writable file (`(st_mode & 0o222) == 0`), and optionally computes its streaming SHA-256
-    /// directly from `fd` with zero path TOCTOU.
-    private static func verifyReadOnlyRegularFile(at path: String, computeDigest: Bool) -> (ok: Bool, digest: String?) {
-        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+    private static func readDirectoryEntryNames(dirFd: Int32) -> [String]? {
+        let dupFd = Darwin.dup(dirFd)
+        guard dupFd >= 0 else { return nil }
+        guard let dirPtr = fdopendir(dupFd) else {
+            _ = close(dupFd)
+            return nil
+        }
+        defer { closedir(dirPtr) }
+        var names: [String] = []
+        while let ent = readdir(dirPtr) {
+            let name = withUnsafePointer(to: ent.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            names.append(name)
+        }
+        return names
+    }
+
+    /// Opens `name` relative to `dirFd` with `O_RDONLY | O_NOFOLLOW`, verifies via `fstat(fd)`
+    /// that it is a regular file (and when `requireReadOnly == true`, `(st_mode & 0o222) == 0`),
+    /// and computes its streaming SHA-256 directly from `fd` with zero path TOCTOU.
+    private static func verifyRegularFileAt(
+        dirFd: Int32,
+        name: String,
+        requireReadOnly: Bool = true
+    ) -> (ok: Bool, digest: String?) {
+        let fd = Darwin.openat(dirFd, name, O_RDONLY | O_NOFOLLOW)
         guard fd >= 0 else { return (false, nil) }
         defer { _ = close(fd) }
         var st = stat()
         guard fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
-              (st.st_mode & 0o222) == 0
+              (!requireReadOnly || (st.st_mode & 0o222) == 0)
         else {
             return (false, nil)
         }
-        guard computeDigest else { return (true, nil) }
         var hasher = SHA256()
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
@@ -668,9 +692,47 @@ public enum AttachmentFileActions {
         return (true, hex)
     }
 
+    private static func readSmallRegularFileAt(dirFd: Int32, name: String, maxBytes: Int = 256) -> String? {
+        let fd = Darwin.openat(dirFd, name, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { _ = close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= maxBytes
+        else { return nil }
+        var buf = [UInt8](repeating: 0, count: Int(st.st_size))
+        var offset = 0
+        while offset < buf.count {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return read(fd, base.advanced(by: offset), raw.count - offset)
+            }
+            if n > 0 {
+                offset += n
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return String(bytes: buf[0..<offset], encoding: .utf8)
+    }
+
     private static func removeEphemeralStagedDir(_ stagedDir: URL) {
-        _ = Darwin.chmod(stagedDir.path, 0o700)
-        try? FileManager().removeItem(at: stagedDir)
+        let dirFd = Darwin.open(stagedDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFd >= 0 else { return }
+        _ = Darwin.fchmod(dirFd, 0o700)
+        if let names = readDirectoryEntryNames(dirFd: dirFd) {
+            for name in names {
+                _ = Darwin.unlinkat(dirFd, name, 0)
+            }
+        }
+        _ = close(dirFd)
+        _ = Darwin.rmdir(stagedDir.path)
     }
 
     /// Per-scope off-main-actor FIFO serializer ensuring concurrent opens (including fallback
@@ -704,166 +766,252 @@ public enum AttachmentFileActions {
     private static let reclaimPrefix = ".reclaim-"
     private static let reclaimSeparator = "__"
     private static let deletePrefix = ".delete-"
+    private static let stagePrefix = ".stage-"
 
-    private static func commitDeleteIsolatedDir(_ isolatedURL: URL, in root: URL, fm: FileManager) {
-        // Two-phase commit: atomically rename verified directory to `.delete-<UUID>` BEFORE
-        // unlocking `0o700` so a crash mid-deletion is resumed directly as `.delete-*` without
-        // ever re-verifying or restoring a half-deleted writable directory.
-        let deleteURL = root.appendingPathComponent("\(deletePrefix)\(UUID().uuidString)", isDirectory: true)
-        guard Darwin.rename(isolatedURL.path, deleteURL.path) == 0 else { return }
-        _ = Darwin.chmod(deleteURL.path, 0o700)
-        try? fm.removeItem(at: deleteURL)
+    private static func isValidStageDirName(_ name: String) -> Bool {
+        guard name.hasPrefix(stagePrefix) else { return false }
+        let uuidStr = String(name.dropFirst(stagePrefix.count))
+        return uuidStr.count == 36 && UUID(uuidString: uuidStr) != nil
+    }
+
+    private static func parseDeleteDigest(_ name: String) -> String? {
+        guard name.hasPrefix(deletePrefix) else { return nil }
+        let afterPrefix = name.dropFirst(deletePrefix.count)
+        guard let sepRange = afterPrefix.range(of: reclaimSeparator) else { return nil }
+        let uuidStr = String(afterPrefix[..<sepRange.lowerBound])
+        let digest = afterPrefix[sepRange.upperBound...]
+        guard uuidStr.count == 36, UUID(uuidString: uuidStr) != nil, isValidSHA256Hex(digest) else {
+            return nil
+        }
+        return String(digest)
     }
 
     private static func parseReclaimOriginalName(_ name: String) -> String? {
         guard name.hasPrefix(reclaimPrefix) else { return nil }
         let afterPrefix = name.dropFirst(reclaimPrefix.count)
         guard let sepRange = afterPrefix.range(of: reclaimSeparator) else { return nil }
+        let uuidStr = String(afterPrefix[..<sepRange.lowerBound])
         let orig = String(afterPrefix[sepRange.upperBound...])
-        return orig.isEmpty ? nil : orig
+        guard uuidStr.count == 36, UUID(uuidString: uuidStr) != nil, !orig.isEmpty else {
+            return nil
+        }
+        return orig
     }
 
+    /// Verifies every file inside an isolated directory fd (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`)
+    /// and returns `(verifiedDigest, hadLegacySidecar)` on success, or `nil` if any file is
+    /// edited, writable, non-regular, or unreadable.
     private static func verifyIsolatedSubdir(
-        at isolatedURL: URL,
-        originalName: String,
-        fm: FileManager
-    ) -> Bool {
-        guard let files = try? fm.contentsOfDirectory(
-            at: isolatedURL,
-            includingPropertiesForKeys: nil,
-            options: []
-        ) else {
-            return false
-        }
+        dirFd: Int32,
+        originalName: String
+    ) -> (digest: String, hadLegacySidecar: Bool)? {
+        guard let names = readDirectoryEntryNames(dirFd: dirFd) else { return nil }
         // 1. Check locked 0o555 content-addressed `<64-hex>[-<nonce>]` directory FIRST so a
         //    single-file directory containing an attachment literally named `.alkemio-sha256`
         //    (even if its contents are a valid 64-hex string!) is NEVER mistaken for metadata.
         if let expectedDigest = parseContentDigestPrefix(originalName),
-           isNonWritableDirectory(at: isolatedURL.path)
+           isNonWritableDirectory(fd: dirFd)
         {
-            return files.allSatisfy { file in
-                let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
+            let allMatch = names.allSatisfy { fileName in
+                let check = verifyRegularFileAt(dirFd: dirFd, name: fileName, requireReadOnly: true)
                 return check.ok && check.digest == expectedDigest
             }
+            return allMatch ? (expectedDigest, false) : nil
         }
         // 2. Intermediate `545ace7` `.alkemio-sha256` sidecar directory: require at least one
         //    non-sidecar regular file (`!otherFiles.isEmpty`) matching the sidecar digest so a
         //    lone `.alkemio-sha256` attachment can never be deleted as metadata.
-        let sidecarURL = isolatedURL.appendingPathComponent(legacySidecarName)
-        if let sidecarData = try? Data(contentsOf: sidecarURL),
-           let sidecarStr = String(data: sidecarData, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           isValidSHA256Hex(Substring(sidecarStr))
-        {
-            let otherFiles = files.filter { $0.lastPathComponent != legacySidecarName }
-            guard !otherFiles.isEmpty else { return false }
-            return otherFiles.allSatisfy { file in
-                let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
-                return check.ok && check.digest == sidecarStr
+        if let rawSidecar = readSmallRegularFileAt(dirFd: dirFd, name: legacySidecarName) {
+            let sidecarStr = rawSidecar.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isValidSHA256Hex(Substring(sidecarStr)) {
+                let otherFiles = names.filter { $0 != legacySidecarName }
+                guard !otherFiles.isEmpty else { return nil }
+                let allMatch = otherFiles.allSatisfy { fileName in
+                    let check = verifyRegularFileAt(dirFd: dirFd, name: fileName, requireReadOnly: true)
+                    return check.ok && check.digest == sidecarStr
+                }
+                return allMatch ? (sidecarStr, true) : nil
             }
         }
-        return false
+        return nil
+    }
+
+    /// Pure fd-anchored deletion of a `.delete-<UUID>__<64-hex>` directory: verifies every file
+    /// inside via `openat(dirFd, ..., O_RDONLY | O_NOFOLLOW)` + `sha256(fd) == expectedDigest`
+    /// before `fchmod(dirFd, 0o700)` + `unlinkat(dirFd, name, 0)` + `unlinkat(rootFd, dirName, AT_REMOVEDIR)`.
+    private static func verifyAndUnlinkDeleteDir(
+        rootFd: Int32,
+        dirName: String,
+        expectedDigest: String,
+        allowLegacySidecar: Bool
+    ) {
+        let dirFd = Darwin.openat(rootFd, dirName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFd >= 0 else { return }
+        defer { _ = close(dirFd) }
+        guard let names = readDirectoryEntryNames(dirFd: dirFd) else { return }
+        var verifiedToUnlink: [String] = []
+        var sawLegacySidecar = false
+        for fileName in names {
+            if allowLegacySidecar && fileName == legacySidecarName {
+                sawLegacySidecar = true
+                continue
+            }
+            let check = verifyRegularFileAt(dirFd: dirFd, name: fileName, requireReadOnly: false)
+            guard check.ok && check.digest == expectedDigest else {
+                // Fail-closed: preserve any unverified file untouched.
+                return
+            }
+            verifiedToUnlink.append(fileName)
+        }
+        if sawLegacySidecar {
+            verifiedToUnlink.append(legacySidecarName)
+        }
+        _ = Darwin.fchmod(dirFd, 0o700)
+        for fileName in verifiedToUnlink {
+            _ = Darwin.unlinkat(dirFd, fileName, 0)
+        }
+        _ = Darwin.unlinkat(rootFd, dirName, AT_REMOVEDIR)
+    }
+
+    private static func commitDeleteIsolatedDir(
+        rootFd: Int32,
+        isolatedName: String,
+        verifiedDigest: String,
+        hadLegacySidecar: Bool
+    ) {
+        // Two-phase commit: atomically rename verified directory to `.delete-<UUID>__<64-hex>`
+        // BEFORE unlocking `fchmod(0o700)` so a crash mid-deletion is resumed strictly by digest.
+        let deleteName = "\(deletePrefix)\(UUID().uuidString)\(reclaimSeparator)\(verifiedDigest)"
+        guard Darwin.renameat(rootFd, isolatedName, rootFd, deleteName) == 0 else { return }
+        verifyAndUnlinkDeleteDir(
+            rootFd: rootFd,
+            dirName: deleteName,
+            expectedDigest: verifiedDigest,
+            allowLegacySidecar: hadLegacySidecar
+        )
     }
 
     private static func restoreIsolatedSubdir(
-        _ isolatedURL: URL,
-        to origName: String,
-        in root: URL
+        rootFd: Int32,
+        isolatedName: String,
+        to origName: String
     ) {
-        let primaryRestore = root.appendingPathComponent(origName, isDirectory: true)
-        if Darwin.renamex_np(isolatedURL.path, primaryRestore.path, UInt32(RENAME_EXCL)) == 0 {
+        if Darwin.renameatx_np(rootFd, isolatedName, rootFd, origName, UInt32(RENAME_EXCL)) == 0 {
             return
         }
         // `<origName>` is already occupied: move to a visible non-hidden sibling so edited user
         // files are never stranded inside a hidden `.reclaim-*` directory.
         let shortId = String(UUID().uuidString.prefix(8))
-        let visibleFallback = root.appendingPathComponent("\(origName)-recovered-\(shortId)", isDirectory: true)
-        _ = Darwin.renamex_np(isolatedURL.path, visibleFallback.path, UInt32(RENAME_EXCL))
+        let visibleFallback = "\(origName)-recovered-\(shortId)"
+        _ = Darwin.renameatx_np(rootFd, isolatedName, rootFd, visibleFallback, UInt32(RENAME_EXCL))
     }
 
-    /// Mathematically zero-TOCTOU, resumable, fail-closed sweep of a staged root directory:
-    /// 1. Resumes any interrupted `.reclaim-<UUID>__<origName>` directories left by a prior crash
-    ///    (deleting if verified unmodified, or atomically restoring to `<origName>` — or a visible
-    ///    `<origName>-recovered-<shortUUID>` sibling if occupied — if edited).
-    /// 2. When `isDeadProcessSweep == true`, also removes leftover `.stage-*` partial staging
-    ///    directories (never touching `.stage-*` in a live scope).
-    /// 3. For normal candidate subdirectories, FIRST atomically `rename`s `root/subdir` ->
-    ///    `root/.reclaim-<UUID>__<origName>` before reading or hashing any bytes.
-    /// 4. Verifies EVERY entry inside `.reclaim-*` (`options: []`, `O_RDONLY | O_NOFOLLOW`, `fstat`
-    ///    regular & `(mode & 0o222) == 0`, streaming `sha256(fd)`).
-    /// 5. Deletes ONLY when all entries verify; otherwise atomically restores via `restoreIsolatedSubdir`.
-    /// 6. Removes `root` only when completely empty.
+    /// Mathematically zero-TOCTOU, pure fd-anchored, resumable, fail-closed sweep of a staged root:
+    /// - Opens `root` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` (rejecting symlinked roots).
+    /// - Uses ONLY `openat(..., O_NOFOLLOW)`, `fstat`, `fchmod`, `renameat`/`renameatx_np`, and
+    ///   `unlinkat` anchored to `rootFd` (zero path-based `chmod` or symlink traversal anywhere).
+    /// - Resumes `.delete-<UUID>__<64-hex>` (re-verifying every file against `<64-hex>` before
+    ///   unlinking, ignoring bogus `.delete-*` dirs) and `.reclaim-<UUID>__<origName>` directories.
+    /// - Sweeps `.stage-<UUID>` only during confirmed dead-process sweeps (`isDeadProcessSweep`).
     private static func sweepStagedRootPreservingEdits(
         _ root: URL,
-        fm: FileManager,
         isDeadProcessSweep: Bool = false
     ) {
-        guard fm.fileExists(atPath: root.path) else { return }
-        guard let subdirs = try? fm.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: nil,
-            options: []
-        ) else { return }
-        for subdir in subdirs {
-            let name = subdir.lastPathComponent
-            // Strict `lstat` `S_ISDIR` guard BEFORE any `chmod`, recursion, or deletion so a
-            // symlink (e.g. `.stage-link` or `.delete-link`) can never affect an external target.
-            var st = stat()
-            guard lstat(subdir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
-
-            if name.hasPrefix(deletePrefix) {
-                _ = Darwin.chmod(subdir.path, 0o700)
-                try? fm.removeItem(at: subdir)
-                continue
-            }
-            if name.hasPrefix(".stage-") {
-                if isDeadProcessSweep {
-                    _ = Darwin.chmod(subdir.path, 0o700)
-                    try? fm.removeItem(at: subdir)
-                }
-                continue
-            }
-
-            // Resume any interrupted `.reclaim-<UUID>__<origName>` directory from a prior crash.
-            if let origName = parseReclaimOriginalName(name) {
-                if verifyIsolatedSubdir(at: subdir, originalName: origName, fm: fm) {
-                    commitDeleteIsolatedDir(subdir, in: root, fm: fm)
-                } else {
-                    restoreIsolatedSubdir(subdir, to: origName, in: root)
-                }
-                continue
-            }
-            if name.hasPrefix(reclaimPrefix) {
-                continue
-            }
-
-            let hasSidecar = fm.fileExists(atPath: subdir.appendingPathComponent(legacySidecarName).path)
-            let contentDigestFromName = parseContentDigestPrefix(name)
-            guard hasSidecar || (contentDigestFromName != nil && (st.st_mode & 0o222) == 0) else {
-                continue
-            }
-
-            // Step 1: Atomically isolate `subdir` BEFORE reading or hashing any bytes inside it.
-            let reclaimURL = root.appendingPathComponent(
-                "\(reclaimPrefix)\(UUID().uuidString)\(reclaimSeparator)\(name)",
-                isDirectory: true
-            )
-            guard Darwin.rename(subdir.path, reclaimURL.path) == 0 else { continue }
-
-            // Step 2: Verify every entry inside the isolated `.reclaim-*` directory, then
-            // two-phase commit `.reclaim-*` -> `.delete-*` before `chmod 0o700` + delete.
-            if verifyIsolatedSubdir(at: reclaimURL, originalName: name, fm: fm) {
-                commitDeleteIsolatedDir(reclaimURL, in: root, fm: fm)
-            } else {
-                restoreIsolatedSubdir(reclaimURL, to: name, in: root)
-            }
+        let rootFd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard rootFd >= 0 else { return }
+        defer {
+            _ = close(rootFd)
+            _ = Darwin.rmdir(root.path)
         }
-        if let remaining = try? fm.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: nil,
-            options: []
-        ), remaining.isEmpty {
-            try? fm.removeItem(at: root)
+        guard let subdirs = readDirectoryEntryNames(dirFd: rootFd) else { return }
+
+        for name in subdirs {
+            // 1. Resume `.delete-<UUID>__<64-hex>` (strictly requiring valid UUID + 64-hex digest).
+            if name.hasPrefix(deletePrefix) {
+                if let expectedDigest = parseDeleteDigest(name) {
+                    verifyAndUnlinkDeleteDir(
+                        rootFd: rootFd,
+                        dirName: name,
+                        expectedDigest: expectedDigest,
+                        allowLegacySidecar: true
+                    )
+                }
+                continue
+            }
+
+            // 2. Dead-process `.stage-<UUID>` cleanup (pure fd-anchored `openat` + `fchmod` + `unlinkat`).
+            if name.hasPrefix(stagePrefix) {
+                if isDeadProcessSweep && isValidStageDirName(name) {
+                    let stageFd = Darwin.openat(rootFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                    if stageFd >= 0 {
+                        _ = Darwin.fchmod(stageFd, 0o700)
+                        if let files = readDirectoryEntryNames(dirFd: stageFd) {
+                            for fileName in files {
+                                _ = Darwin.unlinkat(stageFd, fileName, 0)
+                            }
+                        }
+                        _ = close(stageFd)
+                        _ = Darwin.unlinkat(rootFd, name, AT_REMOVEDIR)
+                    }
+                }
+                continue
+            }
+
+            // 3. Resume interrupted `.reclaim-<UUID>__<origName>` directory from a prior crash.
+            if name.hasPrefix(reclaimPrefix) {
+                guard let origName = parseReclaimOriginalName(name) else { continue }
+                let reclaimFd = Darwin.openat(rootFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard reclaimFd >= 0 else { continue }
+                let verified = verifyIsolatedSubdir(dirFd: reclaimFd, originalName: origName)
+                _ = close(reclaimFd)
+                if let verified {
+                    commitDeleteIsolatedDir(
+                        rootFd: rootFd,
+                        isolatedName: name,
+                        verifiedDigest: verified.digest,
+                        hadLegacySidecar: verified.hadLegacySidecar
+                    )
+                } else {
+                    restoreIsolatedSubdir(rootFd: rootFd, isolatedName: name, to: origName)
+                }
+                continue
+            }
+
+            // 4. Normal candidate directory pre-check via `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+            let candFd = Darwin.openat(rootFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard candFd >= 0 else { continue }
+            let isLockedDir = isNonWritableDirectory(fd: candFd)
+            let hasSidecar = readSmallRegularFileAt(dirFd: candFd, name: legacySidecarName) != nil
+            _ = close(candFd)
+            let contentDigestFromName = parseContentDigestPrefix(name)
+            guard hasSidecar || (contentDigestFromName != nil && isLockedDir) else {
+                continue
+            }
+
+            // Step 1: Atomically isolate `name` -> `.reclaim-<UUID>__<name>` BEFORE reading/hashing.
+            let reclaimName = "\(reclaimPrefix)\(UUID().uuidString)\(reclaimSeparator)\(name)"
+            guard Darwin.renameat(rootFd, name, rootFd, reclaimName) == 0 else { continue }
+
+            // Step 2: Verify every entry inside the isolated `.reclaim-*` fd, then two-phase
+            // commit `.reclaim-*` -> `.delete-<UUID>__<64-hex>` before `fchmod 0o700` + `unlinkat`.
+            let reclaimFd = Darwin.openat(rootFd, reclaimName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            let verified: (digest: String, hadLegacySidecar: Bool)?
+            if reclaimFd >= 0 {
+                verified = verifyIsolatedSubdir(dirFd: reclaimFd, originalName: name)
+                _ = close(reclaimFd)
+            } else {
+                verified = nil
+            }
+            if let verified {
+                commitDeleteIsolatedDir(
+                    rootFd: rootFd,
+                    isolatedName: reclaimName,
+                    verifiedDigest: verified.digest,
+                    hadLegacySidecar: verified.hadLegacySidecar
+                )
+            } else {
+                restoreIsolatedSubdir(rootFd: rootFd, isolatedName: reclaimName, to: name)
+            }
         }
     }
 
@@ -871,9 +1019,8 @@ public enum AttachmentFileActions {
     /// session teardown / sign-out / quit while preserving any externally modified or unreadable
     /// copy untouched, never touching other live clients.
     public static func cleanupStagedOpenFiles(scopeId: String) {
-        let fm = FileManager()
-        sweepStagedRootPreservingEdits(stagedOpenRootDirectory(scopeId: scopeId), fm: fm)
-        sweepStagedRootPreservingEdits(ephemeralOpenRootDirectory(scopeId: scopeId), fm: fm)
+        sweepStagedRootPreservingEdits(stagedOpenRootDirectory(scopeId: scopeId))
+        sweepStagedRootPreservingEdits(ephemeralOpenRootDirectory(scopeId: scopeId))
     }
 
     /// Off-main-actor async wrapper around `cleanupStagedOpenFiles(scopeId:)` serialized per
@@ -886,23 +1033,19 @@ public enum AttachmentFileActions {
 
     /// Sweeps ONLY orphaned `alkemio-open-pid<pid>-*` and `alkemio-open-ephemeral-pid<pid>-*`
     /// staging directories left behind by dead processes (`kill(pid, 0) != 0 && errno == ESRCH`),
-    /// using zero-TOCTOU fail-closed digest verification (supporting both content-addressed dirs
-    /// and intermediate `.alkemio-sha256` sidecar dirs) and never touching live or non-PID dirs.
+    /// using pure fd-anchored zero-TOCTOU verification and never touching live or non-PID dirs.
     public static func cleanupOrphanedDeadProcessStagingDirs(
         in baseDirectory: URL = FileManager.default.temporaryDirectory,
         isProcessAlive: (pid_t) -> Bool = { pid in
             kill(pid, 0) == 0 || errno != ESRCH
         }
     ) {
-        let fm = FileManager()
-        guard let entries = try? fm.contentsOfDirectory(
-            at: baseDirectory,
-            includingPropertiesForKeys: nil,
-            options: []
-        ) else { return }
+        let baseFd = Darwin.open(baseDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard baseFd >= 0 else { return }
+        defer { _ = close(baseFd) }
+        guard let names = readDirectoryEntryNames(dirFd: baseFd) else { return }
         let prefixes = ["alkemio-open-pid", "alkemio-open-ephemeral-pid"]
-        for entry in entries {
-            let name = entry.lastPathComponent
+        for name in names {
             guard let prefix = prefixes.first(where: { name.hasPrefix($0) }) else { continue }
             let remainder = name.dropFirst(prefix.count)
             guard let dashIdx = remainder.firstIndex(of: "-"),
@@ -910,13 +1053,8 @@ public enum AttachmentFileActions {
                   pid > 0,
                   !isProcessAlive(pid)
             else { continue }
-            // Strict `lstat` `S_ISDIR` guard so a symlink named `alkemio-open-pid<dead>-*`
-            // never causes us to sweep or chmod an external directory.
-            var entryStat = stat()
-            guard lstat(entry.path, &entryStat) == 0,
-                  (entryStat.st_mode & S_IFMT) == S_IFDIR
-            else { continue }
-            sweepStagedRootPreservingEdits(entry, fm: fm, isDeadProcessSweep: true)
+            let entryURL = baseDirectory.appendingPathComponent(name, isDirectory: true)
+            sweepStagedRootPreservingEdits(entryURL, isDeadProcessSweep: true)
         }
     }
 
@@ -1183,7 +1321,8 @@ public enum AttachmentFileActions {
         guard panel.runModal() == .OK, let dest = panel.url else {
             return false
         }
-        let approvedTarget = targetDelegate.approvedTarget ?? MediaLightboxView.ApprovedSaveTarget.capture(at: dest)
+        // Fail-closed: if panel validation did not record an explicit target, refuse overwrites.
+        let approvedTarget = targetDelegate.approvedTarget ?? .mustNotExist
         try await MediaLightboxView.saveImageAtomicallyAsync(
             from: stagedURL,
             to: dest,
