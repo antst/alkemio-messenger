@@ -3694,6 +3694,22 @@ public final class MessengerStore {
         }
     }
 
+    /// Returns the active trailing `@query` for the main or thread composer, suppressing
+    /// autocomplete when the trailing `@...` token is already an accepted `SelectedMention`.
+    public func activeMentionQuery(
+        in text: String,
+        threadRootId: String? = nil
+    ) -> MentionQuery? {
+        let selections: [SelectedMention]
+        if let roomId = selectedRoomId {
+            let scope = stagingScopeKey(roomId: roomId, threadRootId: threadRootId)
+            selections = pendingMentionsByScope[scope] ?? []
+        } else {
+            selections = []
+        }
+        return MentionParser.activeMentionQuery(in: text, selections: selections)
+    }
+
     /// Applies an autocomplete mention selection into the main composer, binding the selection
     /// to its exact character occurrence in `composerText`.
     public func applyMention(_ candidate: MentionCandidate, query: MentionQuery) {

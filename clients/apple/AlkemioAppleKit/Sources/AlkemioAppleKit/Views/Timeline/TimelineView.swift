@@ -549,7 +549,7 @@ public struct TimelineView: View {
             }
 
             // Inline `@mention` autocomplete (room members + `@room`)
-            let activeMentionQuery = MentionParser.trailingMentionQuery(in: store.composerText)
+            let activeMentionQuery = store.activeMentionQuery(in: store.composerText)
             let activeMentionSuggestions: [MentionCandidate] = {
                 guard let mentionQuery = activeMentionQuery,
                       dismissedMentionQuery != mentionQuery.query
@@ -649,7 +649,7 @@ public struct TimelineView: View {
                             store.stagePastedAttachments(pasted)
                         },
                         onAutocompleteKey: { acAction in
-                            guard let mentionQuery = MentionParser.trailingMentionQuery(in: store.composerText),
+                            guard let mentionQuery = store.activeMentionQuery(in: store.composerText),
                                   dismissedMentionQuery != mentionQuery.query
                             else { return false }
                             let suggestions = MentionParser.candidates(
@@ -690,7 +690,7 @@ public struct TimelineView: View {
                         Task { await store.submitComposerMessage() }
                     }
                     .onChange(of: store.composerText) { _, newText in
-                        let currentQuery = MentionParser.trailingMentionQuery(in: newText)?.query
+                        let currentQuery = store.activeMentionQuery(in: newText)?.query
                         if currentQuery != dismissedMentionQuery {
                             dismissedMentionQuery = nil
                         }

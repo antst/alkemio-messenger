@@ -26,12 +26,19 @@ public struct TextEditRange: Equatable, Sendable {
 public struct SelectedMention: Equatable, Sendable {
     public enum Target: Equatable, Sendable {
         case actor(String)
-        /// Multi-occurrence `matrix.to` user links for the same mentioned actor reconstructed on
-        /// edit: keeps `actorId` in `userIds`/`mentionSpans` ONLY while all `requiredCount`
-        /// occurrences remain intact and in prose; if any occurrence is deleted, surviving
-        /// occurrences fall back to `preservedLinks` so their hyperlink survives without
-        /// re-triggering the deleted mention.
-        case preservedActor(actorId: String, url: String, groupId: UUID, requiredCount: Int)
+        /// Multi-occurrence `matrix.to` user links (or a lone Markdown `[label](matrix.to…)` link)
+        /// for a mentioned actor reconstructed on edit: keeps `actorId` in `userIds` ONLY while all
+        /// `requiredCount` occurrences remain intact and live in prose (`checkMarkdownProseRanges`),
+        /// emitting `mentionSpans` only for non-Markdown occurrences; if any occurrence is deleted
+        /// or moved into code/spoilers, surviving non-Markdown occurrences fall back to
+        /// `preservedLinks` so their hyperlink survives without re-triggering the deleted mention.
+        case preservedActor(
+            actorId: String,
+            url: String,
+            groupId: UUID,
+            requiredCount: Int,
+            isMarkdownSyntax: Bool = false
+        )
         case room
         /// Unanchored multi-`@room` group reconstructed on edit: preserves `mentionRoom = true`
         /// only while all `requiredCount` reconstructed occurrences remain intact and in prose.
@@ -107,6 +114,21 @@ public enum MentionParser {
             return nil
         }
         return MentionQuery(query: query, range: atIdx..<text.endIndex)
+    }
+
+    /// Returns the active trailing `@query` for autocomplete, suppressing re-triggering when the
+    /// trailing `@...` token is already an accepted `SelectedMention` ending at `text.count`
+    /// (e.g. `**@Alex` right after accepting autocomplete inside bold delimiters).
+    public static func activeMentionQuery(
+        in text: String,
+        selections: [SelectedMention]
+    ) -> MentionQuery? {
+        guard let query = trailingMentionQuery(in: text) else { return nil }
+        let queryStartOffset = text.distance(from: text.startIndex, to: query.range.lowerBound)
+        if selections.contains(where: { $0.location == queryStartOffset && $0.endLocation == text.count }) {
+            return nil
+        }
+        return query
     }
 
     /// Filters room members (excluding self) and optional `@room` for the current `@query`.
@@ -307,6 +329,16 @@ public enum MentionParser {
         at location: Int,
         in chars: [Character]
     ) -> Bool {
+        if case .preservedActor(_, _, _, _, isMarkdownSyntax: true) = sel.target {
+            let tokenChars = Array(sel.token)
+            guard location >= 0, !tokenChars.isEmpty, location + tokenChars.count <= chars.count else {
+                return false
+            }
+            for i in 0..<tokenChars.count where chars[location + i] != tokenChars[i] {
+                return false
+            }
+            return true
+        }
         if sel.token.hasPrefix("@") {
             return isValidOccurrence(token: sel.token, at: location, in: chars)
         }
@@ -416,7 +448,7 @@ public enum MentionParser {
         }
 
         var preservedRoomGroups: [UUID: (count: Int, required: Int)] = [:]
-        var preservedActorGroups: [UUID: (actorId: String, required: Int, items: [(span: Range<Int>, url: String)])] = [:]
+        var preservedActorGroups: [UUID: (actorId: String, required: Int, items: [(span: Range<Int>, url: String, isMarkdownSyntax: Bool)])] = [:]
         var preservedActorGroupOrder: [UUID] = []
         for (idx, sel) in validSelections.enumerated() {
             guard idx < selectionProseFlags.count, selectionProseFlags[idx] else { continue }
@@ -435,13 +467,17 @@ public enum MentionParser {
                 if seen.insert(actorId).inserted {
                     userIds.append(actorId)
                 }
-            case .preservedActor(let actorId, let url, let groupId, let requiredCount):
+            case .preservedActor(let actorId, let url, let groupId, let requiredCount, let isMarkdownSyntax):
                 claimedRanges.append(span)
                 if preservedActorGroups[groupId] == nil {
                     preservedActorGroupOrder.append(groupId)
-                    preservedActorGroups[groupId] = (actorId: actorId, required: requiredCount, items: [(span, url)])
+                    preservedActorGroups[groupId] = (
+                        actorId: actorId,
+                        required: requiredCount,
+                        items: [(span, url, isMarkdownSyntax)]
+                    )
                 } else {
-                    preservedActorGroups[groupId]?.items.append((span, url))
+                    preservedActorGroups[groupId]?.items.append((span, url, isMarkdownSyntax))
                 }
             case .room:
                 if allowRoomMention {
@@ -473,7 +509,7 @@ public enum MentionParser {
                 if seen.insert(group.actorId).inserted {
                     userIds.append(group.actorId)
                 }
-                for item in group.items {
+                for item in group.items where !item.isMarkdownSyntax {
                     mentionSpans.append(
                         FfiMentionSpan(
                             startUtf8: utf8Offsets[item.span.lowerBound],
@@ -483,7 +519,7 @@ public enum MentionParser {
                     )
                 }
             } else {
-                for item in group.items where isSafeLinkURL(item.url) {
+                for item in group.items where !item.isMarkdownSyntax && isSafeLinkURL(item.url) {
                     preservedLinks.append(
                         FfiLinkSpan(
                             startUtf8: utf8Offsets[item.span.lowerBound],
@@ -604,9 +640,8 @@ public enum MentionParser {
         var claimedRanges: [Range<Int>] = []
         var excludedRanges: [Range<Int>] = []
         var searchCursor = 0
-        var mentionedActorLinksByKey: [String: [(actorId: String, url: String, token: String, location: Int)]] = [:]
+        var mentionedActorLinksByKey: [String: [(actorId: String, url: String, token: String, location: Int, isMarkdownSyntax: Bool)]] = [:]
         var mentionedActorKeyOrder: [String] = []
-        var markdownMentionedActorKeys = Set<String>()
 
         func isInlineCodeWhitespace(_ ch: Character) -> Bool {
             ch == " " || ch == "\n" || ch == "\r" || ch == "\r\n"
@@ -787,8 +822,21 @@ public enum MentionParser {
             return nil
         }
 
+        func linkLabelAndUrl(_ span: FfiInlineSpan) -> (label: String, url: String)? {
+            switch span {
+            case .link(let label, let urlString),
+                 .styledLink(let label, let urlString, _, _, _, _):
+                return (label, urlString)
+            default:
+                return nil
+            }
+        }
+
         func walk(spans: [FfiInlineSpan]) {
-            for span in spans {
+            var spanIdx = 0
+            while spanIdx < spans.count {
+                let span = spans[spanIdx]
+                spanIdx += 1
                 switch span {
                 case .text(let s), .bold(let s), .italic(let s), .underline(let s),
                      .strikethrough(let s):
@@ -797,8 +845,19 @@ public enum MentionParser {
                     advanceCursorPastInlineCode(s)
                 case .spoiler(let s):
                     advanceCursor(past: s, excludeFromRoomMention: true)
-                case .link(let label, let urlString),
-                     .styledLink(let label, let urlString, _, _, _, _):
+                case .link(let firstLabel, let urlString),
+                     .styledLink(let firstLabel, let urlString, _, _, _, _):
+                    // Coalesce immediately consecutive `.link`/`.styledLink` spans sharing the
+                    // exact same `urlString` (e.g. `<a href="...">down<strong>load</strong></a>`
+                    // -> `"download"`) so word-boundary matching succeeds on partially styled links.
+                    var label = firstLabel
+                    while spanIdx < spans.count,
+                          let nextLink = linkLabelAndUrl(spans[spanIdx]),
+                          nextLink.url == urlString
+                    {
+                        label += nextLink.label
+                        spanIdx += 1
+                    }
                     let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
                     let parsedMatrix = URL(string: urlString).flatMap { MessengerStore.parseMatrixLink($0) }
@@ -875,9 +934,22 @@ public enum MentionParser {
                         continue
                     }
 
+                    let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
                     if let mdRange = markdownLinkRange(wrapping: range, url: urlString) {
                         if let actorId = mentionedActorId {
-                            markdownMentionedActorKeys.insert(actorId.lowercased())
+                            let key = actorId.lowercased()
+                            if mentionedActorLinksByKey[key] == nil {
+                                mentionedActorKeyOrder.append(key)
+                            }
+                            mentionedActorLinksByKey[key, default: []].append(
+                                (
+                                    actorId: actorId,
+                                    url: trimmedUrl,
+                                    token: String(chars[mdRange]),
+                                    location: mdRange.lowerBound,
+                                    isMarkdownSyntax: true
+                                )
+                            )
                         }
                         excludedRanges.append(mdRange)
                         claimedRanges.append(mdRange)
@@ -888,7 +960,6 @@ public enum MentionParser {
                     excludedRanges.append(range)
                     searchCursor = range.upperBound
 
-                    let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
                     if let actorId = mentionedActorId {
                         claimedRanges.append(range)
                         let key = actorId.lowercased()
@@ -900,7 +971,8 @@ public enum MentionParser {
                                 actorId: actorId,
                                 url: trimmedUrl,
                                 token: String(chars[range]),
-                                location: range.lowerBound
+                                location: range.lowerBound,
+                                isMarkdownSyntax: false
                             )
                         )
                     } else {
@@ -949,25 +1021,15 @@ public enum MentionParser {
         }
 
         // Resolve per-actor `matrix.to` links for actors present in `item.mentionedUserIds`:
-        // - If the message also contains an existing Markdown `[@Name](matrix.to…)` link for the
-        //   same actor, bind every non-Markdown link as `.preservedLink` (or `.literal`) so
-        //   deleting the Markdown link never retains `actorId` in `m.mentions.user_ids`.
-        // - Single link (and no Markdown link) -> `.actor` (unambiguous mention).
-        // - Multiple links -> `.preservedActor` group requiring ALL occurrences intact (no `@`
-        //   prefix heuristic), so deleting ANY occurrence drops the actor from `m.mentions` while
-        //   keeping surviving link(s) in `preservedLinks`.
+        // - Single non-Markdown link -> `.actor` (unambiguous mention).
+        // - Multiple links (including Markdown `[label](matrix.to…)` links) OR a lone Markdown
+        //   link -> `.preservedActor` group requiring ALL occurrences intact and live in prose
+        //   (`checkMarkdownProseRanges`), so unrelated edits preserve the mention while deleting
+        //   or code-wrapping any occurrence drops `actorId` from `m.mentions.user_ids` and keeps
+        //   surviving non-Markdown links in `preservedLinks`.
         for key in mentionedActorKeyOrder {
             guard let links = mentionedActorLinksByKey[key], !links.isEmpty else { continue }
-            if markdownMentionedActorKeys.contains(key) {
-                for link in links {
-                    let target: SelectedMention.Target = isSafeLinkURL(link.url)
-                        ? .preservedLink(url: link.url)
-                        : .literal
-                    selections.append(
-                        SelectedMention(target: target, token: link.token, location: link.location)
-                    )
-                }
-            } else if links.count == 1 {
+            if links.count == 1, !links[0].isMarkdownSyntax {
                 let single = links[0]
                 selections.append(
                     SelectedMention(
@@ -986,7 +1048,8 @@ public enum MentionParser {
                                 actorId: link.actorId,
                                 url: link.url,
                                 groupId: groupId,
-                                requiredCount: requiredCount
+                                requiredCount: requiredCount,
+                                isMarkdownSyntax: link.isMarkdownSyntax
                             ),
                             token: link.token,
                             location: link.location

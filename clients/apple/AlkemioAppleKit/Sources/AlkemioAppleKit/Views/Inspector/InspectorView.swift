@@ -153,7 +153,7 @@ public struct InspectorView: View {
                 Divider()
             }
 
-            if let mentionQuery = MentionParser.trailingMentionQuery(in: store.threadComposerText),
+            if let mentionQuery = store.activeMentionQuery(in: store.threadComposerText, threadRootId: rootId),
                dismissedThreadMentionQuery != mentionQuery.query
             {
                 let suggestions = MentionParser.candidates(
@@ -259,7 +259,7 @@ public struct InspectorView: View {
                             )
                         },
                         onAutocompleteKey: { acAction in
-                            guard let mentionQuery = MentionParser.trailingMentionQuery(in: store.threadComposerText),
+                            guard let mentionQuery = store.activeMentionQuery(in: store.threadComposerText, threadRootId: rootId),
                                   dismissedThreadMentionQuery != mentionQuery.query
                             else { return false }
                             let suggestions = MentionParser.candidates(
@@ -294,7 +294,7 @@ public struct InspectorView: View {
                         Task { await store.sendThreadReply() }
                     }
                     .onChange(of: store.threadComposerText) { _, newText in
-                        let currentQuery = MentionParser.trailingMentionQuery(in: newText)?.query
+                        let currentQuery = store.activeMentionQuery(in: newText, threadRootId: rootId)?.query
                         if currentQuery != dismissedThreadMentionQuery {
                             dismissedThreadMentionQuery = nil
                         }

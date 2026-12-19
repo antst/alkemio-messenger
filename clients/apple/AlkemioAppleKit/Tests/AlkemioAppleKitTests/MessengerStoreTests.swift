@@ -11396,6 +11396,193 @@ final class MessengerStoreTests: XCTestCase {
             "applyMention inside **...** must keep exact TextEditRange length so earlier and styled mentions both resolve"
         )
 
+        // Round 11 #1: `"See @Alex and [Alex](matrix.to…)"` (same actor `alex2`, `mentionedUserIds = [alex2Id]`):
+        // - Unrelated edit preserves `userIds = [alex2Id]` and `@Alex` mentionSpan (no redundant span for Markdown link).
+        // - Deleting `[Alex](…)` OR wrapping `[Alex](…)` in backticks drops `alex2Id` from `userIds`
+        //   while keeping `@Alex` in `preservedLinks`.
+        let atAndMarkdownSameActor = FfiTimelineItem(
+            id: "evt-edit-at-and-md-same-actor",
+            matrixEventId: "$evt-edit-at-and-md-same-actor",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_696,
+            bodyPlain: "See @Alex and [Alex](\(profileURL))",
+            bodyHtml: "See <a href=\"\(profileURL)\">@Alex</a> and <a href=\"\(profileURL)\">Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "@Alex", url: profileURL),
+                    .text(text: " and "),
+                    .link(label: "Alex", url: profileURL),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let atAndMdOrig = "See @Alex and [Alex](\(profileURL))"
+        let atAndMdSels = MentionParser.reconstructSelections(from: atAndMarkdownSameActor)
+        let atAndMdUnrelated = MentionParser.extractMentions(
+            in: atAndMdOrig + "!",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                atAndMdSels,
+                from: atAndMdOrig,
+                to: atAndMdOrig + "!",
+                edit: TextEditRange(replacedRange: atAndMdOrig.count..<atAndMdOrig.count, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(atAndMdUnrelated.userIds, [alex2Id])
+        XCTAssertEqual(
+            atAndMdUnrelated.mentionSpans,
+            [FfiMentionSpan(startUtf8: 4, endUtf8: 9, actorUuid: alex2Id)],
+            "Unrelated edit of '@Alex and [Alex](...)' must preserve alex2Id and emit mentionSpan only for non-Markdown @Alex"
+        )
+        XCTAssertTrue(atAndMdUnrelated.preservedLinks.isEmpty)
+
+        let atAndMdDeleted = MentionParser.extractMentions(
+            in: "See @Alex and ",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                atAndMdSels,
+                from: atAndMdOrig,
+                to: "See @Alex and ",
+                edit: TextEditRange(replacedRange: 14..<atAndMdOrig.count, replacementLength: 0)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertTrue(atAndMdDeleted.userIds.isEmpty)
+        XCTAssertTrue(atAndMdDeleted.mentionSpans.isEmpty)
+        XCTAssertEqual(atAndMdDeleted.preservedLinks, [FfiLinkSpan(startUtf8: 4, endUtf8: 9, url: profileURL)])
+
+        let atAndMdBacktickedText = "See @Alex and `[Alex](\(profileURL))`"
+        let atAndMdBacktickedSels = MentionParser.reconcileSelections(
+            MentionParser.reconcileSelections(
+                atAndMdSels,
+                from: atAndMdOrig,
+                to: "See @Alex and `[Alex](\(profileURL))",
+                edit: TextEditRange(replacedRange: 14..<14, replacementLength: 1)
+            ),
+            from: "See @Alex and `[Alex](\(profileURL))",
+            to: atAndMdBacktickedText,
+            edit: TextEditRange(replacedRange: (atAndMdOrig.count + 1)..<(atAndMdOrig.count + 1), replacementLength: 1)
+        )
+        let atAndMdBackticked = MentionParser.extractMentions(
+            in: atAndMdBacktickedText,
+            members: [alex2],
+            selections: atAndMdBacktickedSels,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(atAndMdBackticked.userIds.isEmpty)
+        XCTAssertTrue(atAndMdBackticked.mentionSpans.isEmpty)
+        XCTAssertEqual(
+            atAndMdBackticked.preservedLinks,
+            [FfiLinkSpan(startUtf8: 4, endUtf8: 9, url: profileURL)],
+            "Wrapping [Alex](...) in backticks must drop alex2Id and keep @Alex in preservedLinks"
+        )
+
+        // Round 11 #2: Partially styled link (`<a href="...">down<strong>load</strong></a>`)
+        // emits consecutive `.link` + `.styledLink` spans sharing the same URL; `reconstructSelections`
+        // must coalesce them into `"download"` and preserve the full link span across edits.
+        let partiallyStyledLinkItem = FfiTimelineItem(
+            id: "evt-edit-partial-styled-link",
+            matrixEventId: "$evt-edit-partial-styled-link",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_697,
+            bodyPlain: "Please download now",
+            bodyHtml: "Please <a href=\"https://example.com\">down<strong>load</strong></a> now",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Please "),
+                    .link(label: "down", url: "https://example.com"),
+                    .styledLink(label: "load", url: "https://example.com", bold: true, italic: false, underline: false, strikethrough: false),
+                    .text(text: " now"),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let partialLinkSels = MentionParser.reconstructSelections(from: partiallyStyledLinkItem)
+        let partialLinkExtract = MentionParser.extractMentions(
+            in: "Please download now!",
+            members: [],
+            selections: MentionParser.reconcileSelections(
+                partialLinkSels,
+                from: "Please download now",
+                to: "Please download now!",
+                edit: TextEditRange(replacedRange: 19..<19, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            partialLinkExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 7, endUtf8: 15, url: "https://example.com")],
+            "Consecutive same-URL .link/.styledLink spans must coalesce into one preserved link over 'download'"
+        )
+
+        // Round 11 #3: Accepting 2nd duplicate `"Alex"` in `"**@Al"` (main + thread composer)
+        // must suppress `store.activeMentionQuery(...)` immediately so a second Return submits
+        // instead of rebinding to 1st `"Alex"`, while Backspace re-opens autocomplete.
+        store.onComposerTextChanged("**@Al")
+        let styledMainQ = try XCTUnwrap(store.activeMentionQuery(in: store.composerText))
+        store.applyMention(.member(alex2), query: styledMainQ)
+        XCTAssertEqual(store.composerText, "**@Alex")
+        XCTAssertNil(
+            store.activeMentionQuery(in: store.composerText),
+            "Accepted trailing styled mention must close autocomplete so Return submits instead of rebinding"
+        )
+        // Backspace deletes last char -> invalidates selection -> re-opens autocomplete with "Ale".
+        store.onComposerTextChanged(
+            "**@Ale",
+            edit: TextEditRange(replacedRange: 6..<7, replacementLength: 0)
+        )
+        XCTAssertEqual(store.activeMentionQuery(in: store.composerText)?.query, "Ale")
+
+        // Same check for thread composer (`applyThreadMention`).
+        let threadRoot = "evt-thread-styled-mention"
+        store.inspectorMode = .thread(rootMessageId: threadRoot)
+        store.onThreadComposerTextChanged("**@Al")
+        let styledThreadQ = try XCTUnwrap(
+            store.activeMentionQuery(in: store.threadComposerText, threadRootId: threadRoot)
+        )
+        store.applyThreadMention(.member(alex2), query: styledThreadQ, rootId: threadRoot)
+        XCTAssertEqual(store.threadComposerText, "**@Alex")
+        XCTAssertNil(
+            store.activeMentionQuery(in: store.threadComposerText, threadRootId: threadRoot),
+            "Accepted trailing styled mention in thread composer must close autocomplete"
+        )
+        store.onThreadComposerTextChanged(
+            "**@Ale",
+            edit: TextEditRange(replacedRange: 6..<7, replacementLength: 0)
+        )
+        XCTAssertEqual(
+            store.activeMentionQuery(in: store.threadComposerText, threadRootId: threadRoot)?.query,
+            "Ale"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
