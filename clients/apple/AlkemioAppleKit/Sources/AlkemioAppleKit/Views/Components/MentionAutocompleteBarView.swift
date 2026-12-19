@@ -409,7 +409,7 @@ public enum MentionParser {
 
         // Pass 2 (backward O(N)): precompute O(1) structural lookups for every index.
         var nextOpenBracket = Array(repeating: n, count: n + 1)
-        var nextCloseBracket = Array(repeating: n, count: n + 1)
+        var nextCloseBracketOpenParen = Array(repeating: n, count: n + 1)
         var nextNewline = Array(repeating: n, count: n + 1)
         var lastCloseParenBeforeBreaker = Array(repeating: -1, count: n + 1)
         for idx in stride(from: n - 1, through: 0, by: -1) {
@@ -417,7 +417,8 @@ public enum MentionParser {
             let isBreaker = c.isWhitespace
                 || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
             nextOpenBracket[idx] = (c == "[") ? idx : nextOpenBracket[idx + 1]
-            nextCloseBracket[idx] = (c == "]") ? idx : nextCloseBracket[idx + 1]
+            let isCloseBracketOpenParen = (c == "]" && idx + 1 < n && chars[idx + 1] == "(")
+            nextCloseBracketOpenParen[idx] = isCloseBracketOpenParen ? idx : nextCloseBracketOpenParen[idx + 1]
             let isNewline = (c == "\n" || c == "\r" || c == "\r\n")
             nextNewline[idx] = isNewline ? idx : nextNewline[idx + 1]
             if isBreaker {
@@ -433,11 +434,9 @@ public enum MentionParser {
         for i in 0..<n where chars[i] == "[" {
             let labelStart = i + 1
             guard labelStart < n else { break }
-            let closeBracket = nextCloseBracket[labelStart]
+            let closeBracket = nextCloseBracketOpenParen[labelStart]
             guard closeBracket < n,
                   closeBracket > labelStart,
-                  closeBracket + 1 < n,
-                  chars[closeBracket + 1] == "(",
                   nextNewline[labelStart] >= closeBracket,
                   nextOpenBracket[labelStart] >= closeBracket
             else {
@@ -1254,21 +1253,31 @@ public enum MentionParser {
                         if let standalone = firstStandaloneRange {
                             let firstTrimmedChars = Array(firstTrimmed)
                             let isUrlPrefixWithContinuation: Bool
-                            if !firstTrimmedChars.contains(where: \.isWhitespace),
-                               safeLinkSchemeLength(at: 0, in: firstTrimmedChars) != nil,
-                               standalone.upperBound < chars.count
-                            {
-                                let next = chars[standalone.upperBound]
-                                let isHardStop = next.isWhitespace
-                                    || next == "<" || next == ">" || next == "\"" || next == "'"
-                                let isTrailingSentencePunct: Bool
-                                if [".", ",", "!", "?", ";", ":", ")", "]"].contains(next) {
-                                    let afterNext = standalone.upperBound + 1
-                                    isTrailingSentencePunct = afterNext >= chars.count || chars[afterNext].isWhitespace
-                                } else {
-                                    isTrailingSentencePunct = false
+                            if !firstTrimmedChars.isEmpty, standalone.upperBound < chars.count {
+                                var lastTokenStart = firstTrimmedChars.count
+                                while lastTokenStart > 0 && !firstTrimmedChars[lastTokenStart - 1].isWhitespace {
+                                    lastTokenStart -= 1
                                 }
-                                isUrlPrefixWithContinuation = !isHardStop && !isTrailingSentencePunct
+                                while lastTokenStart < firstTrimmedChars.count,
+                                      !firstTrimmedChars[lastTokenStart].isLetter && !firstTrimmedChars[lastTokenStart].isNumber
+                                {
+                                    lastTokenStart += 1
+                                }
+                                if safeLinkSchemeLength(at: lastTokenStart, in: firstTrimmedChars) != nil {
+                                    let next = chars[standalone.upperBound]
+                                    let isHardStop = next.isWhitespace
+                                        || next == "<" || next == ">" || next == "\"" || next == "'"
+                                    let isTrailingSentencePunct: Bool
+                                    if [".", ",", "!", "?", ";", ":", ")", "]"].contains(next) {
+                                        let afterNext = standalone.upperBound + 1
+                                        isTrailingSentencePunct = afterNext >= chars.count || chars[afterNext].isWhitespace
+                                    } else {
+                                        isTrailingSentencePunct = false
+                                    }
+                                    isUrlPrefixWithContinuation = !isHardStop && !isTrailingSentencePunct
+                                } else {
+                                    isUrlPrefixWithContinuation = false
+                                }
                             } else {
                                 isUrlPrefixWithContinuation = false
                             }

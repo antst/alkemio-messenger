@@ -12637,6 +12637,95 @@ final class MessengerStoreTests: XCTestCase {
             "Extending URL inside **Guide https://example.com/docs/next** must reject stale preservedLink on submit"
         )
 
+        // Round 21 #1: Escaped `]` inside a Markdown link label (`**[Team \] @Alex](https://b.example)**`)
+        // must match Rust's `close_bracket_open_paren` and protect `@Alex`.
+        let escapedBracketLinkMention = MentionParser.extractMentions(
+            in: "**[Team \\] @Alex](https://b.example)**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            escapedBracketLinkMention.userIds,
+            [],
+            "@Alex inside **[Team \\] @Alex](https://b.example)** must NOT trigger hand-typed mention"
+        )
+
+        // Round 21 #2: Partially styled multi-word URL link
+        // (`<a href="https://dest.example">Guide https://example.com/<strong>docs</strong></a>`)
+        // must coalesce into `"Guide https://example.com/docs"` preserving the original `href`.
+        let multiWordUrlDest = "https://dest.example"
+        let multiWordUrlItem = FfiTimelineItem(
+            id: "evt-edit-multiword-styled-url",
+            matrixEventId: "$evt-edit-multiword-styled-url",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_713,
+            bodyPlain: "See Guide https://example.com/docs today",
+            bodyHtml: "See <a href=\"\(multiWordUrlDest)\">Guide https://example.com/<strong>docs</strong></a> today",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "Guide https://example.com/", url: multiWordUrlDest),
+                    .styledLink(label: "docs", url: multiWordUrlDest, bold: true, italic: false, underline: false, strikethrough: false),
+                    .text(text: " today")
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let multiWordStyledUrlSels = MentionParser.reconstructSelections(from: multiWordUrlItem)
+        XCTAssertEqual(
+            multiWordStyledUrlSels,
+            [SelectedMention(target: .preservedLink(url: multiWordUrlDest), token: "Guide https://example.com/docs", location: 4)],
+            "Multi-word styled URL prefix `Guide https://example.com/` + bold `docs` must coalesce into full link"
+        )
+        let multiWordStyledUrlExtract = MentionParser.extractMentions(
+            in: "See Guide https://example.com/docs today",
+            members: [],
+            selections: multiWordStyledUrlSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            multiWordStyledUrlExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 4, endUtf8: 34, url: multiWordUrlDest)],
+            "Coalesced multi-word styled URL link must preserve its original href on submit"
+        )
+
+        // Round 21 #3: Extending an apostrophe `mailto:` link (`mailto:o'connor@example.com` ->
+        // `mailto:o'connor@example.com?subject=Review`) must reject the stale preserved link on submit.
+        let apostropheMailtoUrl = "mailto:o'connor@example.com"
+        let apostropheMailtoSels = [
+            SelectedMention(target: .preservedLink(url: apostropheMailtoUrl), token: apostropheMailtoUrl, location: 0)
+        ]
+        let apostropheMailtoExtendedSels = MentionParser.reconcileSelections(
+            apostropheMailtoSels,
+            from: apostropheMailtoUrl,
+            to: "mailto:o'connor@example.com?subject=Review",
+            edit: TextEditRange(replacedRange: 27..<27, replacementLength: 15)
+        )
+        let apostropheMailtoExtendedExtract = MentionParser.extractMentions(
+            in: "mailto:o'connor@example.com?subject=Review",
+            members: [],
+            selections: apostropheMailtoExtendedSels,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            apostropheMailtoExtendedExtract.preservedLinks.isEmpty,
+            "Extending mailto:o'connor@example.com with ?subject=Review must reject stale preservedLink on submit"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
