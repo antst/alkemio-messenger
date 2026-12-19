@@ -124,6 +124,7 @@ struct AlkemioMacApp: App {
         let savedConfig = Self.loadSavedConfig()
         let savedSendKeyBehavior = Self.loadSavedSendKeyBehavior()
         let savedLinkPreviewsEnabled = Self.loadSavedLinkPreviewsEnabled()
+        let savedLastSelectedRoomId = Self.loadSavedLastSelectedRoomId(for: savedConfig.homeserverURL)
         let store = MessengerStore(
             connectionConfig: savedConfig,
             dataDir: dataDir,
@@ -131,11 +132,13 @@ struct AlkemioMacApp: App {
             oauthAuthorizer: SystemBrowserOAuthAuthorizer(callbackScheme: "io.alkem.messenger"),
             featureFlags: .mvp,
             sendKeyBehavior: savedSendKeyBehavior,
-            linkPreviewsEnabled: savedLinkPreviewsEnabled
+            linkPreviewsEnabled: savedLinkPreviewsEnabled,
+            initialSelectedRoomId: savedLastSelectedRoomId
         )
         store.onConfigCommitted = Self.persistConfig
         store.onSendKeyBehaviorChanged = Self.persistSendKeyBehavior
         store.onLinkPreviewsEnabledChanged = Self.persistLinkPreviewsEnabled
+        store.onSelectedRoomChanged = Self.persistLastSelectedRoomId
         store.onUnreadBadgeChanged = { label in
             MacNotificationCoordinator.shared.updateDockBadge(label)
         }
@@ -223,6 +226,7 @@ struct AlkemioMacApp: App {
     private static let configDefaultsKey = "io.alkem.messenger.connectionConfig"
     private static let sendKeyBehaviorDefaultsKey = "io.alkem.messenger.sendKeyBehavior"
     private static let linkPreviewsEnabledDefaultsKey = "io.alkem.messenger.linkPreviewsEnabled"
+    private static let lastSelectedRoomDefaultsPrefix = "io.alkem.messenger.lastSelectedRoomId."
 
     private static func loadSavedConfig() -> AppConnectionConfig {
         guard let data = UserDefaults.standard.data(forKey: configDefaultsKey),
@@ -261,5 +265,18 @@ struct AlkemioMacApp: App {
 
     private static func persistLinkPreviewsEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: linkPreviewsEnabledDefaultsKey)
+    }
+
+    private static func loadSavedLastSelectedRoomId(for homeserverURL: String) -> String? {
+        UserDefaults.standard.string(forKey: lastSelectedRoomDefaultsPrefix + homeserverURL)
+    }
+
+    private static func persistLastSelectedRoomId(_ roomId: String?, for homeserverURL: String) {
+        let key = lastSelectedRoomDefaultsPrefix + homeserverURL
+        if let roomId, !roomId.isEmpty {
+            UserDefaults.standard.set(roomId, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
     }
 }

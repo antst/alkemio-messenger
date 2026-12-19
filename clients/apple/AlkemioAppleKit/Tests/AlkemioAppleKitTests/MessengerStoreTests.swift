@@ -13464,6 +13464,81 @@ final class MessengerStoreTests: XCTestCase {
             "2,000 nested rejected `[a](` anchors must complete in linear time well under 1s (took \(nestedElapsed)s)"
         )
 
+        // Row height sanitization: NaN / infinity / greatestFiniteMagnitude / <= 0 must never reach
+        // NSTableView (prevents macOS `_NSViewValidateGeometry: Invalid view geometry: height is NaN`).
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(.nan), 44)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(.infinity), 44)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(-.infinity), 44)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(.greatestFiniteMagnitude), 44)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(0), 44)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(-12), 44)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(12.2), 24)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(61.2), 62)
+
+        // Last selected chat restoration on launch: persists via `onSelectedRoomChanged`, reopens on
+        // bootstrap when present, and clears on `signOut()`.
+        let restoreMock = MockAlkemioClient()
+        restoreMock.restoreResult = true
+        restoreMock.rooms = [
+            FfiRoomSummary(
+                id: "!room-1:alkem.io",
+                matrixRoomId: "!room-1:alkem.io",
+                kind: .group,
+                title: "Alpha",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: nil,
+                lastMessageTsMs: 1_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+            FfiRoomSummary(
+                id: "!room-2:alkem.io",
+                matrixRoomId: "!room-2:alkem.io",
+                kind: .group,
+                title: "Beta",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: nil,
+                lastMessageTsMs: 2_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+        ]
+        var persistedSelections: [(String?, String)] = []
+        let restoreStore = MessengerStore(
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemorySecureStore(),
+            initialSelectedRoomId: "!room-2:alkem.io",
+            clientFactory: { _, _ in restoreMock }
+        )
+        restoreStore.onSelectedRoomChanged = { roomId, homeserver in
+            persistedSelections.append((roomId, homeserver))
+        }
+        await restoreStore.bootstrap()
+        XCTAssertEqual(
+            restoreStore.selectedRoomId,
+            "!room-2:alkem.io",
+            "App launch must automatically reopen the last selected chat when present in joined rooms"
+        )
+        restoreStore.selectRoom("!room-1:alkem.io")
+        XCTAssertEqual(persistedSelections.last?.0, "!room-1:alkem.io")
+        await restoreStore.signOut()
+        XCTAssertNil(
+            persistedSelections.last?.0,
+            "Signing out must clear the persisted last selected room for the homeserver"
+        )
+
         // Round 27 #1: Unquoted `"https://example.com/?q=o';https://other.example/path"` must
         // reject stale `.preservedLink("https://example.com/?q=o'")` on submit.
         let unquotedSemiQueryUrl = "https://example.com/?q=o'"

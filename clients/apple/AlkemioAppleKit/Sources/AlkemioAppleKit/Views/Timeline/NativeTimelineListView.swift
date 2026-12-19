@@ -78,6 +78,22 @@ public enum TimelineViewportPlanner {
     public static let bottomThreshold: CGFloat = 24.0
     public static let autoPaginateTopThreshold: CGFloat = 120.0
     public static let loadEarlierHeaderId = "__alkemio_load_earlier_header__"
+    public static let minRowHeight: CGFloat = 24.0
+    public static let maxRowHeight: CGFloat = 100_000.0
+    public static let fallbackRowHeight: CGFloat = 44.0
+
+    /// Sanitizes a measured SwiftUI row height before passing it to `NSTableView` so non-finite
+    /// (`NaN` / `±infinity`) or unbounded (`CGFloat.greatestFiniteMagnitude`) measurements can
+    /// never overflow `NSTableView.tile()` into `Invalid view geometry: height is NaN`.
+    public static func sanitizedRowHeight(
+        _ rawHeight: CGFloat,
+        fallback: CGFloat = fallbackRowHeight
+    ) -> CGFloat {
+        guard rawHeight.isFinite, rawHeight > 0, rawHeight < maxRowHeight else {
+            return fallback
+        }
+        return max(minRowHeight, ceil(rawHeight))
+    }
 
     public static func clampOffsetY(
         _ offsetY: CGFloat,
@@ -533,11 +549,13 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         override func layout() {
             super.layout()
             let width = bounds.width
-            guard width > 1 else { return }
-            let fitting = hostingController.sizeThatFits(
+            guard width.isFinite, width > 1 else { return }
+            let rawFitting = hostingController.sizeThatFits(
                 in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
             ).height
-            guard fitting > 1, abs(fitting - lastReportedHeight) > 1.0 else { return }
+            guard rawFitting.isFinite, rawFitting > 1, rawFitting < TimelineViewportPlanner.maxRowHeight else { return }
+            let fitting = TimelineViewportPlanner.sanitizedRowHeight(rawFitting)
+            guard abs(fitting - lastReportedHeight) > 1.0 else { return }
             lastReportedHeight = fitting
             onIntrinsicHeightChanged?(self, fitting)
         }
@@ -1106,6 +1124,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     LoadEarlierHeaderRowView(isLoading: isLoading) { [weak self] in
                         self?.notifyLoadOlderHistory()
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     .id(entry.id)
                 )
             case .message(let row):
@@ -1113,16 +1132,18 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     parent.rowContent(row)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 2)
+                        .fixedSize(horizontal: false, vertical: true)
                         .id(entry.id)
                 )
             }
         }
 
         private func measureHeight(for entry: TimelineListEntry, width: CGFloat) -> CGFloat {
-            if abs(width - lastMeasuredWidth) > 0.5 {
+            let safeWidth = width.isFinite && width > 1 ? width : 320
+            if abs(safeWidth - lastMeasuredWidth) > 0.5 {
                 heightCache.removeAll()
                 heightMeasurementEntryById.removeAll()
-                lastMeasuredWidth = width
+                lastMeasuredWidth = safeWidth
             }
             if let cached = heightCache[entry.id],
                heightMeasurementEntryById[entry.id] == entry
@@ -1140,14 +1161,10 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 sizingController = created
                 controller = created
             }
-            let measured = max(
-                24,
-                ceil(
-                    controller.sizeThatFits(
-                        in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
-                    ).height
-                )
-            )
+            let rawHeight = controller.sizeThatFits(
+                in: CGSize(width: safeWidth, height: CGFloat.greatestFiniteMagnitude)
+            ).height
+            let measured = TimelineViewportPlanner.sanitizedRowHeight(rawHeight)
             heightCache[entry.id] = measured
             heightMeasurementEntryById[entry.id] = entry
             return measured
@@ -1267,11 +1284,15 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         }
 
         private func scheduleAsyncHeightUpdate(for cell: HostingTableCellView<AnyView>, newHeight: CGFloat) {
-            guard let tv = tableView else { return }
+            guard let tv = tableView,
+                  newHeight.isFinite,
+                  newHeight > 0,
+                  newHeight < TimelineViewportPlanner.maxRowHeight
+            else { return }
             let row = tv.row(for: cell)
             guard row >= 0, row < entries.count else { return }
             let entry = entries[row]
-            let rounded = max(24, ceil(newHeight))
+            let rounded = TimelineViewportPlanner.sanitizedRowHeight(newHeight)
             if let existing = heightCache[entry.id], abs(existing - rounded) <= 1.0 {
                 return
             }

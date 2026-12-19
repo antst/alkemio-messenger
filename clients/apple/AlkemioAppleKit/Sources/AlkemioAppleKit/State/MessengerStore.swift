@@ -503,6 +503,11 @@ public final class MessengerStore {
             ?? threadItems.first(where: { $0.id == rootId })
     }
 
+    /// Invoked whenever the user selects a conversation (or signs out, passing `nil`), keyed by
+    /// `connectionConfig.homeserverURL`, so the host app can reopen the last selected chat on launch.
+    public var onSelectedRoomChanged: ((String?, String) -> Void)?
+    private var pendingInitialRoomRestoreId: String?
+
     public init(
         connectionConfig: AppConnectionConfig = AppConnectionConfig(),
         dataDir: String,
@@ -511,6 +516,7 @@ public final class MessengerStore {
         featureFlags: FeatureFlags = .mvp,
         sendKeyBehavior: SendKeyBehavior = .enter,
         linkPreviewsEnabled: Bool = true,
+        initialSelectedRoomId: String? = nil,
         retireTimeoutMs: UInt64 = 5_000,
         callTransport: (any CallTransport)? = nil,
         clientFactory: @escaping ClientFactory = { config, store in
@@ -524,6 +530,7 @@ public final class MessengerStore {
         self.featureFlags = featureFlags
         self.sendKeyBehavior = sendKeyBehavior
         self.linkPreviewsEnabled = linkPreviewsEnabled
+        self.pendingInitialRoomRestoreId = initialSelectedRoomId
         self.retireTimeoutMs = retireTimeoutMs
         self.callTransport = callTransport ?? LiveKitCallTransport()
         self.clientFactory = clientFactory
@@ -875,6 +882,7 @@ public final class MessengerStore {
     /// the storage error so the user cannot switch servers while old credentials remain stored.
     public func signOut() async {
         let logoutEpoch = sessionEpoch
+        onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)
         draftSaveTask?.cancel()
         typingResetTask?.cancel()
         errorBanner = nil
@@ -1148,6 +1156,7 @@ public final class MessengerStore {
         notificationSessionToken = UUID().uuidString
         publishDockBadgeIfChanged()
         onClearAllNotifications?()
+        pendingInitialRoomRestoreId = nil
         selectedRoomId = nil
         timeline = []
         timelineWindowLimit = Self.initialTimelineWindow
@@ -1369,6 +1378,18 @@ public final class MessengerStore {
         refreshCachedRooms(reconcileActiveRoomReadState: true)
     }
 
+    private func restorePendingInitialSelectedRoomIfAvailable() {
+        guard sessionState == .signedIn,
+              selectedRoomId == nil,
+              let restoreId = pendingInitialRoomRestoreId,
+              allJoinedRoomsById[restoreId] != nil
+        else {
+            return
+        }
+        pendingInitialRoomRestoreId = nil
+        selectRoom(restoreId)
+    }
+
     private func refreshCachedRooms(reconcileActiveRoomReadState: Bool) {
         guard let client else { return }
         do {
@@ -1391,6 +1412,7 @@ public final class MessengerStore {
             )) ?? allNonArchivedRooms
             let nextJoinedById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
             reconcileJoinedRoomsSnapshot(nextJoinedById)
+            restorePendingInitialSelectedRoomIfAvailable()
             processRoomNotificationsAndBadge(for: allNonArchivedRooms)
             if reconcileActiveRoomReadState {
                 reconcileActiveRoomReadStateFromRoomsSnapshot()
@@ -1562,7 +1584,9 @@ public final class MessengerStore {
         highlightClearTask?.cancel()
         highlightClearTask = nil
         isSearching = false
+        pendingInitialRoomRestoreId = nil
         selectedRoomId = roomId
+        onSelectedRoomChanged?(roomId, connectionConfig.homeserverURL)
         composerMode = .normal
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
@@ -5647,6 +5671,7 @@ public final class MessengerStore {
         if authTransitionEpoch == expectedTransitionEpoch, sessionEpoch == expectedSessionEpoch {
             sessionState = .signedIn
             publishDockBadgeIfChanged()
+            restorePendingInitialSelectedRoomIfAvailable()
         }
     }
 
