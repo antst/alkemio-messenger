@@ -6013,17 +6013,13 @@ impl MessengerEngine {
     }
 
     pub async fn leave_room(&self, room_id: RoomId) -> DomainResult<()> {
-        // Hold `call_lock` across call leave + remote room leave + local cleanup so a
-        // concurrent `join_call` cannot publish call membership in the gap between
-        // leaving the call and departing the room.
-        let _call_guard = self.call_lock.lock().await;
         let rt = self.require_runtime().await?;
-        let leave_scope = rt.begin_room_reset(room_id);
-        let leave_counters = leave_scope.counters.clone();
-        let _ = self.leave_call_locked(room_id, None).await;
+        let initial_gen = rt.store.room_membership_gen(room_id)?;
         // Serialize `POST .../leave` + local removal with per-room archive/unarchive mutations
-        // (strict lock order: `call_lock -> archive_op_lock`) so an in-flight unarchive `DELETE`
-        // can never land on the server after `leave_room` or a subsequent rejoin.
+        // BEFORE acquiring engine-wide `call_lock` (strict lock order:
+        // `archive_op_lock -> call_lock`) so a slow tag request in one chat never blocks calls
+        // in other chats, while an in-flight unarchive `DELETE` can still never land on the
+        // server after `leave_room` or a subsequent rejoin.
         let archive_lock = rt.archive_op_lock(room_id);
         #[cfg(test)]
         if let Some(notify) = rt
@@ -6035,8 +6031,61 @@ impl MessengerEngine {
             notify.notify_one();
         }
         let _archive_guard = archive_lock.lock().await;
+        self.ensure_same_runtime(&rt).await?;
+        if let Some(gen_before) = initial_gen
+            && rt.store.room_membership_gen(room_id)? != Some(gen_before)
+        {
+            return Err(DomainError::Unavailable(
+                "conversation is no longer available".into(),
+            ));
+        }
+        // Hold `call_lock` across call leave + remote room leave + local cleanup so a
+        // concurrent `join_call` cannot publish call membership in the gap between
+        // leaving the call and departing the room.
+        let _call_guard = self.call_lock.lock().await;
+        self.ensure_same_runtime(&rt).await?;
+        if let Some(gen_before) = initial_gen
+            && rt.store.room_membership_gen(room_id)? != Some(gen_before)
+        {
+            return Err(DomainError::Unavailable(
+                "conversation is no longer available".into(),
+            ));
+        }
+        let leave_scope = rt.begin_room_reset(room_id);
+        let leave_counters = leave_scope.counters.clone();
+        let _ = self.leave_call_locked(room_id, None).await;
+        // Re-check after `leave_call_locked` (which awaits HTTP) so a departure + rejoin
+        // arriving during call teardown never sends `POST .../leave` for the replacement
+        // membership.
+        self.ensure_same_runtime(&rt).await?;
+        if let Some(gen_before) = initial_gen
+            && rt.store.room_membership_gen(room_id)? != Some(gen_before)
+        {
+            drop(leave_scope);
+            return Err(DomainError::Unavailable(
+                "conversation is no longer available".into(),
+            ));
+        }
         rt.matrix.leave_room(room_id).await?;
-        rt.matrix.clear_room_in_memory_cache(room_id).await;
+        let replaced_membership = self.ensure_same_runtime(&rt).await.is_ok()
+            && !rt.store.is_retired()
+            && match initial_gen {
+                Some(expected_gen) => rt
+                    .store
+                    .room_membership_gen(room_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cur| cur != expected_gen),
+                None => rt
+                    .store
+                    .room_membership_gen(room_id)
+                    .ok()
+                    .flatten()
+                    .is_some(),
+            };
+        if !replaced_membership {
+            rt.matrix.clear_room_in_memory_cache(room_id).await;
+        }
         // If `leave_call_locked` failed transiently before `leave_room` succeeded, drop the
         // stale `active_calls` handle now under strict `runtime -> active_calls` lock ordering.
         let stale_call = {
@@ -6060,11 +6109,14 @@ impl MessengerEngine {
                 },
             );
         }
-        if self.ensure_same_runtime(&rt).await.is_ok() {
-            if let Ok(staged_paths) = rt.store.remove_room_locally(room_id) {
-                for p in staged_paths {
-                    rt.store.remove_staged_outbox_media(&p);
-                }
+        if self.ensure_same_runtime(&rt).await.is_ok()
+            && !rt.store.is_retired()
+            && let Some(expected_gen) = initial_gen
+            && let Ok(Some(staged_paths)) =
+                rt.store.remove_room_locally_fenced(room_id, expected_gen)
+        {
+            for p in staged_paths {
+                rt.store.remove_staged_outbox_media(&p);
             }
             let snapshot_seq = leave_counters.seq.load(Ordering::SeqCst);
             if let Ok((reset_epoch, all)) =
@@ -13564,10 +13616,19 @@ mod tests {
         let ops: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
         let put_miss_entered = Arc::new(tokio::sync::Notify::new());
         let release_put_miss = Arc::new(tokio::sync::Notify::new());
+        let delete_entered = Arc::new(tokio::sync::Notify::new());
+        let release_delete = Arc::new(tokio::sync::Notify::new());
+        let leave_entered = Arc::new(tokio::sync::Notify::new());
+        let release_leave = Arc::new(tokio::sync::Notify::new());
+        let other_room = RoomId(Uuid::new_v4());
 
         let ops_s = ops.clone();
         let put_miss_entered_s = put_miss_entered.clone();
         let release_put_miss_s = release_put_miss.clone();
+        let delete_entered_s = delete_entered.clone();
+        let release_delete_s = release_delete.clone();
+        let leave_entered_s = leave_entered.clone();
+        let release_leave_s = release_leave.clone();
         let peer_uncached_mxid_s = peer_uncached_mxid.clone();
         let room_uncached_mxid_s = room_uncached_mxid.clone();
         let room_cache_miss_str_s = room_cache_miss_str.clone();
@@ -13580,6 +13641,10 @@ mod tests {
                 let ops = ops_s.clone();
                 let put_miss_entered = put_miss_entered_s.clone();
                 let release_put_miss = release_put_miss_s.clone();
+                let delete_entered = delete_entered_s.clone();
+                let release_delete = release_delete_s.clone();
+                let leave_entered = leave_entered_s.clone();
+                let release_leave = release_leave_s.clone();
                 let peer_uncached_mxid = peer_uncached_mxid_s.clone();
                 let room_uncached_mxid = room_uncached_mxid_s.clone();
                 let room_cache_miss_str = room_cache_miss_str_s.clone();
@@ -13619,10 +13684,15 @@ mod tests {
                     } else if first_line.starts_with("DELETE ")
                         && first_line.contains("/tags/m.lowpriority")
                     {
-                        ops.lock().unwrap().push("DELETE".into());
+                        ops.lock().unwrap().push("DELETE_START".into());
+                        delete_entered.notify_one();
+                        release_delete.notified().await;
+                        ops.lock().unwrap().push("DELETE_DONE".into());
                         ("200 OK", "{}".into())
                     } else if first_line.starts_with("POST ") && first_line.contains("/leave") {
                         ops.lock().unwrap().push("LEAVE".into());
+                        leave_entered.notify_one();
+                        release_leave.notified().await;
                         ("200 OK", "{}".into())
                     } else {
                         ("200 OK", "{}".into())
@@ -13758,26 +13828,117 @@ mod tests {
                 .is_archived
         );
 
-        // C. `leave_room` waits for `archive_op_lock` so an in-flight archive/unarchive `DELETE`
-        //    can never land on the server after `POST .../leave`.
-        let held_l = rt.archive_op_lock(room_id).lock_owned().await;
+        // C1. `leave_room` waits for an active in-flight archive `DELETE` holding `archive_op_lock`
+        //     BEFORE acquiring `call_lock` or issuing `POST .../leave`, so:
+        //     - calls in other chats are NEVER blocked by a slow archive request, and
+        //     - `POST .../leave` cannot reach the server until `DELETE` completes.
+        *rt.archive_lock_wait_notify.lock().unwrap() = None;
+        let engine_del = engine.clone();
+        let mut del_task =
+            tokio::spawn(async move { engine_del.set_room_archived(room_id, false).await });
+        tokio::select! {
+            _ = delete_entered.notified() => {}
+            res = &mut del_task => panic!("del_task exited before DELETE: {res:?}"),
+        }
+        let leave_wait_notify = Arc::new(tokio::sync::Notify::new());
+        *rt.archive_lock_wait_notify.lock().unwrap() = Some(leave_wait_notify.clone());
         let engine_c = engine.clone();
         let mut leave_task = tokio::spawn(async move { engine_c.leave_room(room_id).await });
         tokio::select! {
-            _ = wait_notify.notified() => {}
+            _ = leave_wait_notify.notified() => {}
             res = &mut leave_task => panic!("leave_task exited before archive_op_lock: {res:?}"),
         }
         assert!(
-            ops.lock().unwrap().is_empty(),
-            "LEAVE must wait on archive_op_lock"
+            engine.call_lock.try_lock().is_ok(),
+            "leave_room must not hold engine-wide call_lock while waiting on archive_op_lock"
         );
-        drop(held_l);
+        engine.leave_call(other_room).await.unwrap();
+        let probe_client = reqwest::Client::new();
+        let ping_url = base.join("/_test/ping").unwrap();
+        for _ in 0..5 {
+            tokio::select! {
+                biased;
+                _ = leave_entered.notified() => {
+                    panic!("POST /leave fired while DELETE still held archive_op_lock")
+                }
+                res = &mut leave_task => {
+                    panic!("leave_task finished while DELETE still held archive_op_lock: {res:?}")
+                }
+                resp = probe_client.get(ping_url.clone()).send() => {
+                    assert!(resp.unwrap().status().is_success());
+                }
+            }
+        }
+        assert_eq!(*ops.lock().unwrap(), vec!["DELETE_START"]);
+        release_delete.notify_one();
+        del_task.await.unwrap().unwrap();
+        tokio::select! {
+            _ = leave_entered.notified() => {}
+            res = &mut leave_task => panic!("leave_task exited before POST /leave: {res:?}"),
+        }
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec!["DELETE_START", "DELETE_DONE", "LEAVE"]
+        );
+        release_leave.notify_one();
         leave_task.await.unwrap().unwrap();
-        assert_eq!(*ops.lock().unwrap(), vec!["LEAVE"]);
+        assert!(rt.store.get_room(room_id).unwrap().is_none());
+
+        // C2. A queued `leave_room` waiting on `archive_op_lock` aborts with `Unavailable` (ZERO
+        //     `POST /leave` and ZERO local removal) if the room departs and rejoins while waiting.
+        ops.lock().unwrap().clear();
+        rt.store.upsert_room(&make_dm(room_id, false)).unwrap();
+        let held_l = rt.archive_op_lock(room_id).lock_owned().await;
+        let stale_wait_notify = Arc::new(tokio::sync::Notify::new());
+        *rt.archive_lock_wait_notify.lock().unwrap() = Some(stale_wait_notify.clone());
+        let engine_c2 = engine.clone();
+        let mut leave_stale_task = tokio::spawn(async move { engine_c2.leave_room(room_id).await });
+        tokio::select! {
+            _ = stale_wait_notify.notified() => {}
+            res = &mut leave_stale_task => panic!("leave_stale_task exited before lock: {res:?}"),
+        }
+        rt.store.remove_room_locally(room_id).unwrap();
+        rt.store.upsert_room(&make_dm(room_id, false)).unwrap();
+        let rejoined_gen = rt.store.room_membership_gen(room_id).unwrap().unwrap();
+        drop(held_l);
+        assert!(matches!(
+            leave_stale_task.await.unwrap(),
+            Err(DomainError::Unavailable(_))
+        ));
+        assert!(
+            ops.lock().unwrap().is_empty(),
+            "stale queued leave_room must not dispatch POST /leave for replacement membership"
+        );
+        assert_eq!(
+            rt.store.room_membership_gen(room_id).unwrap(),
+            Some(rejoined_gen)
+        );
+
+        // C3. If a room departs and rejoins while `POST .../leave` is already in flight, fenced
+        //     local cleanup (`remove_room_locally_fenced`) preserves the replacement membership.
+        *rt.archive_lock_wait_notify.lock().unwrap() = None;
+        ops.lock().unwrap().clear();
+        let engine_c3 = engine.clone();
+        let mut leave_inflight_task =
+            tokio::spawn(async move { engine_c3.leave_room(room_id).await });
+        tokio::select! {
+            _ = leave_entered.notified() => {}
+            res = &mut leave_inflight_task => panic!("leave_inflight_task exited early: {res:?}"),
+        }
+        rt.store.remove_room_locally(room_id).unwrap();
+        rt.store.upsert_room(&make_dm(room_id, false)).unwrap();
+        let replacement_gen = rt.store.room_membership_gen(room_id).unwrap().unwrap();
+        assert_ne!(replacement_gen, rejoined_gen);
+        release_leave.notify_one();
+        leave_inflight_task.await.unwrap().unwrap();
+        assert_eq!(
+            rt.store.room_membership_gen(room_id).unwrap(),
+            Some(replacement_gen),
+            "in-flight leave_room local cleanup must not remove a replacement membership row"
+        );
 
         // D. Cache miss in `set_room_archived` (`locked_fence == None`) never performs an unfenced
         //    SQLite write if the room enters cache while `PUT` is in flight.
-        *rt.archive_lock_wait_notify.lock().unwrap() = None;
         ops.lock().unwrap().clear();
         let engine_d = engine.clone();
         let mut miss_task =
