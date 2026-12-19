@@ -543,15 +543,19 @@ Item {
                         }
                     }
 
-                    // Virtualised Flat-Grouped Timeline (680 px reading measure)
-                    ListView {
-                        id: timelineListView
+                    // Virtualised Flat-Grouped Timeline (680 px reading measure) + timeline-level HoverToolbar
+                    Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        clip: true
-                        topMargin: Clarity.s12
-                        bottomMargin: Clarity.s16
-                        model: root.appController ? root.appController.timeline : null
+
+                        ListView {
+                            id: timelineListView
+                            anchors.fill: parent
+                            clip: true
+                            topMargin: Clarity.s12
+                            bottomMargin: Clarity.s16
+                            model: root.appController ? root.appController.timeline : null
+                            onContentYChanged: timelineHoverToolbar.hideImmediately()
 
                         delegate: Item {
                             id: msgDelegate
@@ -639,7 +643,17 @@ Item {
                                            ? Qt.rgba(Clarity.accent.r, Clarity.accent.g, Clarity.accent.b, 0.08)
                                            : (msgHover.hovered ? Clarity.surfaceHover : "transparent")
 
-                                    HoverHandler { id: msgHover }
+                                    HoverHandler {
+                                        id: msgHover
+                                        onHoveredChanged: {
+                                            if (hovered) {
+                                                const pt = parent.mapToItem(timelineListView, 0, 0)
+                                                timelineHoverToolbar.requestShow(msgDelegate.messageId, pt.y)
+                                            } else {
+                                                timelineHoverToolbar.requestHide()
+                                            }
+                                        }
+                                    }
 
                                     // 2 px leading accent bar for mentions
                                     Rectangle {
@@ -731,12 +745,34 @@ Item {
                                                     model: msgDelegate.reactions
 
                                                     ClarityPill {
+                                                        id: reactionPillBtn
                                                         emoji: modelData.key
                                                         badgeCount: modelData.count
                                                         ownReaction: modelData.reactedByMe
                                                         onClicked: {
                                                             if (root.appController) {
                                                                 root.appController.toggleReaction(msgDelegate.messageId, modelData.key)
+                                                            }
+                                                        }
+
+                                                        TapHandler {
+                                                            acceptedButtons: Qt.RightButton
+                                                            onTapped: {
+                                                                const allItems = []
+                                                                const rxList = msgDelegate.reactions || []
+                                                                for (let i = 0; i < rxList.length; ++i) {
+                                                                    const names = rxList[i].sampleNames || []
+                                                                    for (let j = 0; j < names.length; ++j) {
+                                                                        allItems.push({
+                                                                            emoji: rxList[i].key,
+                                                                            displayName: names[j],
+                                                                            isSelf: names[j] === "You",
+                                                                            monogram: names[j].slice(0, 2).toUpperCase(),
+                                                                            colorIndex: (i + j) % 8
+                                                                        })
+                                                                    }
+                                                                }
+                                                                reactorFlyout.openForPill(reactionPillBtn, allItems, modelData.key)
                                                             }
                                                         }
                                                     }
@@ -746,6 +782,18 @@ Item {
                                     }
                                 }
                             }
+                        }
+                        }
+
+                        HoverToolbar {
+                            id: timelineHoverToolbar
+                            onReactionPicked: (messageId, emoji) => {
+                                if (root.appController) root.appController.toggleReaction(messageId, emoji)
+                            }
+                        }
+
+                        ReactorFlyout {
+                            id: reactorFlyout
                         }
                     }
 

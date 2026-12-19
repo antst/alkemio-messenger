@@ -11,6 +11,7 @@ AbstractButton {
     property string iconSource: ""
     property string accessibleLabel: text
     property bool active: false
+    property bool onDarkSurface: false
     property int cornerRadius: variant === "icon" ? Clarity.r6 : Clarity.r10
 
     implicitHeight: variant === "primary" ? 44 : (variant === "icon" ? 32 : 34)
@@ -33,11 +34,13 @@ AbstractButton {
 
     readonly property color labelColor: !enabled
         ? Clarity.textTertiary
-        : ((variant === "primary" || variant === "danger")
-            ? Clarity.textOnAccent
-            : (variant === "link"
-                ? Clarity.textSecondary
-                : (active ? Clarity.accent : Clarity.textPrimary)))
+        : (onDarkSurface
+            ? "#FFFFFF"
+            : ((variant === "primary" || variant === "danger")
+                ? Clarity.textOnAccent
+                : (variant === "link"
+                    ? Clarity.textSecondary
+                    : (active ? Clarity.accent : Clarity.textPrimary))))
 
     background: Rectangle {
         radius: root.cornerRadius

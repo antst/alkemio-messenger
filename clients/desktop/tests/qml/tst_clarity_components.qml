@@ -64,6 +64,18 @@ Item {
         height: 120
     }
 
+    HoverToolbar {
+        id: hoverBar
+    }
+
+    ReactorFlyout {
+        id: reactorFlyout
+    }
+
+    MediaLightboxOverlay {
+        id: lightbox
+    }
+
     TestCase {
         name: "ClarityComponentsAndSignIn"
         when: windowShown
@@ -128,6 +140,65 @@ Item {
             compare(chip.visible, true)
             mockApp.resetServerToDefault()
             compare(chip.visible, false)
+        }
+
+        function test_hover_toolbar_non_colliding_position() {
+            // Normal row at y=160: centered on row top edge, trailing inset 16 px.
+            const pNormal = hoverBar.computeToolbarPosition(160, 900, 210, 34)
+            compare(pNormal.x, 900 - 210 - Clarity.rowGutter)
+            compare(pNormal.y, 160 - 17)
+
+            // First visible row at y=4: clamped inside top edge (>= 4 px, never clipped).
+            const pTop = hoverBar.computeToolbarPosition(4, 900, 210, 34)
+            verify(pTop.y >= Clarity.s4)
+        }
+
+        function test_reactor_flyout_tabs_and_clamped_height() {
+            const sample = [
+                { emoji: "👍", displayName: "You", isSelf: true, monogram: "AM", colorIndex: 0 },
+                { emoji: "👍", displayName: "Maya Lin", isSelf: false, monogram: "ML", colorIndex: 1 },
+                { emoji: "🔥", displayName: "Liam Patel", isSelf: false, monogram: "LP", colorIndex: 2 }
+            ]
+            reactorFlyout.reactors = sample
+            reactorFlyout.selectedTab = "all"
+            compare(reactorFlyout.width, 300)
+            // Tabs: All (3), 👍 (2), 🔥 (1)
+            compare(reactorFlyout.emojiTabs.length, 3)
+            compare(reactorFlyout.filteredReactors.length, 3)
+            compare(reactorFlyout.visibleRowCount, 3) // min 3 rows
+
+            reactorFlyout.selectedTab = "🔥"
+            compare(reactorFlyout.filteredReactors.length, 1)
+            compare(reactorFlyout.visibleRowCount, 3) // still >= 3 rows height (120 px)
+        }
+
+        function test_lightbox_fit_zoom_and_carousel() {
+            // Large 2400x1600 image inside 960x640 must fit without clipping (< 1.0)
+            const largeFit = lightbox.computeFitScale(2400, 1600, 960, 640)
+            verify(largeFit < 1.0 && largeFit > 0.2)
+            verify(2400 * largeFit <= 960)
+            verify(1600 * largeFit <= 640)
+
+            // Small 200x150 image must never upscale past 100% (1.0)
+            compare(lightbox.computeFitScale(200, 150, 960, 640), 1.0)
+
+            lightbox.openAt([
+                { source: "", width: 2400, height: 1600, senderName: "Maya Lin", dateText: "Today" },
+                { source: "", width: 1200, height: 800, senderName: "Liam Patel", dateText: "Yesterday" }
+            ], 0)
+            compare(lightbox.open, true)
+            compare(lightbox.currentIndex, 0)
+            verify(lightbox.zoomScale < 1.0)
+
+            lightbox.toggleFitAndActual()
+            compare(lightbox.zoomScale, 1.0)
+
+            lightbox.stepCarousel(1)
+            compare(lightbox.currentIndex, 1)
+            verify(lightbox.zoomScale <= 1.0)
+
+            lightbox.close()
+            compare(lightbox.open, false)
         }
     }
 }

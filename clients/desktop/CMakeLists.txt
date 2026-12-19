@@ -151,6 +151,9 @@ qt_add_qml_module(alkemio_app_qml
         qml/Auth/SignInView.qml
         qml/Shell/Main.qml
         qml/Shell/MessengerShell.qml
+        qml/Timeline/HoverToolbar.qml
+        qml/Timeline/ReactorFlyout.qml
+        qml/Timeline/MediaLightboxOverlay.qml
 )
 
 target_link_libraries(alkemio_app_qml PRIVATE
@@ -179,6 +182,8 @@ target_link_libraries(alkemio-desktop PRIVATE
 if(WIN32)
     set_target_properties(alkemio-desktop PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
+
+install(TARGETS alkemio-desktop RUNTIME DESTINATION bin)
 
 if(ALKEMIO_DESKTOP_BUILD_TESTS)
     add_executable(alkemio_desktop_cpp_tests

@@ -1,0 +1,44 @@
+app-id: io.alkem.Messenger
+runtime: org.kde.Platform
+runtime-version: '6.8'
+sdk: org.kde.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: alkemio-desktop
+
+finish-args:
+  # Wayland-first with X11 fallback and GPU acceleration
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Network access (Matrix sync, GraphQL, LiveKit calls, and 127.0.0.1 RFC 8252 loopback OAuth)
+  - --share=network
+  # Audio playback & capture for calls/notifications
+  - --socket=pulseaudio
+  # System tray & optional launcher unread count (falls back cleanly to window title)
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --talk-name=com.canonical.Unity
+  # Note: Secrets, Notifications, Autostart/Background, Appearance, File Pickers, OpenURI,
+  # and ScreenCast all route exclusively through XDG Desktop Portals (zero host D-Bus holes).
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+
+modules:
+  - name: alkemio-desktop
+    buildsystem: cmake-ninja
+    subdir: clients/desktop
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DALKEMIO_DESKTOP_BUILD_TESTS=OFF
+    sources:
+      - type: dir
+        path: ../../..
+    post-install:
+      - install -Dm644 clients/desktop/packaging/flatpak/io.alkem.Messenger.desktop
+          /app/share/applications/io.alkem.Messenger.desktop
+      - install -Dm644 clients/desktop/packaging/flatpak/io.alkem.Messenger.metainfo.xml
+          /app/share/metainfo/io.alkem.Messenger.metainfo.xml
+      - install -Dm644 clients/desktop/resources/branding/alkemio-icon-512.png
+          /app/share/icons/hicolor/512x512/apps/io.alkem.Messenger.png
