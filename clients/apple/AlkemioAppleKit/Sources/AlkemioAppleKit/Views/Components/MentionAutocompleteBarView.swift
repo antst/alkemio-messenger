@@ -380,6 +380,19 @@ public enum MentionParser {
                 }
                 rawEnd += 1
             }
+            var openParen = 0
+            var closeParen = 0
+            var openBracket = 0
+            var closeBracket = 0
+            for c in chars[location..<rawEnd] {
+                switch c {
+                case "(": openParen += 1
+                case ")": closeParen += 1
+                case "[": openBracket += 1
+                case "]": closeBracket += 1
+                default: break
+                }
+            }
             var trimmedEnd = rawEnd
             let simplePunct: Set<Character> = [".", ",", "!", "?", ";", ":"]
             while trimmedEnd > location {
@@ -387,17 +400,15 @@ public enum MentionParser {
                 if simplePunct.contains(last) {
                     trimmedEnd -= 1
                 } else if last == ")" {
-                    let opens = chars[location..<trimmedEnd].filter { $0 == "(" }.count
-                    let closes = chars[location..<trimmedEnd].filter { $0 == ")" }.count
-                    if closes > opens {
+                    if closeParen > openParen {
+                        closeParen -= 1
                         trimmedEnd -= 1
                     } else {
                         break
                     }
                 } else if last == "]" {
-                    let opens = chars[location..<trimmedEnd].filter { $0 == "[" }.count
-                    let closes = chars[location..<trimmedEnd].filter { $0 == "]" }.count
-                    if closes > opens {
+                    if closeBracket > openBracket {
+                        closeBracket -= 1
                         trimmedEnd -= 1
                     } else {
                         break
@@ -1066,12 +1077,14 @@ public enum MentionParser {
                         markdownLinkRange(wrapping: $0, url: urlString)
                     } != nil
                     if !firstIsMarkdownLink {
-                        // Build ONE `candidateLabel` (`O(L)` memory) + integer end offsets (`O(K)`
-                        // ints, zero O(K²) prefix copies). Test the full run first (1 check for any
-                        // real multi-style single link); only if the full run misses (e.g.
-                        // `"download again"`), binary-search `prefixCharEnds` for the longest
-                        // matching prefix and walk down to the first full word-bounded match.
-                        var candidateLabel = firstInfo.label
+                        // Accumulate ONE `candidateChars: [Character]` (`O(L)` memory, O(1)
+                        // `.count` per iteration) + integer end offsets (`O(K)` ints, zero O(K²)
+                        // prefix copies). Test the full run first (1 check for any real multi-style
+                        // single link); only if the full run misses (e.g. `"download again"`),
+                        // binary-search `prefixCharEnds` for the longest matching prefix and walk
+                        // down with zero per-iteration `String` allocations until a full
+                        // word-bounded match succeeds.
+                        var candidateChars = Array(firstInfo.label)
                         var candidateEndIdx = spanIdx
                         var lastStyle = firstInfo.style
                         var prefixCharEnds: [(charEnd: Int, endIdx: Int)] = []
@@ -1080,60 +1093,62 @@ public enum MentionParser {
                               nextInfo.url == urlString,
                               nextInfo.style != lastStyle
                         {
-                            candidateLabel += nextInfo.label
+                            candidateChars.append(contentsOf: nextInfo.label)
                             lastStyle = nextInfo.style
                             candidateEndIdx += 1
-                            prefixCharEnds.append((candidateLabel.count, candidateEndIdx))
+                            prefixCharEnds.append((candidateChars.count, candidateEndIdx))
                         }
                         if let fullEntry = prefixCharEnds.last {
-                            let fullTrimmed = candidateLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !fullTrimmed.isEmpty,
-                               let combinedRange = findLinkOccurrence(
-                                   token: fullTrimmed,
-                                   from: searchCursor,
-                                   caseInsensitive: isMatrixUserForCoalesce
-                               ),
-                               firstStandaloneRange == nil || combinedRange.lowerBound <= firstStandaloneRange!.lowerBound
-                            {
-                                label = candidateLabel
-                                spanIdx = fullEntry.endIdx
-                            } else if prefixCharEnds.count > 1 {
-                                let candidateChars = Array(candidateLabel)
-                                let maxStart = firstStandaloneRange?.lowerBound ?? chars.count
-                                func hasPrefixStartMatch(charEnd: Int) -> Bool {
-                                    var sliceStart = 0
-                                    while sliceStart < charEnd,
-                                          candidateChars[sliceStart].isWhitespace || candidateChars[sliceStart].isNewline
-                                    {
-                                        sliceStart += 1
+                            let maxStart = firstStandaloneRange?.lowerBound ?? chars.count
+                            func trimmedSliceBounds(charEnd: Int) -> Range<Int> {
+                                var sliceStart = 0
+                                while sliceStart < charEnd,
+                                      candidateChars[sliceStart].isWhitespace || candidateChars[sliceStart].isNewline
+                                {
+                                    sliceStart += 1
+                                }
+                                var sliceEnd = charEnd
+                                while sliceEnd > sliceStart,
+                                      candidateChars[sliceEnd - 1].isWhitespace || candidateChars[sliceEnd - 1].isNewline
+                                {
+                                    sliceEnd -= 1
+                                }
+                                return sliceStart..<sliceEnd
+                            }
+                            func findSliceMatch(charEnd: Int, requireRightBoundary: Bool) -> Range<Int>? {
+                                let slice = trimmedSliceBounds(charEnd: charEnd)
+                                let len = slice.count
+                                guard len > 0, searchCursor + len <= chars.count else { return nil }
+                                let upperStart = min(maxStart, chars.count - len)
+                                guard searchCursor <= upperStart else { return nil }
+                                let firstCharIsAt = candidateChars[slice.lowerBound] == "@"
+                                var pos = searchCursor
+                                while pos <= upperStart {
+                                    let candidateRange = pos..<(pos + len)
+                                    let leftOk: Bool
+                                    if pos == 0 {
+                                        leftOk = true
+                                    } else {
+                                        let prev = chars[pos - 1]
+                                        leftOk = firstCharIsAt
+                                            ? (prev.isWhitespace || prev == "(" || prev == "[" || prev == "*" || prev == "~" || prev == ">")
+                                            : (!prev.isLetter && !prev.isNumber)
                                     }
-                                    var sliceEnd = charEnd
-                                    while sliceEnd > sliceStart,
-                                          candidateChars[sliceEnd - 1].isWhitespace || candidateChars[sliceEnd - 1].isNewline
-                                    {
-                                        sliceEnd -= 1
-                                    }
-                                    let len = sliceEnd - sliceStart
-                                    guard len > 0, searchCursor + len <= chars.count else { return false }
-                                    let upperStart = min(maxStart, chars.count - len)
-                                    guard searchCursor <= upperStart else { return false }
-                                    let firstCharIsAt = candidateChars[sliceStart] == "@"
-                                    var pos = searchCursor
-                                    while pos <= upperStart {
-                                        let leftOk: Bool
-                                        if pos == 0 {
-                                            leftOk = true
+                                    if leftOk {
+                                        let rightOk: Bool
+                                        if !requireRightBoundary || pos + len == chars.count {
+                                            rightOk = true
                                         } else {
-                                            let prev = chars[pos - 1]
-                                            leftOk = firstCharIsAt
-                                                ? (prev.isWhitespace || prev == "(" || prev == "[" || prev == "*" || prev == "~" || prev == ">")
-                                                : (!prev.isLetter && !prev.isNumber)
+                                            let next = chars[pos + len]
+                                            rightOk = !next.isLetter && !next.isNumber
                                         }
-                                        if leftOk {
+                                        if rightOk,
+                                           (!requireRightBoundary || !claimedRanges.contains(where: { $0.overlaps(candidateRange) }))
+                                        {
                                             var matched = true
                                             for offset in 0..<len {
                                                 let a = chars[pos + offset]
-                                                let b = candidateChars[sliceStart + offset]
+                                                let b = candidateChars[slice.lowerBound + offset]
                                                 if isMatrixUserForCoalesce {
                                                     if String(a).lowercased() != String(b).lowercased() {
                                                         matched = false
@@ -1144,13 +1159,18 @@ public enum MentionParser {
                                                     break
                                                 }
                                             }
-                                            if matched { return true }
+                                            if matched { return candidateRange }
                                         }
-                                        pos += 1
                                     }
-                                    return false
+                                    pos += 1
                                 }
+                                return nil
+                            }
 
+                            if findSliceMatch(charEnd: fullEntry.charEnd, requireRightBoundary: true) != nil {
+                                label = String(candidateChars)
+                                spanIdx = fullEntry.endIdx
+                            } else if prefixCharEnds.count > 1 {
                                 // Binary search `0..<(prefixCharEnds.count - 1)` for the largest
                                 // prefix whose left-bounded text appears in `bodyPlain`.
                                 var lo = 0
@@ -1158,7 +1178,7 @@ public enum MentionParser {
                                 var bestPrefixIdx = -1
                                 while lo <= hi {
                                     let mid = lo + (hi - lo) / 2
-                                    if hasPrefixStartMatch(charEnd: prefixCharEnds[mid].charEnd) {
+                                    if findSliceMatch(charEnd: prefixCharEnds[mid].charEnd, requireRightBoundary: false) != nil {
                                         bestPrefixIdx = mid
                                         lo = mid + 1
                                     } else {
@@ -1168,17 +1188,8 @@ public enum MentionParser {
                                 var walkIdx = bestPrefixIdx
                                 while walkIdx >= 0 {
                                     let entry = prefixCharEnds[walkIdx]
-                                    let prefixStr = String(candidateChars[0..<entry.charEnd])
-                                    let prefixTrimmed = prefixStr.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !prefixTrimmed.isEmpty,
-                                       let combinedRange = findLinkOccurrence(
-                                           token: prefixTrimmed,
-                                           from: searchCursor,
-                                           caseInsensitive: isMatrixUserForCoalesce
-                                       ),
-                                       firstStandaloneRange == nil || combinedRange.lowerBound <= firstStandaloneRange!.lowerBound
-                                    {
-                                        label = prefixStr
+                                    if findSliceMatch(charEnd: entry.charEnd, requireRightBoundary: true) != nil {
+                                        label = String(candidateChars[0..<entry.charEnd])
                                         spanIdx = entry.endIdx
                                         break
                                     }
