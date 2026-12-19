@@ -4483,16 +4483,15 @@ public final class MessengerStore {
         do {
             try await client.leaveRoom(roomUuid: roomId)
             guard self.sessionEpoch == capturedEpoch else { return }
-            refreshCachedRooms()
-            if allJoinedRoomsById[roomId] == nil {
-                evictThreadDrafts(forRoomId: roomId)
-                if incomingCall?.roomId == roomId {
-                    dismissIncomingCall()
-                }
-                if selectedRoomId == roomId {
-                    clearSelectedRoomState()
-                }
+            allJoinedRoomsById.removeValue(forKey: roomId)
+            evictThreadDrafts(forRoomId: roomId)
+            if incomingCall?.roomId == roomId {
+                dismissIncomingCall()
             }
+            if selectedRoomId == roomId {
+                clearSelectedRoomState()
+            }
+            refreshCachedRooms()
         } catch {
             if self.sessionEpoch == capturedEpoch {
                 errorBanner = describeError(error)
