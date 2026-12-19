@@ -201,12 +201,53 @@ public struct MediaLightboxView: View {
         }
     }
 
-    /// Off-main-actor async wrapper around `saveImageAtomically(from:to:)` so large exports never
-    /// block `@MainActor`.
-    public nonisolated static func saveImageAtomicallyAsync(from sourceURL: URL, to destinationURL: URL) async throws {
-        try await Task.detached(priority: .utility) {
+    /// Per-destination FIFO export queue so overlapping Save As operations targeting the same
+    /// file path always complete in strict approval order (newer export always wins).
+    private actor DestinationExportQueue {
+        static let shared = DestinationExportQueue()
+        private var tailByPath: [String: Task<Void, Never>] = [:]
+
+        func run(
+            destinationURL: URL,
+            operation: @escaping @Sendable () async throws -> Void
+        ) async throws {
+            let key = destinationURL.standardizedFileURL.path
+            let previous = tailByPath[key]
+            let work = Task.detached(priority: .utility) { () -> Result<Void, Error> in
+                _ = await previous?.value
+                do {
+                    try await operation()
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }
+            let completion = Task.detached(priority: .utility) {
+                _ = await work.value
+            }
+            tailByPath[key] = completion
+            let result = await work.value
+            if tailByPath[key] == completion {
+                tailByPath.removeValue(forKey: key)
+            }
+            try result.get()
+        }
+    }
+
+    /// Off-main-actor FIFO-serialized async wrapper around `saveImageAtomically(from:to:)` so
+    /// large exports never block `@MainActor` and overlapping exports to the same destination
+    /// always finish in strict approval order.
+    public nonisolated static func saveImageAtomicallyAsync(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        beforeCopy: (@Sendable () async -> Void)? = nil
+    ) async throws {
+        try await DestinationExportQueue.shared.run(destinationURL: destinationURL) {
+            if let beforeCopy {
+                await beforeCopy()
+            }
             try saveImageAtomically(from: sourceURL, to: destinationURL)
-        }.value
+        }
     }
 
     #if os(macOS)

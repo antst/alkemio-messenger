@@ -13801,6 +13801,83 @@ final class MessengerStoreTests: XCTestCase {
             "All 4 concurrent opens must succeed and reuse the exact same primary staged path"
         )
 
+        // Round 46 #4: 4-way concurrent opens when the primary directory already holds an edited
+        // copy must serialize per scope and share ONE single fallback directory (no duplicates).
+        let primaryConcurrentURL = concurrentURLs[0]
+        _ = Darwin.chmod(primaryConcurrentURL.deletingLastPathComponent().path, 0o700)
+        _ = Darwin.chmod(primaryConcurrentURL.path, 0o644)
+        try Data("EDITED-PRIMARY-COPY".utf8).write(to: primaryConcurrentURL)
+        let concurrentFallbackURLs = try await withThrowingTaskGroup(of: URL.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    try await AttachmentFileActions.stageOpenableCopyAsync(
+                        cachedURL: sampleSource,
+                        filename: "Concurrent.pdf",
+                        mimeType: "application/pdf",
+                        contentKey: "mxc://alkem.io/r45-concurrent",
+                        scopeId: concurrentScope
+                    )
+                }
+            }
+            var results: [URL] = []
+            for try await url in group {
+                results.append(url)
+            }
+            return results
+        }
+        XCTAssertEqual(concurrentFallbackURLs.count, 4)
+        XCTAssertEqual(
+            Set(concurrentFallbackURLs.map { $0.resolvingSymlinksInPath() }).count,
+            1,
+            "All 4 concurrent opens after editing the primary copy must share ONE single fallback directory"
+        )
+        XCTAssertNotEqual(
+            concurrentFallbackURLs[0].resolvingSymlinksInPath(),
+            primaryConcurrentURL.resolvingSymlinksInPath()
+        )
+        XCTAssertEqual(try Data(contentsOf: primaryConcurrentURL), Data("EDITED-PRIMARY-COPY".utf8))
+
+        // Round 46 #5: Overlapping slower Export 1 + faster Export 2 to the same destination must
+        // execute in strict FIFO approval order so Export 2 always wins.
+        let exportSrc1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r46-exp1-\(UUID().uuidString).txt")
+        let exportSrc2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r46-exp2-\(UUID().uuidString).txt")
+        let exportDest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r46-dest-\(UUID().uuidString).txt")
+        try Data("OLDER-EXPORT-1".utf8).write(to: exportSrc1)
+        try Data("NEWER-EXPORT-2".utf8).write(to: exportSrc2)
+        defer {
+            try? FileManager.default.removeItem(at: exportSrc1)
+            try? FileManager.default.removeItem(at: exportSrc2)
+            try? FileManager.default.removeItem(at: exportDest)
+        }
+        let export1Gate = AsyncGate()
+        let export1Task = Task {
+            try await MediaLightboxView.saveImageAtomicallyAsync(
+                from: exportSrc1,
+                to: exportDest,
+                beforeCopy: { await export1Gate.enterAndWait() }
+            )
+        }
+        await export1Gate.waitUntilEntered()
+        let export2Task = Task {
+            try await MediaLightboxView.saveImageAtomicallyAsync(
+                from: exportSrc2,
+                to: exportDest
+            )
+        }
+        // Yield briefly so Export 2 registers in FIFO queue behind Export 1 before releasing Export 1.
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        await export1Gate.release()
+        try await export1Task.value
+        try await export2Task.value
+        XCTAssertEqual(
+            try Data(contentsOf: exportDest),
+            Data("NEWER-EXPORT-2".utf8),
+            "Per-destination FIFO export queue must guarantee Export 2 wins over slower Export 1"
+        )
+
         // Round 45 #2, #3, #5: Verify-after-rename zero-TOCTOU sweep, exact `545ace7` writable
         // 64-hex URI-hash sidecar format, and PID-only reclamation (no unsafe non-PID sweep).
         let pidSweepBase = FileManager.default.temporaryDirectory
@@ -13841,7 +13918,26 @@ final class MessengerStoreTests: XCTestCase {
         _ = Darwin.chmod(dirtySidecarFile.path, 0o444)
         _ = Darwin.chmod(dirtySidecarLeaf.path, 0o755)
 
-        // 3. Dead-PID directory with invalid (non-64-hex, no sidecar) subdir -> MUST be preserved fail-closed.
+        // 3. Round 46 #2: Interrupted `.reclaim-<UUID>__<origName>` directories are resumed on sweep:
+        //    - unmodified reclaimed dir is deleted cleanly
+        //    - edited reclaimed dir is atomically restored to `<origName>`!
+        let deadResumeDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999994-resume", isDirectory: true)
+        let reclaimCleanDir = deadResumeDir.appendingPathComponent(".reclaim-\(UUID().uuidString)__\(oldDigest)", isDirectory: true)
+        try FileManager.default.createDirectory(at: reclaimCleanDir, withIntermediateDirectories: true)
+        let reclaimCleanFile = reclaimCleanDir.appendingPathComponent("clean.pdf")
+        try oldContent.write(to: reclaimCleanFile)
+        _ = Darwin.chmod(reclaimCleanFile.path, 0o444)
+        _ = Darwin.chmod(reclaimCleanDir.path, 0o555)
+
+        let editedOrigName = "\(oldDigest)-edited-resume"
+        let reclaimEditedDir = deadResumeDir.appendingPathComponent(".reclaim-\(UUID().uuidString)__\(editedOrigName)", isDirectory: true)
+        try FileManager.default.createDirectory(at: reclaimEditedDir, withIntermediateDirectories: true)
+        let reclaimEditedFile = reclaimEditedDir.appendingPathComponent("edited.pdf")
+        try Data("resumed-user-edit".utf8).write(to: reclaimEditedFile)
+        _ = Darwin.chmod(reclaimEditedFile.path, 0o644)
+        _ = Darwin.chmod(reclaimEditedDir.path, 0o700)
+
+        // 4. Dead-PID directory with invalid (non-64-hex, no sidecar) subdir -> MUST be preserved fail-closed.
         let deadUnverifiedDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999992-unverified", isDirectory: true)
         let invalidLeaf = deadUnverifiedDir.appendingPathComponent("not-a-sha256", isDirectory: true)
         try FileManager.default.createDirectory(at: invalidLeaf, withIntermediateDirectories: true)
@@ -13869,6 +13965,10 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: deadDir.path), "Dead-PID dir with verified unmodified file must be swept")
         XCTAssertFalse(FileManager.default.fileExists(atPath: cleanSidecarFile.path), "Unmodified writable 64-hex URI-hash 545ace7 sidecar dir must be reclaimed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: dirtySidecarFile.path), "Modified 545ace7 sidecar dir must be preserved at original path")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: reclaimCleanDir.path), "Interrupted .reclaim-* dir holding unmodified file must be deleted on resume")
+        let restoredEditedFile = deadResumeDir.appendingPathComponent(editedOrigName, isDirectory: true).appendingPathComponent("edited.pdf")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: restoredEditedFile.path), "Interrupted .reclaim-* dir holding edited file must be restored to <origName>")
+        XCTAssertEqual(try Data(contentsOf: restoredEditedFile), Data("resumed-user-edit".utf8))
         XCTAssertTrue(FileManager.default.fileExists(atPath: unverifiedFile.path), "Subdir without valid 64-hex digest or sidecar must be preserved fail-closed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: liveDir.path), "Live-PID staging dir must be untouched")
         XCTAssertTrue(FileManager.default.fileExists(atPath: nonPidUuidDir.path), "Non-PID staging dir must NEVER be deleted by orphan sweep")
@@ -13999,6 +14099,23 @@ final class MessengerStoreTests: XCTestCase {
             Data("PDF-TEST-CONTENT".utf8),
             "Attachment literally named .alkemio-sha256 must stage with original bytes intact"
         )
+        // Round 46 #1: A single-file attachment literally named `.alkemio-sha256` edited to
+        // contain a valid 64-hex string must be preserved untouched across shutdown().
+        let editedSidecarSource = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r46-sidecar-src-\(UUID().uuidString)")
+        try Data("initial-sidecar-attachment".utf8).write(to: editedSidecarSource)
+        defer { try? FileManager.default.removeItem(at: editedSidecarSource) }
+        let editedSidecarNamedURL = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: editedSidecarSource,
+            filename: ".alkemio-sha256",
+            mimeType: "text/plain",
+            contentKey: "mxc://alkem.io/literal-sidecar-edited",
+            scopeId: badgeStore.stagingScopeId
+        )
+        let fake64HexEdit = String(repeating: "a", count: 64)
+        _ = Darwin.chmod(editedSidecarNamedURL.deletingLastPathComponent().path, 0o700)
+        _ = Darwin.chmod(editedSidecarNamedURL.path, 0o644)
+        try Data(fake64HexEdit.utf8).write(to: editedSidecarNamedURL)
         let dotEnvSource = FileManager.default.temporaryDirectory
             .appendingPathComponent("alkemio-r43-env-\(UUID().uuidString)")
         try Data("API_KEY=initial\n".utf8).write(to: dotEnvSource)
@@ -14048,6 +14165,11 @@ final class MessengerStoreTests: XCTestCase {
             FileManager.default.fileExists(atPath: sidecarNamedURL.path),
             "Unmodified .alkemio-sha256 attachment must be cleaned up on shutdown"
         )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: editedSidecarNamedURL.path),
+            "Edited single-file .alkemio-sha256 attachment containing 64-hex string must be preserved across shutdown"
+        )
+        XCTAssertEqual(try Data(contentsOf: editedSidecarNamedURL), Data(fake64HexEdit.utf8))
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: unmodifiedDotEnvURL.path),
             "Unmodified .env dotfile must be cleaned up on shutdown"
@@ -14097,6 +14219,45 @@ final class MessengerStoreTests: XCTestCase {
             restoreStore.stagingScopeId,
             priorScopeId,
             "Local session teardown must rotate stagingScopeId for the next session"
+        )
+
+        // Round 46 #3: Sign-out completing while a detached open is still staging must sweep
+        // the retired `capturedScopeId` once staging finishes, leaving zero files on disk.
+        let lateStageMock = MockAlkemioClient()
+        lateStageMock.restoreResult = true
+        let lateSrc = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r46-late-\(UUID().uuidString).pdf")
+        try Data("LATE-STAGE-PAYLOAD".utf8).write(to: lateSrc)
+        defer { try? FileManager.default.removeItem(at: lateSrc) }
+        lateStageMock.mediaFilePathToReturn = lateSrc.path
+        let lateFetchGate = AsyncGate()
+        lateStageMock.mediaFetchGate = lateFetchGate
+        let lateStore = MessengerStore(
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemorySecureStore(),
+            clientFactory: { _, _ in lateStageMock }
+        )
+        await lateStore.bootstrap()
+        let retiredScopeId = lateStore.stagingScopeId
+        let lateStageTask = Task {
+            try await AttachmentFileActions.resolveAndStageCopy(
+                mxcUri: "mxc://alkem.io/late-stage",
+                filename: "Late.pdf",
+                mimeType: "application/pdf",
+                store: lateStore,
+                reuseByContentKey: true
+            )
+        }
+        await lateFetchGate.waitUntilEntered()
+        // Sign out while media resolution is in flight, then release the gate.
+        await lateStore.signOut()
+        await lateFetchGate.release()
+        let lateStagedResult = try await lateStageTask.value
+        XCTAssertNil(lateStagedResult, "Post-sign-out resolveAndStageCopy must return nil")
+        await AttachmentFileActions.cleanupStagedOpenFilesAsync(scopeId: retiredScopeId)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: AttachmentFileActions.stagedOpenRootDirectory(scopeId: retiredScopeId).path),
+            "Retired scope directory must be completely cleaned up after late post-sign-out staging"
         )
 
         // Cross-homeserver isolation: if startup restore fails on Server A and the user signs in

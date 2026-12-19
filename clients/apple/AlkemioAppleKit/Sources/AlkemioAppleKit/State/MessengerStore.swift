@@ -1181,7 +1181,7 @@ public final class MessengerStore {
         let previousScopeId = stagingScopeId
         stagingScopeId = Self.makeStagingScopeId()
         Task.detached(priority: .utility) {
-            AttachmentFileActions.cleanupStagedOpenFiles(scopeId: previousScopeId)
+            await AttachmentFileActions.cleanupStagedOpenFilesAsync(scopeId: previousScopeId)
             AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs()
         }
         onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)

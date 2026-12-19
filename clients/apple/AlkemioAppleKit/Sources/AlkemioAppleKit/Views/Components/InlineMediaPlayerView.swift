@@ -673,17 +673,95 @@ public enum AttachmentFileActions {
         try? FileManager().removeItem(at: stagedDir)
     }
 
-    /// Mathematically zero-TOCTOU, fail-closed sweep of a staged root directory:
-    /// 1. Pre-checks candidate subdirectories (skipping `.stage-*` and `.reclaim-*`): either
-    ///    contains an intermediate `545ace7` `.alkemio-sha256` sidecar, or is a locked `0o555`
-    ///    content-addressed `<64-hex>[-<nonce>]` directory.
-    /// 2. FIRST atomically `rename`s `root/subdir` -> `root/.reclaim-<UUID>`, disconnecting the
-    ///    pathname so no external editor can race or save a replacement into it.
-    /// 3. SECOND verifies EVERY entry inside `.reclaim-<UUID>` (`options: []`, `O_RDONLY | O_NOFOLLOW`,
-    ///    `fstat` regular & `(mode & 0o222) == 0`, streaming `sha256(fd) == expectedDigest`; plus
-    ///    for non-sidecar dirs that `.reclaim-<UUID>` itself has `(mode & 0o222) == 0`).
-    /// 4. Deletes `.reclaim-<UUID>` (`chmod 0o700` + remove) ONLY when every entry verifies;
-    ///    otherwise atomically `rename`s `.reclaim-<UUID>` straight back to `root/subdir` untouched.
+    /// Per-scope off-main-actor FIFO serializer ensuring concurrent opens (including fallback
+    /// creation when the primary directory holds an edited copy) and teardown sweeps on the same
+    /// `scopeId` never race or allocate duplicate fallback directories.
+    private actor StagingScopeQueue {
+        static let shared = StagingScopeQueue()
+        private var tailByScope: [String: Task<Void, Never>] = [:]
+
+        func run<T: Sendable>(
+            scopeId: String,
+            operation: @escaping @Sendable () throws -> T
+        ) async throws -> T {
+            let previous = tailByScope[scopeId]
+            let work = Task.detached(priority: .utility) { () -> Result<T, Error> in
+                _ = await previous?.value
+                return Result { try operation() }
+            }
+            let completion = Task.detached(priority: .utility) {
+                _ = await work.value
+            }
+            tailByScope[scopeId] = completion
+            let result = await work.value
+            if tailByScope[scopeId] == completion {
+                tailByScope.removeValue(forKey: scopeId)
+            }
+            return try result.get()
+        }
+    }
+
+    private static let reclaimPrefix = ".reclaim-"
+    private static let reclaimSeparator = "__"
+
+    private static func parseReclaimOriginalName(_ name: String) -> String? {
+        guard name.hasPrefix(reclaimPrefix) else { return nil }
+        let afterPrefix = name.dropFirst(reclaimPrefix.count)
+        guard let sepRange = afterPrefix.range(of: reclaimSeparator) else { return nil }
+        let orig = String(afterPrefix[sepRange.upperBound...])
+        return orig.isEmpty ? nil : orig
+    }
+
+    private static func verifyIsolatedSubdir(
+        at isolatedURL: URL,
+        originalName: String,
+        fm: FileManager
+    ) -> Bool {
+        guard let files = try? fm.contentsOfDirectory(
+            at: isolatedURL,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return false
+        }
+        // 1. Check locked 0o555 content-addressed `<64-hex>[-<nonce>]` directory FIRST so a
+        //    single-file directory containing an attachment literally named `.alkemio-sha256`
+        //    (even if its contents are a valid 64-hex string!) is NEVER mistaken for metadata.
+        if let expectedDigest = parseContentDigestPrefix(originalName),
+           isNonWritableDirectory(at: isolatedURL.path)
+        {
+            return files.allSatisfy { file in
+                let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
+                return check.ok && check.digest == expectedDigest
+            }
+        }
+        // 2. Intermediate `545ace7` `.alkemio-sha256` sidecar directory: require at least one
+        //    non-sidecar regular file (`!otherFiles.isEmpty`) matching the sidecar digest so a
+        //    lone `.alkemio-sha256` attachment can never be deleted as metadata.
+        let sidecarURL = isolatedURL.appendingPathComponent(legacySidecarName)
+        if let sidecarData = try? Data(contentsOf: sidecarURL),
+           let sidecarStr = String(data: sidecarData, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           isValidSHA256Hex(Substring(sidecarStr))
+        {
+            let otherFiles = files.filter { $0.lastPathComponent != legacySidecarName }
+            guard !otherFiles.isEmpty else { return false }
+            return otherFiles.allSatisfy { file in
+                let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
+                return check.ok && check.digest == sidecarStr
+            }
+        }
+        return false
+    }
+
+    /// Mathematically zero-TOCTOU, resumable, fail-closed sweep of a staged root directory:
+    /// 1. Resumes any interrupted `.reclaim-<UUID>__<origName>` directories left by a prior crash
+    ///    (deleting if verified unmodified, or atomically restoring to `<origName>` if edited).
+    /// 2. For normal candidate subdirectories (skipping `.stage-*`), FIRST atomically `rename`s
+    ///    `root/subdir` -> `root/.reclaim-<UUID>__<origName>` before reading or hashing any bytes.
+    /// 3. Verifies EVERY entry inside `.reclaim-*` (`options: []`, `O_RDONLY | O_NOFOLLOW`, `fstat`
+    ///    regular & `(mode & 0o222) == 0`, streaming `sha256(fd)`).
+    /// 4. Deletes ONLY when all entries verify; otherwise atomically `rename`s back to `<origName>`.
     /// 5. Removes `root` only when completely empty.
     private static func sweepStagedRootPreservingEdits(_ root: URL, fm: FileManager) {
         guard fm.fileExists(atPath: root.path) else { return }
@@ -694,11 +772,26 @@ public enum AttachmentFileActions {
         ) else { return }
         for subdir in subdirs {
             let name = subdir.lastPathComponent
-            if name.hasPrefix(".stage-") || name.hasPrefix(".reclaim-") {
+            if name.hasPrefix(".stage-") {
                 continue
             }
             var st = stat()
             guard lstat(subdir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+
+            // Resume any interrupted `.reclaim-<UUID>__<origName>` directory from a prior crash.
+            if let origName = parseReclaimOriginalName(name) {
+                let restoreURL = root.appendingPathComponent(origName, isDirectory: true)
+                if verifyIsolatedSubdir(at: subdir, originalName: origName, fm: fm) {
+                    _ = Darwin.chmod(subdir.path, 0o700)
+                    try? fm.removeItem(at: subdir)
+                } else if !fm.fileExists(atPath: restoreURL.path) {
+                    _ = Darwin.rename(subdir.path, restoreURL.path)
+                }
+                continue
+            }
+            if name.hasPrefix(reclaimPrefix) {
+                continue
+            }
 
             let hasSidecar = fm.fileExists(atPath: subdir.appendingPathComponent(legacySidecarName).path)
             let contentDigestFromName = parseContentDigestPrefix(name)
@@ -707,43 +800,14 @@ public enum AttachmentFileActions {
             }
 
             // Step 1: Atomically isolate `subdir` BEFORE reading or hashing any bytes inside it.
-            let reclaimURL = root.appendingPathComponent(".reclaim-\(UUID().uuidString)", isDirectory: true)
+            let reclaimURL = root.appendingPathComponent(
+                "\(reclaimPrefix)\(UUID().uuidString)\(reclaimSeparator)\(name)",
+                isDirectory: true
+            )
             guard Darwin.rename(subdir.path, reclaimURL.path) == 0 else { continue }
 
             // Step 2: Verify every entry inside the isolated `.reclaim-*` directory.
-            let allVerified: Bool
-            if let files = try? fm.contentsOfDirectory(
-                at: reclaimURL,
-                includingPropertiesForKeys: nil,
-                options: []
-            ) {
-                let sidecarURL = reclaimURL.appendingPathComponent(legacySidecarName)
-                if let sidecarData = try? Data(contentsOf: sidecarURL),
-                   let sidecarStr = String(data: sidecarData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                   isValidSHA256Hex(Substring(sidecarStr))
-                {
-                    let otherFiles = files.filter { $0.lastPathComponent != legacySidecarName }
-                    allVerified = otherFiles.allSatisfy { file in
-                        let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
-                        return check.ok && check.digest == sidecarStr
-                    }
-                } else if let expectedDigest = contentDigestFromName,
-                          isNonWritableDirectory(at: reclaimURL.path)
-                {
-                    allVerified = files.allSatisfy { file in
-                        let check = verifyReadOnlyRegularFile(at: file.path, computeDigest: true)
-                        return check.ok && check.digest == expectedDigest
-                    }
-                } else {
-                    allVerified = false
-                }
-            } else {
-                allVerified = false
-            }
-
-            // Step 3: Commit delete ONLY if all verified; otherwise restore original pathname atomically.
-            if allVerified {
+            if verifyIsolatedSubdir(at: reclaimURL, originalName: name, fm: fm) {
                 _ = Darwin.chmod(reclaimURL.path, 0o700)
                 try? fm.removeItem(at: reclaimURL)
             } else {
@@ -768,12 +832,12 @@ public enum AttachmentFileActions {
         sweepStagedRootPreservingEdits(ephemeralOpenRootDirectory(scopeId: scopeId), fm: fm)
     }
 
-    /// Off-main-actor async wrapper around `cleanupStagedOpenFiles(scopeId:)` so quit/sign-out
-    /// never performs filesystem I/O or SHA-256 hashing on `@MainActor`.
+    /// Off-main-actor async wrapper around `cleanupStagedOpenFiles(scopeId:)` serialized per
+    /// `scopeId` so quit/sign-out never performs filesystem I/O on `@MainActor` or races staging.
     public static func cleanupStagedOpenFilesAsync(scopeId: String) async {
-        await Task.detached(priority: .utility) {
+        _ = try? await StagingScopeQueue.shared.run(scopeId: scopeId) {
             cleanupStagedOpenFiles(scopeId: scopeId)
-        }.value
+        }
     }
 
     /// Sweeps ONLY orphaned `alkemio-open-pid<pid>-*` and `alkemio-open-ephemeral-pid<pid>-*`
@@ -912,8 +976,9 @@ public enum AttachmentFileActions {
         return dest
     }
 
-    /// Off-main-actor async wrapper around `stageOpenableCopy(...)` so large attachments never
-    /// perform file copying or SHA-256 hashing on `@MainActor`.
+    /// Off-main-actor async wrapper around `stageOpenableCopy(...)` serialized per `scopeId` so
+    /// large attachments never block `@MainActor` and concurrent opens (even when creating a
+    /// fallback directory because the primary copy was edited) never duplicate fallback dirs.
     public static func stageOpenableCopyAsync(
         cachedURL: URL,
         filename: String?,
@@ -921,7 +986,7 @@ public enum AttachmentFileActions {
         contentKey: String? = nil,
         scopeId: String = "default"
     ) async throws -> URL {
-        try await Task.detached(priority: .utility) {
+        try await StagingScopeQueue.shared.run(scopeId: scopeId) {
             try stageOpenableCopy(
                 cachedURL: cachedURL,
                 filename: filename,
@@ -929,7 +994,7 @@ public enum AttachmentFileActions {
                 contentKey: contentKey,
                 scopeId: scopeId
             )
-        }.value
+        }
     }
 
     #if os(macOS)
@@ -988,6 +1053,7 @@ public enum AttachmentFileActions {
         reuseByContentKey: Bool = true
     ) async throws -> URL? {
         let capturedEpoch = store.sessionEpoch
+        let capturedScopeId = store.stagingScopeId
         var forceResolve = false
         for attempt in 0..<2 {
             let localURL: URL?
@@ -1006,11 +1072,13 @@ public enum AttachmentFileActions {
                     filename: filename,
                     mimeType: mimeType,
                     contentKey: reuseByContentKey ? mxcUri : nil,
-                    scopeId: store.stagingScopeId
+                    scopeId: capturedScopeId
                 )
                 guard store.sessionEpoch == capturedEpoch else {
                     if !reuseByContentKey {
                         removeEphemeralStagedDir(stagedURL.deletingLastPathComponent())
+                    } else {
+                        await cleanupStagedOpenFilesAsync(scopeId: capturedScopeId)
                     }
                     return nil
                 }
