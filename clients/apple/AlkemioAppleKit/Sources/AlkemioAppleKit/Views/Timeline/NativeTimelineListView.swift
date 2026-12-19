@@ -569,6 +569,9 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
         func handleUserScrollInterrupt() {
             guard programmaticScrollDepth == 0 else { return }
+            if let pendingId = parent.scrollToMessageId {
+                lastScrollToMessageId = pendingId
+            }
             if programmaticAnimationCount > 0 || isAnimatingTailFollow {
                 invalidateInFlightAnimations()
             }
@@ -687,6 +690,9 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.isUserLiveScrolling = true
+                    if let pendingId = self.parent.scrollToMessageId {
+                        self.lastScrollToMessageId = pendingId
+                    }
                     if self.programmaticAnimationCount > 0 || self.isAnimatingTailFollow {
                         self.invalidateInFlightAnimations()
                     }
@@ -1315,6 +1321,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             // 1. Explicit jump to bottom button (marks read ONLY once the viewport actually reaches bottom)
             if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                lastScrollToMessageId = newParent.scrollToMessageId
                 snappedUnreadDividerForRoomId = newParent.roomId
                 invalidateInFlightAnimations()
                 let bounds = scrollBounds()
@@ -1335,7 +1342,10 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             }
 
             // 2. Explicit jump to message (search / reply jump)
-            if let targetId = newParent.scrollToMessageId, targetId != lastScrollToMessageId {
+            if let targetId = newParent.scrollToMessageId,
+               targetId != lastScrollToMessageId,
+               !isUserLiveScrolling
+            {
                 if let idx = entryIndex(forMessageId: targetId) {
                     lastScrollToMessageId = targetId
                     snappedUnreadDividerForRoomId = newParent.roomId
@@ -2069,7 +2079,8 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         }
 
         private func scrollToMessage(messageId targetId: String, animated: Bool) {
-            guard let cv = collectionView,
+            guard !isUserInteractingWithScrollView(),
+                  let cv = collectionView,
                   let initialIdx = entryIndex(forMessageId: targetId)
             else { return }
             let initialPath = IndexPath(item: initialIdx, section: 0)
@@ -2278,6 +2289,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     } else if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
                         // 1. Explicit jump to bottom button (marks read ONLY once the viewport actually reaches bottom)
                         lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                        lastScrollToMessageId = newParent.scrollToMessageId
                         snappedUnreadDividerForRoomId = newParent.roomId
                         invalidateInFlightAnimations()
                         pendingAnimatedAction = { [weak self] in
@@ -2292,6 +2304,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                         }
                     } else if let targetId = newParent.scrollToMessageId,
                               targetId != lastScrollToMessageId,
+                              !isUserInteractingWithScrollView(),
                               entryIndex(forMessageId: targetId) != nil
                     {
                         // 2. Explicit jump to message (search / reply jump)
@@ -2515,6 +2528,9 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         // MARK: - UIScrollViewDelegate
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            if let pendingId = parent.scrollToMessageId {
+                lastScrollToMessageId = pendingId
+            }
             if programmaticAnimationCount > 0 || isAnimatingTailFollow {
                 invalidateInFlightAnimations()
             }

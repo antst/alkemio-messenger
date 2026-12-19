@@ -9974,6 +9974,144 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testWPM3bRound85SlowHydrationPreservesPendingJumpAndClearsMissingTarget() async throws {
+        let mockClient = MockAlkemioClient()
+        let roomA = "8006ca67-0000-4000-8000-0000000000a1"
+        let roomB = "8006ca67-0000-4000-8000-0000000000b2"
+        let targetEventId = "9117db78-0000-4000-8000-0000000000e1"
+        let missingEventId = "9117db78-0000-4000-8000-0000000000e9"
+        let otherEventId = "9117db78-0000-4000-8000-0000000000e2"
+
+        func makeTestRoom(id: String, title: String) -> FfiRoomSummary {
+            FfiRoomSummary(
+                id: id,
+                matrixRoomId: "!\(id):alkem.io",
+                kind: .group,
+                title: title,
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 1,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: nil,
+                lastMessageTsMs: 1_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        }
+        func makeTestItem(id: String, roomId: String, body: String, ts: Int64) -> FfiTimelineItem {
+            FfiTimelineItem(
+                id: id,
+                matrixEventId: "$\(id)",
+                roomId: roomId,
+                senderId: "peer-1",
+                senderName: "Peer",
+                timestampMs: ts,
+                bodyPlain: body,
+                bodyHtml: nil,
+                richBlocks: [],
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            )
+        }
+
+        mockClient.rooms = [
+            makeTestRoom(id: roomA, title: "Room A"),
+            makeTestRoom(id: roomB, title: "Room B"),
+        ]
+        // Initially uncached timelines so opening via matrix.to must wait for fetchRoomHistory.
+        mockClient.timelines[roomA] = []
+        mockClient.timelines[roomB] = []
+
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-r85-jump-\(UUID().uuidString)",
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            clientFactory: { _, _ in mockClient }
+        )
+        store.highlightClearDelay = .milliseconds(50)
+        await store.signIn(with: AppConnectionConfig())
+
+        // Part 1: Slow fetchRoomHistory exceeds highlightClearDelay; scrollToMessageId must stay
+        // armed until the target message hydrates, and only clear AFTER the highlight timer fires.
+        let gateA = AsyncGate()
+        mockClient.fetchHistoryGate = gateA
+        let linkA = try XCTUnwrap(URL(string: "https://matrix.to/#/!\(roomA):alkem.io/$\(targetEventId)"))
+        XCTAssertTrue(store.handleInAppURL(linkA))
+        XCTAssertEqual(store.selectedRoomId, roomA)
+        XCTAssertEqual(store.scrollToMessageId, targetEventId)
+
+        await gateA.waitUntilEntered()
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(
+            store.scrollToMessageId,
+            targetEventId,
+            "Slow history hydration must not let the highlight timer clear scrollToMessageId before the target row arrives"
+        )
+
+        mockClient.timelines[roomA] = [
+            makeTestItem(id: targetEventId, roomId: roomA, body: "Linked target", ts: 1000)
+        ]
+        await gateA.release()
+        for _ in 0..<40 where !store.timeline.contains(where: { $0.id == targetEventId }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(store.timeline.contains(where: { $0.id == targetEventId }))
+
+        // Once hydrated, the highlight timer starts and clears scrollToMessageId shortly after.
+        for _ in 0..<40 where store.scrollToMessageId != nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(
+            store.scrollToMessageId,
+            "Highlight timer must clear scrollToMessageId after the linked message hydrates"
+        )
+
+        // Part 2: Nonexistent / out-of-window target must remain armed while hydrating, then
+        // clear once hydration completes without that message.
+        let gateB = AsyncGate()
+        mockClient.fetchHistoryGate = gateB
+        let linkB = try XCTUnwrap(URL(string: "https://matrix.to/#/!\(roomB):alkem.io/$\(missingEventId)"))
+        XCTAssertTrue(store.handleInAppURL(linkB))
+        XCTAssertEqual(store.selectedRoomId, roomB)
+        XCTAssertEqual(store.scrollToMessageId, missingEventId)
+
+        await gateB.waitUntilEntered()
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(store.scrollToMessageId, missingEventId)
+
+        mockClient.timelines[roomB] = [
+            makeTestItem(id: otherEventId, roomId: roomB, body: "Different message", ts: 2000)
+        ]
+        await gateB.release()
+        for _ in 0..<40 where store.scrollToMessageId != nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(
+            store.scrollToMessageId,
+            "Nonexistent linked message must clear scrollToMessageId once hydration completes without it"
+        )
+
+        // Part 3: Explicit clearHighlightedSearchHit cancels an active highlight timer cleanly.
+        store.jumpToMessage(id: otherEventId)
+        XCTAssertEqual(store.scrollToMessageId, otherEventId)
+        store.clearHighlightedSearchHit()
+        XCTAssertNil(store.scrollToMessageId)
+
+        await store.signOut()
+    }
 }
 
 @MainActor

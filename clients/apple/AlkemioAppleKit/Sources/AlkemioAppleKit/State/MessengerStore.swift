@@ -1640,6 +1640,17 @@ public final class MessengerStore {
                 )
             }
 
+            if let pendingId = self.scrollToMessageId,
+               self.highlightClearTask == nil,
+               self.pinnedSearchMessage?.id != pendingId
+            {
+                if self.timeline.contains(where: { $0.id == pendingId }) {
+                    self.scheduleHighlightClear(for: pendingId)
+                } else {
+                    self.scrollToMessageId = nil
+                }
+            }
+
             // Viewport-verified automatic read receipts are owned exclusively by
             // `NativeTimelineListView` (`onReachedBottom` -> `markCurrentRoomReadIfNeeded`) so
             // finishing `hydrateRoomHistory` can never mark an unseen message read if the user
@@ -1795,14 +1806,16 @@ public final class MessengerStore {
         )
     }
 
-    /// Scrolls to and briefly highlights a message in the current timeline (e.g. clicking a reply quote).
-    public func jumpToMessage(id: String) {
+    /// Duration to keep a non-pinned message jump highlight active once the target message is visible.
+    public var highlightClearDelay: Duration = .milliseconds(1800)
+
+    private func scheduleHighlightClear(for id: String) {
         highlightClearTask?.cancel()
-        scrollToMessageId = id
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
+        let delay = highlightClearDelay
         highlightClearTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1800))
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled,
                   let self,
                   self.sessionEpoch == capturedEpoch,
@@ -1810,6 +1823,17 @@ public final class MessengerStore {
                   self.scrollToMessageId == id
             else { return }
             self.scrollToMessageId = nil
+            self.highlightClearTask = nil
+        }
+    }
+
+    /// Scrolls to and briefly highlights a message in the current timeline (e.g. clicking a reply quote).
+    public func jumpToMessage(id: String) {
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
+        scrollToMessageId = id
+        if timeline.contains(where: { $0.id == id }) {
+            scheduleHighlightClear(for: id)
         }
     }
 
@@ -1825,6 +1849,8 @@ public final class MessengerStore {
     }
 
     public func clearHighlightedSearchHit() {
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
         scrollToMessageId = nil
         pinnedSearchMessage = nil
     }
@@ -1839,6 +1865,13 @@ public final class MessengerStore {
             )
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: loaded)
             commitTimelineUpdate(updated)
+            if let pendingId = scrollToMessageId,
+               highlightClearTask == nil,
+               pinnedSearchMessage?.id != pendingId,
+               timeline.contains(where: { $0.id == pendingId })
+            {
+                scheduleHighlightClear(for: pendingId)
+            }
         } catch {
             errorBanner = describeError(error)
         }

@@ -434,6 +434,7 @@ public struct TimelineView: View {
         .overlay(alignment: .bottomTrailing) {
             if !isViewportAtBottom {
                 scrollToBottomButton(unreadCount: room.unreadCount) {
+                    store.clearHighlightedSearchHit()
                     scrollToBottomTrigger &+= 1
                 }
                 .padding(.trailing, 18)
