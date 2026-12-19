@@ -1450,10 +1450,15 @@ public final class MessengerStore {
                 didLoadAllNonArchived = true
             } else {
                 // Both unfiltered cache reads failed under a narrowed filter or archive view:
-                // preserve previously known non-archived rooms and update matching non-archived
-                // entries from `loaded` in-place so the Dock badge never undercounts and
-                // notification snapshots are never pruned.
+                // preserve previously known non-archived rooms, evict any room explicitly
+                // confirmed archived in `loaded`, and update matching non-archived entries
+                // from `loaded` in-place so the Dock badge never undercounts or retains
+                // newly archived rooms.
+                let confirmedArchivedIds = Set(loaded.filter(\.isArchived).map(\.id))
                 var mergedById = Dictionary(uniqueKeysWithValues: allNonArchivedRooms.map { ($0.id, $0) })
+                for archivedId in confirmedArchivedIds {
+                    mergedById.removeValue(forKey: archivedId)
+                }
                 for room in loaded where !room.isArchived {
                     mergedById[room.id] = room
                 }

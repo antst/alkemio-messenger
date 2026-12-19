@@ -182,7 +182,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var cachedConversationsIncludeArchivedError: Error?
     var cachedConversationsUnfilteredNonArchivedError: Error?
     func cachedConversations(filter: FfiChatFilter, includeArchived: Bool) throws -> [FfiRoomSummary] {
-        if includeArchived, let err = cachedConversationsIncludeArchivedError {
+        if includeArchived, filter == .all, let err = cachedConversationsIncludeArchivedError {
             throw err
         }
         if !includeArchived, filter == .all, let err = cachedConversationsUnfilteredNonArchivedError {
@@ -13641,8 +13641,8 @@ final class MessengerStoreTests: XCTestCase {
         let scopeA = UUID().uuidString
         let scopeB = UUID().uuidString
         defer {
-            AttachmentFileActions.cleanupStagedOpenFiles(scopeId: scopeA)
-            AttachmentFileActions.cleanupStagedOpenFiles(scopeId: scopeB)
+            try? FileManager.default.removeItem(at: AttachmentFileActions.stagedOpenRootDirectory(scopeId: scopeA))
+            try? FileManager.default.removeItem(at: AttachmentFileActions.stagedOpenRootDirectory(scopeId: scopeB))
         }
 
         let openURL1 = try AttachmentFileActions.stageOpenableCopy(
@@ -13718,7 +13718,15 @@ final class MessengerStoreTests: XCTestCase {
             "Failed macOS open must immediately delete the staged attachment copy"
         )
 
-        // Two client instances' teardowns must NOT delete each other's staged files.
+        // Two client instances' teardowns must NOT delete each other's staged files, and
+        // cleanup must preserve externally edited copies while deleting unmodified copies.
+        let openURLScopeAUnmodified = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: "Unmodified.pdf",
+            mimeType: "application/pdf",
+            contentKey: "mxc://alkem.io/r42-unmodified",
+            scopeId: scopeA
+        )
         let openURLScopeB = try AttachmentFileActions.stageOpenableCopy(
             cachedURL: sampleSource,
             filename: "Quarterly Spec.pdf",
@@ -13726,19 +13734,24 @@ final class MessengerStoreTests: XCTestCase {
             contentKey: "mxc://alkem.io/r40-spec",
             scopeId: scopeB
         )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: openURLScopeAUnmodified.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: openURLScopeB.path))
         AttachmentFileActions.cleanupStagedOpenFiles(scopeId: scopeA)
         XCTAssertFalse(
+            FileManager.default.fileExists(atPath: openURLScopeAUnmodified.path),
+            "Tearing down scopeA must sweep scopeA's unmodified staged files"
+        )
+        XCTAssertTrue(
             FileManager.default.fileExists(atPath: openURL1.path),
-            "Tearing down scopeA must sweep scopeA's staged files"
+            "Tearing down scopeA must preserve externally edited staged files"
         )
         XCTAssertTrue(
             FileManager.default.fileExists(atPath: openURLScopeB.path),
             "Tearing down scopeA must NOT delete scopeB's staged files"
         )
 
-        // Round 41 #2b: Dead-PID staging directory sweep removes dead-process directories while
-        // leaving live-process directories untouched.
+        // Round 42 #2: Dead-PID & legacy pre-PID staging directory sweep removes dead-process and
+        // legacy directories while leaving live-process directories untouched.
         let pidSweepBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("alkemio-pid-sweep-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: pidSweepBase, withIntermediateDirectories: true)
@@ -13746,13 +13759,22 @@ final class MessengerStoreTests: XCTestCase {
         let livePid = ProcessInfo.processInfo.processIdentifier
         let deadDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999991-dead", isDirectory: true)
         let liveDir = pidSweepBase.appendingPathComponent("alkemio-open-pid\(livePid)-live", isDirectory: true)
-        try FileManager.default.createDirectory(at: deadDir, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: liveDir, withIntermediateDirectories: true)
+        let legacyFlatDir = pidSweepBase.appendingPathComponent("alkemio-open", isDirectory: true)
+        let legacyUuidDir = pidSweepBase.appendingPathComponent("alkemio-open-\(UUID().uuidString)", isDirectory: true)
+        let legacyEphemeralDir = pidSweepBase.appendingPathComponent("alkemio-open-ephemeral-\(UUID().uuidString)", isDirectory: true)
+        for dir in [deadDir, liveDir, legacyFlatDir, legacyUuidDir, legacyEphemeralDir] {
+            let leaf = dir.appendingPathComponent("leaf", isDirectory: true)
+            try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: true)
+            try Data("old".utf8).write(to: leaf.appendingPathComponent("file.pdf"))
+        }
         AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs(
             in: pidSweepBase,
             isProcessAlive: { $0 == livePid }
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: deadDir.path), "Dead-PID staging dir must be swept")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFlatDir.path), "Legacy alkemio-open dir must be reclaimed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyUuidDir.path), "Legacy UUID-scoped dir must be reclaimed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyEphemeralDir.path), "Legacy ephemeral UUID dir must be reclaimed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: liveDir.path), "Live-PID staging dir must be untouched")
         #endif
 
@@ -13831,6 +13853,25 @@ final class MessengerStoreTests: XCTestCase {
             "Recovering from a transient unfiltered cache read failure must NOT fire duplicate notifications for already-seen unread rooms"
         )
 
+        // Round 42 #3: When BOTH unfiltered reads fail and an archive-enabled filtered read
+        // returns a newly archived room, that room must be evicted from `allNonArchivedRooms`
+        // so it is no longer counted in `dockBadgeLabel`.
+        badgeMock.rooms[0].isArchived = true
+        badgeStore.showArchivedRooms = true
+        badgeMock.cachedConversationsUnfilteredNonArchivedError = FfiError.Storage(message: "transient busy")
+        badgeMock.cachedConversationsIncludeArchivedError = FfiError.Storage(message: "transient busy")
+        badgeStore.selectFilter(.groups)
+        XCTAssertNil(
+            badgeStore.dockBadgeLabel,
+            "Confirmed archived room returned in archive-enabled filtered read must be evicted from allNonArchivedRooms even when both unfiltered reads fail"
+        )
+        badgeMock.cachedConversationsUnfilteredNonArchivedError = nil
+        badgeMock.cachedConversationsIncludeArchivedError = nil
+        badgeStore.showArchivedRooms = false
+        badgeMock.rooms[0].isArchived = false
+        badgeStore.selectFilter(.all)
+        XCTAssertEqual(badgeStore.dockBadgeLabel, "3")
+
         // Round 41 #3: When `includeArchived: false` fails BUT `includeArchived: true` succeeds
         // with a newly archived room, `allNonArchivedRooms` must be derived from `allJoined` so
         // the Dock badge drops stale unread counts immediately.
@@ -13843,21 +13884,42 @@ final class MessengerStoreTests: XCTestCase {
         )
         badgeMock.cachedConversationsUnfilteredNonArchivedError = nil
 
-        // Round 41 #2a: Normal quit (`shutdown()`) cleans up its own staging scope.
+        // Round 42 #1: Normal quit (`shutdown()`) sweeps unmodified staged files while preserving
+        // any staged copy the user externally modified in place.
         #if os(macOS)
-        let quitStagedURL = try AttachmentFileActions.stageOpenableCopy(
+        defer {
+            try? FileManager.default.removeItem(
+                at: AttachmentFileActions.stagedOpenRootDirectory(scopeId: badgeStore.stagingScopeId)
+            )
+        }
+        let quitUnmodifiedURL = try AttachmentFileActions.stageOpenableCopy(
             cachedURL: sampleSource,
             filename: "QuitCleanup.pdf",
             mimeType: "application/pdf",
             contentKey: "mxc://alkem.io/quit-cleanup",
             scopeId: badgeStore.stagingScopeId
         )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: quitStagedURL.path))
+        let quitEditedURL = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: "QuitEdited.pdf",
+            mimeType: "application/pdf",
+            contentKey: "mxc://alkem.io/quit-edited",
+            scopeId: badgeStore.stagingScopeId
+        )
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: quitEditedURL.path)
+        try Data("USER-EXTERNAL-EDIT".utf8).write(to: quitEditedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: quitUnmodifiedURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: quitEditedURL.path))
         try await badgeStore.shutdown()
         XCTAssertFalse(
-            FileManager.default.fileExists(atPath: quitStagedURL.path),
-            "Graceful shutdown() must sweep the store's staged open files"
+            FileManager.default.fileExists(atPath: quitUnmodifiedURL.path),
+            "Graceful shutdown() must sweep unmodified staged open files"
         )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: quitEditedURL.path),
+            "Graceful shutdown() must preserve externally edited staged files"
+        )
+        XCTAssertEqual(try Data(contentsOf: quitEditedURL), Data("USER-EXTERNAL-EDIT".utf8))
         #endif
 
         // Failed logout preserves the saved room (teardown did not commit).

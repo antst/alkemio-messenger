@@ -601,17 +601,77 @@ public enum AttachmentFileActions {
             .appendingPathComponent("alkemio-open-ephemeral-\(scopeId)", isDirectory: true)
     }
 
-    /// Sweeps all staged attachment copies for a single `MessengerStore` instance on session
-    /// teardown / sign-out / quit so no sensitive files linger across accounts or sessions without
-    /// touching other running client instances.
-    public static func cleanupStagedOpenFiles(scopeId: String) {
-        try? FileManager.default.removeItem(at: stagedOpenRootDirectory(scopeId: scopeId))
-        try? FileManager.default.removeItem(at: ephemeralOpenRootDirectory(scopeId: scopeId))
+    private static let originalDigestSidecarName = ".alkemio-sha256"
+
+    private static func sha256Hex(of fileURL: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = (try? handle.read(upToCount: 65_536)) ?? nil
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Sweeps orphaned `alkemio-open-pid<pid>-*` and `alkemio-open-ephemeral-pid<pid>-*` staging
-    /// directories left behind by crashed/killed processes whose PID is no longer running
-    /// (`kill(pid, 0) != 0 && errno == ESRCH`), never touching live peer processes.
+    /// Removes unmodified staged copies under `root` while preserving any file whose current
+    /// SHA-256 differs from its `.alkemio-sha256` sidecar (i.e. externally edited by the user).
+    private static func sweepStagedRootPreservingEdits(_ root: URL, fm: FileManager) {
+        guard fm.fileExists(atPath: root.path) else { return }
+        guard let subdirs = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) else { return }
+        for subdir in subdirs {
+            let isDir = (try? subdir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else {
+                try? fm.removeItem(at: subdir)
+                continue
+            }
+            let sidecarURL = subdir.appendingPathComponent(originalDigestSidecarName)
+            let expectedDigest = (try? String(contentsOf: sidecarURL, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let files = try? fm.contentsOfDirectory(
+                at: subdir,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            var preservedEditedFile = false
+            for file in files {
+                if let expectedDigest, !expectedDigest.isEmpty,
+                   let currentDigest = sha256Hex(of: file),
+                   currentDigest != expectedDigest
+                {
+                    preservedEditedFile = true
+                    continue
+                }
+                try? fm.removeItem(at: file)
+            }
+            if !preservedEditedFile {
+                try? fm.removeItem(at: subdir)
+            }
+        }
+        if let remaining = try? fm.contentsOfDirectory(atPath: root.path), remaining.isEmpty {
+            try? fm.removeItem(at: root)
+        }
+    }
+
+    /// Sweeps unmodified staged attachment copies for a single `MessengerStore` instance on
+    /// session teardown / sign-out / quit while preserving any copy the user externally modified
+    /// in place (whose SHA-256 differs from `.alkemio-sha256`), never touching other live clients.
+    public static func cleanupStagedOpenFiles(scopeId: String) {
+        let fm = FileManager()
+        sweepStagedRootPreservingEdits(stagedOpenRootDirectory(scopeId: scopeId), fm: fm)
+        try? fm.removeItem(at: ephemeralOpenRootDirectory(scopeId: scopeId))
+    }
+
+    /// Sweeps orphaned `alkemio-open-pid<pid>-*` / `alkemio-open-ephemeral-pid<pid>-*` staging
+    /// directories left behind by dead processes (`kill(pid, 0) != 0 && errno == ESRCH`), as well
+    /// as legacy pre-PID directories (`alkemio-open`, `alkemio-open-ephemeral`, and UUID-only
+    /// `alkemio-open-<UUID>` / `alkemio-open-ephemeral-<UUID>`), preserving any externally edited
+    /// files and never touching live peer processes.
     public static func cleanupOrphanedDeadProcessStagingDirs(
         in baseDirectory: URL = FileManager.default.temporaryDirectory,
         isProcessAlive: (pid_t) -> Bool = { pid in
@@ -624,28 +684,67 @@ public enum AttachmentFileActions {
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) else { return }
-        let prefixes = ["alkemio-open-pid", "alkemio-open-ephemeral-pid"]
         for entry in entries {
             let name = entry.lastPathComponent
-            guard let prefix = prefixes.first(where: { name.hasPrefix($0) }) else { continue }
-            let remainder = name.dropFirst(prefix.count)
-            guard let dashIdx = remainder.firstIndex(of: "-"),
-                  let pid = pid_t(remainder[..<dashIdx]),
-                  pid > 0
-            else { continue }
-            if !isProcessAlive(pid) {
+            if name == "alkemio-open" {
+                sweepStagedRootPreservingEdits(entry, fm: fm)
+                continue
+            }
+            if name == "alkemio-open-ephemeral" {
                 try? fm.removeItem(at: entry)
+                continue
+            }
+            let isEphemeral: Bool
+            let suffix: Substring
+            if name.hasPrefix("alkemio-open-ephemeral-") {
+                isEphemeral = true
+                suffix = name.dropFirst("alkemio-open-ephemeral-".count)
+            } else if name.hasPrefix("alkemio-open-") {
+                isEphemeral = false
+                suffix = name.dropFirst("alkemio-open-".count)
+            } else {
+                continue
+            }
+
+            let shouldSweep: Bool
+            if suffix.hasPrefix("pid") {
+                let pidPart = suffix.dropFirst("pid".count)
+                if let dashIdx = pidPart.firstIndex(of: "-"),
+                   let pid = pid_t(pidPart[..<dashIdx]),
+                   pid > 0
+                {
+                    shouldSweep = !isProcessAlive(pid)
+                } else {
+                    shouldSweep = false
+                }
+            } else if UUID(uuidString: String(suffix)) != nil {
+                // Legacy pre-PID UUID-scoped staging directory from an earlier build.
+                shouldSweep = true
+            } else {
+                shouldSweep = false
+            }
+
+            guard shouldSweep else { continue }
+            if isEphemeral {
+                try? fm.removeItem(at: entry)
+            } else {
+                sweepStagedRootPreservingEdits(entry, fm: fm)
             }
         }
     }
 
     private static func copyReadOnly(from cachedURL: URL, to dest: URL, in dir: URL) throws {
         let fm = FileManager.default
+        let originalDigest = sha256Hex(of: cachedURL)
         let tmp = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
         do {
             try fm.copyItem(at: cachedURL, to: tmp)
             try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o444))], ofItemAtPath: tmp.path)
             try fm.moveItem(at: tmp, to: dest)
+            if let originalDigest {
+                let sidecarURL = dir.appendingPathComponent(originalDigestSidecarName)
+                try? originalDigest.write(to: sidecarURL, atomically: true, encoding: .utf8)
+            }
         } catch {
             try? fm.removeItem(at: tmp)
             throw error
