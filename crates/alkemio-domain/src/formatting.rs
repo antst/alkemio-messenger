@@ -2205,19 +2205,17 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
                 let is_closing_quote = match after_quote.chars().next() {
                     None => true,
                     Some(n) if is_hard_delim(n) => true,
-                    Some(n) if matches!(n, '.' | ',' | ';' | ':' | '!' | '?') => {
+                    Some('.' | ',' | ';' | ':' | '!' | '?') => {
                         let rest = &after_quote[1..];
                         let followed_by_hard_delim = rest.chars().next().is_none_or(is_hard_delim);
-                        let comma_target = rest.strip_prefix('\'').unwrap_or(rest);
-                        let comma_before_url = n == ','
-                            && ((comma_target.len() > 8
-                                && comma_target.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
-                                || (comma_target.len() > 7
-                                    && (comma_target.as_bytes()[..7]
-                                        .eq_ignore_ascii_case(b"http://")
-                                        || comma_target.as_bytes()[..7]
-                                            .eq_ignore_ascii_case(b"mailto:"))));
-                        followed_by_hard_delim || comma_before_url
+                        let sep_target = rest.strip_prefix('\'').unwrap_or(rest);
+                        let sep_before_url = (sep_target.len() > 8
+                            && sep_target.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+                            || (sep_target.len() > 7
+                                && (sep_target.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+                                    || sep_target.as_bytes()[..7]
+                                        .eq_ignore_ascii_case(b"mailto:")));
+                        followed_by_hard_delim || sep_before_url
                     }
                     Some(_) => false,
                 };
@@ -4859,6 +4857,37 @@ mod tests {
                     InlineSpan::Text("'".into()),
                 ],
             }]
+        );
+        let semi_quoted_pair = "'https://example.com/a';'https://example.com/b'";
+        let sqp_blocks = parse_message_blocks_for_edit(semi_quoted_pair, None);
+        assert_eq!(
+            sqp_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("'".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/a".into(),
+                        url: "https://example.com/a".into(),
+                    },
+                    InlineSpan::Text("';'".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/b".into(),
+                        url: "https://example.com/b".into(),
+                    },
+                    InlineSpan::Text("'".into()),
+                ],
+            }]
+        );
+        let sqp_a_s = 1;
+        let sqp_a_e = sqp_a_s + "https://example.com/a".len();
+        let sqp_b_s = semi_quoted_pair.find("https://example.com/b").unwrap();
+        let sqp_b_e = sqp_b_s + "https://example.com/b".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                semi_quoted_pair,
+                &[(sqp_a_s, sqp_a_e), (sqp_b_s, sqp_b_e)]
+            ),
+            vec![true, true]
         );
 
         // Bare URLs immediately after non-ASCII / CJK text (`参照https://example.com/docs`)
