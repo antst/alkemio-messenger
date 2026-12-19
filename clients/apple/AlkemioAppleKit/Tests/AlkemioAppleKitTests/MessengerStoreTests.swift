@@ -12003,6 +12003,101 @@ final class MessengerStoreTests: XCTestCase {
             "Extending a preserved URL with '/next' must also be rejected in extractMentions"
         )
 
+        // Round 15 #1: Balanced parentheses in `markdownLinkRanges` (`**[@Alex](https://example.com/wiki/Name_(topic))**`)
+        // must still protect `@Alex` from hand-typed fallback!
+        let balancedParenBoldMd = MentionParser.extractMentions(
+            in: "See **[@Alex](https://example.com/wiki/Name_(topic))**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            balancedParenBoldMd.userIds.isEmpty && balancedParenBoldMd.mentionSpans.isEmpty,
+            "Balanced parens in **[@Alex](https://example.com/wiki/Name_(topic))** must block hand-typed fallback"
+        )
+
+        // Round 15 #3: Exact Rust parity for URL terminators vs extensions:
+        // - Appending `:` (`https://example.com/docs:`) keeps the preserved destination.
+        // - Appending `?subject=Review` to `mailto:alice@example.com` invalidates the stale destination.
+        let colonHttpReconciled = MentionParser.reconcileSelections(
+            antiSpoofSels,
+            from: "Check https://example.com/docs today",
+            to: "Check https://example.com/docs: today",
+            edit: TextEditRange(replacedRange: 30..<30, replacementLength: 1)
+        )
+        XCTAssertEqual(colonHttpReconciled.count, 1, "Trailing sentence colon after HTTP(S) URL must preserve link")
+        let colonHttpExtracted = MentionParser.extractMentions(
+            in: "Check https://example.com/docs: today",
+            members: [],
+            selections: colonHttpReconciled,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            colonHttpExtracted.preservedLinks,
+            [FfiLinkSpan(startUtf8: 6, endUtf8: 30, url: antiSpoofUrl)]
+        )
+
+        let extendedMailtoReconciled = MentionParser.reconcileSelections(
+            [SelectedMention(target: .preservedLink(url: "mailto:alice@example.com"), token: "mailto:alice@example.com", location: 6)],
+            from: "Email mailto:alice@example.com",
+            to: "Email mailto:alice@example.com?subject=Review",
+            edit: TextEditRange(replacedRange: 30..<30, replacementLength: 15)
+        )
+        XCTAssertTrue(
+            extendedMailtoReconciled.isEmpty,
+            "Appending ?subject=Review to mailto: link must invalidate the stale preservedLink"
+        )
+
+        // Round 15 #2 (end-to-end with Rust `77fc9b6`): Multi-word label starting with a URL
+        // (`"https://example.com/docs guide"`) bypasses the single-token bare-URL check and is
+        // accepted by Rust's updated `checkMarkdownProseRanges` across unrelated edits!
+        let multiWordUrlLabelItem = FfiTimelineItem(
+            id: "evt-edit-multiword-url-label",
+            matrixEventId: "$evt-edit-multiword-url-label",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_705,
+            bodyPlain: "Read https://example.com/docs guide today",
+            bodyHtml: "Read <a href=\"https://example.com/docs?ref=1\">https://example.com/docs guide</a> today",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Read "),
+                    .link(label: "https://example.com/docs guide", url: "https://example.com/docs?ref=1"),
+                    .text(text: " today"),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let multiWordUrlSels = MentionParser.reconstructSelections(from: multiWordUrlLabelItem)
+        let multiWordUrlExtract = MentionParser.extractMentions(
+            in: "Read https://example.com/docs guide today!",
+            members: [],
+            selections: MentionParser.reconcileSelections(
+                multiWordUrlSels,
+                from: "Read https://example.com/docs guide today",
+                to: "Read https://example.com/docs guide today!",
+                edit: TextEditRange(replacedRange: 41..<41, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            multiWordUrlExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 5, endUtf8: 35, url: "https://example.com/docs?ref=1")],
+            "Multi-word link label starting with a URL must be preserved across edits via Rust 77fc9b6"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the

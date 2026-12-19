@@ -362,23 +362,52 @@ public enum MentionParser {
         ) else {
             return false
         }
-        // For URL-shaped `.preservedLink` tokens (`http://`, `https://`, `mailto:`), reject URL
-        // continuation characters right after `end` (e.g. extending `https://example.com/docs` to
-        // `https://example.com/docs/next` or `.html`) while still allowing trailing punctuation.
-        if case .preservedLink = sel.target, isSafeLinkURL(sel.token) {
+        // For single-token URL-shaped `.preservedLink` tokens (`http://`, `https://`, `mailto:`
+        // with no whitespace), mirror Rust's `trim_trailing_url_punctuation` identically:
+        // scan `rawEnd` until whitespace or `<`, `>`, `"`, `'`, trim trailing `. , ! ? ; :` and
+        // unbalanced `)` / `]` to get `trimmedEnd`, and require `end >= trimmedEnd && end <= rawEnd`.
+        if case .preservedLink = sel.target,
+           isSafeLinkURL(sel.token),
+           !sel.token.contains(where: \.isWhitespace)
+        {
             let end = location + sel.token.count
-            if end < chars.count {
-                let next = chars[end]
-                if !next.isWhitespace {
-                    let allowedTerminators: Set<Character> = [")", "]", ">", "\"", "'", ",", ";", ".", "!", "?"]
-                    guard allowedTerminators.contains(next) else { return false }
-                    if next == ".",
-                       end + 1 < chars.count,
-                       chars[end + 1].isLetter || chars[end + 1].isNumber
-                    {
-                        return false
-                    }
+            let urlDelimiters: Set<Character> = ["<", ">", "\"", "'"]
+            var rawEnd = location
+            while rawEnd < chars.count {
+                let c = chars[rawEnd]
+                if c.isWhitespace || urlDelimiters.contains(c) {
+                    break
                 }
+                rawEnd += 1
+            }
+            var trimmedEnd = rawEnd
+            let simplePunct: Set<Character> = [".", ",", "!", "?", ";", ":"]
+            while trimmedEnd > location {
+                let last = chars[trimmedEnd - 1]
+                if simplePunct.contains(last) {
+                    trimmedEnd -= 1
+                } else if last == ")" {
+                    let opens = chars[location..<trimmedEnd].filter { $0 == "(" }.count
+                    let closes = chars[location..<trimmedEnd].filter { $0 == ")" }.count
+                    if closes > opens {
+                        trimmedEnd -= 1
+                    } else {
+                        break
+                    }
+                } else if last == "]" {
+                    let opens = chars[location..<trimmedEnd].filter { $0 == "[" }.count
+                    let closes = chars[location..<trimmedEnd].filter { $0 == "]" }.count
+                    if closes > opens {
+                        trimmedEnd -= 1
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            guard end >= trimmedEnd && end <= rawEnd else {
+                return false
             }
         }
         return true
@@ -386,8 +415,9 @@ public enum MentionParser {
 
     /// Strict O(N) scan for Markdown `[label](url)` syntax ranges (non-empty `label` with no
     /// newline or nested `[`, followed by `](` + safe `http://`/`https://`/`mailto:` destination
-    /// with no whitespace/control characters + `)`). Used to prevent hand-typed `@Name` fallback
-    /// from firing inside literal `[label](url)` syntax (e.g. `**[@Alex](https://other.com)**`).
+    /// with balanced parentheses and no whitespace/control characters + `)`). Used to prevent
+    /// hand-typed `@Name` fallback from firing inside literal `[label](url)` syntax (e.g.
+    /// `**[@Alex](https://example.com/wiki/Name_(topic))**`).
     private static func markdownLinkRanges(in chars: [Character]) -> [Range<Int>] {
         var ranges: [Range<Int>] = []
         let n = chars.count
@@ -423,16 +453,32 @@ public enum MentionParser {
             }
             let urlStart = closeBracket + 2
             var k = urlStart
+            var parenDepth = 0
+            var firstCloseParen: Int?
             var urlClosedAt: Int?
             while k < n {
                 let c = chars[k]
-                if c == ")" {
-                    if k > urlStart {
-                        urlClosedAt = k
-                    }
-                    break
+                if c == "(" {
+                    parenDepth += 1
+                    k += 1
+                    continue
                 }
-                if c.isWhitespace || c == "[" || c == "(" {
+                if c == ")" {
+                    if firstCloseParen == nil && k > urlStart {
+                        firstCloseParen = k
+                    }
+                    if parenDepth > 0 {
+                        parenDepth -= 1
+                        k += 1
+                        continue
+                    } else {
+                        if k > urlStart {
+                            urlClosedAt = k
+                        }
+                        break
+                    }
+                }
+                if c.isWhitespace || c == "[" {
                     break
                 }
                 if c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
@@ -440,16 +486,21 @@ public enum MentionParser {
                 }
                 k += 1
             }
-            guard let closeParen = urlClosedAt else {
-                i = (k < n && chars[k] == "[") ? k : (k + 1)
-                continue
-            }
-            let destination = String(chars[urlStart..<closeParen])
-            if isSafeLinkURL(destination) {
-                ranges.append(i..<(closeParen + 1))
+            if let closeParen = urlClosedAt {
+                let destination = String(chars[urlStart..<closeParen])
+                if isSafeLinkURL(destination) {
+                    ranges.append(i..<(closeParen + 1))
+                }
                 i = closeParen + 1
             } else {
-                i = closeParen + 1
+                if let fallbackClose = firstCloseParen {
+                    let destination = String(chars[urlStart..<fallbackClose])
+                    if isSafeLinkURL(destination) {
+                        ranges.append(i..<(fallbackClose + 1))
+                    }
+                }
+                // Never move `i` backward so total scan stays strictly O(N).
+                i = (k < n && chars[k] == "[") ? k : (k + 1)
             }
         }
         return ranges
@@ -1015,15 +1066,15 @@ public enum MentionParser {
                         markdownLinkRange(wrapping: $0, url: urlString)
                     } != nil
                     if !firstIsMarkdownLink {
-                        // Tentatively gather consecutive same-URL spans with differing styles, and
-                        // test coalesced prefixes LONGEST-FIRST so e.g. `"download again"`
-                        // (`Link("down") + StyledLink("load") + Link("again")`) skips non-matching
-                        // `"downloadagain"` and commits `"download"` (leaving `"again"` separate),
-                        // while `"Read"` + bold `"this"` in `"Read this"` stays separate.
+                        // Build ONE `candidateLabel` (`O(L)` memory) + integer end offsets (`O(K)`
+                        // ints, zero O(K²) prefix copies). Test the full run first (1 check for any
+                        // real multi-style single link); only if the full run misses (e.g.
+                        // `"download again"`), binary-search `prefixCharEnds` for the longest
+                        // matching prefix and walk down to the first full word-bounded match.
                         var candidateLabel = firstInfo.label
                         var candidateEndIdx = spanIdx
                         var lastStyle = firstInfo.style
-                        var prefixCandidates: [(label: String, endIdx: Int)] = []
+                        var prefixCharEnds: [(charEnd: Int, endIdx: Int)] = []
                         while candidateEndIdx < spans.count,
                               let nextInfo = linkSpanInfo(spans[candidateEndIdx]),
                               nextInfo.url == urlString,
@@ -1032,21 +1083,107 @@ public enum MentionParser {
                             candidateLabel += nextInfo.label
                             lastStyle = nextInfo.style
                             candidateEndIdx += 1
-                            prefixCandidates.append((candidateLabel, candidateEndIdx))
+                            prefixCharEnds.append((candidateLabel.count, candidateEndIdx))
                         }
-                        for candidate in prefixCandidates.reversed() {
-                            let candidateTrimmed = candidate.label.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !candidateTrimmed.isEmpty,
+                        if let fullEntry = prefixCharEnds.last {
+                            let fullTrimmed = candidateLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !fullTrimmed.isEmpty,
                                let combinedRange = findLinkOccurrence(
-                                   token: candidateTrimmed,
+                                   token: fullTrimmed,
                                    from: searchCursor,
                                    caseInsensitive: isMatrixUserForCoalesce
                                ),
                                firstStandaloneRange == nil || combinedRange.lowerBound <= firstStandaloneRange!.lowerBound
                             {
-                                label = candidate.label
-                                spanIdx = candidate.endIdx
-                                break
+                                label = candidateLabel
+                                spanIdx = fullEntry.endIdx
+                            } else if prefixCharEnds.count > 1 {
+                                let candidateChars = Array(candidateLabel)
+                                let maxStart = firstStandaloneRange?.lowerBound ?? chars.count
+                                func hasPrefixStartMatch(charEnd: Int) -> Bool {
+                                    var sliceStart = 0
+                                    while sliceStart < charEnd,
+                                          candidateChars[sliceStart].isWhitespace || candidateChars[sliceStart].isNewline
+                                    {
+                                        sliceStart += 1
+                                    }
+                                    var sliceEnd = charEnd
+                                    while sliceEnd > sliceStart,
+                                          candidateChars[sliceEnd - 1].isWhitespace || candidateChars[sliceEnd - 1].isNewline
+                                    {
+                                        sliceEnd -= 1
+                                    }
+                                    let len = sliceEnd - sliceStart
+                                    guard len > 0, searchCursor + len <= chars.count else { return false }
+                                    let upperStart = min(maxStart, chars.count - len)
+                                    guard searchCursor <= upperStart else { return false }
+                                    let firstCharIsAt = candidateChars[sliceStart] == "@"
+                                    var pos = searchCursor
+                                    while pos <= upperStart {
+                                        let leftOk: Bool
+                                        if pos == 0 {
+                                            leftOk = true
+                                        } else {
+                                            let prev = chars[pos - 1]
+                                            leftOk = firstCharIsAt
+                                                ? (prev.isWhitespace || prev == "(" || prev == "[" || prev == "*" || prev == "~" || prev == ">")
+                                                : (!prev.isLetter && !prev.isNumber)
+                                        }
+                                        if leftOk {
+                                            var matched = true
+                                            for offset in 0..<len {
+                                                let a = chars[pos + offset]
+                                                let b = candidateChars[sliceStart + offset]
+                                                if isMatrixUserForCoalesce {
+                                                    if String(a).lowercased() != String(b).lowercased() {
+                                                        matched = false
+                                                        break
+                                                    }
+                                                } else if a != b {
+                                                    matched = false
+                                                    break
+                                                }
+                                            }
+                                            if matched { return true }
+                                        }
+                                        pos += 1
+                                    }
+                                    return false
+                                }
+
+                                // Binary search `0..<(prefixCharEnds.count - 1)` for the largest
+                                // prefix whose left-bounded text appears in `bodyPlain`.
+                                var lo = 0
+                                var hi = prefixCharEnds.count - 2
+                                var bestPrefixIdx = -1
+                                while lo <= hi {
+                                    let mid = lo + (hi - lo) / 2
+                                    if hasPrefixStartMatch(charEnd: prefixCharEnds[mid].charEnd) {
+                                        bestPrefixIdx = mid
+                                        lo = mid + 1
+                                    } else {
+                                        hi = mid - 1
+                                    }
+                                }
+                                var walkIdx = bestPrefixIdx
+                                while walkIdx >= 0 {
+                                    let entry = prefixCharEnds[walkIdx]
+                                    let prefixStr = String(candidateChars[0..<entry.charEnd])
+                                    let prefixTrimmed = prefixStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !prefixTrimmed.isEmpty,
+                                       let combinedRange = findLinkOccurrence(
+                                           token: prefixTrimmed,
+                                           from: searchCursor,
+                                           caseInsensitive: isMatrixUserForCoalesce
+                                       ),
+                                       firstStandaloneRange == nil || combinedRange.lowerBound <= firstStandaloneRange!.lowerBound
+                                    {
+                                        label = prefixStr
+                                        spanIdx = entry.endIdx
+                                        break
+                                    }
+                                    walkIdx -= 1
+                                }
                             }
                         }
                     }
