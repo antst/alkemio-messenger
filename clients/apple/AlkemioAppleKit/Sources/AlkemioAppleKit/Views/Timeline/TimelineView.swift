@@ -350,7 +350,7 @@ public struct TimelineView: View {
             }
         }
         .padding(.horizontal, 20)
-        .frame(height: 56)
+        .frame(height: ClarityTokens.Layout.headerHeight)
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
 

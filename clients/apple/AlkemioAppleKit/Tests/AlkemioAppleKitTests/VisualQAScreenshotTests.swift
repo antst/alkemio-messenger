@@ -170,6 +170,27 @@ final class VisualQAScreenshotTests: XCTestCase {
             appearance: .aqua,
             to: outputDir
         )
+
+        // 10. Custom Folder ("🚀 Launch") Selected & Auto-Scrolled into FolderStripView (Light & Dark)
+        let launchStore = makeFullShellSyntheticStore(cachedVideoURL: videoFileURL)
+        launchStore.selectedFolderId = "f-launch"
+        launchStore.rooms = launchStore.allNonArchivedRooms.filter { $0.folderIds.contains("f-launch") }
+        try capture(
+            MessengerShellView(store: launchStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
+            name: "10-custom-folder-selected-light.png",
+            appearance: .aqua,
+            to: outputDir,
+            settleSeconds: 0.25
+        )
+        try capture(
+            MessengerShellView(store: launchStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
+            name: "10-custom-folder-selected-dark.png",
+            appearance: .darkAqua,
+            to: outputDir,
+            settleSeconds: 0.25
+        )
     }
 
     // MARK: - Lightbox & Inline Fixtures

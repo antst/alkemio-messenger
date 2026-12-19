@@ -230,46 +230,47 @@ private struct ClarityPaneResizeHandle: View {
     @State private var didPushCursor: Bool = false
 
     var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(isHovered ? ClarityTokens.Colors.accent.opacity(0.45) : ClarityTokens.Colors.separator)
-                .frame(width: isHovered ? 2 : 1)
-        }
-        .frame(width: 6)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isHovered = hovering
-            #if os(macOS)
-            if hovering && !didPushCursor {
-                NSCursor.resizeLeftRight.push()
-                didPushCursor = true
-            } else if !hovering && didPushCursor {
-                NSCursor.pop()
-                didPushCursor = false
-            }
-            #endif
-        }
-        .onDisappear {
-            #if os(macOS)
-            if didPushCursor {
-                NSCursor.pop()
-                didPushCursor = false
-            }
-            #endif
-        }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { value in
-                    let base = dragStartWidth ?? width
-                    if dragStartWidth == nil {
-                        dragStartWidth = base
+        Rectangle()
+            .fill(isHovered ? ClarityTokens.Colors.accent.opacity(0.45) : ClarityTokens.Colors.separator)
+            .frame(width: isHovered ? 2 : 1)
+            .overlay {
+                Color.clear
+                    .frame(width: 6)
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        isHovered = hovering
+                        #if os(macOS)
+                        if hovering && !didPushCursor {
+                            NSCursor.resizeLeftRight.push()
+                            didPushCursor = true
+                        } else if !hovering && didPushCursor {
+                            NSCursor.pop()
+                            didPushCursor = false
+                        }
+                        #endif
                     }
-                    let proposed = base + value.translation.width * direction
-                    width = min(max(proposed, range.lowerBound), range.upperBound)
+                    .gesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                            .onChanged { value in
+                                let base = dragStartWidth ?? width
+                                if dragStartWidth == nil {
+                                    dragStartWidth = base
+                                }
+                                let proposed = base + value.translation.width * direction
+                                width = min(max(proposed, range.lowerBound), range.upperBound)
+                            }
+                            .onEnded { _ in
+                                dragStartWidth = nil
+                            }
+                    )
+            }
+            .onDisappear {
+                #if os(macOS)
+                if didPushCursor {
+                    NSCursor.pop()
+                    didPushCursor = false
                 }
-                .onEnded { _ in
-                    dragStartWidth = nil
-                }
-        )
+                #endif
+            }
     }
 }

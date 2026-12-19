@@ -207,7 +207,7 @@ public struct QuickSwitcherView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(item.title)
                         .font(ClarityTokens.Typography.rowTitle.font)
-                        .foregroundStyle(isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
                         .lineLimit(1)
                     if let subtitle = item.subtitle, !subtitle.isEmpty {
                         Text(subtitle)

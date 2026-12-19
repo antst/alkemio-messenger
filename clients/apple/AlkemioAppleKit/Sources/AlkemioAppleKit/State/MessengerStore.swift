@@ -1567,7 +1567,31 @@ public final class MessengerStore {
     }
 
     public var visibleChatFolders: [FfiChatFolderSummary] {
-        chatFolders.filter { !$0.folder.isHidden }
+        let builtInOrder: [FfiChatFolderKind: Int] = [
+            .all: 0,
+            .unread: 1,
+            .people: 2,
+            .groups: 3,
+            .custom: 4,
+        ]
+        return chatFolders
+            .filter { !$0.folder.isHidden }
+            .sorted { lhs, rhs in
+                let lo = builtInOrder[lhs.folder.kind] ?? 4
+                let ro = builtInOrder[rhs.folder.kind] ?? 4
+                if lo != ro { return lo < ro }
+                return lhs.folder.position < rhs.folder.position
+            }
+    }
+
+    public var activeFolderChipId: String {
+        if let customId = selectedFolderId {
+            return customId
+        }
+        if let matched = visibleChatFolders.first(where: { isFolderSelected($0) }) {
+            return matched.folder.id
+        }
+        return selectedFilter.rawValue
     }
 
     /// Selects the 0-based visible folder chip (used for `⌘1`–`⌘9` keyboard shortcuts).

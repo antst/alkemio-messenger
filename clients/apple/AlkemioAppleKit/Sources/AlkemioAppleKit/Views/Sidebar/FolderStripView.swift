@@ -18,20 +18,7 @@ public struct FolderStripView: View {
     private var displayedFolders: [FfiChatFolderSummary] {
         let visible = store.visibleChatFolders
         if !visible.isEmpty {
-            // Order built-ins per Clarity §6.2: All, Unread, People, Groups, then custom folders.
-            let builtInOrder: [FfiChatFolderKind: Int] = [
-                .all: 0,
-                .unread: 1,
-                .people: 2,
-                .groups: 3,
-                .custom: 4,
-            ]
-            return visible.sorted { lhs, rhs in
-                let lo = builtInOrder[lhs.folder.kind] ?? 4
-                let ro = builtInOrder[rhs.folder.kind] ?? 4
-                if lo != ro { return lo < ro }
-                return lhs.folder.position < rhs.folder.position
-            }
+            return visible
         }
         return [
             FfiChatFolderSummary(
@@ -56,6 +43,13 @@ public struct FolderStripView: View {
         ]
     }
 
+    /// True whenever any overflow folder beyond the first 3 chips has unread chats (spec §6.3).
+    private var hasOverflowUnread: Bool {
+        displayedFolders.dropFirst(3).contains { summary in
+            summary.folder.showsUnreadCount && summary.unreadChatCount > 0
+        }
+    }
+
     public static func displayTitle(for folder: FfiChatFolder) -> String {
         if let customTitle = folder.title?.trimmingCharacters(in: .whitespacesAndNewlines), !customTitle.isEmpty {
             return customTitle
@@ -71,15 +65,28 @@ public struct FolderStripView: View {
 
     public var body: some View {
         HStack(spacing: 4) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(displayedFolders, id: \.folder.id) { summary in
-                        folderChip(summary)
+            ScrollViewReader { scrollProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(displayedFolders, id: \.folder.id) { summary in
+                            folderChip(summary)
+                                .id(summary.folder.id)
+                        }
+                    }
+                    .padding(.leading, 12)
+                    .padding(.trailing, 18)
+                    .padding(.vertical, 2)
+                }
+                .onAppear {
+                    if store.selectedFolderId != nil {
+                        scrollProxy.scrollTo(store.activeFolderChipId, anchor: .center)
                     }
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, 18)
-                .padding(.vertical, 2)
+                .onChange(of: store.activeFolderChipId) { _, newId in
+                    withAnimation(ClarityTokens.Motion.fast) {
+                        scrollProxy.scrollTo(newId, anchor: .center)
+                    }
+                }
             }
             .mask(
                 HStack(spacing: 0) {
@@ -276,6 +283,14 @@ public struct FolderStripView: View {
             ClarityIconView(.actionMore, size: 13.5, lineWidth: 1.75)
                 .foregroundStyle(ClarityTokens.Colors.textSecondary)
                 .allowsHitTesting(false)
+
+            if hasOverflowUnread {
+                Circle()
+                    .fill(ClarityTokens.Colors.accent)
+                    .frame(width: 6, height: 6)
+                    .offset(x: 7, y: -7)
+                    .allowsHitTesting(false)
+            }
         }
         .frame(width: 24, height: 26)
         .help(ClarityStrings.foldersMoreFolders)
