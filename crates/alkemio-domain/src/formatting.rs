@@ -2184,18 +2184,19 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
         }
 
         let after = &text[pos..];
+        let starts_after_single_quote = pos > 0 && text.as_bytes()[pos - 1] == b'\'';
         // Allow internal apostrophes inside URLs & `mailto:` addresses (e.g.
-        // `https://example.com/o'connor/next`, `'https://example.com/o'/next'`,
-        // `mailto:o'connor@example.com?subject=Review`), while terminating cleanly at a closing
-        // single quote followed by whitespace, punctuation, delimiter, or EOF (e.g.
-        // `'mailto:o'connor@example.com',https://example.com/docs`, `'https://example.com/docs'`).
+        // `https://example.com/o'connor/next`, `https://example.com/?q=o';https://other.example/path`,
+        // `'https://example.com/o'/next'`, `mailto:o'connor@example.com?subject=Review`).
+        // Only terminate at a closing single quote when the URL itself was opened by `'`, followed
+        // by EOF, a hard delimiter, or sentence/list punctuation before a delimiter or another URL.
         let mut raw_end = after.len();
         for (idx, c) in after.char_indices() {
             if c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"') {
                 raw_end = idx;
                 break;
             }
-            if c == '\'' {
+            if starts_after_single_quote && c == '\'' {
                 let after_quote = &after[idx + 1..];
                 let is_hard_delim = |ch: char| {
                     ch.is_whitespace()
@@ -4888,6 +4889,25 @@ mod tests {
                 &[(sqp_a_s, sqp_a_e), (sqp_b_s, sqp_b_e)]
             ),
             vec![true, true]
+        );
+        // Unquoted URL containing `';https://...` MUST stay a single URL (no opening `'`).
+        let unquoted_semi_scheme = "https://example.com/?q=o';https://other.example/path";
+        let uss_stale_e = "https://example.com/?q=o'".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                unquoted_semi_scheme,
+                &[(0, uss_stale_e), (0, unquoted_semi_scheme.len())]
+            ),
+            vec![false, true]
+        );
+        assert_eq!(
+            parse_message_blocks_for_edit(unquoted_semi_scheme, None),
+            vec![RichBlock::Paragraph {
+                spans: vec![InlineSpan::Link {
+                    label: unquoted_semi_scheme.into(),
+                    url: unquoted_semi_scheme.into(),
+                }],
+            }]
         );
 
         // Bare URLs immediately after non-ASCII / CJK text (`参照https://example.com/docs`)
