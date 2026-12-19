@@ -2940,21 +2940,27 @@ impl LocalStore {
     }
 
     pub fn get_room(&self, room_id: RoomId) -> DomainResult<Option<RoomSummary>> {
+        Ok(self.get_room_with_gen(room_id)?.map(|(room, _)| room))
+    }
+
+    /// Reads a cached room summary together with its `membership_gen` atomically in a single query.
+    pub fn get_room_with_gen(&self, room_id: RoomId) -> DomainResult<Option<(RoomSummary, i64)>> {
         let conn = self.lock()?;
-        let row: Option<String> = conn
+        let row: Option<(String, i64, i64)> = conn
             .query_row(
-                "SELECT summary_json FROM rooms WHERE id = ?1",
+                "SELECT summary_json, is_archived, membership_gen FROM rooms WHERE id = ?1",
                 params![room_id.0.to_string()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(sql_err)?;
-        let Some(s) = row else {
+        let Some((s, is_archived, membership_gen)) = row else {
             return Ok(None);
         };
         let mut room: RoomSummary = serde_json::from_str(&s).map_err(ser_err)?;
+        room.is_archived = is_archived != 0;
         apply_direct_peer_kind_on(&conn, &mut room)?;
-        Ok(Some(room))
+        Ok(Some((room, membership_gen)))
     }
 
     /// Finds an existing 1-on-1 direct chat with `peer_actor_id` (including archived chats,
@@ -2963,10 +2969,21 @@ impl LocalStore {
         &self,
         peer_actor_id: ActorId,
     ) -> DomainResult<Option<RoomSummary>> {
+        Ok(self
+            .find_direct_room_with_gen_by_peer(peer_actor_id)?
+            .map(|(room, _)| room))
+    }
+
+    /// Atomic variant of [`Self::find_direct_room_by_peer`] returning `(RoomSummary, membership_gen)`
+    /// from a single SQLite row read so callers can fence follow-up mutations without a TOCTOU gap.
+    pub fn find_direct_room_with_gen_by_peer(
+        &self,
+        peer_actor_id: ActorId,
+    ) -> DomainResult<Option<(RoomSummary, i64)>> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT summary_json, is_archived
+                "SELECT summary_json, is_archived, membership_gen
                  FROM rooms
                  WHERE kind = 'direct'
                  ORDER BY is_archived ASC, COALESCE(last_message_ts_ms, 0) DESC",
@@ -2974,16 +2991,20 @@ impl LocalStore {
             .map_err(sql_err)?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)?,
+                ))
             })
             .map_err(sql_err)?;
         for row in rows {
-            let (summary_json, is_archived) = row.map_err(sql_err)?;
+            let (summary_json, is_archived, membership_gen) = row.map_err(sql_err)?;
             let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
             room.is_archived = is_archived;
             if room.direct_peer_id == Some(peer_actor_id) {
                 apply_direct_peer_kind_on(&conn, &mut room)?;
-                return Ok(Some(room));
+                return Ok(Some((room, membership_gen)));
             }
         }
         Ok(None)
