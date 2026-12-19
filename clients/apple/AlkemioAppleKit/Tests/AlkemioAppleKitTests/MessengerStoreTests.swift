@@ -11979,28 +11979,24 @@ final class MessengerStoreTests: XCTestCase {
             "Anti-spoof matcher must pick the earlier raw URL at offset 6 over a later literal expanded label"
         )
 
-        // Round 14 #4: Extending a preserved URL-shaped link (`https://example.com/docs` ->
-        // `https://example.com/docs/next`) must invalidate the stale binding in BOTH
-        // `reconcileSelections` AND `extractMentions`.
+        // Round 14 #4 + Round 18 #1: Extending a preserved URL-shaped link (`https://example.com/docs` ->
+        // `https://example.com/docs/next`) is rejected at submit time by Rust `checkMarkdownProseRanges`
+        // inside `extractMentions` (while `reconcileSelections` keeps live bindings intact mid-typing).
         let extendedUrlReconciled = MentionParser.reconcileSelections(
             antiSpoofSels,
             from: "Check https://example.com/docs today",
             to: "Check https://example.com/docs/next today",
             edit: TextEditRange(replacedRange: 30..<30, replacementLength: 5)
         )
-        XCTAssertTrue(
-            extendedUrlReconciled.isEmpty,
-            "Extending a preserved URL with '/next' must invalidate the stale binding in reconcileSelections"
-        )
         let extendedUrlExtracted = MentionParser.extractMentions(
             in: "Check https://example.com/docs/next today",
             members: [],
-            selections: antiSpoofSels,
+            selections: extendedUrlReconciled,
             allowRoomMention: false
         )
         XCTAssertTrue(
             extendedUrlExtracted.preservedLinks.isEmpty,
-            "Extending a preserved URL with '/next' must also be rejected in extractMentions"
+            "Extending a preserved URL with '/next' must be rejected in extractMentions"
         )
 
         // Round 15 #1: Balanced parentheses in `markdownLinkRanges` (`**[@Alex](https://example.com/wiki/Name_(topic))**`)
@@ -12043,9 +12039,15 @@ final class MessengerStoreTests: XCTestCase {
             to: "Email mailto:alice@example.com?subject=Review",
             edit: TextEditRange(replacedRange: 30..<30, replacementLength: 15)
         )
+        let extendedMailtoExtracted = MentionParser.extractMentions(
+            in: "Email mailto:alice@example.com?subject=Review",
+            members: [],
+            selections: extendedMailtoReconciled,
+            allowRoomMention: false
+        )
         XCTAssertTrue(
-            extendedMailtoReconciled.isEmpty,
-            "Appending ?subject=Review to mailto: link must invalidate the stale preservedLink"
+            extendedMailtoExtracted.preservedLinks.isEmpty,
+            "Appending ?subject=Review to mailto: link must reject the stale preservedLink on submit"
         )
 
         // Round 15 #2 (end-to-end with Rust `77fc9b6`): Multi-word label starting with a URL
@@ -12184,9 +12186,15 @@ final class MessengerStoreTests: XCTestCase {
             to: "See **https://example.com/docs/next**",
             edit: TextEditRange(replacedRange: 30..<30, replacementLength: 5)
         )
+        let boldUrlExtendedExtract = MentionParser.extractMentions(
+            in: "See **https://example.com/docs/next**",
+            members: [],
+            selections: boldUrlExtendedReconciled,
+            allowRoomMention: false
+        )
         XCTAssertTrue(
-            boldUrlExtendedReconciled.isEmpty,
-            "Extending bold **https://example.com/docs/next** must invalidate the stale binding"
+            boldUrlExtendedExtract.preservedLinks.isEmpty,
+            "Extending bold **https://example.com/docs/next** must reject the stale binding on submit"
         )
 
         // Round 16 #3 & #4: Large run of adjacent alternating-style same-URL anchors (200 spans)
@@ -12302,13 +12310,19 @@ final class MessengerStoreTests: XCTestCase {
             to: "`**` **https://example.com/docs/next**",
             edit: TextEditRange(replacedRange: 31..<31, replacementLength: 5)
         )
+        let codeThenBoldExtendedExtract = MentionParser.extractMentions(
+            in: "`**` **https://example.com/docs/next**",
+            members: [],
+            selections: codeThenBoldExtended,
+            allowRoomMention: false
+        )
         XCTAssertTrue(
-            codeThenBoldExtended.isEmpty,
-            "Extending bold URL after inline code `**` to /next must invalidate stale preservedLink"
+            codeThenBoldExtendedExtract.preservedLinks.isEmpty,
+            "Extending bold URL after inline code `**` to /next must reject stale preservedLink on submit"
         )
 
-        // Round 17 #2: Unbalanced `(` in earlier Markdown link (`**[x](https://a.example/(v)[@Alex](https://b.example)**`)
-        // must close at the first `)` so `[@Alex](https://b.example)` is ALSO protected!
+        // Round 17 #2 + Round 18 #2: Unbalanced `(` (`**[x](https://a.example/(v)[@Alex](https://b.example)**`)
+        // AND balanced nested parens (`**[docs](https://example.com/a_(b)(@Alex))**`) must BOTH protect `@Alex`!
         let unbalancedParenThenMention = MentionParser.extractMentions(
             in: "**[x](https://a.example/(v)[@Alex](https://b.example)**",
             members: [alex2],
@@ -12318,6 +12332,100 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertTrue(
             unbalancedParenThenMention.userIds.isEmpty && unbalancedParenThenMention.mentionSpans.isEmpty,
             "Unbalanced '(' in [x](https://a.example/(v) must not skip protecting [@Alex](https://b.example)"
+        )
+        let balancedNestedParenMention = MentionParser.extractMentions(
+            in: "**[docs](https://example.com/a_(b)(@Alex))**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            balancedNestedParenMention.userIds.isEmpty && balancedNestedParenMention.mentionSpans.isEmpty,
+            "Balanced nested parens in **[docs](https://example.com/a_(b)(@Alex))** must protect @Alex"
+        )
+
+        // Round 18 #1: Keystroke-by-keystroke bold wrapping of a preserved URL (`See https://example.com/docs`
+        // -> `*` -> `**` -> `*` -> `**`) must NOT drop the preserved link on the intermediate single `*`!
+        let plainUrlSels = [
+            SelectedMention(target: .preservedLink(url: antiSpoofUrl), token: "https://example.com/docs", location: 4)
+        ]
+        var stepSels = MentionParser.reconcileSelections(
+            plainUrlSels,
+            from: "See https://example.com/docs",
+            to: "See *https://example.com/docs",
+            edit: TextEditRange(replacedRange: 4..<4, replacementLength: 1)
+        )
+        stepSels = MentionParser.reconcileSelections(
+            stepSels,
+            from: "See *https://example.com/docs",
+            to: "See **https://example.com/docs",
+            edit: TextEditRange(replacedRange: 5..<5, replacementLength: 1)
+        )
+        stepSels = MentionParser.reconcileSelections(
+            stepSels,
+            from: "See **https://example.com/docs",
+            to: "See **https://example.com/docs*",
+            edit: TextEditRange(replacedRange: 30..<30, replacementLength: 1)
+        )
+        stepSels = MentionParser.reconcileSelections(
+            stepSels,
+            from: "See **https://example.com/docs*",
+            to: "See **https://example.com/docs**",
+            edit: TextEditRange(replacedRange: 31..<31, replacementLength: 1)
+        )
+        let keystrokeBoldExtract = MentionParser.extractMentions(
+            in: "See **https://example.com/docs**",
+            members: [],
+            selections: stepSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            keystrokeBoldExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 6, endUtf8: 30, url: antiSpoofUrl)],
+            "Keystroke-by-keystroke wrapping of a preserved URL in **...** must keep its destination intact"
+        )
+
+        // Round 18 #4: Many HTML `<code>` spans with no backticks in `bodyPlain` must complete
+        // in O(1) backtick work per span without scanning to EOF.
+        var manyHtmlCodeSpans: [FfiInlineSpan] = []
+        var manyHtmlCodePlainParts: [String] = []
+        for idx in 0..<200 {
+            let token = "c\(idx)"
+            manyHtmlCodeSpans.append(.code(code: token))
+            manyHtmlCodeSpans.append(.text(text: " "))
+            manyHtmlCodePlainParts.append(token)
+        }
+        manyHtmlCodeSpans.append(.link(label: "@Alex", url: profileURL))
+        manyHtmlCodePlainParts.append("@Alex")
+        let manyHtmlCodePlain = manyHtmlCodePlainParts.joined(separator: " ")
+        let manyHtmlCodeItem = FfiTimelineItem(
+            id: "evt-edit-many-html-code",
+            matrixEventId: "$evt-edit-many-html-code",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_709,
+            bodyPlain: manyHtmlCodePlain,
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: manyHtmlCodeSpans)],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let manyHtmlCodeSels = MentionParser.reconstructSelections(from: manyHtmlCodeItem)
+        XCTAssertEqual(
+            manyHtmlCodeSels,
+            [SelectedMention(target: .actor(alex2Id), token: "@Alex", location: manyHtmlCodePlain.count - 5)],
+            "200 HTML <code> spans with no backticks must advance cleanly and bind the trailing @Alex pill"
         )
 
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):

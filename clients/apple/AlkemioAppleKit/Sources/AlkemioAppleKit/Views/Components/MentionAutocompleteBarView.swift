@@ -256,7 +256,7 @@ public enum MentionParser {
                 )
             }
         }
-        return filterUrlPreservedLinksWithRust(reconciled, in: newText)
+        return reconciled
     }
 
     /// Translates occurrence-bound selections across leading/trailing whitespace trimming using
@@ -293,50 +293,7 @@ public enum MentionParser {
                 )
             }
         }
-        return (trimmedText, filterUrlPreservedLinksWithRust(translated, in: trimmedText))
-    }
-
-    /// Validates any surviving single-token URL-shaped `.preservedLink` selections against Rust's
-    /// authoritative `checkMarkdownProseRanges` (1 batch UniFFI call, zero Swift parser duplication).
-    private static func filterUrlPreservedLinksWithRust(
-        _ selections: [SelectedMention],
-        in text: String
-    ) -> [SelectedMention] {
-        var urlIndices: [Int] = []
-        for (idx, sel) in selections.enumerated() {
-            if case .preservedLink = sel.target,
-               isSafeLinkURL(sel.token),
-               !sel.token.contains(where: \.isWhitespace)
-            {
-                urlIndices.append(idx)
-            }
-        }
-        guard !urlIndices.isEmpty else { return selections }
-        var utf8Offsets: [UInt32] = []
-        var byteCursor: UInt32 = 0
-        var strIdx = text.startIndex
-        while strIdx < text.endIndex {
-            utf8Offsets.append(byteCursor)
-            let nextIdx = text.index(after: strIdx)
-            byteCursor &+= UInt32(text.utf8.distance(from: strIdx, to: nextIdx))
-            strIdx = nextIdx
-        }
-        utf8Offsets.append(byteCursor)
-
-        let byteRanges = urlIndices.map { idx -> FfiByteRange in
-            let sel = selections[idx]
-            return FfiByteRange(
-                startUtf8: utf8Offsets[sel.location],
-                endUtf8: utf8Offsets[sel.endLocation]
-            )
-        }
-        let flags = checkMarkdownProseRanges(plain: text, ranges: byteRanges)
-        var dropped = Set<Int>()
-        for (i, selIdx) in urlIndices.enumerated() where i >= flags.count || !flags[i] {
-            dropped.insert(selIdx)
-        }
-        guard !dropped.isEmpty else { return selections }
-        return selections.enumerated().compactMap { dropped.contains($0.offset) ? nil : $0.element }
+        return (trimmedText, translated)
     }
 
     private static func isValidOccurrence(
@@ -467,14 +424,30 @@ public enum MentionParser {
                 continue
             }
             var k = urlStart
+            var parenDepth = 0
+            var lastCloseParen: Int?
             var urlClosedAt: Int?
             while k < n {
                 let c = chars[k]
+                if c == "(" {
+                    parenDepth += 1
+                    k += 1
+                    continue
+                }
                 if c == ")" {
                     if k > urlStart {
-                        urlClosedAt = k
+                        lastCloseParen = k
                     }
-                    break
+                    if parenDepth > 0 {
+                        parenDepth -= 1
+                        k += 1
+                        continue
+                    } else {
+                        if k > urlStart {
+                            urlClosedAt = k
+                        }
+                        break
+                    }
                 }
                 if c.isWhitespace {
                     break
@@ -488,6 +461,12 @@ public enum MentionParser {
                 ranges.append(i..<(closeParen + 1))
                 i = closeParen + 1
             } else {
+                if let fallbackClose = lastCloseParen {
+                    let destination = String(chars[urlStart..<fallbackClose])
+                    if isSafeLinkURL(destination) {
+                        ranges.append(i..<(fallbackClose + 1))
+                    }
+                }
                 i = k + 1
             }
         }
@@ -900,47 +879,11 @@ public enum MentionParser {
             return nil
         }
 
-        func advanceCursorPastInlineCode(_ codeText: String) {
-            // Find BOTH the earliest balanced backtick-delimited span AND the earliest
-            // whitespace-flexible literal match from `searchCursor`, then pick whichever starts
-            // EARLIER in `bodyPlain` so an earlier HTML `<code>foo</code>` cannot jump over a
-            // middle mention to a later backtick `` `foo` ``.
-            var backtickMatch: Range<Int>?
-            var idx = searchCursor
-            while idx < chars.count {
-                if chars[idx] == "`" {
-                    var tickCount = 0
-                    while idx + tickCount < chars.count && chars[idx + tickCount] == "`" {
-                        tickCount += 1
-                    }
-                    let contentStart = idx + tickCount
-                    var scan = contentStart
-                    while scan < chars.count {
-                        if chars[scan] == "`" {
-                            var closeCount = 0
-                            while scan + closeCount < chars.count && chars[scan + closeCount] == "`" {
-                                closeCount += 1
-                            }
-                            if closeCount == tickCount {
-                                let contentEnd = scan
-                                let spanEnd = scan + closeCount
-                                if normalizeInlineCodeSpan(chars[contentStart..<contentEnd]) == codeText {
-                                    backtickMatch = idx..<spanEnd
-                                }
-                                break
-                            }
-                            scan += closeCount
-                        } else {
-                            scan += 1
-                        }
-                    }
-                    if backtickMatch != nil { break }
-                    idx = contentStart
-                } else {
-                    idx += 1
-                }
-            }
+        let hasAnyBacktick = chars.contains("`")
+        var unmatchedTickLengths = Set<Int>()
 
+        func advanceCursorPastInlineCode(_ codeText: String) {
+            // 1. Find the earliest whitespace-flexible literal match from `searchCursor` FIRST.
             var wsMatch: Range<Int>?
             let needle = Array(codeText)
             if !needle.isEmpty, searchCursor + needle.count <= chars.count {
@@ -965,6 +908,55 @@ public enum MentionParser {
                         break
                     }
                     start += 1
+                }
+            }
+
+            // 2. Only scan for a backtick-delimited span strictly BEFORE `wsMatch?.lowerBound`
+            //    (and skip completely when `bodyPlain` contains no backticks at all, or for
+            //    backtick lengths already known to have no closing run before EOF).
+            var backtickMatch: Range<Int>?
+            let backtickSearchLimit = wsMatch?.lowerBound ?? chars.count
+            if hasAnyBacktick, searchCursor < backtickSearchLimit {
+                var idx = searchCursor
+                while idx < backtickSearchLimit {
+                    if chars[idx] == "`" {
+                        var tickCount = 0
+                        while idx + tickCount < chars.count && chars[idx + tickCount] == "`" {
+                            tickCount += 1
+                        }
+                        let contentStart = idx + tickCount
+                        if !unmatchedTickLengths.contains(tickCount) {
+                            var scan = contentStart
+                            var foundClosing = false
+                            while scan < chars.count {
+                                if chars[scan] == "`" {
+                                    var closeCount = 0
+                                    while scan + closeCount < chars.count && chars[scan + closeCount] == "`" {
+                                        closeCount += 1
+                                    }
+                                    if closeCount == tickCount {
+                                        foundClosing = true
+                                        let contentEnd = scan
+                                        let spanEnd = scan + closeCount
+                                        if normalizeInlineCodeSpan(chars[contentStart..<contentEnd]) == codeText {
+                                            backtickMatch = idx..<spanEnd
+                                        }
+                                        break
+                                    }
+                                    scan += closeCount
+                                } else {
+                                    scan += 1
+                                }
+                            }
+                            if !foundClosing {
+                                unmatchedTickLengths.insert(tickCount)
+                            }
+                        }
+                        if backtickMatch != nil { break }
+                        idx = contentStart
+                    } else {
+                        idx += 1
+                    }
                 }
             }
 
