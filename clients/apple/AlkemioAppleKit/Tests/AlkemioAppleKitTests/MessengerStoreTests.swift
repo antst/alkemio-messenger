@@ -14844,14 +14844,25 @@ final class MessengerStoreTests: XCTestCase {
     }
 
     func testClaritySlice1Round2CancelSignInDirectFenceRichCaptionAndPreservedConfig() async {
-        // #1: Real sign-in cancel tears down active OAuth session, ignores late callbacks,
-        // and allows an immediate retry to succeed.
+        // #1 & #2: Real sign-in cancel tears down active OAuth session, retires any switched
+        // candidate engine & restores previous server config, ignores late callbacks, stays
+        // non-cancellable during completeLogin, and allows an immediate retry to succeed.
         @MainActor
         final class ControlledOAuthAuthorizer: OAuthAuthorizer {
             var authorizeCalls = 0
             var cancelCalls = 0
+            var autoResumeOnCancel = true
             var pendingContinuation: CheckedContinuation<OAuthCallbackPayload, Error>?
             var immediatePayload: OAuthCallbackPayload?
+            private var authorizeStartedWaiter: CheckedContinuation<Void, Never>?
+            private var authorizeStartedCount = 0
+
+            func waitForAuthorizeStart(expectedCall: Int) async {
+                if authorizeStartedCount >= expectedCall { return }
+                await withCheckedContinuation { cont in
+                    authorizeStartedWaiter = cont
+                }
+            }
 
             func authorize(
                 authorizeURL: URL,
@@ -14860,65 +14871,116 @@ final class MessengerStoreTests: XCTestCase {
             ) async throws -> OAuthCallbackPayload {
                 authorizeCalls += 1
                 if let immediatePayload {
+                    authorizeStartedCount += 1
+                    authorizeStartedWaiter?.resume()
+                    authorizeStartedWaiter = nil
                     return OAuthCallbackPayload(code: immediatePayload.code, state: expectedState)
                 }
                 return try await withCheckedThrowingContinuation { cont in
                     pendingContinuation = cont
+                    authorizeStartedCount += 1
+                    authorizeStartedWaiter?.resume()
+                    authorizeStartedWaiter = nil
                 }
             }
 
             func cancelActiveSession() {
                 cancelCalls += 1
-                // Intentionally simulate a late callback arriving even after cancel was called
-                // so we prove MessengerStore's authTransitionEpoch ignores it.
+                if autoResumeOnCancel, let cont = pendingContinuation {
+                    pendingContinuation = nil
+                    cont.resume(throwing: OAuthAuthorizerError.cancelled)
+                }
             }
         }
 
-        let authMock = MockAlkemioClient()
-        authMock.restoreResult = false
+        let initialConfig = AppConnectionConfig(
+            homeserverURL: "https://alkem.io",
+            graphqlURL: "https://alkem.io/graphql",
+            serverName: "alkem.io"
+        )
+        let switchedConfig = AppConnectionConfig(
+            homeserverURL: "https://dev.alkem.io",
+            graphqlURL: "https://dev.alkem.io/graphql",
+            serverName: "dev.alkem.io"
+        )
+
+        var createdClients: [(config: FfiEngineConfig, client: MockAlkemioClient)] = []
         let authorizer = ControlledOAuthAuthorizer()
         let authStore = MessengerStore(
+            connectionConfig: initialConfig,
             dataDir: "/tmp/alkemio-slice1-r2-auth",
             oauthAuthorizer: authorizer,
-            clientFactory: { _, _ in authMock }
+            clientFactory: { config, _ in
+                let mock = MockAlkemioClient()
+                mock.restoreResult = false
+                createdClients.append((config, mock))
+                return mock
+            }
         )
         await authStore.bootstrap()
         XCTAssertEqual(authStore.sessionState, .signedOut)
 
-        let firstSignIn = Task { await authStore.signIn() }
-        // Wait until signIn reaches authorizer.authorize(...)
-        for _ in 0..<50 where authorizer.pendingContinuation == nil {
-            await Task.yield()
-        }
+        // Switch server -> start sign-in -> cancel while waiting on browser:
+        // must retire switched candidate client, restore initialConfig, and return to .signedOut.
+        let switchedSignIn = Task { await authStore.signIn(with: switchedConfig) }
+        await authorizer.waitForAuthorizeStart(expectedCall: 1)
         XCTAssertEqual(authStore.sessionState, .signingIn)
-        XCTAssertEqual(authorizer.authorizeCalls, 1)
+        XCTAssertTrue(authStore.canCancelSignIn)
+        XCTAssertEqual(authStore.connectionConfig.homeserverURL, "https://dev.alkem.io")
 
-        // Cancel sign-in cleanly.
         authStore.cancelSignIn()
-        XCTAssertEqual(authorizer.cancelCalls, 1, "cancelSignIn must cancel the active OAuth session")
+        await switchedSignIn.value
+        XCTAssertEqual(authorizer.cancelCalls, 1)
         XCTAssertEqual(authStore.sessionState, .signedOut)
+        XCTAssertFalse(authStore.canCancelSignIn)
+        XCTAssertEqual(
+            authStore.connectionConfig,
+            initialConfig,
+            "Cancelling sign-in after switching servers must restore previous connectionConfig"
+        )
+        XCTAssertEqual(
+            createdClients.last?.client.didShutdown,
+            true,
+            "Cancelling sign-in after switching servers must retire the candidate engine"
+        )
 
-        // Even if the cancelled browser session later delivers a callback, completeLogin must NOT run.
-        authorizer.pendingContinuation?.resume(returning: OAuthCallbackPayload(code: "late-code", state: "s1"))
+        // Simulate a late callback arriving even after cancelSignIn() was invoked (non-throwing mock).
+        authorizer.autoResumeOnCancel = false
+        let lateCallbackSignIn = Task { await authStore.signIn() }
+        await authorizer.waitForAuthorizeStart(expectedCall: 2)
+        authStore.cancelSignIn()
+        XCTAssertEqual(authorizer.cancelCalls, 2)
+        authorizer.pendingContinuation?.resume(returning: OAuthCallbackPayload(code: "late-code", state: "s2"))
         authorizer.pendingContinuation = nil
-        await firstSignIn.value
-        XCTAssertEqual(authMock.completeLoginCalls, 0, "Late callback after cancelSignIn must never reach completeLogin")
+        await lateCallbackSignIn.value
+        XCTAssertEqual(
+            createdClients.last?.client.completeLoginCalls,
+            0,
+            "Late callback after cancelSignIn must never reach completeLogin"
+        )
         XCTAssertEqual(authStore.sessionState, .signedOut)
 
-        // Immediate retry must NOT be blocked by stale isAuthenticating.
-        authorizer.immediatePayload = OAuthCallbackPayload(code: "fresh-code", state: "s2")
+        // Immediate retry must NOT be blocked by stale isAuthenticating, and once browser returns
+        // canCancelSignIn becomes false so cancelSignIn() is a no-op during completeLogin.
+        authorizer.autoResumeOnCancel = true
+        authorizer.immediatePayload = OAuthCallbackPayload(code: "fresh-code", state: "s3")
         await authStore.signIn()
-        XCTAssertEqual(authorizer.authorizeCalls, 2)
-        XCTAssertEqual(authMock.completeLoginCalls, 1)
+        XCTAssertEqual(authorizer.authorizeCalls, 3)
+        XCTAssertEqual(createdClients.last?.client.completeLoginCalls, 1)
         XCTAssertEqual(authStore.sessionState, .signedIn)
+        XCTAssertFalse(authStore.canCancelSignIn)
         await authStore.signOut()
 
-        // #2: startDirectMessage is fenced by sessionEpoch on BOTH success and failure paths.
+        // #2: startDirectMessage is fenced by sessionEpoch on BOTH success and failure paths
+        // (synchronized deterministically via CheckedContinuation readiness signal).
         let dmMock = MockAlkemioClient()
         var dmSuccessContinuation: CheckedContinuation<String, Error>?
+        var dmSuccessStartedWaiter: CheckedContinuation<Void, Never>?
         dmMock.openOrCreateDirectHook = { _ in
             try await withCheckedThrowingContinuation { cont in
                 dmSuccessContinuation = cont
+                dmSuccessStartedWaiter?.resume()
+                dmSuccessStartedWaiter = nil
             }
         }
         let dmStore = MessengerStore(
@@ -14929,8 +14991,10 @@ final class MessengerStoreTests: XCTestCase {
         dmStore.showNewChatSheet = true
 
         let staleSuccessTask = Task { await dmStore.startDirectMessage(with: "peer-late-ok") }
-        for _ in 0..<50 where dmSuccessContinuation == nil {
-            await Task.yield()
+        if dmSuccessContinuation == nil {
+            await withCheckedContinuation { cont in
+                dmSuccessStartedWaiter = cont
+            }
         }
         await dmStore.signOut()
         dmSuccessContinuation?.resume(returning: "dm-peer-late-ok")
@@ -14942,15 +15006,20 @@ final class MessengerStoreTests: XCTestCase {
 
         // Re-bootstrap and test late failure after signOut.
         var dmFailureContinuation: CheckedContinuation<String, Error>?
+        var dmFailureStartedWaiter: CheckedContinuation<Void, Never>?
         dmMock.openOrCreateDirectHook = { _ in
             try await withCheckedThrowingContinuation { cont in
                 dmFailureContinuation = cont
+                dmFailureStartedWaiter?.resume()
+                dmFailureStartedWaiter = nil
             }
         }
         await dmStore.bootstrap()
         let staleFailTask = Task { await dmStore.startDirectMessage(with: "peer-late-err") }
-        for _ in 0..<50 where dmFailureContinuation == nil {
-            await Task.yield()
+        if dmFailureContinuation == nil {
+            await withCheckedContinuation { cont in
+                dmFailureStartedWaiter = cont
+            }
         }
         await dmStore.signOut()
         dmFailureContinuation?.resume(throwing: FfiError.Unavailable(message: "late 503"))

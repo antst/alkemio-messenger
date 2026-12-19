@@ -131,6 +131,7 @@ public final class SystemBrowserOAuthAuthorizer: NSObject, OAuthAuthorizer {
     #if canImport(AuthenticationServices)
     private var activeSession: ASWebAuthenticationSession?
     private var activeContinuation: CheckedContinuation<OAuthCallbackPayload, Error>?
+    private var activeAttemptID: UInt64 = 0
     #endif
 
     public init(callbackScheme: String = "io.alkem.messenger") {
@@ -139,6 +140,7 @@ public final class SystemBrowserOAuthAuthorizer: NSObject, OAuthAuthorizer {
 
     public func cancelActiveSession() {
         #if canImport(AuthenticationServices)
+        activeAttemptID &+= 1
         let session = activeSession
         activeSession = nil
         let continuation = activeContinuation
@@ -156,13 +158,18 @@ public final class SystemBrowserOAuthAuthorizer: NSObject, OAuthAuthorizer {
         #if canImport(AuthenticationServices)
         // Ensure any stale prior session is cleanly cancelled before starting a new one.
         cancelActiveSession()
+        activeAttemptID &+= 1
+        let attemptID = activeAttemptID
         return try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(
                 url: authorizeURL,
                 callbackURLScheme: callbackScheme
             ) { [weak self] callbackURL, error in
                 Task { @MainActor [weak self] in
-                    guard let self, let pending = self.activeContinuation else { return }
+                    guard let self,
+                          self.activeAttemptID == attemptID,
+                          let pending = self.activeContinuation
+                    else { return }
                     self.activeContinuation = nil
                     self.activeSession = nil
                     if let error = error as? ASWebAuthenticationSessionError,
@@ -201,14 +208,16 @@ public final class SystemBrowserOAuthAuthorizer: NSObject, OAuthAuthorizer {
             self.activeContinuation = continuation
 
             if !session.start() {
-                self.activeSession = nil
-                if let pending = self.activeContinuation {
-                    self.activeContinuation = nil
-                    pending.resume(
-                        throwing: OAuthAuthorizerError.malformedCallback(
-                            "ASWebAuthenticationSession failed to start"
+                if self.activeAttemptID == attemptID {
+                    self.activeSession = nil
+                    if let pending = self.activeContinuation {
+                        self.activeContinuation = nil
+                        pending.resume(
+                            throwing: OAuthAuthorizerError.malformedCallback(
+                                "ASWebAuthenticationSession failed to start"
+                            )
                         )
-                    )
+                    }
                 }
             }
         }

@@ -10,7 +10,6 @@ public struct SignInView: View {
     @State private var useCustomServer: Bool = false
     @State private var customServerInput: String = ""
     @State private var customServerError: String?
-    @State private var signInTask: Task<Void, Never>?
 
     public init(store: MessengerStore) {
         self.store = store
@@ -85,18 +84,18 @@ public struct SignInView: View {
                         HStack(spacing: 10) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("Finish signing in in your browser…")
+                            Text(store.canCancelSignIn ? "Finish signing in in your browser…" : "Signing in…")
                                 .font(.subheadline.weight(.medium))
                         }
                         .padding(.vertical, 6)
 
-                        Button("Cancel") {
-                            signInTask?.cancel()
-                            signInTask = nil
-                            store.cancelSignIn()
+                        if store.canCancelSignIn {
+                            Button("Cancel") {
+                                store.cancelSignIn()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.regular)
                     }
                 } else {
                     Button {
@@ -104,7 +103,7 @@ public struct SignInView: View {
                             selectedServerURL: activeServerURL,
                             existingConfig: store.connectionConfig
                         )
-                        signInTask = Task {
+                        Task {
                             await store.signIn(with: config)
                         }
                     } label: {

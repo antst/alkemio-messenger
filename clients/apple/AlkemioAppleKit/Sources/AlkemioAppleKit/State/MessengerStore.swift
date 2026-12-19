@@ -201,6 +201,10 @@ public final class MessengerStore {
     // MARK: - Public Reactive State
 
     public var sessionState: SessionState = .signedOut
+    /// True only while waiting for the system browser OAuth session to return, so the UI
+    /// allows cancelling the browser wait without racing `completeLogin` finalization.
+    public private(set) var canCancelSignIn: Bool = false
+    private var signInCancelledByUser: Bool = false
     public var syncStatus: FfiSyncStatus = .idle
     public var connectionConfig: AppConnectionConfig
     public var featureFlags: FeatureFlags
@@ -701,6 +705,7 @@ public final class MessengerStore {
             }
             guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
                 admitted.subscription.cancel()
+                try? await retireCurrentClient()
                 return
             }
             if restored {
@@ -734,8 +739,11 @@ public final class MessengerStore {
         let transitionEpoch = authTransitionEpoch
         let startSessionEpoch = sessionEpoch
         isAuthenticating = true
+        signInCancelledByUser = false
+        canCancelSignIn = false
         defer {
             if authTransitionEpoch == transitionEpoch {
+                canCancelSignIn = false
                 isAuthenticating = false
             }
         }
@@ -774,11 +782,22 @@ public final class MessengerStore {
             guard let authorizeURL = URL(string: request.authorizeUrl) else {
                 throw OAuthAuthorizerError.malformedCallback("invalid authorize URL from core")
             }
-            let callback = try await oauthAuthorizer.authorize(
-                authorizeURL: authorizeURL,
-                expectedRedirectURI: expectedRedirectURI,
-                expectedState: request.state
-            )
+            canCancelSignIn = true
+            let callback: OAuthCallbackPayload
+            do {
+                callback = try await oauthAuthorizer.authorize(
+                    authorizeURL: authorizeURL,
+                    expectedRedirectURI: expectedRedirectURI,
+                    expectedState: request.state
+                )
+            } catch {
+                canCancelSignIn = false
+                throw error
+            }
+            canCancelSignIn = false
+            if signInCancelledByUser {
+                throw OAuthAuthorizerError.cancelled
+            }
             guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
                 return
             }
@@ -798,6 +817,7 @@ public final class MessengerStore {
             }
             guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
                 admitted.subscription.cancel()
+                try? await retireCurrentClient()
                 return
             }
             sessionEpoch &+= 1
@@ -845,18 +865,16 @@ public final class MessengerStore {
         }
     }
 
-    /// Cancels an active in-flight sign-in attempt, terminating any active browser OAuth session
-    /// and advancing `authTransitionEpoch` so any late callback is ignored and immediate retry
-    /// is never blocked by `isAuthenticating`.
+    /// Cancels an active browser OAuth sign-in while waiting for the user to finish in the
+    /// system browser. Terminates the active `ASWebAuthenticationSession` so `signIn(with:)`
+    /// cleanly runs its cancellation rollback (retiring any switched candidate engine and
+    /// restoring the previous server config) before returning to `.signedOut`.
+    /// No-op once the browser callback has returned and `completeLogin` is finalizing.
     public func cancelSignIn() {
-        guard sessionState == .signingIn || isAuthenticating else { return }
-        authTransitionEpoch &+= 1
-        isAuthenticating = false
+        guard canCancelSignIn else { return }
+        signInCancelledByUser = true
+        canCancelSignIn = false
         oauthAuthorizer.cancelActiveSession()
-        if sessionState == .signingIn {
-            sessionState = .signedOut
-        }
-        errorBanner = nil
     }
 
     /// Completes an OAuth callback received via external `onOpenURL` (`io.alkem.messenger:/callback`).
@@ -866,8 +884,11 @@ public final class MessengerStore {
         let transitionEpoch = authTransitionEpoch
         let startSessionEpoch = sessionEpoch
         isAuthenticating = true
+        signInCancelledByUser = false
+        canCancelSignIn = false
         defer {
             if authTransitionEpoch == transitionEpoch {
+                canCancelSignIn = false
                 isAuthenticating = false
             }
         }
@@ -903,6 +924,7 @@ public final class MessengerStore {
             }
             guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
                 admitted.subscription.cancel()
+                try? await retireCurrentClient()
                 return
             }
             sessionEpoch &+= 1
