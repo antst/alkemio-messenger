@@ -362,9 +362,9 @@ public enum MentionParser {
         )
     }
 
-    /// O(1) check whether `chars[start...]` begins with `http://`, `https://`, or `mailto:`
-    /// (ASCII case-insensitive).
-    private static func startsWithSafeLinkScheme(at start: Int, in chars: [Character]) -> Bool {
+    /// O(1) check returning the scheme length (`8` for `https://`, `7` for `http://`/`mailto:`,
+    /// ASCII case-insensitive) if `chars[start...]` begins with a safe link scheme, else `nil`.
+    private static func safeLinkSchemeLength(at start: Int, in chars: [Character]) -> Int? {
         func matches(_ prefix: [Character]) -> Bool {
             guard start + prefix.count <= chars.count else { return false }
             for i in 0..<prefix.count {
@@ -375,122 +375,89 @@ public enum MentionParser {
             }
             return true
         }
-        return matches(["h", "t", "t", "p", "s", ":", "/", "/"])
-            || matches(["h", "t", "t", "p", ":", "/", "/"])
-            || matches(["m", "a", "i", "l", "t", "o", ":"])
+        if matches(["h", "t", "t", "p", "s", ":", "/", "/"]) { return 8 }
+        if matches(["h", "t", "t", "p", ":", "/", "/"]) { return 7 }
+        if matches(["m", "a", "i", "l", "t", "o", ":"]) { return 7 }
+        return nil
     }
 
-    /// Strict O(N) scan for Markdown `[label](url)` syntax ranges (matching Rust `formatting.rs`):
-    /// non-empty `label` with no newline or nested `[`, followed by `](` + safe
-    /// `http://`/`https://`/`mailto:` destination up to the first `)` (allowing `(` and `[` for
-    /// Wiki/IPv6 URLs, breaking on whitespace/control chars).
+    /// Strict O(N) 3-pass scan (zero inner loops) for Markdown `[label](url)` syntax ranges
+    /// (matching Rust `formatting.rs`): non-empty `label` with no newline or nested `[`, followed
+    /// by `](` + safe `http://`/`https://`/`mailto:` destination up to its balanced `)` (or last
+    /// `)` before the next whitespace/control breaker), checking every `[` without skipping inner
+    /// links and merging overlapping ranges on the fly.
     private static func markdownLinkRanges(in chars: [Character]) -> [Range<Int>] {
         var ranges: [Range<Int>] = []
         let n = chars.count
         guard n >= 4 else { return ranges }
 
-        // Precompute `nextBreaker[p]` (first whitespace/control char at `>= p`, or `n`) and
-        // `nextCloseParen[p]` (first `)` at `>= p`, or `n`) in ONE backward O(N) pass so an
-        // unclosed `[x](https://...` prefix is rejected in O(1) without skipping over inner
-        // valid `[label](url)` links (e.g. `**[x](https://a.example/[@Alex profile](https://b.example)**`).
-        var nextBreaker = Array(repeating: n, count: n + 1)
-        var nextCloseParen = Array(repeating: n, count: n + 1)
+        // Pass 1 (forward O(N)): match balanced `(` / `)` pairs within each non-breaker run.
+        var matchingCloseParen = Array(repeating: -1, count: n)
+        var parenStack: [Int] = []
+        for idx in 0..<n {
+            let c = chars[idx]
+            if c.isWhitespace || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                parenStack.removeAll(keepingCapacity: true)
+            } else if c == "(" {
+                parenStack.append(idx)
+            } else if c == ")" {
+                if let openPos = parenStack.popLast() {
+                    matchingCloseParen[openPos] = idx
+                }
+            }
+        }
+
+        // Pass 2 (backward O(N)): precompute O(1) structural lookups for every index.
+        var nextOpenBracket = Array(repeating: n, count: n + 1)
+        var nextCloseBracket = Array(repeating: n, count: n + 1)
+        var nextNewline = Array(repeating: n, count: n + 1)
+        var lastCloseParenBeforeBreaker = Array(repeating: -1, count: n + 1)
         for idx in stride(from: n - 1, through: 0, by: -1) {
             let c = chars[idx]
             let isBreaker = c.isWhitespace
                 || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
-            nextBreaker[idx] = isBreaker ? idx : nextBreaker[idx + 1]
-            nextCloseParen[idx] = (c == ")") ? idx : nextCloseParen[idx + 1]
+            nextOpenBracket[idx] = (c == "[") ? idx : nextOpenBracket[idx + 1]
+            nextCloseBracket[idx] = (c == "]") ? idx : nextCloseBracket[idx + 1]
+            let isNewline = (c == "\n" || c == "\r" || c == "\r\n")
+            nextNewline[idx] = isNewline ? idx : nextNewline[idx + 1]
+            if isBreaker {
+                lastCloseParenBeforeBreaker[idx] = -1
+            } else if c == ")" && lastCloseParenBeforeBreaker[idx + 1] == -1 {
+                lastCloseParenBeforeBreaker[idx] = idx
+            } else {
+                lastCloseParenBeforeBreaker[idx] = lastCloseParenBeforeBreaker[idx + 1]
+            }
         }
 
-        var i = 0
-        while i < n {
-            guard chars[i] == "[" else {
-                i += 1
+        // Pass 3 (forward O(N), O(1) per `[`): check every `[` without skipping inner links.
+        for i in 0..<n where chars[i] == "[" {
+            let labelStart = i + 1
+            guard labelStart < n else { break }
+            let closeBracket = nextCloseBracket[labelStart]
+            guard closeBracket < n,
+                  closeBracket > labelStart,
+                  closeBracket + 1 < n,
+                  chars[closeBracket + 1] == "(",
+                  nextNewline[labelStart] >= closeBracket,
+                  nextOpenBracket[labelStart] >= closeBracket
+            else {
                 continue
             }
-            var j = i + 1
-            var labelClosedAt: Int?
-            while j < n {
-                let c = chars[j]
-                if c == "[" || c == "\n" || c == "\r" || c == "\r\n" {
-                    break
-                }
-                if c == "]" {
-                    if j > i + 1 {
-                        labelClosedAt = j
-                    }
-                    break
-                }
-                j += 1
-            }
-            guard let closeBracket = labelClosedAt else {
-                // Jump `i` directly past the failed prefix (or onto the nested `[`) for strict O(N).
-                i = (j < n && chars[j] == "[") ? j : (j + 1)
-                continue
-            }
-            guard closeBracket + 1 < n, chars[closeBracket + 1] == "(" else {
-                i = closeBracket + 1
-                continue
-            }
+            let openParenPos = closeBracket + 1
             let urlStart = closeBracket + 2
-            guard startsWithSafeLinkScheme(at: urlStart, in: chars) else {
-                // Non-URL `(bad[@Bob](https://b.com)` must not skip over `[@Bob]`.
-                i = urlStart
+            guard let schemeLen = safeLinkSchemeLength(at: urlStart, in: chars) else {
                 continue
             }
-            let breaker = nextBreaker[urlStart]
-            // O(1) gate: if no `)` appears before the next whitespace/control/EOF, this `[x](url`
-            // can never close. Jump only to `urlStart` so inner `[label](url)` links inside the
-            // unclosed URL still get scanned in strict O(N).
-            guard nextCloseParen[urlStart] < breaker else {
-                i = urlStart
+            let matchedClose = matchingCloseParen[openParenPos]
+            let closeParen = matchedClose > urlStart ? matchedClose : lastCloseParenBeforeBreaker[urlStart]
+            guard closeParen > urlStart + schemeLen else {
                 continue
             }
-            var k = urlStart
-            var parenDepth = 0
-            var lastCloseParen: Int?
-            var urlClosedAt: Int?
-            while k < breaker {
-                let c = chars[k]
-                if c == "(" {
-                    parenDepth += 1
-                    k += 1
-                    continue
-                }
-                if c == ")" {
-                    if k > urlStart {
-                        lastCloseParen = k
-                    }
-                    if parenDepth > 0 {
-                        parenDepth -= 1
-                        k += 1
-                        continue
-                    } else {
-                        if k > urlStart {
-                            urlClosedAt = k
-                        }
-                        break
-                    }
-                }
-                k += 1
-            }
-            if let closeParen = urlClosedAt {
-                ranges.append(i..<(closeParen + 1))
-                i = closeParen + 1
-            } else if let fallbackClose = lastCloseParen {
-                let destination = String(chars[urlStart..<fallbackClose])
-                if isSafeLinkURL(destination) {
-                    ranges.append(i..<(fallbackClose + 1))
-                }
-                // Advance to `fallbackClose + 1` (NOT `k + 1`): because `fallbackClose` was the
-                // LAST `)` before `breaker`, every index `x` in `(fallbackClose + 1)..<breaker`
-                // has `nextCloseParen[x] >= breaker == nextBreaker[x]`, so the O(1) gate prevents
-                // re-entering the `k` loop before `breaker` (strict O(N)) while still finding
-                // inner links like `**[x](https://a.example/(v)foo[@Alex profile](https://b.example)**`.
-                i = fallbackClose + 1
+            let candidate = i..<(closeParen + 1)
+            if let last = ranges.last, candidate.lowerBound <= last.upperBound {
+                ranges[ranges.count - 1] = last.lowerBound..<max(last.upperBound, candidate.upperBound)
             } else {
-                i = urlStart
+                ranges.append(candidate)
             }
         }
         return ranges
@@ -1274,14 +1241,42 @@ public enum MentionParser {
                         }
 
                         let remainingSpansInRun = cachedRunEnd - currentSpanIdx
-                        // Coalesce ONLY when a combined span starts STRICTLY EARLIER than
-                        // `firstStandaloneRange` (so independently word-bounded adjacent anchors
-                        // like `Report` + bold `.pdf` stay separate bindings, while split-word
-                        // styled links like `down` + bold `load` on `"download"` still coalesce).
+                        // Coalesce when:
+                        // 1. `firstTrimmed` starts with a safe URL scheme (no whitespace) and is
+                        //    immediately followed by a URL continuation char (e.g. `mailto:alice@`
+                        //    + bold `example.com`), OR
+                        // 2. A combined span starts STRICTLY EARLIER than `firstStandaloneRange`
+                        //    (so independently word-bounded adjacent anchors like `Report` + bold
+                        //    `.pdf` stay separate bindings, while split-word styled links like
+                        //    `down` + bold `load` on `"download"` still coalesce).
                         let shouldTryCoalesce: Bool
                         let maxStart: Int
                         if let standalone = firstStandaloneRange {
-                            if standalone.lowerBound <= searchCursor {
+                            let firstTrimmedChars = Array(firstTrimmed)
+                            let isUrlPrefixWithContinuation: Bool
+                            if !firstTrimmedChars.contains(where: \.isWhitespace),
+                               safeLinkSchemeLength(at: 0, in: firstTrimmedChars) != nil,
+                               standalone.upperBound < chars.count
+                            {
+                                let next = chars[standalone.upperBound]
+                                let isHardStop = next.isWhitespace
+                                    || next == "<" || next == ">" || next == "\"" || next == "'"
+                                let isTrailingSentencePunct: Bool
+                                if [".", ",", "!", "?", ";", ":", ")", "]"].contains(next) {
+                                    let afterNext = standalone.upperBound + 1
+                                    isTrailingSentencePunct = afterNext >= chars.count || chars[afterNext].isWhitespace
+                                } else {
+                                    isTrailingSentencePunct = false
+                                }
+                                isUrlPrefixWithContinuation = !isHardStop && !isTrailingSentencePunct
+                            } else {
+                                isUrlPrefixWithContinuation = false
+                            }
+
+                            if isUrlPrefixWithContinuation {
+                                shouldTryCoalesce = true
+                                maxStart = standalone.lowerBound
+                            } else if standalone.lowerBound <= searchCursor {
                                 shouldTryCoalesce = false
                                 maxStart = searchCursor
                             } else {

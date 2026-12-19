@@ -12548,6 +12548,95 @@ final class MessengerStoreTests: XCTestCase {
             "Deleting `.pdf` from `Report.pdf` must keep `Report` linked in preservedLinks"
         )
 
+        // Round 20 #1: Overlapping `[x](https://a.example/[note)` must NOT skip scanning the inner
+        // `[note) @Alex](https://b.example)` link in `markdownLinkRanges(in:)`.
+        let overlappingBracketParenMention = MentionParser.extractMentions(
+            in: "**[x](https://a.example/[note) @Alex](https://b.example)**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            overlappingBracketParenMention.userIds,
+            [],
+            "@Alex inside overlapping [note) @Alex](https://b.example) must NOT trigger hand-typed mention"
+        )
+
+        // Round 20 #2: Styled URL/email links where the first span ends on punctuation
+        // (`<a href="mailto:alice@example.com">mailto:alice@<strong>example.com</strong></a>`)
+        // must coalesce into the full URL binding instead of binding truncated `mailto:alice@`.
+        let styledMailtoUrl = "mailto:alice@example.com"
+        let styledMailtoItem = FfiTimelineItem(
+            id: "evt-edit-styled-mailto",
+            matrixEventId: "$evt-edit-styled-mailto",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_712,
+            bodyPlain: "Contact mailto:alice@example.com please",
+            bodyHtml: "Contact <a href=\"\(styledMailtoUrl)\">mailto:alice@<strong>example.com</strong></a> please",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Contact "),
+                    .link(label: "mailto:alice@", url: styledMailtoUrl),
+                    .styledLink(label: "example.com", url: styledMailtoUrl, bold: true, italic: false, underline: false, strikethrough: false),
+                    .text(text: " please")
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let styledMailtoSels = MentionParser.reconstructSelections(from: styledMailtoItem)
+        XCTAssertEqual(
+            styledMailtoSels,
+            [SelectedMention(target: .preservedLink(url: styledMailtoUrl), token: "mailto:alice@example.com", location: 8)],
+            "Styled mailto:alice@ + bold example.com must coalesce into full mailto:alice@example.com"
+        )
+        let styledMailtoExtract = MentionParser.extractMentions(
+            in: "Contact mailto:alice@example.com please",
+            members: [],
+            selections: styledMailtoSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            styledMailtoExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 8, endUtf8: 32, url: styledMailtoUrl)],
+            "Coalesced styled mailto: link must survive submit-time Rust validation"
+        )
+
+        // Round 20 #3: Extending a URL inside a bold span (`**Guide https://example.com/docs**` ->
+        // `**Guide https://example.com/docs/next**`) must reject the stale preserved link on submit.
+        let guideBoldUrl = "https://example.com/docs"
+        let guideBoldSels = [
+            SelectedMention(target: .preservedLink(url: guideBoldUrl), token: "Guide https://example.com/docs", location: 2)
+        ]
+        let guideBoldExtendedSels = MentionParser.reconcileSelections(
+            guideBoldSels,
+            from: "**Guide https://example.com/docs**",
+            to: "**Guide https://example.com/docs/next**",
+            edit: TextEditRange(replacedRange: 32..<32, replacementLength: 5)
+        )
+        let guideBoldExtendedExtract = MentionParser.extractMentions(
+            in: "**Guide https://example.com/docs/next**",
+            members: [],
+            selections: guideBoldExtendedSels,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            guideBoldExtendedExtract.preservedLinks.isEmpty,
+            "Extending URL inside **Guide https://example.com/docs/next** must reject stale preservedLink on submit"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
