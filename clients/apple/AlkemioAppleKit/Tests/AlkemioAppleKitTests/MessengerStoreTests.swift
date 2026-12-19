@@ -3844,7 +3844,8 @@ final class MessengerStoreTests: XCTestCase {
             canResetConversation: false,
             activeCallId: nil,
             activeCallParticipants: [],
-            activeCallMemberships: []
+            activeCallMemberships: [],
+            isPlaceholder: false
         )
         let msg1 = FfiTimelineItem(
             id: "evt-1", matrixEventId: "$1", roomId: "room-race",
@@ -5131,7 +5132,8 @@ final class MessengerStoreTests: XCTestCase {
                 canResetConversation: false,
                 activeCallId: nil,
                 activeCallParticipants: [],
-            activeCallMemberships: []
+            activeCallMemberships: [],
+            isPlaceholder: false
             )
         ]
         mockClient.bannedMembersResult = [
@@ -5246,7 +5248,8 @@ final class MessengerStoreTests: XCTestCase {
                 canResetConversation: true,
                 activeCallId: nil,
                 activeCallParticipants: [],
-            activeCallMemberships: []
+            activeCallMemberships: [],
+            isPlaceholder: false
             )
         ]
 
@@ -14854,12 +14857,24 @@ final class MessengerStoreTests: XCTestCase {
             var autoResumeOnCancel = true
             var pendingContinuation: CheckedContinuation<OAuthCallbackPayload, Error>?
             var immediatePayload: OAuthCallbackPayload?
-            private var authorizeStartedWaiter: CheckedContinuation<Void, Never>?
+            private var authorizeStartedWaiter: CheckedContinuation<Bool, Never>?
             private var authorizeStartedCount = 0
+            private var exitedEarly = false
 
-            func waitForAuthorizeStart(expectedCall: Int) async {
-                if authorizeStartedCount >= expectedCall { return }
-                await withCheckedContinuation { cont in
+            func resetEarlyExit() {
+                exitedEarly = false
+            }
+
+            func signalTaskExited() {
+                exitedEarly = true
+                authorizeStartedWaiter?.resume(returning: false)
+                authorizeStartedWaiter = nil
+            }
+
+            func waitForAuthorizeStart(expectedCall: Int) async -> Bool {
+                if authorizeStartedCount >= expectedCall { return true }
+                if exitedEarly { return false }
+                return await withCheckedContinuation { cont in
                     authorizeStartedWaiter = cont
                 }
             }
@@ -14872,14 +14887,14 @@ final class MessengerStoreTests: XCTestCase {
                 authorizeCalls += 1
                 if let immediatePayload {
                     authorizeStartedCount += 1
-                    authorizeStartedWaiter?.resume()
+                    authorizeStartedWaiter?.resume(returning: true)
                     authorizeStartedWaiter = nil
                     return OAuthCallbackPayload(code: immediatePayload.code, state: expectedState)
                 }
                 return try await withCheckedThrowingContinuation { cont in
                     pendingContinuation = cont
                     authorizeStartedCount += 1
-                    authorizeStartedWaiter?.resume()
+                    authorizeStartedWaiter?.resume(returning: true)
                     authorizeStartedWaiter = nil
                 }
             }
@@ -14922,8 +14937,13 @@ final class MessengerStoreTests: XCTestCase {
 
         // Switch server -> start sign-in -> cancel while waiting on browser:
         // must retire switched candidate client, restore initialConfig, and return to .signedOut.
-        let switchedSignIn = Task { await authStore.signIn(with: switchedConfig) }
-        await authorizer.waitForAuthorizeStart(expectedCall: 1)
+        authorizer.resetEarlyExit()
+        let switchedSignIn = Task {
+            defer { authorizer.signalTaskExited() }
+            await authStore.signIn(with: switchedConfig)
+        }
+        let reachedFirstAuth = await authorizer.waitForAuthorizeStart(expectedCall: 1)
+        XCTAssertTrue(reachedFirstAuth, "signIn exited before reaching oauthAuthorizer.authorize")
         XCTAssertEqual(authStore.sessionState, .signingIn)
         XCTAssertTrue(authStore.canCancelSignIn)
         XCTAssertEqual(authStore.connectionConfig.homeserverURL, "https://dev.alkem.io")
@@ -14946,8 +14966,13 @@ final class MessengerStoreTests: XCTestCase {
 
         // Simulate a late callback arriving even after cancelSignIn() was invoked (non-throwing mock).
         authorizer.autoResumeOnCancel = false
-        let lateCallbackSignIn = Task { await authStore.signIn() }
-        await authorizer.waitForAuthorizeStart(expectedCall: 2)
+        authorizer.resetEarlyExit()
+        let lateCallbackSignIn = Task {
+            defer { authorizer.signalTaskExited() }
+            await authStore.signIn()
+        }
+        let reachedSecondAuth = await authorizer.waitForAuthorizeStart(expectedCall: 2)
+        XCTAssertTrue(reachedSecondAuth, "signIn exited before reaching second oauthAuthorizer.authorize")
         authStore.cancelSignIn()
         XCTAssertEqual(authorizer.cancelCalls, 2)
         authorizer.pendingContinuation?.resume(returning: OAuthCallbackPayload(code: "late-code", state: "s2"))
@@ -14975,11 +15000,12 @@ final class MessengerStoreTests: XCTestCase {
         // (synchronized deterministically via CheckedContinuation readiness signal).
         let dmMock = MockAlkemioClient()
         var dmSuccessContinuation: CheckedContinuation<String, Error>?
-        var dmSuccessStartedWaiter: CheckedContinuation<Void, Never>?
+        var dmSuccessStartedWaiter: CheckedContinuation<Bool, Never>?
+        var dmSuccessExitedEarly = false
         dmMock.openOrCreateDirectHook = { _ in
             try await withCheckedThrowingContinuation { cont in
                 dmSuccessContinuation = cont
-                dmSuccessStartedWaiter?.resume()
+                dmSuccessStartedWaiter?.resume(returning: true)
                 dmSuccessStartedWaiter = nil
             }
         }
@@ -14990,11 +15016,19 @@ final class MessengerStoreTests: XCTestCase {
         await dmStore.bootstrap()
         dmStore.showNewChatSheet = true
 
-        let staleSuccessTask = Task { await dmStore.startDirectMessage(with: "peer-late-ok") }
-        if dmSuccessContinuation == nil {
-            await withCheckedContinuation { cont in
+        let staleSuccessTask = Task {
+            defer {
+                dmSuccessExitedEarly = true
+                dmSuccessStartedWaiter?.resume(returning: false)
+                dmSuccessStartedWaiter = nil
+            }
+            return await dmStore.startDirectMessage(with: "peer-late-ok")
+        }
+        if dmSuccessContinuation == nil && !dmSuccessExitedEarly {
+            let started = await withCheckedContinuation { cont in
                 dmSuccessStartedWaiter = cont
             }
+            XCTAssertTrue(started, "startDirectMessage exited before reaching openOrCreateDirectHook")
         }
         await dmStore.signOut()
         dmSuccessContinuation?.resume(returning: "dm-peer-late-ok")
@@ -15006,20 +15040,29 @@ final class MessengerStoreTests: XCTestCase {
 
         // Re-bootstrap and test late failure after signOut.
         var dmFailureContinuation: CheckedContinuation<String, Error>?
-        var dmFailureStartedWaiter: CheckedContinuation<Void, Never>?
+        var dmFailureStartedWaiter: CheckedContinuation<Bool, Never>?
+        var dmFailureExitedEarly = false
         dmMock.openOrCreateDirectHook = { _ in
             try await withCheckedThrowingContinuation { cont in
                 dmFailureContinuation = cont
-                dmFailureStartedWaiter?.resume()
+                dmFailureStartedWaiter?.resume(returning: true)
                 dmFailureStartedWaiter = nil
             }
         }
         await dmStore.bootstrap()
-        let staleFailTask = Task { await dmStore.startDirectMessage(with: "peer-late-err") }
-        if dmFailureContinuation == nil {
-            await withCheckedContinuation { cont in
+        let staleFailTask = Task {
+            defer {
+                dmFailureExitedEarly = true
+                dmFailureStartedWaiter?.resume(returning: false)
+                dmFailureStartedWaiter = nil
+            }
+            return await dmStore.startDirectMessage(with: "peer-late-err")
+        }
+        if dmFailureContinuation == nil && !dmFailureExitedEarly {
+            let started = await withCheckedContinuation { cont in
                 dmFailureStartedWaiter = cont
             }
+            XCTAssertTrue(started, "startDirectMessage exited before reaching failure openOrCreateDirectHook")
         }
         await dmStore.signOut()
         dmFailureContinuation?.resume(throwing: FfiError.Unavailable(message: "late 503"))
@@ -15112,6 +15155,171 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(switched.homeserverURL, "https://dev.alkem.io")
         XCTAssertEqual(switched.serverName, "dev.alkem.io")
         XCTAssertEqual(switched.graphqlURL, "https://dev.alkem.io/graphql")
+    }
+
+    func testClaritySlice1Round4PlaceholderRoomDefersMarkReadAndShowsUnreadDividerOnRealSummary() async {
+        let mock = MockAlkemioClient()
+        let roomId = "room-placeholder-unread"
+        let placeholderRoom = FfiRoomSummary(
+            id: roomId,
+            matrixRoomId: "!\(roomId):alkem.io",
+            kind: .direct,
+            title: "Alex Mercer",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            typingActorIds: [],
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil,
+            fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil,
+            peerReadEventId: nil,
+            peerReadUpToTsMs: nil,
+            isPlaceholder: true
+        )
+        let msg1 = FfiTimelineItem(
+            id: "m1",
+            matrixEventId: "$m1",
+            roomId: roomId,
+            senderId: "peer-1",
+            senderName: "Alex Mercer",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 1_000,
+            bodyPlain: "Already read",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let msg2 = FfiTimelineItem(
+            id: "m2",
+            matrixEventId: "$m2",
+            roomId: roomId,
+            senderId: "peer-1",
+            senderName: "Alex Mercer",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 2_000,
+            bodyPlain: "First unread",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let msg3 = FfiTimelineItem(
+            id: "m3",
+            matrixEventId: "$m3",
+            roomId: roomId,
+            senderId: "peer-1",
+            senderName: "Alex Mercer",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 3_000,
+            bodyPlain: "Second unread",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mock.rooms = [placeholderRoom]
+        mock.timelines[roomId] = [msg1, msg2, msg3]
+
+        let store = MessengerStore(
+            dataDir: "/tmp/alkemio-slice1-r4-placeholder",
+            clientFactory: { _, _ in mock }
+        )
+        await store.bootstrap()
+        store.selectRoom(roomId)
+
+        // While the room is still a locally seeded placeholder, markRead MUST be deferred
+        // so we never prematurely clear server unread counts before sync delivers the real summary.
+        XCTAssertNil(store.unreadDividerBeforeEventId)
+        await store.markCurrentRoomReadIfNeeded()
+        XCTAssertTrue(
+            mock.markedReadCalls.isEmpty,
+            "markCurrentRoomReadIfNeeded must not send markRead while active room is still a placeholder"
+        )
+
+        // Real summary arrives from Sliding Sync with isPlaceholder = false and 2 unread messages.
+        let realRoom = FfiRoomSummary(
+            id: roomId,
+            matrixRoomId: "!\(roomId):alkem.io",
+            kind: .direct,
+            title: "Alex Mercer",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 2,
+            highlightCount: 0,
+            lastMessagePreview: "Second unread",
+            lastMessageTsMs: 3_000,
+            typingActorIds: [],
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil,
+            fullyReadEventId: "m1",
+            fullyReadUpToTsMs: 1_000,
+            peerReadEventId: nil,
+            peerReadUpToTsMs: nil,
+            isPlaceholder: false
+        )
+        mock.rooms = [realRoom]
+        store.handleCoreEvent(.roomsUpdated(rooms: [realRoom]))
+
+        XCTAssertEqual(
+            store.unreadDividerBeforeEventId,
+            "m2",
+            "Arriving real summary after opening a placeholder room must restore the unread divider before the first unread message"
+        )
+
+        // Once the real summary has arrived, explicit markRead works normally.
+        await store.markCurrentRoomReadIfNeeded()
+        XCTAssertEqual(mock.markedReadCalls.last?.roomId, roomId)
+        XCTAssertEqual(mock.markedReadCalls.last?.eventId, "m3")
+
+        await store.signOut()
     }
 }
 
@@ -15299,7 +15507,8 @@ private extension FfiRoomSummary {
             canResetConversation: false,
             activeCallId: nil,
             activeCallParticipants: [],
-            activeCallMemberships: []
+            activeCallMemberships: [],
+            isPlaceholder: false
         )
     }
 
@@ -15322,7 +15531,8 @@ private extension FfiRoomSummary {
         fullyReadEventId: String?,
         fullyReadUpToTsMs: Int64?,
         peerReadEventId: String?,
-        peerReadUpToTsMs: Int64?
+        peerReadUpToTsMs: Int64?,
+        isPlaceholder: Bool = false
     ) {
         self.init(
             id: id,
@@ -15357,7 +15567,8 @@ private extension FfiRoomSummary {
             canResetConversation: false,
             activeCallId: nil,
             activeCallParticipants: [],
-            activeCallMemberships: []
+            activeCallMemberships: [],
+            isPlaceholder: isPlaceholder
         )
     }
 }

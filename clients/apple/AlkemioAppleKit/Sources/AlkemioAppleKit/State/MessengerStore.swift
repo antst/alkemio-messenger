@@ -364,6 +364,10 @@ public final class MessengerStore {
         fullyReadEventId: String?,
         fullyReadUpToTsMs: Int64?
     )?
+    /// Set when the active room was opened from a locally seeded placeholder (or before its
+    /// summary was cached), deferring `markRead` and unread-divider reconciliation until the
+    /// first real (`isPlaceholder == false`) summary arrives from sync.
+    private var pendingUnreadOpenAwaitingRealSummary: Bool = false
     /// Unfiltered non-archived rooms snapshot used for Dock badge count & notification diffing
     /// so switching sidebar filter pills (e.g. `Groups` or `Unread`) never skews badge totals.
     private var allNonArchivedRooms: [FfiRoomSummary] = []
@@ -705,7 +709,11 @@ public final class MessengerStore {
             }
             guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
                 admitted.subscription.cancel()
-                try? await retireCurrentClient()
+                if (client as AnyObject) !== (self.client as AnyObject?) {
+                    try? await client.shutdown(timeoutMs: retireTimeoutMs)
+                } else if sessionState == .signedOut {
+                    try? await retireCurrentClient()
+                }
                 return
             }
             if restored {
@@ -817,7 +825,11 @@ public final class MessengerStore {
             }
             guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
                 admitted.subscription.cancel()
-                try? await retireCurrentClient()
+                if (client as AnyObject) !== (self.client as AnyObject?) {
+                    try? await client.shutdown(timeoutMs: retireTimeoutMs)
+                } else if sessionState == .signedOut {
+                    try? await retireCurrentClient()
+                }
                 return
             }
             sessionEpoch &+= 1
@@ -924,7 +936,11 @@ public final class MessengerStore {
             }
             guard authTransitionEpoch == transitionEpoch, sessionEpoch == startSessionEpoch else {
                 admitted.subscription.cancel()
-                try? await retireCurrentClient()
+                if (client as AnyObject) !== (self.client as AnyObject?) {
+                    try? await client.shutdown(timeoutMs: retireTimeoutMs)
+                } else if sessionState == .signedOut {
+                    try? await retireCurrentClient()
+                }
                 return
             }
             sessionEpoch &+= 1
@@ -1246,6 +1262,7 @@ public final class MessengerStore {
         scrollToMessageId = nil
         unreadDividerBeforeEventId = nil
         pendingUnreadOpenState = nil
+        pendingUnreadOpenAwaitingRealSummary = false
         pinnedSearchMessage = nil
         threadItems = []
         threadComposerText = ""
@@ -1606,9 +1623,21 @@ public final class MessengerStore {
     /// requiring a second `markRead` call.
     private func reconcileActiveRoomReadStateFromRoomsSnapshot() {
         guard let roomId = selectedRoomId,
-              let room = selectedRoom,
-              unreadDividerBeforeEventId != nil || (pendingUnreadOpenState?.unreadCount ?? 0) > 0
+              let room = selectedRoom
         else { return }
+        let realSummaryArrived = pendingUnreadOpenAwaitingRealSummary && !room.isPlaceholder
+        guard realSummaryArrived
+                || unreadDividerBeforeEventId != nil
+                || (pendingUnreadOpenState?.unreadCount ?? 0) > 0
+        else { return }
+        if realSummaryArrived {
+            pendingUnreadOpenAwaitingRealSummary = false
+            pendingUnreadOpenState = (
+                unreadCount: room.unreadCount,
+                fullyReadEventId: room.fullyReadEventId,
+                fullyReadUpToTsMs: room.fullyReadUpToTsMs
+            )
+        }
         reconcileActiveRoomReadState(
             roomId: roomId,
             room: room,
@@ -1625,6 +1654,7 @@ public final class MessengerStore {
         if latestUnreadCount == 0 {
             unreadDividerBeforeEventId = nil
             pendingUnreadOpenState = nil
+        pendingUnreadOpenAwaitingRealSummary = false
             if !(room?.isMarkedUnread ?? false) {
                 onRoomMarkedRead?(roomId)
             }
@@ -1768,6 +1798,7 @@ public final class MessengerStore {
         let initialUnreadCount = initialRoom?.unreadCount ?? 0
         let initialFullyReadEventId = initialRoom?.fullyReadEventId
         let initialFullyReadUpToTsMs = initialRoom?.fullyReadUpToTsMs
+        pendingUnreadOpenAwaitingRealSummary = (initialRoom == nil || initialRoom?.isPlaceholder == true)
         pendingUnreadOpenState = (
             unreadCount: initialUnreadCount,
             fullyReadEventId: initialFullyReadEventId,
@@ -1847,6 +1878,8 @@ public final class MessengerStore {
 
     public func markCurrentRoomReadIfNeeded(force: Bool = false, target: ReadReceiptTarget = .latestSent) async {
         guard let roomId = selectedRoomId,
+              !pendingUnreadOpenAwaitingRealSummary,
+              selectedRoom?.isPlaceholder != true,
               (roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0
         else { return }
         let expectedManualEpoch: UInt64?
@@ -4152,6 +4185,7 @@ public final class MessengerStore {
                 if roomId == selectedRoomId {
                     unreadDividerBeforeEventId = nil
                     pendingUnreadOpenState = nil
+        pendingUnreadOpenAwaitingRealSummary = false
                 }
                 onRoomMarkedRead?(roomId)
             }
@@ -5027,6 +5061,7 @@ public final class MessengerStore {
                 prependGenerationByItemId.removeAll()
                 unreadDividerBeforeEventId = nil
                 pendingUnreadOpenState = nil
+        pendingUnreadOpenAwaitingRealSummary = false
                 refreshCachedTimeline(for: roomId)
             }
             refreshCachedRooms()
