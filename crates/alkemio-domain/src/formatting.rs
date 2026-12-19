@@ -164,44 +164,90 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
     let mut prose_collector = ProseCollector::default();
     let _ = parse_markdown_document_normalized(&normalized, &[], Some(&mut prose_collector));
 
-    ranges
-        .iter()
-        .map(|&(start_byte, end_byte)| {
-            if start_byte >= end_byte
-                || end_byte > plain.len()
-                || !plain.is_char_boundary(start_byte)
-                || !plain.is_char_boundary(end_byte)
-                || next_pos_at_or_after(&orig_newlines, start_byte).is_some_and(|p| p < end_byte)
+    let mut results = vec![false; ranges.len()];
+    let mut valid_queries: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (orig_idx, &(start_byte, end_byte)) in ranges.iter().enumerate() {
+        if start_byte >= end_byte
+            || end_byte > plain.len()
+            || !plain.is_char_boundary(start_byte)
+            || !plain.is_char_boundary(end_byte)
+            || next_pos_at_or_after(&orig_newlines, start_byte).is_some_and(|p| p < end_byte)
+        {
+            continue;
+        }
+        let ns = orig_to_norm[start_byte];
+        let ne = orig_to_norm[end_byte];
+        let idx = prose_collector.intervals.partition_point(|&(s, _)| s <= ns);
+        let Some(iv_idx) = idx.checked_sub(1) else {
+            continue;
+        };
+        let (iv_s, iv_e) = prose_collector.intervals[iv_idx];
+        if iv_s > ns || ne > iv_e {
+            continue;
+        }
+        valid_queries.push((iv_idx, ns, ne, orig_idx));
+    }
+
+    let strictly_inside_url = |pos: usize| -> bool {
+        let u_idx = prose_collector
+            .bare_url_spans
+            .partition_point(|&(s, _)| s < pos);
+        u_idx > 0 && pos < prose_collector.bare_url_spans[u_idx - 1].1
+    };
+
+    // Sort valid queries to identify disjoint immediately-adjacent anchors that share a boundary
+    // strictly inside a bare URL (e.g. `URL=https://example.com/docs` + `(more)`), while keeping
+    // any overlapping queries strictly independent.
+    valid_queries.sort_unstable_by_key(|&(iv_idx, ns, ne, orig_idx)| (iv_idx, ns, ne, orig_idx));
+    let mut overlapped = vec![false; valid_queries.len()];
+    let mut max_end_iv: Option<(usize, usize, usize)> = None; // (iv_idx, max_end, owner_pos)
+    for (pos, &(iv_idx, ns, ne, _)) in valid_queries.iter().enumerate() {
+        if let Some((prev_iv, prev_max_end, prev_owner)) = max_end_iv
+            && prev_iv == iv_idx
+        {
+            if ns < prev_max_end {
+                overlapped[pos] = true;
+                overlapped[prev_owner] = true;
+            }
+            if ne > prev_max_end {
+                max_end_iv = Some((iv_idx, ne, pos));
+            }
+        } else {
+            max_end_iv = Some((iv_idx, ne, pos));
+        }
+    }
+
+    let mut q = 0usize;
+    while q < valid_queries.len() {
+        let (iv_idx, ns, ne, orig_idx) = valid_queries[q];
+        if overlapped[q] {
+            results[orig_idx] = !strictly_inside_url(ns) && !strictly_inside_url(ne);
+            q += 1;
+            continue;
+        }
+        let mut chain_end = q + 1;
+        let mut chain_ne = ne;
+        while chain_end < valid_queries.len() {
+            let (next_iv, next_ns, next_ne, _) = valid_queries[chain_end];
+            if !overlapped[chain_end]
+                && next_iv == iv_idx
+                && next_ns == chain_ne
+                && strictly_inside_url(next_ns)
             {
-                return false;
+                chain_ne = next_ne;
+                chain_end += 1;
+            } else {
+                break;
             }
-            let ns = orig_to_norm[start_byte];
-            let ne = orig_to_norm[end_byte];
-            let idx = prose_collector.intervals.partition_point(|&(s, _)| s <= ns);
-            let Some(&(iv_s, iv_e)) = idx
-                .checked_sub(1)
-                .and_then(|k| prose_collector.intervals.get(k))
-            else {
-                return false;
-            };
-            if iv_s > ns || ne > iv_e {
-                return false;
-            }
-            let starts_inside_url = {
-                let u_idx = prose_collector
-                    .bare_url_spans
-                    .partition_point(|&(s, _)| s < ns);
-                u_idx > 0 && ns < prose_collector.bare_url_spans[u_idx - 1].1
-            };
-            let ends_inside_url = {
-                let u_idx = prose_collector
-                    .bare_url_spans
-                    .partition_point(|&(s, _)| s < ne);
-                u_idx > 0 && ne < prose_collector.bare_url_spans[u_idx - 1].1
-            };
-            !starts_inside_url && !ends_inside_url
-        })
-        .collect()
+        }
+        let ok = !strictly_inside_url(ns) && !strictly_inside_url(chain_ne);
+        for &(_, _, _, idx_out) in &valid_queries[q..chain_end] {
+            results[idx_out] = ok;
+        }
+        q = chain_end;
+    }
+
+    results
 }
 
 /// Checks each UTF-8 byte range `[start_byte..end_byte)` in `plain` against the authoritative
@@ -1894,35 +1940,45 @@ fn push_styled_text_with_mentions(
     while *mention_cursor < mentions.len() && mentions[*mention_cursor].1 <= inner_start {
         *mention_cursor += 1;
     }
+    let strictly_inside_url = |rel: usize| -> bool {
+        let u_idx = url_tokens.partition_point(|&(s, _, _)| s < rel);
+        u_idx > 0 && rel < url_tokens[u_idx - 1].1
+    };
     let mut local_cursor = 0usize;
-    let mut bu_start_idx = 0usize;
-    let mut bu_end_idx = 0usize;
     while *mention_cursor < mentions.len() && mentions[*mention_cursor].0 < inner_end {
-        let (ms, me, url) = mentions[*mention_cursor];
+        let (ms, me, _) = mentions[*mention_cursor];
         if ms >= inner_start && me <= inner_end {
-            let rel_s = ms - inner_start;
-            let rel_e = me - inner_start;
-            while bu_start_idx < url_tokens.len() && url_tokens[bu_start_idx].1 <= rel_s {
-                bu_start_idx += 1;
-            }
-            let starts_inside_url = url_tokens
-                .get(bu_start_idx)
-                .is_some_and(|&(u_s, u_t, _)| u_s < rel_s && rel_s < u_t);
-            while bu_end_idx < url_tokens.len() && url_tokens[bu_end_idx].1 <= rel_e {
-                bu_end_idx += 1;
-            }
-            let ends_inside_url = url_tokens
-                .get(bu_end_idx)
-                .is_some_and(|&(u_s, u_t, _)| u_s < rel_e && rel_e < u_t);
-            if !starts_inside_url && !ends_inside_url {
-                if rel_s > local_cursor {
-                    spans.push(style.into_span(inner[local_cursor..rel_s].to_string()));
+            let chain_start_idx = *mention_cursor;
+            let chain_rel_s = ms - inner_start;
+            let mut chain_rel_e = me - inner_start;
+            let mut chain_end_idx = chain_start_idx + 1;
+            while chain_end_idx < mentions.len() {
+                let (next_ms, next_me, _) = mentions[chain_end_idx];
+                if next_ms >= inner_start
+                    && next_me <= inner_end
+                    && next_ms - inner_start == chain_rel_e
+                    && strictly_inside_url(chain_rel_e)
+                {
+                    chain_rel_e = next_me - inner_start;
+                    chain_end_idx += 1;
+                } else {
+                    break;
                 }
-                spans
-                    .push(style.into_styled_link(inner[rel_s..rel_e].to_string(), url.to_string()));
-                local_cursor = rel_e;
             }
-            *mention_cursor += 1;
+            if !strictly_inside_url(chain_rel_s) && !strictly_inside_url(chain_rel_e) {
+                for &(c_ms, c_me, c_url) in &mentions[chain_start_idx..chain_end_idx] {
+                    let rel_s = c_ms - inner_start;
+                    let rel_e = c_me - inner_start;
+                    if rel_s > local_cursor {
+                        spans.push(style.into_span(inner[local_cursor..rel_s].to_string()));
+                    }
+                    spans.push(
+                        style.into_styled_link(inner[rel_s..rel_e].to_string(), c_url.to_string()),
+                    );
+                    local_cursor = rel_e;
+                }
+            }
+            *mention_cursor = chain_end_idx;
         } else if me <= inner_end {
             *mention_cursor += 1;
         } else {
@@ -1987,27 +2043,32 @@ fn push_autolinked_text_with_mentions(
         while *mention_cursor < mentions.len() && mentions[*mention_cursor].1 <= base_offset {
             *mention_cursor += 1;
         }
-        let mut tok_start_idx = 0usize;
-        let mut tok_end_idx = 0usize;
+        let strictly_inside_url = |rel: usize| -> bool {
+            let u_idx = url_tokens.partition_point(|&(s, _, _)| s < rel);
+            u_idx > 0 && rel < url_tokens[u_idx - 1].1
+        };
         while *mention_cursor < mentions.len() && mentions[*mention_cursor].0 < run_end {
-            let (ms, me, url) = mentions[*mention_cursor];
+            let (ms, me, _) = mentions[*mention_cursor];
             if ms >= base_offset && me <= run_end {
-                let rel_s = ms - base_offset;
-                let rel_e = me - base_offset;
-                while tok_start_idx < url_tokens.len() && url_tokens[tok_start_idx].1 <= rel_s {
-                    tok_start_idx += 1;
+                let chain_start_idx = *mention_cursor;
+                let chain_rel_s = ms - base_offset;
+                let mut chain_rel_e = me - base_offset;
+                let mut chain_end_idx = chain_start_idx + 1;
+                while chain_end_idx < mentions.len() {
+                    let (next_ms, next_me, _) = mentions[chain_end_idx];
+                    if next_ms >= base_offset
+                        && next_me <= run_end
+                        && next_ms - base_offset == chain_rel_e
+                        && strictly_inside_url(chain_rel_e)
+                    {
+                        chain_rel_e = next_me - base_offset;
+                        chain_end_idx += 1;
+                    } else {
+                        break;
+                    }
                 }
-                let starts_inside_url = url_tokens
-                    .get(tok_start_idx)
-                    .is_some_and(|&(u_s, u_t, _)| u_s < rel_s && rel_s < u_t);
-                while tok_end_idx < url_tokens.len() && url_tokens[tok_end_idx].1 <= rel_e {
-                    tok_end_idx += 1;
-                }
-                let ends_inside_url = url_tokens
-                    .get(tok_end_idx)
-                    .is_some_and(|&(u_s, u_t, _)| u_s < rel_e && rel_e < u_t);
-                if !starts_inside_url && !ends_inside_url {
-                    while bu_idx < bare_http_urls.len() && bare_http_urls[bu_idx].1 <= rel_s {
+                if !strictly_inside_url(chain_rel_s) && !strictly_inside_url(chain_rel_e) {
+                    while bu_idx < bare_http_urls.len() && bare_http_urls[bu_idx].1 <= chain_rel_s {
                         let (u_s, u_t) = bare_http_urls[bu_idx];
                         if u_s > cursor {
                             push_text_span(spans, text[cursor..u_s].to_string());
@@ -2019,22 +2080,26 @@ fn push_autolinked_text_with_mentions(
                         cursor = u_t;
                         bu_idx += 1;
                     }
-                    if rel_s > cursor {
-                        push_text_span(spans, text[cursor..rel_s].to_string());
+                    for &(c_ms, c_me, c_url) in &mentions[chain_start_idx..chain_end_idx] {
+                        let rel_s = c_ms - base_offset;
+                        let rel_e = c_me - base_offset;
+                        if rel_s > cursor {
+                            push_text_span(spans, text[cursor..rel_s].to_string());
+                        }
+                        spans.push(InlineSpan::Link {
+                            label: text[rel_s..rel_e].to_string(),
+                            url: c_url.to_string(),
+                        });
+                        *has_explicit = true;
+                        cursor = rel_e;
                     }
-                    spans.push(InlineSpan::Link {
-                        label: text[rel_s..rel_e].to_string(),
-                        url: url.to_string(),
-                    });
-                    *has_explicit = true;
-                    cursor = rel_e;
-                    // Any bare HTTP(S) URL starting before `rel_e` is completely covered because
-                    // `ends_inside_url` is false (`u_t <= rel_e`).
-                    while bu_idx < bare_http_urls.len() && bare_http_urls[bu_idx].0 < rel_e {
+                    // Any bare HTTP(S) URL starting before `chain_rel_e` is completely covered
+                    // because `strictly_inside_url(chain_rel_e)` is false (`u_t <= chain_rel_e`).
+                    while bu_idx < bare_http_urls.len() && bare_http_urls[bu_idx].0 < chain_rel_e {
                         bu_idx += 1;
                     }
                 }
-                *mention_cursor += 1;
+                *mention_cursor = chain_end_idx;
             } else if me <= run_end {
                 // Mention began before this plain-text run (e.g. overlapped a protected span): skip.
                 *mention_cursor += 1;
@@ -2131,15 +2196,23 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
                 break;
             }
             if c == '\'' {
-                let next_ch = after[idx + 1..].chars().next();
-                let is_closing_quote = next_ch.is_none_or(|n| {
-                    n.is_whitespace()
-                        || n.is_control()
-                        || matches!(
-                            n,
-                            '<' | '>' | '"' | ',' | ';' | '.' | '!' | '?' | ':' | ')' | ']'
-                        )
-                });
+                let after_quote = &after[idx + 1..];
+                let next_ch = after_quote.chars().next();
+                let is_closing_quote = match next_ch {
+                    None => true,
+                    Some('.') => after_quote[1..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c2| !c2.is_ascii_alphanumeric()),
+                    Some(n) => {
+                        n.is_whitespace()
+                            || n.is_control()
+                            || matches!(
+                                n,
+                                '<' | '>' | '"' | ',' | ';' | '!' | '?' | ':' | ')' | ']'
+                            )
+                    }
+                };
                 if is_closing_quote {
                     raw_end = idx;
                     break;
@@ -2386,15 +2459,29 @@ impl ActiveLink {
         let needs_anti_spoof = (lower.starts_with("http://") || lower.starts_with("https://"))
             && full_label != self.href;
         if collapse_anchor_styles {
-            let label = if needs_anti_spoof {
-                format!("{full_label} ({})", self.href)
+            // For edit reconstruction, preserve the anchor's exact raw visible label (never
+            // appending display-only anti-spoof ` ({href})` that could falsely bind text outside
+            // the anchor), and split multi-line `<br>` anchors into per-line links so every line
+            // passes single-line range validation across edits.
+            if full_label.contains('\n') {
+                for (line_idx, line) in full_label.split('\n').enumerate() {
+                    if line_idx > 0 {
+                        push_text_span(cur_spans, "\n".to_string());
+                    }
+                    let trimmed_line = line.trim();
+                    if !trimmed_line.is_empty() {
+                        cur_spans.push(InlineSpan::Link {
+                            label: trimmed_line.to_string(),
+                            url: self.href.clone(),
+                        });
+                    }
+                }
             } else {
-                full_label
-            };
-            cur_spans.push(InlineSpan::Link {
-                label,
-                url: self.href.clone(),
-            });
+                cur_spans.push(InlineSpan::Link {
+                    label: full_label,
+                    url: self.href.clone(),
+                });
+            }
             self.emitted_url = true;
             return;
         }
@@ -2738,6 +2825,8 @@ fn parse_matrix_html_blocks_inner(
                         pre_buf.push('\n');
                     } else if in_inline_code {
                         inline_code_buf.push('\n');
+                    } else if let Some(ref mut link) = active_link {
+                        link.push_text("\n");
                     } else if let Some((_, ref mut buf)) = active_style {
                         buf.push('\n');
                     } else {
@@ -4643,7 +4732,7 @@ mod tests {
             collapsed_single,
             vec![RichBlock::Paragraph {
                 spans: vec![InlineSpan::Link {
-                    label: "https://example.com/o'/next (https://dest.example)".into(),
+                    label: "https://example.com/o'/next".into(),
                     url: "https://dest.example".into(),
                 }],
             }]
@@ -4668,6 +4757,66 @@ mod tests {
                     },
                 ],
             }]
+        );
+        // Adjacent anchors sharing a boundary inside a bare URL (`URL=https://example.com/docs` + `(more)`)
+        // must BOTH validate and render with their original destinations on unrelated edits!
+        let adj_plain = "URL=https://example.com/docs(more)!";
+        assert_eq!(
+            check_markdown_prose_ranges(adj_plain, &[(0, 28), (28, 34)]),
+            vec![true, true]
+        );
+        let adj_html = format_message_markdown_with_mention_ranges(
+            adj_plain,
+            &[
+                MentionRangeTarget {
+                    start_byte: 0,
+                    end_byte: 28,
+                    matrix_to_url: "https://dest.example".into(),
+                },
+                MentionRangeTarget {
+                    start_byte: 28,
+                    end_byte: 34,
+                    matrix_to_url: "https://dest.example".into(),
+                },
+            ],
+        )
+        .expect("html expected");
+        assert_eq!(
+            adj_html,
+            "<p><a href=\"https://dest.example\">URL=https://example.com/docs</a><a href=\"https://dest.example\">(more)</a>!</p>"
+        );
+        // Multi-line `<br>` inside an anchor splits cleanly per line for edit reconstruction.
+        let br_edit = parse_message_blocks_for_edit(
+            "Read\nmore",
+            Some("<a href=\"https://dest.example\">Read<br>more</a>"),
+        );
+        assert_eq!(
+            br_edit,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Link {
+                        label: "Read".into(),
+                        url: "https://dest.example".into(),
+                    },
+                    InlineSpan::Text("\n".into()),
+                    InlineSpan::Link {
+                        label: "more".into(),
+                        url: "https://dest.example".into(),
+                    },
+                ],
+            }]
+        );
+        // Apostrophe followed by `.pdf` inside single-quoted URL MUST NOT truncate at `'`.
+        let quoted_ext_pdf = "'https://example.com/parents'.pdf'";
+        let qep_s = quoted_ext_pdf.find("https://").unwrap();
+        let qep_stale_e = qep_s + "https://example.com/parents'".len();
+        let qep_full_e = qep_s + "https://example.com/parents'.pdf".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                quoted_ext_pdf,
+                &[(qep_s, qep_stale_e), (qep_s, qep_full_e)]
+            ),
+            vec![false, true]
         );
 
         // Bare URLs immediately after non-ASCII / CJK text (`参照https://example.com/docs`)
