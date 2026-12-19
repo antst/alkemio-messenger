@@ -10,6 +10,7 @@ public struct FolderStripView: View {
     @Bindable var store: MessengerStore
     @State private var pendingDeleteFolder: FfiChatFolderSummary?
     @State private var dropTargetedFolderId: String?
+    @State private var isScrolledFromLeading: Bool = false
 
     public init(store: MessengerStore) {
         self.store = store
@@ -76,6 +77,22 @@ public struct FolderStripView: View {
                     .padding(.leading, 12)
                     .padding(.trailing, 18)
                     .padding(.vertical, 2)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .preference(
+                                    key: FolderStripLeadingOffsetKey.self,
+                                    value: geo.frame(in: .named("folder-strip-scroll")).minX
+                                )
+                        }
+                    )
+                }
+                .coordinateSpace(name: "folder-strip-scroll")
+                .onPreferenceChange(FolderStripLeadingOffsetKey.self) { minX in
+                    let scrolled = minX < -2
+                    if scrolled != isScrolledFromLeading {
+                        isScrolledFromLeading = scrolled
+                    }
                 }
                 .onAppear {
                     if store.selectedFolderId != nil {
@@ -90,6 +107,14 @@ public struct FolderStripView: View {
             }
             .mask(
                 HStack(spacing: 0) {
+                    if isScrolledFromLeading {
+                        LinearGradient(
+                            colors: [.clear, .black],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 16)
+                    }
                     Rectangle().fill(Color.black)
                     LinearGradient(
                         colors: [.black, .clear],
@@ -295,5 +320,12 @@ public struct FolderStripView: View {
         .frame(width: 24, height: 26)
         .help(ClarityStrings.foldersMoreFolders)
         .accessibilityLabel(ClarityStrings.foldersMoreFolders)
+    }
+}
+
+private struct FolderStripLeadingOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }

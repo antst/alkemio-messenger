@@ -230,9 +230,14 @@ private struct ClarityPaneResizeHandle: View {
     @State private var didPushCursor: Bool = false
 
     var body: some View {
-        Rectangle()
-            .fill(isHovered ? ClarityTokens.Colors.accent.opacity(0.45) : ClarityTokens.Colors.separator)
-            .frame(width: isHovered ? 2 : 1)
+        Color.clear
+            .frame(width: 1)
+            .overlay {
+                Rectangle()
+                    .fill(isHovered ? ClarityTokens.Colors.accent.opacity(0.45) : ClarityTokens.Colors.separator)
+                    .frame(width: isHovered ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
             .overlay {
                 Color.clear
                     .frame(width: 6)

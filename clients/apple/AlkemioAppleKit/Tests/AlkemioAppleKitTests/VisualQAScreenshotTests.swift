@@ -212,6 +212,76 @@ final class VisualQAScreenshotTests: XCTestCase {
             size: wideSize,
             settleSeconds: 0.25
         )
+
+        // 12a. Direct 1-on-1 Contact Info Inspector (Light) — inline Alkemio profile, 4-button quick action bar, Folders, Shared Media, ZERO Members section
+        let contactStore = makeFullShellSyntheticStore(cachedVideoURL: videoFileURL)
+        if let sofiaRoom = contactStore.allNonArchivedRooms.first(where: { $0.kind == .direct }) {
+            let sofiaProfile = FfiActorProfile(
+                id: sofiaRoom.directPeerId ?? "actor-sofia",
+                isSelf: false,
+                actorType: "USER",
+                kind: .user,
+                handle: "sofialind",
+                displayName: "Sofia Lind",
+                tagline: "Staff Product Designer · Design Systems & Native UX",
+                description: "Crafting calm, high-craft collaboration tools across macOS, iOS, and Linux. Always happy to pair on typography and motion.",
+                avatarFileId: nil,
+                avatarMxcUri: nil,
+                avatarMonogram: "SL",
+                avatarColorIndex: 4,
+                locationCity: "Stockholm",
+                locationCountry: "Sweden",
+                locationDisplay: "Stockholm, Sweden",
+                firstName: "Sofia",
+                lastName: "Lind",
+                email: nil,
+                phone: nil,
+                skills: ["Design Systems", "SwiftUI", "Typography"],
+                keywords: ["Clarity", "Accessibility"],
+                agentKind: nil,
+                knowledgeDescription: nil,
+                legalName: nil,
+                domain: nil,
+                website: nil,
+                contactEmail: nil,
+                links: [
+                    FfiActorLink(id: "lnk-1", role: "WEBSITE", uri: "https://alkem.io/sofia", title: "alkem.io/sofia", description: nil, sortOrder: 0),
+                    FfiActorLink(id: "lnk-2", role: "GITHUB", uri: "https://github.com/sofialind", title: "github.com/sofialind", description: nil, sortOrder: 1),
+                ],
+                can: FfiActorCapabilities(read: true, update: false, delete: false, message: true, invite: false)
+            )
+            contactStore.selectedRoomId = sofiaRoom.id
+            contactStore.inspectorMode = .roomInfo
+            contactStore.inspectorDirectPeerProfileRoomId = sofiaRoom.id
+            contactStore.inspectorDirectPeerProfile = sofiaProfile
+            contactStore.inspectorDirectPeerProfileLoaderOverride = { _ in sofiaProfile }
+        }
+        try capture(
+            MessengerShellView(store: contactStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
+            name: "12-inspector-direct-contact-light.png",
+            appearance: .aqua,
+            to: outputDir,
+            settleSeconds: 0.25
+        )
+
+        // 12b. Group Info Inspector (Dark) — People (N) with subtle Admin pill only, Folders, Shared Media, Leave Group
+        let groupInfoStore = makeFullShellSyntheticStore(cachedVideoURL: videoFileURL)
+        groupInfoStore.inspectorMode = .roomInfo
+        groupInfoStore.roomMembers = [
+            FfiRoomMember(actorId: "actor-priya", matrixUserId: "@priya:alkem.io", displayName: "Priya Patel", avatarMxc: nil, avatarMonogram: "PP", avatarColorIndex: 2, role: .admin, presence: .online),
+            FfiRoomMember(actorId: "actor-marcus", matrixUserId: "@marcus:alkem.io", displayName: "Marcus Chen", avatarMxc: nil, avatarMonogram: "MC", avatarColorIndex: 1, role: .moderator, presence: .online),
+            FfiRoomMember(actorId: "actor-sofia", matrixUserId: "@sofia:alkem.io", displayName: "Sofia Lind", avatarMxc: nil, avatarMonogram: "SL", avatarColorIndex: 4, role: .member, presence: .unavailable),
+            FfiRoomMember(actorId: "actor-liam", matrixUserId: "@liam:alkem.io", displayName: "Liam O'Connor", avatarMxc: nil, avatarMonogram: "LO", avatarColorIndex: 3, role: .member, presence: .offline),
+        ]
+        try capture(
+            MessengerShellView(store: groupInfoStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
+            name: "12-inspector-group-info-dark.png",
+            appearance: .darkAqua,
+            to: outputDir,
+            settleSeconds: 0.25
+        )
     }
 
     // MARK: - Lightbox & Inline Fixtures
@@ -642,7 +712,7 @@ final class VisualQAScreenshotTests: XCTestCase {
             fullyReadUpToTsMs: nil,
             peerReadEventId: nil,
             peerReadUpToTsMs: nil,
-            directPeerId: nil,
+            directPeerId: kind == .direct ? "actor-\(id)" : nil,
             isVirtualContributor: isVirtualContributor,
             canEditInfo: true,
             canInvite: true,

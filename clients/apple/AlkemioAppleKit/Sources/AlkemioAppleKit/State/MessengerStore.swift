@@ -316,9 +316,17 @@ public final class MessengerStore {
 
     public var myProfile: FfiActorProfile?
     public var inspectedProfile: FfiActorProfile?
+    public var inspectorDirectPeerProfile: FfiActorProfile?
+    public var inspectorDirectPeerProfileRoomId: String?
+    public var isLoadingInspectorDirectPeerProfile: Bool = false
     public var isLoadingProfile: Bool = false
     public var isSavingProfile: Bool = false
     public var profileError: String?
+    private var inspectorDirectPeerProfileCache: [String: FfiActorProfile] = [:]
+    private var inspectorDirectPeerProfileRequestEpoch: UInt64 = 0
+    private var inspectorDirectPeerProfileTask: Task<Void, Never>?
+    /// Optional test override for loading direct-peer inspector profiles without a live FFI client.
+    var inspectorDirectPeerProfileLoaderOverride: ((String) async throws -> FfiActorProfile)?
 
     public var userDirectoryQuery: String = ""
     public var userDirectoryResults: [FfiUserDirectoryEntry] = []
@@ -1377,6 +1385,13 @@ public final class MessengerStore {
         cachedMediaPaths = [:]
         myProfile = nil
         inspectedProfile = nil
+        inspectorDirectPeerProfileTask?.cancel()
+        inspectorDirectPeerProfileTask = nil
+        inspectorDirectPeerProfile = nil
+        inspectorDirectPeerProfileRoomId = nil
+        isLoadingInspectorDirectPeerProfile = false
+        inspectorDirectPeerProfileCache = [:]
+        inspectorDirectPeerProfileRequestEpoch &+= 1
         isLoadingProfile = false
         isSavingProfile = false
         profileError = nil
@@ -2257,6 +2272,10 @@ public final class MessengerStore {
                 else { return }
                 await self.loadMembers(for: roomId, silent: self.inspectorMode != .roomInfo)
             }
+        }
+        invalidateInspectorDirectPeerProfileForRoomSwitch(to: roomId)
+        if inspectorMode == .roomInfo {
+            scheduleInspectorDirectPeerProfileLoad(for: roomId)
         }
         Task {
             await hydrateRoomHistory(roomId: roomId, paginateOlder: false)
@@ -3900,6 +3919,12 @@ public final class MessengerStore {
             }
             if mode == .roomInfo, let roomId = selectedRoomId {
                 Task { await loadMembers(for: roomId) }
+                scheduleInspectorDirectPeerProfileLoad(for: roomId)
+            } else {
+                inspectorDirectPeerProfileTask?.cancel()
+                inspectorDirectPeerProfileTask = nil
+                inspectorDirectPeerProfileRequestEpoch &+= 1
+                isLoadingInspectorDirectPeerProfile = false
             }
         }
     }
@@ -6105,6 +6130,98 @@ public final class MessengerStore {
                 jumpToMessage(id: eventId)
             }
             return true
+        }
+    }
+
+    private func invalidateInspectorDirectPeerProfileForRoomSwitch(to roomId: String) {
+        inspectorDirectPeerProfileTask?.cancel()
+        inspectorDirectPeerProfileTask = nil
+        inspectorDirectPeerProfileRequestEpoch &+= 1
+        isLoadingInspectorDirectPeerProfile = false
+        if inspectorDirectPeerProfileRoomId != roomId {
+            inspectorDirectPeerProfile = nil
+            inspectorDirectPeerProfileRoomId = nil
+        }
+    }
+
+    private func scheduleInspectorDirectPeerProfileLoad(for roomId: String) {
+        inspectorDirectPeerProfileTask?.cancel()
+        inspectorDirectPeerProfileTask = Task { [weak self] in
+            guard let self else { return }
+            await self.loadInspectorDirectPeerProfile(for: roomId)
+        }
+    }
+
+    /// Loads the 1-on-1 direct peer's Alkemio profile for the Contact Info inspector,
+    /// fenced by `(roomId, sessionEpoch, requestEpoch)` so room switches or sign-out
+    /// never overwrite the active room's contact details with a stale response.
+    public func loadInspectorDirectPeerProfile(for roomId: String, forceRefresh: Bool = false) async {
+        inspectorDirectPeerProfileRequestEpoch &+= 1
+        let capturedRequest = inspectorDirectPeerProfileRequestEpoch
+        let capturedSession = sessionEpoch
+
+        let room = allJoinedRoomsById[roomId]
+            ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+            ?? rooms.first(where: { $0.id == roomId })
+
+        guard let room, room.kind == .direct, let peerId = room.directPeerId, !peerId.isEmpty else {
+            inspectorDirectPeerProfile = nil
+            inspectorDirectPeerProfileRoomId = nil
+            isLoadingInspectorDirectPeerProfile = false
+            return
+        }
+
+        if !forceRefresh, let cached = inspectorDirectPeerProfileCache[peerId] {
+            inspectorDirectPeerProfile = cached
+            inspectorDirectPeerProfileRoomId = roomId
+            isLoadingInspectorDirectPeerProfile = false
+            return
+        }
+
+        if inspectorDirectPeerProfileRoomId != roomId {
+            inspectorDirectPeerProfile = nil
+            inspectorDirectPeerProfileRoomId = roomId
+        }
+
+        guard inspectorDirectPeerProfileLoaderOverride != nil
+            || (sessionState == .signedIn && client != nil)
+        else {
+            isLoadingInspectorDirectPeerProfile = false
+            return
+        }
+
+        isLoadingInspectorDirectPeerProfile = (inspectorDirectPeerProfile == nil)
+        let clientBox = ClientBox(client)
+        defer { clientBox.client = nil }
+
+        do {
+            let fetched: FfiActorProfile?
+            if let override = inspectorDirectPeerProfileLoaderOverride {
+                fetched = try await override(peerId)
+            } else {
+                fetched = try await clientBox.client?.getActorProfile(actorUuid: peerId)
+            }
+            guard !Task.isCancelled,
+                  sessionEpoch == capturedSession,
+                  inspectorDirectPeerProfileRequestEpoch == capturedRequest,
+                  selectedRoomId == roomId
+            else { return }
+            if var profile = fetched {
+                if profile.avatarMxcUri == nil {
+                    profile.avatarMxcUri = room.avatarMxc
+                        ?? reusableAvatarMxc(for: profile, from: [inspectorDirectPeerProfile, inspectedProfile, myProfile])
+                }
+                inspectorDirectPeerProfileCache[peerId] = profile
+                inspectorDirectPeerProfile = profile
+                inspectorDirectPeerProfileRoomId = roomId
+            }
+            isLoadingInspectorDirectPeerProfile = false
+        } catch {
+            guard sessionEpoch == capturedSession,
+                  inspectorDirectPeerProfileRequestEpoch == capturedRequest,
+                  selectedRoomId == roomId
+            else { return }
+            isLoadingInspectorDirectPeerProfile = false
         }
     }
 

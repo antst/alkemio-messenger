@@ -14,6 +14,7 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
     public let sendKeyBehavior: SendKeyBehavior
     public let canSubmit: Bool
     public let maxLines: Int
+    public let horizontalPadding: CGFloat
     public let insertionRequest: ComposerInsertionRequest?
     @Binding public var showEmojiPicker: Bool
     public let onAttach: (() -> Void)?
@@ -34,6 +35,7 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
         sendKeyBehavior: SendKeyBehavior,
         canSubmit: Bool,
         maxLines: Int = 10,
+        horizontalPadding: CGFloat = ClarityTokens.Space.s20,
         insertionRequest: ComposerInsertionRequest? = nil,
         showEmojiPicker: Binding<Bool>,
         onAttach: (() -> Void)? = nil,
@@ -53,6 +55,7 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
         self.sendKeyBehavior = sendKeyBehavior
         self.canSubmit = canSubmit
         self.maxLines = maxLines
+        self.horizontalPadding = horizontalPadding
         self.insertionRequest = insertionRequest
         self._showEmojiPicker = showEmojiPicker
         self.onAttach = onAttach
@@ -157,7 +160,7 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
             .padding(.bottom, 3)
         }
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, ClarityTokens.Space.s20)
+        .padding(.horizontal, horizontalPadding)
         .padding(.vertical, ClarityTokens.Space.s12)
     }
 }

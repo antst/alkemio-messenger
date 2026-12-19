@@ -2,10 +2,13 @@ import AlkemioFFI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Collapsible 320px Right Inspector per `docs/UI-CONCEPT.md` (closed by default).
-/// Hosts Threads, Room Info & Members, Shared Media, and Server-Side Message Search.
+/// Resizable Right Inspector (`300–420 pt`, closed by default) per Alkemio Clarity.
+/// Hosts Threads, distinct Contact Info (Direct) vs Group Info (Group), Shared Media,
+/// and Server-Side Message Search.
 public struct InspectorView: View {
     @Bindable var store: MessengerStore
+    @Environment(\.openURL) private var openURL
+
     @State private var showThreadEmojiPicker: Bool = false
     @State private var threadInsertion: ComposerInsertionRequest?
     @State private var selectedThreadMentionIndex: Int = 0
@@ -28,10 +31,28 @@ public struct InspectorView: View {
         self.store = store
     }
 
+    /// Pure inspector header title helper (enables direct unit testing of Direct vs Group split).
+    public static func headerTitle(for mode: InspectorMode, roomKind: FfiRoomKind?) -> String {
+        switch mode {
+        case .none:
+            return ""
+        case .thread:
+            return "Thread"
+        case .roomInfo:
+            return roomKind == .direct ? "Contact Info" : "Group Info"
+        case .sharedMedia:
+            return ClarityStrings.inspectorSharedMedia
+        case .search:
+            return "Search Messages"
+        }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             inspectorHeader
-            Divider()
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(height: 1)
 
             switch store.inspectorMode {
             case .none:
@@ -46,39 +67,28 @@ public struct InspectorView: View {
                 searchInspector
             }
         }
-        .frame(width: 320)
-        .frame(maxHeight: .infinity)
-        .background(.ultraThinMaterial)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ClarityTokens.Colors.surfaceSidebar)
     }
 
     private var inspectorHeader: some View {
-        HStack {
-            Text(headerTitle)
-                .font(.headline)
+        HStack(spacing: ClarityTokens.Space.s8) {
+            Text(Self.headerTitle(for: store.inspectorMode, roomKind: store.selectedRoom?.kind))
+                .font(ClarityTokens.Typography.title.font)
+                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                .lineLimit(1)
             Spacer()
-            Button {
+            ClarityIconButton(
+                icon: .actionClose,
+                size: 15,
+                buttonSize: 28,
+                helpText: "Close"
+            ) {
                 store.inspectorMode = .none
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain)
-            .help("Close")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-    }
-
-    private var headerTitle: String {
-        switch store.inspectorMode {
-        case .none: return ""
-        case .thread: return "Thread"
-        case .roomInfo: return "Chat Info"
-        case .sharedMedia: return "Shared Media"
-        case .search: return "Search Messages"
-        }
+        .padding(.horizontal, ClarityTokens.Space.s16)
+        .frame(height: ClarityTokens.Layout.headerHeight)
     }
 
     // MARK: - Thread Panel
@@ -86,57 +96,67 @@ public struct InspectorView: View {
     private func threadInspector(rootId: String) -> some View {
         VStack(spacing: 0) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: ClarityTokens.Space.s12) {
                     if let root = store.activeThreadRootItem {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(store.displayName(for: root.senderId, fallback: root.senderName))
-                                .font(.caption.weight(.semibold))
+                                .font(ClarityTokens.Typography.rowTitle.font)
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
                             RichMessageView(
                                 blocks: root.richBlocks,
                                 fallbackPlain: root.bodyPlain,
-                                fontSize: 13
+                                fontSize: ClarityTokens.Typography.body.size
                             )
                         }
-                        .padding(10)
+                        .padding(ClarityTokens.Space.s12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        .background(
+                            ClarityTokens.Colors.surfaceSelected,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        )
 
-                        Divider()
+                        Rectangle()
+                            .fill(ClarityTokens.Colors.separator)
+                            .frame(height: 1)
                     }
 
                     ForEach(store.threadItems.filter { $0.id != rootId }, id: \.id) { reply in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(store.displayName(for: reply.senderId, fallback: reply.senderName))
-                                    .font(.caption.weight(.semibold))
+                                    .font(ClarityTokens.Typography.rowTitle.font)
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
                                 Text(formatMessageTime(reply.timestampMs))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .font(ClarityTokens.Typography.caption.font)
+                                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
                             }
                             if reply.isRedacted {
                                 Text("Message deleted")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.secondary)
+                                    .font(ClarityTokens.Typography.body.font)
+                                    .italic()
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
                             } else {
                                 RichMessageView(
                                     blocks: reply.richBlocks,
                                     fallbackPlain: reply.bodyPlain,
-                                    fontSize: 13
+                                    fontSize: ClarityTokens.Typography.body.size
                                 )
                             }
                         }
                         .padding(.vertical, 4)
                     }
                 }
-                .padding(14)
+                .padding(ClarityTokens.Space.s16)
             }
 
-            Divider()
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(height: 1)
 
             let threadStaged = store.currentThreadStagedAttachments(rootId: rootId)
             if !threadStaged.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: ClarityTokens.Space.s8) {
                         ForEach(threadStaged) { attachment in
                             StagedAttachmentChipView(attachment: attachment) {
                                 store.removeStagedAttachment(
@@ -146,11 +166,13 @@ public struct InspectorView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, ClarityTokens.Space.s12)
                     .padding(.vertical, 6)
                 }
-                .background(Color.primary.opacity(0.03))
-                Divider()
+                .background(ClarityTokens.Colors.surfaceCanvas.opacity(0.6))
+                Rectangle()
+                    .fill(ClarityTokens.Colors.separator)
+                    .frame(height: 1)
             }
 
             if let mentionQuery = store.activeMentionQuery(in: store.threadComposerText, threadRootId: rootId),
@@ -200,8 +222,20 @@ public struct InspectorView: View {
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 6) {
-                Button {
+            ComposerBar(
+                placeholder: threadStaged.isEmpty ? "Reply in thread…" : ClarityStrings.composerPlaceholderCaption,
+                text: Binding(
+                    get: { store.threadComposerText },
+                    set: { store.onThreadComposerTextChanged($0) }
+                ),
+                contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")|\(rootId)",
+                sendKeyBehavior: store.sendKeyBehavior,
+                canSubmit: store.canSubmitThreadComposer(rootId: rootId),
+                maxLines: 4,
+                horizontalPadding: ClarityTokens.Space.s12,
+                insertionRequest: threadInsertion,
+                showEmojiPicker: $showThreadEmojiPicker,
+                onAttach: {
                     if let roomId = store.selectedRoomId {
                         pendingThreadPickerTarget = (
                             roomId: roomId,
@@ -210,151 +244,103 @@ public struct InspectorView: View {
                         )
                         showThreadFileImporter = true
                     }
-                } label: {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 26)
-                }
-                .buttonStyle(.plain)
-                .help("Attach file or image to thread")
-
-                HStack(alignment: .bottom, spacing: 4) {
-                    ComposerTextInput(
-                        placeholder: threadStaged.isEmpty ? "Reply in thread…" : "Add a caption…",
-                        text: Binding(
-                            get: { store.threadComposerText },
-                            set: { store.onThreadComposerTextChanged($0) }
-                        ),
-                        contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")|\(rootId)",
-                        sendKeyBehavior: store.sendKeyBehavior,
-                        maxLines: 4,
-                        fontSize: 13,
-                        insertionRequest: threadInsertion,
-                        onConsumeInsertion: { id in
-                            if threadInsertion?.id == id {
-                                threadInsertion = nil
-                            }
-                        },
-                        isInsertionStillValid: { req, nativeText in
-                            guard threadInsertion?.id == req.id,
-                                  let roomId = store.selectedRoomId,
-                                  case .thread(let activeRoot) = store.inspectorMode,
-                                  activeRoot == rootId,
-                                  req.contextID == "\(store.sessionEpoch)|\(roomId)|\(rootId)",
-                                  store.currentDraftRevision(roomId: roomId, threadRootId: rootId) == req.draftRevision,
-                                  nativeText == store.threadComposerText
-                            else { return false }
-                            return true
-                        },
-                        onTextEdited: { newValue, edit in
-                            store.onThreadComposerTextChanged(newValue, edit: edit)
-                        },
-                        onPasteAttachments: { pasted in
-                            guard let roomId = store.selectedRoomId else { return }
-                            store.stagePastedAttachments(
-                                pasted,
-                                targetRoomId: roomId,
-                                threadRootId: rootId
-                            )
-                        },
-                        onAutocompleteKey: { acAction in
-                            guard let mentionQuery = store.activeMentionQuery(in: store.threadComposerText, threadRootId: rootId),
-                                  dismissedThreadMentionQuery != mentionQuery.query
-                            else { return false }
-                            let suggestions = MentionParser.candidates(
-                                for: mentionQuery.query,
-                                members: store.roomMembers,
-                                myActorId: store.myActorId,
-                                allowRoomMention: store.selectedRoom?.kind != .direct
-                            )
-                            guard !suggestions.isEmpty else { return false }
-                            switch acAction {
-                            case .moveUp:
-                                selectedThreadMentionIndex = (selectedThreadMentionIndex - 1 + suggestions.count) % suggestions.count
-                                return true
-                            case .moveDown:
-                                selectedThreadMentionIndex = (selectedThreadMentionIndex + 1) % suggestions.count
-                                return true
-                            case .accept:
-                                let idx = min(max(selectedThreadMentionIndex, 0), suggestions.count - 1)
-                                selectedThreadMentionIndex = 0
-                                dismissedThreadMentionQuery = nil
-                                store.applyThreadMention(suggestions[idx], query: mentionQuery, rootId: rootId)
-                                return true
-                            case .dismiss:
-                                dismissedThreadMentionQuery = mentionQuery.query
-                                selectedThreadMentionIndex = 0
-                                return true
-                            case .none:
-                                return false
-                            }
-                        }
-                    ) {
-                        Task { await store.sendThreadReply() }
+                },
+                onConsumeInsertion: { id in
+                    if threadInsertion?.id == id {
+                        threadInsertion = nil
                     }
-                    .onChange(of: store.threadComposerText) { _, newText in
-                        let currentQuery = store.activeMentionQuery(in: newText, threadRootId: rootId)?.query
-                        if currentQuery != dismissedThreadMentionQuery {
-                            dismissedThreadMentionQuery = nil
-                        }
+                },
+                isInsertionStillValid: { req, nativeText in
+                    guard threadInsertion?.id == req.id,
+                          let roomId = store.selectedRoomId,
+                          case .thread(let activeRoot) = store.inspectorMode,
+                          activeRoot == rootId,
+                          req.contextID == "\(store.sessionEpoch)|\(roomId)|\(rootId)",
+                          store.currentDraftRevision(roomId: roomId, threadRootId: rootId) == req.draftRevision,
+                          nativeText == store.threadComposerText
+                    else { return false }
+                    return true
+                },
+                onTextEdited: { newValue, edit in
+                    store.onThreadComposerTextChanged(newValue, edit: edit)
+                },
+                onPasteAttachments: { pasted in
+                    guard let roomId = store.selectedRoomId else { return }
+                    store.stagePastedAttachments(
+                        pasted,
+                        targetRoomId: roomId,
+                        threadRootId: rootId
+                    )
+                },
+                onAutocompleteKey: { acAction in
+                    guard let mentionQuery = store.activeMentionQuery(in: store.threadComposerText, threadRootId: rootId),
+                          dismissedThreadMentionQuery != mentionQuery.query
+                    else { return false }
+                    let suggestions = MentionParser.candidates(
+                        for: mentionQuery.query,
+                        members: store.roomMembers,
+                        myActorId: store.myActorId,
+                        allowRoomMention: store.selectedRoom?.kind != .direct
+                    )
+                    guard !suggestions.isEmpty else { return false }
+                    switch acAction {
+                    case .moveUp:
+                        selectedThreadMentionIndex = (selectedThreadMentionIndex - 1 + suggestions.count) % suggestions.count
+                        return true
+                    case .moveDown:
+                        selectedThreadMentionIndex = (selectedThreadMentionIndex + 1) % suggestions.count
+                        return true
+                    case .accept:
+                        let idx = min(max(selectedThreadMentionIndex, 0), suggestions.count - 1)
                         selectedThreadMentionIndex = 0
+                        dismissedThreadMentionQuery = nil
+                        store.applyThreadMention(suggestions[idx], query: mentionQuery, rootId: rootId)
+                        return true
+                    case .dismiss:
+                        dismissedThreadMentionQuery = mentionQuery.query
+                        selectedThreadMentionIndex = 0
+                        return true
+                    case .none:
+                        return false
                     }
-
-                    Button {
-                        showThreadEmojiPicker.toggle()
-                    } label: {
-                        Image(systemName: "face.smiling")
-                            .font(.system(size: 16))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Insert emoji")
-                    .popover(isPresented: $showThreadEmojiPicker, arrowEdge: .top) {
-                        EmojiPickerView { emoji in
-                            if let roomId = store.selectedRoomId {
-                                threadInsertion = ComposerInsertionRequest(
-                                    text: emoji,
-                                    contextID: "\(store.sessionEpoch)|\(roomId)|\(rootId)",
-                                    draftRevision: store.currentDraftRevision(roomId: roomId, threadRootId: rootId)
-                                )
-                            }
-                            showThreadEmojiPicker = false
-                        }
-                    }
-                    .onDisappear {
-                        showThreadEmojiPicker = false
-                        threadInsertion = nil
-                    }
-                    .onChange(of: store.selectedRoomId) { _, _ in
-                        showThreadEmojiPicker = false
-                        threadInsertion = nil
-                    }
-                    .onChange(of: store.inspectorMode) { _, _ in
-                        showThreadEmojiPicker = false
-                        threadInsertion = nil
-                    }
-                    .onChange(of: rootId) { _, _ in
-                        showThreadEmojiPicker = false
-                    }
-                }
-                .padding(.leading, 20)
-                .padding(.trailing, 8)
-                .padding(.vertical, 7)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-                .padding(.leading, 6)
-                Button {
+                },
+                onSubmit: {
                     Task { await store.sendThreadReply() }
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.title3)
                 }
-                .buttonStyle(.plain)
-                .disabled(!store.canSubmitThreadComposer(rootId: rootId))
-                .help(store.sendKeyBehavior.sendButtonTooltip)
+            ) {
+                EmojiPickerView { emoji in
+                    if let roomId = store.selectedRoomId {
+                        threadInsertion = ComposerInsertionRequest(
+                            text: emoji,
+                            contextID: "\(store.sessionEpoch)|\(roomId)|\(rootId)",
+                            draftRevision: store.currentDraftRevision(roomId: roomId, threadRootId: rootId)
+                        )
+                    }
+                    showThreadEmojiPicker = false
+                }
             }
-            .padding(12)
+            .onChange(of: store.threadComposerText) { _, newText in
+                let currentQuery = store.activeMentionQuery(in: newText, threadRootId: rootId)?.query
+                if currentQuery != dismissedThreadMentionQuery {
+                    dismissedThreadMentionQuery = nil
+                }
+                selectedThreadMentionIndex = 0
+            }
+            .onDisappear {
+                showThreadEmojiPicker = false
+                threadInsertion = nil
+            }
+            .onChange(of: store.selectedRoomId) { _, _ in
+                showThreadEmojiPicker = false
+                threadInsertion = nil
+            }
+            .onChange(of: store.inspectorMode) { _, _ in
+                showThreadEmojiPicker = false
+                threadInsertion = nil
+            }
+            .onChange(of: rootId) { _, _ in
+                showThreadEmojiPicker = false
+            }
             .fileImporter(
                 isPresented: $showThreadFileImporter,
                 allowedContentTypes: [.item],
@@ -376,325 +362,25 @@ public struct InspectorView: View {
         }
     }
 
-    // MARK: - Room Info & Members
+    // MARK: - Room Info (Direct Contact Info vs Group Info)
 
     private var roomInfoInspector: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
                 if let room = store.selectedRoom {
-                    VStack(spacing: 8) {
-                        AvatarView(
-                            monogram: room.avatarMonogram,
-                            colorIndex: room.avatarColorIndex,
-                            avatarMxc: store.roomAvatarMxc(for: room),
-                            size: 64,
-                            store: store
-                        )
-
-                        if room.canEditInfo {
-                            HStack(spacing: 8) {
-                                Button("Change Photo…") {
-                                    pendingAvatarTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
-                                    showAvatarFileImporter = true
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(store.isMutatingRoomInfo)
-
-                                if room.avatarMxc != nil {
-                                    Button("Remove Photo", role: .destructive) {
-                                        Task { await store.clearRoomAvatar(roomId: room.id) }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .disabled(store.isMutatingRoomInfo)
-                                }
-                            }
-                        }
-
-                        if isEditingRoomName && room.canEditInfo {
-                            VStack(spacing: 6) {
-                                TextField("Group name", text: $editedRoomName)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.subheadline)
-                                HStack(spacing: 8) {
-                                    Button("Cancel") {
-                                        isEditingRoomName = false
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-
-                                    Button("Save") {
-                                        let next = editedRoomName
-                                        Task {
-                                            if await store.renameRoom(roomId: room.id, name: next) {
-                                                isEditingRoomName = false
-                                            }
-                                        }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                                    .disabled(!MessengerStore.isValidGroupRename(editedRoomName) || store.isMutatingRoomInfo)
-                                }
-                            }
-                            .padding(.top, 2)
-                        } else {
-                            HStack(spacing: 6) {
-                                Text(room.title)
-                                    .font(.headline)
-                                    .multilineTextAlignment(.center)
-                                if room.isVirtualContributor {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "sparkles")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                        Text("AI")
-                                            .font(.system(size: 10, weight: .semibold))
-                                    }
-                                    .foregroundStyle(.purple)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.purple.opacity(0.14), in: Capsule())
-                                }
-                                if room.canEditInfo {
-                                    Button {
-                                        editedRoomName = room.title
-                                        isEditingRoomName = true
-                                    } label: {
-                                        Image(systemName: "pencil")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Rename group")
-                                }
-                            }
-                        }
-
-                        if let topic = room.topic, !topic.isEmpty {
-                            Text(topic)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
+                    if room.kind == .direct {
+                        directContactInfoContent(for: room)
+                    } else {
+                        groupInfoContent(for: room)
                     }
-                    .frame(maxWidth: .infinity)
-
-                    Divider()
-
-                    Toggle(
-                        isOn: Binding(
-                            get: { room.isMuted },
-                            set: { muted in
-                                Task { await store.setMuted(roomId: room.id, muted: muted) }
-                            }
-                        )
-                    ) {
-                        Label(
-                            room.isMuted ? "Notifications Muted" : "Mute Notifications",
-                            systemImage: room.isMuted ? "bell.slash.fill" : "bell"
-                        )
-                        .font(.subheadline)
-                    }
-                    .toggleStyle(.switch)
-
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("MEMBERS (\(store.roomMembers.count))")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if room.canInvite {
-                                Button {
-                                    showAddMembersSheet = true
-                                } label: {
-                                    Label("Add Members", systemImage: "person.badge.plus")
-                                        .font(.caption2.weight(.semibold))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                        }
-
-                        ForEach(store.roomMembers, id: \.actorId) { member in
-                            let isSelf = (member.actorId == store.myActorId)
-                            let canModerateThisMember = !isSelf
-                                && room.kind == .group
-                                && (room.canManageRoles || (room.canKickBan && member.role != .admin))
-                            HStack(spacing: 8) {
-                                Button {
-                                    Task { await store.openActorProfile(actorId: member.actorId) }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        ZStack(alignment: .bottomTrailing) {
-                                            AvatarView(
-                                                monogram: member.avatarMonogram,
-                                                colorIndex: member.avatarColorIndex,
-                                                avatarMxc: member.avatarMxc,
-                                                size: 30,
-                                                store: store
-                                            )
-                                            if member.presence == .online {
-                                                Circle()
-                                                    .fill(Color.green)
-                                                    .frame(width: 9, height: 9)
-                                                    .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-                                            }
-                                        }
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(member.displayName ?? member.actorId)
-                                                .font(.subheadline.weight(.medium))
-                                                .lineLimit(1)
-                                            Text(roleLabel(member.role))
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                if canModerateThisMember {
-                                    Menu {
-                                        if room.canManageRoles {
-                                            if member.role == .admin {
-                                                Button("Remove Admin") {
-                                                    Task {
-                                                        await store.setMemberRole(
-                                                            roomId: room.id,
-                                                            actorId: member.actorId,
-                                                            role: .member
-                                                        )
-                                                    }
-                                                }
-                                            } else {
-                                                Button("Make Admin") {
-                                                    Task {
-                                                        await store.setMemberRole(
-                                                            roomId: room.id,
-                                                            actorId: member.actorId,
-                                                            role: .admin
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if room.canKickBan && member.role != .admin {
-                                            if room.canManageRoles { Divider() }
-                                            Button("Remove from Group", role: .destructive) {
-                                                pendingKickTarget = (
-                                                    member: member,
-                                                    roomId: room.id,
-                                                    sessionEpoch: store.sessionEpoch
-                                                )
-                                            }
-                                            Button("Ban from Group…", role: .destructive) {
-                                                banReasonText = ""
-                                                pendingBanTarget = (
-                                                    member: member,
-                                                    roomId: room.id,
-                                                    sessionEpoch: store.sessionEpoch
-                                                )
-                                            }
-                                        }
-                                    } label: {
-                                        Image(systemName: "ellipsis.circle")
-                                            .font(.subheadline)
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 24, height: 24)
-                                    }
-                                    .menuStyle(.borderlessButton)
-                                    .fixedSize()
-                                } else {
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                        }
-                    }
-
-                    if room.canKickBan {
-                        Divider()
-                        DisclosureGroup(isExpanded: $showBannedSection) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                if store.isLoadingBannedMembers {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                } else if store.bannedMembers.isEmpty {
-                                    Text("No banned members")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.vertical, 4)
-                                } else {
-                                    ForEach(store.bannedMembers, id: \.actorId) { entry in
-                                        HStack(spacing: 8) {
-                                            AvatarView(
-                                                monogram: entry.avatarMonogram,
-                                                colorIndex: entry.avatarColorIndex,
-                                                avatarMxc: entry.avatarMxc,
-                                                size: 26,
-                                                store: store
-                                            )
-                                            Text(entry.displayName ?? entry.actorId)
-                                                .font(.caption.weight(.medium))
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Button("Unban") {
-                                                Task {
-                                                    await store.unbanMember(
-                                                        roomId: room.id,
-                                                        actorId: entry.actorId
-                                                    )
-                                                }
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.mini)
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.top, 6)
-                        } label: {
-                            Text("BANNED MEMBERS")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .onChange(of: showBannedSection) { _, expanded in
-                            if expanded {
-                                Task { await store.loadBannedMembers(roomId: room.id) }
-                            }
-                        }
-                    }
-
-                    if room.canResetConversation {
-                        Divider()
-                        Button(role: .destructive) {
-                            pendingResetTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
-                        } label: {
-                            Label("Reset Conversation", systemImage: "arrow.counterclockwise")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(store.isMutatingRoomInfo)
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        pendingLeaveTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
-                    } label: {
-                        Label("Leave Group", systemImage: "rectangle.portrait.and.arrow.right")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
                 }
             }
-            .padding(16)
+            .padding(ClarityTokens.Space.s16)
+        }
+        .task(id: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")") {
+            if let room = store.selectedRoom, room.kind == .direct {
+                await store.loadInspectorDirectPeerProfile(for: room.id)
+            }
         }
         .onChange(of: store.selectedRoomId) { _, _ in
             isEditingRoomName = false
@@ -742,7 +428,7 @@ public struct InspectorView: View {
             }
         }
         .confirmationDialog(
-            "Remove \(pendingKickTarget?.member.displayName ?? "member") from group?",
+            "Remove \(pendingKickTarget?.member.displayName ?? "person") from group?",
             isPresented: Binding(
                 get: { pendingKickTarget != nil },
                 set: { if !$0 { pendingKickTarget = nil } }
@@ -761,12 +447,12 @@ public struct InspectorView: View {
                     }
                 }
             }
-            Button("Cancel", role: .cancel) {
+            Button(ClarityStrings.signinCancel, role: .cancel) {
                 pendingKickTarget = nil
             }
         }
         .alert(
-            "Ban \(pendingBanTarget?.member.displayName ?? "member")?",
+            "Ban \(pendingBanTarget?.member.displayName ?? "person")?",
             isPresented: Binding(
                 get: { pendingBanTarget != nil },
                 set: { if !$0 { pendingBanTarget = nil } }
@@ -788,15 +474,15 @@ public struct InspectorView: View {
                     }
                 }
             }
-            Button("Cancel", role: .cancel) {
+            Button(ClarityStrings.signinCancel, role: .cancel) {
                 pendingBanTarget = nil
                 banReasonText = ""
             }
         } message: {
-            Text("Banned members are removed and cannot rejoin until unbanned.")
+            Text("Banned people are removed and cannot rejoin until unbanned.")
         }
         .confirmationDialog(
-            "Leave this conversation?",
+            "Leave this group?",
             isPresented: Binding(
                 get: { pendingLeaveTarget != nil },
                 set: { if !$0 { pendingLeaveTarget = nil } }
@@ -814,11 +500,11 @@ public struct InspectorView: View {
                     }
                 }
             }
-            Button("Cancel", role: .cancel) {
+            Button(ClarityStrings.signinCancel, role: .cancel) {
                 pendingLeaveTarget = nil
             }
         } message: {
-            Text("You will stop receiving messages from this conversation.")
+            Text("You will stop receiving messages from this group.")
         }
         .confirmationDialog(
             "Reset AI Conversation?",
@@ -839,12 +525,882 @@ public struct InspectorView: View {
                     }
                 }
             }
-            Button("Cancel", role: .cancel) {
+            Button(ClarityStrings.signinCancel, role: .cancel) {
                 pendingResetTarget = nil
             }
         } message: {
             Text("This clears the conversation history and resets the AI assistant's context.")
         }
+    }
+
+    // MARK: - 1-on-1 Direct Contact Info
+
+    @ViewBuilder
+    private func directContactInfoContent(for room: FfiRoomSummary) -> some View {
+        let profile = (store.inspectorDirectPeerProfileRoomId == room.id)
+            ? store.inspectorDirectPeerProfile
+            : nil
+        let displayName = nonEmpty(profile?.displayName) ?? room.title
+        let handle = nonEmpty(profile?.handle)
+        let presenceColor = presenceDotColor(for: room.peerPresence)
+
+        // Rich Person Hero
+        VStack(spacing: ClarityTokens.Space.s8) {
+            ZStack(alignment: .bottomTrailing) {
+                AvatarView(
+                    monogram: profile?.avatarMonogram ?? room.avatarMonogram,
+                    colorIndex: profile?.avatarColorIndex ?? room.avatarColorIndex,
+                    avatarMxc: profile?.avatarMxcUri ?? store.roomAvatarMxc(for: room),
+                    size: ClarityTokens.Avatar.info,
+                    store: store
+                )
+                if let presenceColor {
+                    Circle()
+                        .fill(presenceColor)
+                        .frame(width: 14, height: 14)
+                        .overlay(
+                            Circle()
+                                .stroke(ClarityTokens.Colors.surfaceSidebar, lineWidth: 2.5)
+                        )
+                }
+            }
+
+            VStack(spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(displayName)
+                        .font(ClarityTokens.Typography.title.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .multilineTextAlignment(.center)
+                    if room.isVirtualContributor {
+                        aiBadgePill
+                    }
+                }
+
+                if let handle {
+                    Text(handle.hasPrefix("@") ? handle : "@\(handle)")
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                }
+
+                HStack(spacing: 5) {
+                    if let presenceColor {
+                        Circle()
+                            .fill(presenceColor)
+                            .frame(width: 7, height: 7)
+                    }
+                    Text(presenceStatusLabel(for: room.peerPresence))
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(
+                            room.peerPresence == .online
+                                ? ClarityTokens.Colors.success
+                                : ClarityTokens.Colors.textSecondary
+                        )
+                }
+                .padding(.top, 1)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 2)
+
+        // 4-Button Clarity Quick Action Bar
+        quickActionBar {
+            quickActionButton(
+                icon: .callPhone,
+                label: "Call",
+                disabled: room.isVirtualContributor
+            ) {
+                Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
+            }
+            quickActionButton(
+                icon: .callVideo,
+                label: "Video",
+                disabled: room.isVirtualContributor
+            ) {
+                Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
+            }
+            quickActionButton(
+                icon: room.isMuted ? .actionMute : .actionUnmute,
+                label: room.isMuted ? "Unmute" : "Mute",
+                isActive: room.isMuted
+            ) {
+                Task { await store.setMuted(roomId: room.id, muted: !room.isMuted) }
+            }
+            quickActionButton(
+                icon: .actionSearch,
+                label: "Search"
+            ) {
+                store.toggleInspector(.search)
+            }
+        }
+
+        // Inline Alkemio Profile Details
+        if let profile {
+            inlineAlkemioProfileSection(profile: profile, peerId: room.directPeerId)
+        } else if store.isLoadingInspectorDirectPeerProfile {
+            HStack(spacing: ClarityTokens.Space.s8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Loading profile…")
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, ClarityTokens.Space.s8)
+        } else if let peerId = room.directPeerId, !peerId.isEmpty {
+            viewFullProfileButton(peerId: peerId)
+        }
+
+        inspectorDivider
+        foldersSection(for: room)
+        sharedMediaRowButton
+
+        inspectorDivider
+        quietFooterActions(for: room, includeLeaveGroup: false)
+    }
+
+    @ViewBuilder
+    private func inlineAlkemioProfileSection(profile: FfiActorProfile, peerId: String?) -> some View {
+        let tagline = nonEmpty(profile.tagline)
+        let bio = nonEmpty(profile.description)
+        let location = nonEmpty(profile.locationDisplay)
+        let tags = mergedProfileTags(skills: profile.skills, keywords: profile.keywords)
+        let validLinks = profile.links.filter { !($0.uri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+        let hasDetails = tagline != nil || bio != nil || location != nil || !tags.isEmpty || !validLinks.isEmpty
+
+        if hasDetails {
+            inspectorDivider
+            VStack(alignment: .leading, spacing: ClarityTokens.Space.s12) {
+                if let tagline {
+                    Text(tagline)
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let bio {
+                    Text(bio)
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let location {
+                    HStack(spacing: 6) {
+                        ClarityIconView(.navSpaces, size: 13, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                        Text(location)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                if !validLinks.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(validLinks, id: \.id) { link in
+                            if let url = normalizedExternalURL(link.uri) {
+                                Button {
+                                    openURL(url)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        ClarityIconView(.messageExternalLink, size: 12.5, lineWidth: 1.75)
+                                            .foregroundStyle(ClarityTokens.Colors.accent)
+                                        Text(nonEmpty(link.title) ?? displayHost(for: url))
+                                            .font(ClarityTokens.Typography.caption.font)
+                                            .foregroundStyle(ClarityTokens.Colors.accent)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help(url.absoluteString)
+                            }
+                        }
+                    }
+                }
+
+                if !tags.isEmpty {
+                    ClarityFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(tags, id: \.self) { tag in
+                            Text(tag)
+                                .font(ClarityTokens.Typography.badge.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    ClarityTokens.Colors.surfaceRaised,
+                                    in: Capsule(style: .circular)
+                                )
+                                .overlay(
+                                    Capsule(style: .circular)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                )
+                        }
+                    }
+                }
+
+                if let peerId, !peerId.isEmpty {
+                    viewFullProfileButton(peerId: peerId)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let peerId, !peerId.isEmpty {
+            viewFullProfileButton(peerId: peerId)
+        }
+    }
+
+    private func viewFullProfileButton(peerId: String) -> some View {
+        Button {
+            Task { await store.openActorProfile(actorId: peerId) }
+        } label: {
+            HStack(spacing: 6) {
+                ClarityIconView(.peopleUser, size: 13.5, lineWidth: 1.75)
+                Text("View Full Profile…")
+                    .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                Spacer()
+                ClarityIconView(.actionChevronRight, size: 12, lineWidth: 1.75)
+            }
+            .foregroundStyle(ClarityTokens.Colors.accent)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                ClarityTokens.Colors.surfaceSelected,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Group Info
+
+    @ViewBuilder
+    private func groupInfoContent(for room: FfiRoomSummary) -> some View {
+        let memberCount = store.roomMembers.count
+
+        // Group Hero
+        VStack(spacing: ClarityTokens.Space.s8) {
+            AvatarView(
+                monogram: room.avatarMonogram,
+                colorIndex: room.avatarColorIndex,
+                avatarMxc: store.roomAvatarMxc(for: room),
+                size: ClarityTokens.Avatar.info,
+                store: store
+            )
+
+            if room.canEditInfo {
+                HStack(spacing: ClarityTokens.Space.s8) {
+                    Button {
+                        pendingAvatarTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
+                        showAvatarFileImporter = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            ClarityIconView(.peopleCamera, size: 12.5, lineWidth: 1.75)
+                            Text("Change Photo")
+                                .font(ClarityTokens.Typography.caption.font)
+                        }
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            ClarityTokens.Colors.surfaceRaised,
+                            in: Capsule(style: .circular)
+                        )
+                        .overlay(
+                            Capsule(style: .circular)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isMutatingRoomInfo)
+
+                    if room.avatarMxc != nil {
+                        Button(role: .destructive) {
+                            Task { await store.clearRoomAvatar(roomId: room.id) }
+                        } label: {
+                            Text("Remove")
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.danger)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    ClarityTokens.Colors.surfaceRaised,
+                                    in: Capsule(style: .circular)
+                                )
+                                .overlay(
+                                    Capsule(style: .circular)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isMutatingRoomInfo)
+                    }
+                }
+            }
+
+            if isEditingRoomName && room.canEditInfo {
+                VStack(spacing: 6) {
+                    TextField("Group name", text: $editedRoomName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(ClarityTokens.Typography.body.font)
+                    HStack(spacing: ClarityTokens.Space.s8) {
+                        Button(ClarityStrings.signinCancel) {
+                            isEditingRoomName = false
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Save") {
+                            let next = editedRoomName
+                            Task {
+                                if await store.renameRoom(roomId: room.id, name: next) {
+                                    isEditingRoomName = false
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!MessengerStore.isValidGroupRename(editedRoomName) || store.isMutatingRoomInfo)
+                    }
+                }
+                .padding(.top, 2)
+            } else {
+                VStack(spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(room.title)
+                            .font(ClarityTokens.Typography.title.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .multilineTextAlignment(.center)
+                        if room.canEditInfo {
+                            Button {
+                                editedRoomName = room.title
+                                isEditingRoomName = true
+                            } label: {
+                                ClarityIconView(.messageEdit, size: 13, lineWidth: 1.75)
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Rename group")
+                        }
+                    }
+
+                    Text(memberCount == 1 ? "1 person" : "\(memberCount) people")
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+
+                    if let topic = nonEmpty(room.topic) {
+                        Text(topic)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.top, 2)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 2)
+
+        // 4-Button Clarity Quick Action Bar
+        quickActionBar {
+            quickActionButton(icon: .callPhone, label: "Call") {
+                Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
+            }
+            quickActionButton(icon: .callVideo, label: "Video") {
+                Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
+            }
+            quickActionButton(
+                icon: room.isMuted ? .actionMute : .actionUnmute,
+                label: room.isMuted ? "Unmute" : "Mute",
+                isActive: room.isMuted
+            ) {
+                Task { await store.setMuted(roomId: room.id, muted: !room.isMuted) }
+            }
+            if room.canInvite {
+                quickActionButton(icon: .peopleUserPlus, label: "Add") {
+                    showAddMembersSheet = true
+                }
+            } else {
+                quickActionButton(icon: .actionSearch, label: "Search") {
+                    store.toggleInspector(.search)
+                }
+            }
+        }
+
+        inspectorDivider
+        foldersSection(for: room)
+        sharedMediaRowButton
+
+        inspectorDivider
+        peopleSection(for: room)
+
+        if room.canKickBan {
+            inspectorDivider
+            bannedPeopleSection(for: room)
+        }
+
+        inspectorDivider
+        quietFooterActions(for: room, includeLeaveGroup: true)
+    }
+
+    private func peopleSection(for room: FfiRoomSummary) -> some View {
+        VStack(alignment: .leading, spacing: ClarityTokens.Space.s8) {
+            HStack {
+                Text("People (\(store.roomMembers.count))")
+                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                Spacer()
+                if room.canInvite {
+                    Button {
+                        showAddMembersSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            ClarityIconView(.peopleUserPlus, size: 12.5, lineWidth: 1.75)
+                            Text("Add People")
+                                .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                        }
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(spacing: 4) {
+                ForEach(store.roomMembers, id: \.actorId) { member in
+                    groupPersonRow(member: member, room: room)
+                }
+            }
+        }
+    }
+
+    private func groupPersonRow(member: FfiRoomMember, room: FfiRoomSummary) -> some View {
+        let isSelf = (member.actorId == store.myActorId)
+        let canModerateThisMember = !isSelf
+            && room.kind == .group
+            && (room.canManageRoles || (room.canKickBan && member.role != .admin))
+        let dotColor = presenceDotColor(for: member.presence)
+
+        return HStack(spacing: ClarityTokens.Space.s8) {
+            Button {
+                Task { await store.openActorProfile(actorId: member.actorId) }
+            } label: {
+                HStack(spacing: ClarityTokens.Space.s8) {
+                    ZStack(alignment: .bottomTrailing) {
+                        AvatarView(
+                            monogram: member.avatarMonogram,
+                            colorIndex: member.avatarColorIndex,
+                            avatarMxc: member.avatarMxc,
+                            size: 32,
+                            store: store
+                        )
+                        if let dotColor {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 9, height: 9)
+                                .overlay(
+                                    Circle()
+                                        .stroke(ClarityTokens.Colors.surfaceSidebar, lineWidth: 1.5)
+                                )
+                        }
+                    }
+
+                    Text(member.displayName ?? member.actorId)
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+
+                    if let badge = elevatedRoleBadge(for: member.role) {
+                        Text(badge)
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                ClarityTokens.Colors.surfaceSelected,
+                                in: Capsule(style: .circular)
+                            )
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if canModerateThisMember {
+                Menu {
+                    if room.canManageRoles {
+                        if member.role == .admin {
+                            Button("Remove Admin") {
+                                Task {
+                                    await store.setMemberRole(
+                                        roomId: room.id,
+                                        actorId: member.actorId,
+                                        role: .member
+                                    )
+                                }
+                            }
+                        } else {
+                            Button("Make Admin") {
+                                Task {
+                                    await store.setMemberRole(
+                                        roomId: room.id,
+                                        actorId: member.actorId,
+                                        role: .admin
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if room.canKickBan && member.role != .admin {
+                        if room.canManageRoles { Divider() }
+                        Button("Remove from Group", role: .destructive) {
+                            pendingKickTarget = (
+                                member: member,
+                                roomId: room.id,
+                                sessionEpoch: store.sessionEpoch
+                            )
+                        }
+                        Button("Ban from Group…", role: .destructive) {
+                            banReasonText = ""
+                            pendingBanTarget = (
+                                member: member,
+                                roomId: room.id,
+                                sessionEpoch: store.sessionEpoch
+                            )
+                        }
+                    }
+                } label: {
+                    ClarityIconView(.actionMore, size: 15, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 24, height: 24)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            } else {
+                ClarityIconView(.actionChevronRight, size: 12, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            }
+        }
+    }
+
+    private func bannedPeopleSection(for room: FfiRoomSummary) -> some View {
+        DisclosureGroup(isExpanded: $showBannedSection) {
+            VStack(alignment: .leading, spacing: ClarityTokens.Space.s8) {
+                if store.isLoadingBannedMembers {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                } else if store.bannedMembers.isEmpty {
+                    Text("No banned people")
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .padding(.vertical, 4)
+                } else {
+                    ForEach(store.bannedMembers, id: \.actorId) { entry in
+                        HStack(spacing: ClarityTokens.Space.s8) {
+                            AvatarView(
+                                monogram: entry.avatarMonogram,
+                                colorIndex: entry.avatarColorIndex,
+                                avatarMxc: entry.avatarMxc,
+                                size: 26,
+                                store: store
+                            )
+                            Text(entry.displayName ?? entry.actorId)
+                                .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("Unban") {
+                                Task {
+                                    await store.unbanMember(
+                                        roomId: room.id,
+                                        actorId: entry.actorId
+                                    )
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            Text("Banned People")
+                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+        }
+        .onChange(of: showBannedSection) { _, expanded in
+            if expanded {
+                Task { await store.loadBannedMembers(roomId: room.id) }
+            }
+        }
+    }
+
+    // MARK: - Shared Inspector Building Blocks (Quick Actions, Folders, Media, Footer)
+
+    private func quickActionBar<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: ClarityTokens.Space.s8) {
+            content()
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func quickActionButton(
+        icon: ClarityIcon,
+        label: String,
+        isActive: Bool = false,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                ClarityIconView(icon, size: 16, lineWidth: 1.75)
+                    .foregroundStyle(
+                        isActive ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary
+                    )
+                Text(label)
+                    .font(ClarityTokens.Typography.badge.font)
+                    .foregroundStyle(
+                        isActive ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
+                    )
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(
+                isActive ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(
+                        isActive ? ClarityTokens.Colors.accent.opacity(0.35) : ClarityTokens.Colors.separator,
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+    }
+
+    private func foldersSection(for room: FfiRoomSummary) -> some View {
+        let customFolders = store.chatFolders.filter { $0.folder.kind == .custom }
+        let assignedFolders = customFolders.filter { room.folderIds.contains($0.folder.id) }
+
+        return VStack(alignment: .leading, spacing: ClarityTokens.Space.s8) {
+            HStack {
+                Text("Folders")
+                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                Spacer()
+                Menu {
+                    if customFolders.isEmpty {
+                        Button(ClarityStrings.foldersNewFolder) {
+                            store.folderEditorTarget = .create
+                        }
+                    } else {
+                        ForEach(customFolders, id: \.folder.id) { summary in
+                            let isMember = room.folderIds.contains(summary.folder.id)
+                            Button {
+                                Task {
+                                    await store.setChatFolderMembership(
+                                        folderId: summary.folder.id,
+                                        roomUuid: room.id,
+                                        isMember: !isMember
+                                    )
+                                }
+                            } label: {
+                                let emoji = summary.folder.iconEmoji.map { "\($0) " } ?? ""
+                                let title = FolderStripView.displayTitle(for: summary.folder)
+                                Label(
+                                    "\(emoji)\(title)",
+                                    systemImage: isMember ? "checkmark" : ""
+                                )
+                            }
+                        }
+                        Divider()
+                        Button(ClarityStrings.foldersNewFolder) {
+                            store.folderEditorTarget = .create
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        ClarityIconView(.actionFolderPlus, size: 12.5, lineWidth: 1.75)
+                        Text("Add to Folder")
+                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                    }
+                    .foregroundStyle(ClarityTokens.Colors.accent)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+
+            if assignedFolders.isEmpty {
+                Text("Not in any custom folder")
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            } else {
+                ClarityFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(assignedFolders, id: \.folder.id) { summary in
+                        HStack(spacing: 4) {
+                            if let emoji = summary.folder.iconEmoji, !emoji.isEmpty {
+                                Text(emoji)
+                                    .font(.system(size: 11))
+                            } else {
+                                ClarityIconView(.actionFolder, size: 11, lineWidth: 1.75)
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            }
+                            Text(FolderStripView.displayTitle(for: summary.folder))
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            ClarityTokens.Colors.surfaceRaised,
+                            in: Capsule(style: .circular)
+                        )
+                        .overlay(
+                            Capsule(style: .circular)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private var sharedMediaRowButton: some View {
+        let mediaCount = store.timeline.filter { $0.mediaMxcUri != nil && !$0.isRedacted }.count
+        return Button {
+            store.inspectorMode = .sharedMedia
+        } label: {
+            HStack(spacing: ClarityTokens.Space.s8) {
+                ClarityIconView(.composerImage, size: 15, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                Text(ClarityStrings.inspectorSharedMedia)
+                    .font(ClarityTokens.Typography.body.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                Spacer()
+                if mediaCount > 0 {
+                    Text("\(mediaCount)")
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                }
+                ClarityIconView(.actionChevronRight, size: 12.5, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func quietFooterActions(for room: FfiRoomSummary, includeLeaveGroup: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            quietFooterRow(
+                icon: room.isPinned ? .actionUnpin : .actionPin,
+                label: room.isPinned ? "Unpin Chat" : "Pin Chat"
+            ) {
+                Task { await store.setPinned(roomId: room.id, pinned: !room.isPinned) }
+            }
+
+            quietFooterRow(
+                icon: room.isArchived ? .actionUnarchive : .actionArchive,
+                label: room.isArchived ? "Unarchive Chat" : "Archive Chat"
+            ) {
+                Task { await store.setArchived(roomId: room.id, archived: !room.isArchived) }
+            }
+
+            if room.isVirtualContributor && room.canResetConversation {
+                quietFooterRow(
+                    icon: .statusRefresh,
+                    label: "Reset Conversation",
+                    isDestructive: true,
+                    disabled: store.isMutatingRoomInfo
+                ) {
+                    pendingResetTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
+                }
+            }
+
+            if includeLeaveGroup {
+                quietFooterRow(
+                    icon: .statusLogOut,
+                    label: "Leave Group",
+                    isDestructive: true
+                ) {
+                    pendingLeaveTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
+                }
+            }
+        }
+    }
+
+    private func quietFooterRow(
+        icon: ClarityIcon,
+        label: String,
+        isDestructive: Bool = false,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: ClarityTokens.Space.s8) {
+                ClarityIconView(icon, size: 15, lineWidth: 1.75)
+                    .foregroundStyle(
+                        isDestructive
+                            ? ClarityTokens.Colors.danger
+                            : ClarityTokens.Colors.textSecondary
+                    )
+                Text(label)
+                    .font(ClarityTokens.Typography.body.font)
+                    .foregroundStyle(
+                        isDestructive
+                            ? ClarityTokens.Colors.danger
+                            : ClarityTokens.Colors.textPrimary
+                    )
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+    }
+
+    private var inspectorDivider: some View {
+        Rectangle()
+            .fill(ClarityTokens.Colors.separator)
+            .frame(height: 1)
+    }
+
+    private var aiBadgePill: some View {
+        HStack(spacing: 3) {
+            ClarityIconView(.statusSparkles, size: 10, lineWidth: 1.75)
+            Text("AI")
+                .font(ClarityTokens.Typography.badge.font)
+        }
+        .foregroundStyle(Color.purple)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.purple.opacity(0.14), in: Capsule(style: .circular))
     }
 
     // MARK: - Shared Media
@@ -853,13 +1409,12 @@ public struct InspectorView: View {
         let mediaItems = store.timeline.filter { $0.mediaMxcUri != nil && !$0.isRedacted }
         return ScrollView {
             if mediaItems.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.title)
-                        .foregroundStyle(.tertiary)
+                VStack(spacing: ClarityTokens.Space.s8) {
+                    ClarityIconView(.composerImage, size: 28, lineWidth: 1.5)
+                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     Text("No shared media yet")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .font(ClarityTokens.Typography.body.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.top, 48)
@@ -918,17 +1473,20 @@ public struct InspectorView: View {
                                     }
                                 } label: {
                                     VStack(spacing: 4) {
-                                        Image(systemName: "doc.fill")
-                                            .font(.title2)
-                                            .foregroundStyle(Color.accentColor)
+                                        ClarityIconView(.composerFile, size: 22, lineWidth: 1.75)
+                                            .foregroundStyle(ClarityTokens.Colors.accent)
                                         Text(item.mediaFilename ?? "File")
-                                            .font(.caption2)
+                                            .font(ClarityTokens.Typography.caption.font)
+                                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
                                             .lineLimit(2)
                                             .multilineTextAlignment(.center)
                                     }
                                     .frame(maxWidth: .infinity, minHeight: 80)
-                                    .padding(8)
-                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                                    .padding(ClarityTokens.Space.s8)
+                                    .background(
+                                        ClarityTokens.Colors.surfaceRaised,
+                                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                    )
                                 }
                                 .buttonStyle(.plain)
                                 .help("Download and open \(item.mediaFilename ?? "File")")
@@ -936,7 +1494,7 @@ public struct InspectorView: View {
                         }
                     }
                 }
-                .padding(14)
+                .padding(ClarityTokens.Space.s16)
             }
         }
     }
@@ -945,11 +1503,12 @@ public struct InspectorView: View {
 
     private var searchInspector: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+            HStack(spacing: ClarityTokens.Space.s8) {
+                ClarityIconView(.actionSearch, size: 14, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
                 TextField("Search messages…", text: $store.searchQuery)
                     .textFieldStyle(.plain)
+                    .font(ClarityTokens.Typography.body.font)
                     .onSubmit {
                         Task {
                             await store.runMessageSearch(
@@ -962,19 +1521,27 @@ public struct InspectorView: View {
                     ProgressView().controlSize(.small)
                 }
             }
-            .padding(10)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            .padding(12)
+            .padding(.horizontal, ClarityTokens.Space.s12)
+            .padding(.vertical, 8)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
+            .padding(ClarityTokens.Space.s12)
 
-            Divider()
+            inspectorDivider
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: ClarityTokens.Space.s8) {
                     if let results = store.searchResults {
                         if results.hits.isEmpty {
                             Text("No matches found.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .font(ClarityTokens.Typography.body.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                 .padding(.top, 24)
                         } else {
                             ForEach(results.hits, id: \.message.id) { hit in
@@ -984,47 +1551,109 @@ public struct InspectorView: View {
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack {
                                             Text(hit.message.senderName ?? "Message")
-                                                .font(.caption.weight(.semibold))
+                                                .font(ClarityTokens.Typography.rowTitle.font)
+                                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
                                             Spacer()
                                             Text(formatCompactTimestamp(hit.message.timestampMs))
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                                .font(ClarityTokens.Typography.badge.font)
+                                                .foregroundStyle(ClarityTokens.Colors.textTertiary)
                                         }
                                         Text(hit.message.maskedPreviewText)
-                                            .font(.caption)
-                                            .foregroundStyle(.primary)
+                                            .font(ClarityTokens.Typography.caption.font)
+                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                             .lineLimit(3)
                                     }
                                     .padding(10)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                                    .background(
+                                        ClarityTokens.Colors.surfaceRaised,
+                                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
                     } else {
                         Text("Press Return to search conversation history.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                             .padding(.top, 24)
                     }
                 }
-                .padding(12)
+                .padding(ClarityTokens.Space.s12)
             }
         }
     }
 
-    private func roleLabel(_ role: FfiMemberRole) -> String {
+    // MARK: - Formatting Helpers
+
+    private func nonEmpty(_ text: String?) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func presenceDotColor(for presence: FfiPresenceState?) -> Color? {
+        switch presence {
+        case .online: return ClarityTokens.Colors.success
+        case .unavailable: return ClarityTokens.Colors.warning
+        case .offline, .none: return nil
+        }
+    }
+
+    private func presenceStatusLabel(for presence: FfiPresenceState?) -> String {
+        switch presence {
+        case .online: return "Online"
+        case .unavailable: return "Away"
+        case .offline, .none: return "Offline"
+        }
+    }
+
+    /// Only elevated roles receive a subtle pill; regular members show no noisy label.
+    private func elevatedRoleBadge(for role: FfiMemberRole) -> String? {
         switch role {
         case .admin: return "Admin"
         case .moderator: return "Moderator"
-        case .member: return "Member"
-        case .readOnly: return "Read-only"
+        case .member, .readOnly: return nil
         }
+    }
+
+    private func mergedProfileTags(skills: [String], keywords: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in skills + keywords {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    private func normalizedExternalURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+           scheme == "https" || scheme == "http"
+        {
+            return url
+        }
+        if !trimmed.contains("://") {
+            return URL(string: "https://\(trimmed)")
+        }
+        return nil
+    }
+
+    private func displayHost(for url: URL) -> String {
+        let host = url.host ?? url.absoluteString
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 }
 
-/// Sheet for inviting additional Alkemio users into a group conversation (`room.canInvite`).
+/// Sheet for inviting additional Alkemio people into a group conversation (`room.canInvite`).
 private struct AddMembersSheet: View {
     let roomId: String
     @Bindable var store: MessengerStore
@@ -1041,19 +1670,22 @@ private struct AddMembersSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Add Members")
-                    .font(.headline)
+                Text("Add People")
+                    .font(ClarityTokens.Typography.title.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
                 Spacer()
-                Button("Cancel") { onDismiss() }
+                Button(ClarityStrings.signinCancel) { onDismiss() }
                     .keyboardShortcut(.cancelAction)
             }
-            .padding(14)
+            .padding(ClarityTokens.Space.s16)
 
-            Divider()
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(height: 1)
 
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+            HStack(spacing: ClarityTokens.Space.s8) {
+                ClarityIconView(.actionSearch, size: 14, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
                 TextField("Search people…", text: $query)
                     .textFieldStyle(.plain)
                     .onChange(of: query) { _, newValue in
@@ -1061,8 +1693,11 @@ private struct AddMembersSheet: View {
                     }
             }
             .padding(10)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            .padding(12)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .padding(ClarityTokens.Space.s12)
 
             List {
                 let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1072,14 +1707,14 @@ private struct AddMembersSheet: View {
                         ProgressView()
                             .controlSize(.small)
                         Text("Searching…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     }
                 } else if !trimmedQuery.isEmpty, let searchError = store.userSearchError, candidates.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(searchError)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         Button("Try Again") {
                             let retryTerm = query
                             Task { await store.searchUsers(term: retryTerm) }
@@ -1091,8 +1726,8 @@ private struct AddMembersSheet: View {
                     Text(trimmedQuery.isEmpty
                          ? "Type a name to search people."
                          : "No one found for \"\(trimmedQuery)\"")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                 } else {
                     ForEach(candidates, id: \.actorId) { user in
                         let isSelected = selectedIds.contains(user.actorId)
@@ -1113,10 +1748,18 @@ private struct AddMembersSheet: View {
                                 )
                                 let trimmedName = user.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                                 Text(trimmedName.isEmpty ? "Unknown person" : trimmedName)
-                                    .font(.subheadline)
+                                    .font(ClarityTokens.Typography.body.font)
                                 Spacer()
-                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                ClarityIconView(
+                                    isSelected ? .actionCheck : .actionPlus,
+                                    size: 14,
+                                    lineWidth: 2
+                                )
+                                .foregroundStyle(
+                                    isSelected
+                                        ? ClarityTokens.Colors.accent
+                                        : ClarityTokens.Colors.textTertiary
+                                )
                             }
                             .contentShape(Rectangle())
                         }
@@ -1125,12 +1768,14 @@ private struct AddMembersSheet: View {
                 }
             }
 
-            Divider()
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(height: 1)
 
             HStack {
                 Text(selectedIds.isEmpty ? "Select people to invite" : "\(selectedIds.count) selected")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
                 Spacer()
                 Button("Invite") {
                     let ids = Array(selectedIds)
@@ -1144,7 +1789,7 @@ private struct AddMembersSheet: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(selectedIds.isEmpty || isInviting)
             }
-            .padding(14)
+            .padding(ClarityTokens.Space.s16)
         }
         .frame(width: 400, height: 420)
         .onDisappear {

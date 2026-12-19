@@ -100,6 +100,140 @@ final class ClaritySlice3Tests: XCTestCase {
         XCTAssertEqual(store.rooms.count, 1)
         XCTAssertEqual(store.folderCandidateRooms.map(\.id), [unreadRoom.id, readRoom.id])
     }
+
+    func testInspectorHeaderTitleSplitsDirectContactAndGroupInfo() {
+        XCTAssertEqual(InspectorView.headerTitle(for: .roomInfo, roomKind: .direct), "Contact Info")
+        XCTAssertEqual(InspectorView.headerTitle(for: .roomInfo, roomKind: .group), "Group Info")
+        XCTAssertEqual(InspectorView.headerTitle(for: .roomInfo, roomKind: nil), "Group Info")
+        XCTAssertEqual(InspectorView.headerTitle(for: .thread(rootMessageId: "evt-1"), roomKind: .direct), "Thread")
+        XCTAssertEqual(InspectorView.headerTitle(for: .sharedMedia, roomKind: .direct), ClarityStrings.inspectorSharedMedia)
+        XCTAssertEqual(InspectorView.headerTitle(for: .search, roomKind: .group), "Search Messages")
+        XCTAssertEqual(InspectorView.headerTitle(for: .none, roomKind: .direct), "")
+    }
+
+    func testInspectorDirectPeerProfileIsFencedAcrossRoomSwitches() async {
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-slice3-inspector-\(UUID().uuidString)",
+            secureStore: Slice3SecureStore(),
+            oauthAuthorizer: Slice3OAuthAuthorizer()
+        )
+        let directA = FfiRoomSummary(
+            id: "00000000-0000-0000-0000-000000000101",
+            matrixRoomId: "!da:alkem.io", kind: .direct, title: "Sofia Lind",
+            topic: nil, avatarMxc: nil, avatarMonogram: "SL", avatarColorIndex: 4,
+            unreadCount: 0, highlightCount: 0, lastMessageId: nil, lastMessagePreview: "Hey",
+            lastMessageTsMs: 1_000, typingActorIds: [], typingNames: [],
+            isPinned: false, isMuted: false, isArchived: false, isMarkedUnread: false,
+            draftText: nil, peerPresence: .online, fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil, peerReadEventId: nil, peerReadUpToTsMs: nil,
+            directPeerId: "actor-sofia", isVirtualContributor: false, canEditInfo: false,
+            canInvite: false, canKickBan: false, canManageRoles: false,
+            canResetConversation: false, activeCallId: nil, activeCallParticipants: [],
+            activeCallMemberships: [], folderIds: []
+        )
+        let directB = FfiRoomSummary(
+            id: "00000000-0000-0000-0000-000000000102",
+            matrixRoomId: "!db:alkem.io", kind: .direct, title: "Marcus Chen",
+            topic: nil, avatarMxc: nil, avatarMonogram: "MC", avatarColorIndex: 1,
+            unreadCount: 0, highlightCount: 0, lastMessageId: nil, lastMessagePreview: "Hello",
+            lastMessageTsMs: 900, typingActorIds: [], typingNames: [],
+            isPinned: false, isMuted: false, isArchived: false, isMarkedUnread: false,
+            draftText: nil, peerPresence: .unavailable, fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil, peerReadEventId: nil, peerReadUpToTsMs: nil,
+            directPeerId: "actor-marcus", isVirtualContributor: false, canEditInfo: false,
+            canInvite: false, canKickBan: false, canManageRoles: false,
+            canResetConversation: false, activeCallId: nil, activeCallParticipants: [],
+            activeCallMemberships: [], folderIds: []
+        )
+        let groupC = FfiRoomSummary(
+            id: "00000000-0000-0000-0000-000000000103",
+            matrixRoomId: "!gc:alkem.io", kind: .group, title: "Product Design",
+            topic: "Clarity", avatarMxc: nil, avatarMonogram: "PD", avatarColorIndex: 0,
+            unreadCount: 0, highlightCount: 0, lastMessageId: nil, lastMessagePreview: "Shipped",
+            lastMessageTsMs: 800, typingActorIds: [], typingNames: [],
+            isPinned: false, isMuted: false, isArchived: false, isMarkedUnread: false,
+            draftText: nil, peerPresence: nil, fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil, peerReadEventId: nil, peerReadUpToTsMs: nil,
+            directPeerId: nil, isVirtualContributor: false, canEditInfo: true,
+            canInvite: true, canKickBan: true, canManageRoles: true,
+            canResetConversation: false, activeCallId: nil, activeCallParticipants: [],
+            activeCallMemberships: [], folderIds: []
+        )
+        store.rooms = [directA, directB, groupC]
+        store.allNonArchivedRooms = [directA, directB, groupC]
+        store.selectedRoomId = directA.id
+
+        var sofiaContinuation: CheckedContinuation<FfiActorProfile, Error>?
+        let sofiaProfile = Self.makeProfile(id: "actor-sofia", handle: "sofialind", name: "Sofia Lind", tagline: "Design Systems Lead")
+        let marcusProfile = Self.makeProfile(id: "actor-marcus", handle: "marcusc", name: "Marcus Chen", tagline: "Principal Engineer")
+
+        store.inspectorDirectPeerProfileLoaderOverride = { peerId in
+            if peerId == "actor-sofia" {
+                return try await withCheckedThrowingContinuation { cont in
+                    sofiaContinuation = cont
+                }
+            }
+            return marcusProfile
+        }
+
+        // Start slow load for Room A (Sofia), then switch to Room B (Marcus) before Sofia resolves.
+        let slowTaskA = Task {
+            await store.loadInspectorDirectPeerProfile(for: directA.id)
+        }
+        await Task.yield()
+        XCTAssertTrue(store.isLoadingInspectorDirectPeerProfile)
+
+        store.selectedRoomId = directB.id
+        await store.loadInspectorDirectPeerProfile(for: directB.id)
+        XCTAssertEqual(store.inspectorDirectPeerProfile?.id, "actor-marcus")
+        XCTAssertEqual(store.inspectorDirectPeerProfileRoomId, directB.id)
+
+        // Now resolve stale Sofia response — fence MUST reject it and keep Marcus active!
+        sofiaContinuation?.resume(returning: sofiaProfile)
+        await slowTaskA.value
+        XCTAssertEqual(store.inspectorDirectPeerProfile?.id, "actor-marcus")
+        XCTAssertEqual(store.inspectorDirectPeerProfileRoomId, directB.id)
+
+        // Switching to a Group room clears inspectorDirectPeerProfile.
+        store.selectedRoomId = groupC.id
+        await store.loadInspectorDirectPeerProfile(for: groupC.id)
+        XCTAssertNil(store.inspectorDirectPeerProfile)
+        XCTAssertNil(store.inspectorDirectPeerProfileRoomId)
+    }
+
+    private static func makeProfile(id: String, handle: String, name: String, tagline: String) -> FfiActorProfile {
+        FfiActorProfile(
+            id: id,
+            isSelf: false,
+            actorType: "USER",
+            kind: .user,
+            handle: handle,
+            displayName: name,
+            tagline: tagline,
+            description: "Building collaborative tools at Alkemio.",
+            avatarFileId: nil,
+            avatarMxcUri: nil,
+            avatarMonogram: String(name.prefix(2)).uppercased(),
+            avatarColorIndex: 2,
+            locationCity: "Amsterdam",
+            locationCountry: "Netherlands",
+            locationDisplay: "Amsterdam, Netherlands",
+            firstName: nil,
+            lastName: nil,
+            email: nil,
+            phone: nil,
+            skills: ["SwiftUI", "Design Systems"],
+            keywords: ["Clarity"],
+            agentKind: nil,
+            knowledgeDescription: nil,
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [FfiActorLink(id: "l1", role: "WEBSITE", uri: "https://alkem.io", title: "alkem.io", description: nil, sortOrder: 0)],
+            can: FfiActorCapabilities(read: true, update: false, delete: false, message: true, invite: false)
+        )
+    }
 }
 
 private final class Slice3SecureStore: FfiSecureStore, @unchecked Sendable {
