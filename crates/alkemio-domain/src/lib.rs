@@ -16,9 +16,9 @@ pub use avatar::{
 };
 pub use error::{DomainError, DomainResult};
 pub use formatting::{
-    InlineSpan, MentionRangeTarget, RichBlock, check_markdown_prose_ranges,
-    format_message_markdown, format_message_markdown_with_mention_ranges, format_preview_text,
-    parse_message_blocks,
+    InlineSpan, MentionRangeTarget, RichBlock, check_markdown_link_ranges,
+    check_markdown_prose_ranges, format_message_markdown,
+    format_message_markdown_with_mention_ranges, format_preview_text, parse_message_blocks,
 };
 pub use hierarchy::{
     BreadcrumbItem, ChatFilter, ContainerKind, HierarchyNode, NavSection, RoomContext,

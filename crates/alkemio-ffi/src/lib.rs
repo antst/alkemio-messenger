@@ -11,8 +11,8 @@ use alkemio_domain::{
     MessageContent, MessageId, OutboxItem, PresenceState, PreservedLinkSpan, PushTransport,
     ReactionGroup, ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole,
     RoomSummary, SearchHit, SendState, SyncStatus, TimelineItem, UpdateActorProfileInput,
-    UrlPreview, UserDirectoryEntry, check_markdown_prose_ranges as domain_check_prose_ranges,
-    parse_message_blocks,
+    UrlPreview, UserDirectoryEntry, check_markdown_link_ranges as domain_check_link_ranges,
+    check_markdown_prose_ranges as domain_check_prose_ranges, parse_message_blocks,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -1223,7 +1223,7 @@ pub struct FfiLinkSpan {
 
 /// Checks each UTF-8 byte range in `plain` against the authoritative Rust Markdown parser and
 /// returns `true` iff that range lies strictly inside visible prose (outside fenced code blocks,
-/// inline backtick code spans, spoilers, Markdown links, and bare URLs).
+/// inline backtick code spans, spoilers, Markdown links, and substrings of bare URLs).
 #[uniffi::export]
 pub fn check_markdown_prose_ranges(plain: String, ranges: Vec<FfiByteRange>) -> Vec<bool> {
     let byte_ranges: Vec<(usize, usize)> = ranges
@@ -1231,6 +1231,18 @@ pub fn check_markdown_prose_ranges(plain: String, ranges: Vec<FfiByteRange>) -> 
         .map(|r| (r.start_utf8 as usize, r.end_utf8 as usize))
         .collect();
     domain_check_prose_ranges(&plain, &byte_ranges)
+}
+
+/// Checks each UTF-8 byte range in `plain` against the authoritative Rust Markdown parser and
+/// returns `true` iff that range matches an exact live Markdown `[label](url)` link (strictly
+/// outside fenced code blocks, inline code, spoilers, and flat styled spans like `**[label](url)**`).
+#[uniffi::export]
+pub fn check_markdown_link_ranges(plain: String, ranges: Vec<FfiByteRange>) -> Vec<bool> {
+    let byte_ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|r| (r.start_utf8 as usize, r.end_utf8 as usize))
+        .collect();
+    domain_check_link_ranges(&plain, &byte_ranges)
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

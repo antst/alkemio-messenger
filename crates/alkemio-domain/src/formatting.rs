@@ -182,13 +182,39 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
             let url_idx = prose_collector
                 .bare_url_segments
                 .partition_point(|&(s, _)| s < ns);
-            if prose_collector
+            prose_collector
                 .bare_url_segments
                 .get(url_idx)
                 .is_some_and(|&(s, e)| s == ns && ne <= e)
+        })
+        .collect()
+}
+
+/// Checks each UTF-8 byte range `[start_byte..end_byte)` in `plain` against the authoritative
+/// Markdown parser and returns `true` iff the range matches an **exact** live Markdown
+/// `[label](url)` link (strictly outside fenced code blocks, inline code, spoilers, and flat
+/// styled spans such as `**[label](url)**` where the bracket syntax renders literally).
+pub fn check_markdown_link_ranges(plain: &str, ranges: &[(usize, usize)]) -> Vec<bool> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let (normalized, orig_to_norm) = normalize_newlines_with_offset_map(plain);
+    let mut prose_collector = ProseCollector::default();
+    let _ = parse_markdown_document_normalized(&normalized, &[], Some(&mut prose_collector));
+
+    ranges
+        .iter()
+        .map(|&(start_byte, end_byte)| {
+            if start_byte >= end_byte
+                || end_byte > plain.len()
+                || !plain.is_char_boundary(start_byte)
+                || !plain.is_char_boundary(end_byte)
+                || plain[start_byte..end_byte].contains(['\r', '\n'])
             {
-                return true;
+                return false;
             }
+            let ns = orig_to_norm[start_byte];
+            let ne = orig_to_norm[end_byte];
             let md_idx = prose_collector
                 .markdown_link_spans
                 .partition_point(|&(s, _)| s < ns);
@@ -2200,29 +2226,31 @@ impl ActiveLink {
             }
             return;
         }
-        while let Some((first, _)) = segs.first_mut() {
-            let trimmed_start = first.trim_start();
+        let mut start_idx = 0usize;
+        while start_idx < segs.len() {
+            let trimmed_start = segs[start_idx].0.trim_start();
             if trimmed_start.is_empty() {
-                segs.remove(0);
+                start_idx += 1;
             } else {
-                if trimmed_start.len() != first.len() {
-                    *first = trimmed_start.to_string();
+                if trimmed_start.len() != segs[start_idx].0.len() {
+                    segs[start_idx].0 = trimmed_start.to_string();
                 }
                 break;
             }
         }
-        while let Some((last, _)) = segs.last_mut() {
-            let trimmed_end = last.trim_end();
+        let mut end_idx = segs.len();
+        while end_idx > start_idx {
+            let trimmed_end = segs[end_idx - 1].0.trim_end();
             if trimmed_end.is_empty() {
-                segs.pop();
+                end_idx -= 1;
             } else {
-                if trimmed_end.len() != last.len() {
-                    *last = trimmed_end.to_string();
+                if trimmed_end.len() != segs[end_idx - 1].0.len() {
+                    segs[end_idx - 1].0 = trimmed_end.to_string();
                 }
                 break;
             }
         }
-        if segs.is_empty() {
+        if start_idx >= end_idx {
             if emit_empty_fallback && !self.had_spoiler {
                 cur_spans.push(
                     self.outer_styles
@@ -2232,16 +2260,17 @@ impl ActiveLink {
             }
             return;
         }
-        let full_label: String = segs.iter().map(|(t, _)| t.as_str()).collect();
+        let active_segs = &mut segs[start_idx..end_idx];
+        let full_label: String = active_segs.iter().map(|(t, _)| t.as_str()).collect();
         let lower = full_label.to_ascii_lowercase();
         if (lower.starts_with("http://") || lower.starts_with("https://"))
             && full_label != self.href
-            && let Some((last_text, _)) = segs.last_mut()
+            && let Some((last_text, _)) = active_segs.last_mut()
         {
             last_text.push_str(&format!(" ({})", self.href));
         }
-        for (seg_text, seg_styles) in segs {
-            cur_spans.push(seg_styles.into_span(seg_text, self.href.clone()));
+        for (seg_text, seg_styles) in active_segs.iter_mut() {
+            cur_spans.push(seg_styles.into_span(std::mem::take(seg_text), self.href.clone()));
         }
         self.emitted_url = true;
     }
@@ -2485,19 +2514,20 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         flush_style(&mut cur_spans, &mut active_style);
                         let s_idx = style.index();
                         outer_style_depths[s_idx] += 1;
-                        if let Some(pos) = style_stack.iter().position(|&s| s == style) {
-                            style_stack.remove(pos);
-                        }
                         style_stack.push(style);
                         active_style = Some((style, String::new()));
                     } else {
                         flush_style(&mut cur_spans, &mut active_style);
                         let s_idx = style.index();
-                        outer_style_depths[s_idx] = outer_style_depths[s_idx].saturating_sub(1);
-                        if outer_style_depths[s_idx] == 0
-                            && let Some(pos) = style_stack.iter().position(|&s| s == style)
-                        {
-                            style_stack.remove(pos);
+                        if outer_style_depths[s_idx] > 0 {
+                            while let Some(popped) = style_stack.pop() {
+                                let p_idx = popped.index();
+                                outer_style_depths[p_idx] =
+                                    outer_style_depths[p_idx].saturating_sub(1);
+                                if popped == style {
+                                    break;
+                                }
+                            }
                         }
                         if let Some(&top) = style_stack.last() {
                             active_style = Some((top, String::new()));
@@ -4106,28 +4136,65 @@ mod tests {
         assert_eq!(prose_flags, vec![true]);
         assert!(!parsed_urls.is_empty());
 
-        // Exact whole-span Markdown link matches in prose (outside code/spoilers), while
-        // substrings inside a Markdown link (e.g. `@room`) remain excluded (`false`).
-        let md_doc = "See [Alex](https://matrix.to/#/@a:alkem.io) and `[Alex](https://matrix.to/#/@a:alkem.io)` and [@room](https://example.com)";
-        let live_md_start = md_doc.find("[Alex]").unwrap();
-        let live_md_end = live_md_start + "[Alex](https://matrix.to/#/@a:alkem.io)".len();
-        let code_md_start = md_doc[live_md_end..].find("[Alex]").unwrap() + live_md_end;
-        let code_md_end = code_md_start + "[Alex](https://matrix.to/#/@a:alkem.io)".len();
+        // Exact whole-span Markdown link matches ONLY in `check_markdown_link_ranges` (not inside
+        // bold `**[Alex](url)**`, inline code, or substrings like `@room`), while
+        // `check_markdown_prose_ranges` keeps Markdown link syntax excluded from plain prose.
+        let md_doc = "See [Alex](https://matrix.to/#/@a:alkem.io) and `[Alex](https://matrix.to/#/@a:alkem.io)` and **[Alex](https://matrix.to/#/@a:alkem.io)** and [@room](https://example.com)";
+        let md_token = "[Alex](https://matrix.to/#/@a:alkem.io)";
+        let live_md_start = md_doc.find(md_token).unwrap();
+        let live_md_end = live_md_start + md_token.len();
+        let code_md_start = md_doc[live_md_end..].find(md_token).unwrap() + live_md_end;
+        let code_md_end = code_md_start + md_token.len();
+        let bold_md_start = md_doc[code_md_end..].find(md_token).unwrap() + code_md_end;
+        let bold_md_end = bold_md_start + md_token.len();
         let room_sub_start = md_doc.find("@room").unwrap();
+        assert_eq!(
+            check_markdown_link_ranges(
+                md_doc,
+                &[
+                    (live_md_start, live_md_end),
+                    (code_md_start, code_md_end),
+                    (bold_md_start, bold_md_end),
+                    (room_sub_start, room_sub_start + "@room".len()),
+                ]
+            ),
+            vec![true, false, false, false]
+        );
         assert_eq!(
             check_markdown_prose_ranges(
                 md_doc,
                 &[
                     (live_md_start, live_md_end),
-                    (code_md_start, code_md_end),
                     (room_sub_start, room_sub_start + "@room".len()),
                 ]
             ),
-            vec![true, false, false]
+            vec![false, false]
         );
 
-        // Deeply nested style tags inside an anchor MUST run in strict O(N) time.
+        // Closing an inner style (`<strong><em><strong>x</strong>y</em></strong>`) restores `em`
+        // for `y` instead of leaving `strong` on top of the stack.
+        let nested_outer_blocks = parse_message_blocks(&MessageBody {
+            plain: "xy".into(),
+            html: Some("<p><strong><em><strong>x</strong>y</em></strong></p>".into()),
+            mentions: crate::Mentions::default(),
+        });
+        assert_eq!(
+            nested_outer_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![InlineSpan::Bold("x".into()), InlineSpan::Italic("y".into())],
+            }]
+        );
+
+        // Deeply nested style tags and thousands of leading styled whitespace runs inside an
+        // anchor MUST run in strict O(N) time without `Vec::remove(0)` quadratic shifting.
         let mut nested_html = String::from("<p><a href=\"https://example.com\">");
+        for i in 0..5_000 {
+            if i % 2 == 0 {
+                nested_html.push_str("<strong> </strong>");
+            } else {
+                nested_html.push_str("<em> </em>");
+            }
+        }
         for _ in 0..5_000 {
             nested_html.push_str("<strong>a");
         }
@@ -4143,7 +4210,7 @@ mod tests {
         });
         assert!(
             t_nested.elapsed() < std::time::Duration::from_secs(1),
-            "5k nested anchor styles took too long: {:?}",
+            "5k nested anchor styles + leading whitespace runs took too long: {:?}",
             t_nested.elapsed()
         );
         assert_eq!(nested_blocks.len(), 1);
