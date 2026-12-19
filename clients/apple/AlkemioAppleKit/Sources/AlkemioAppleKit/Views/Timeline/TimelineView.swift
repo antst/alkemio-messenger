@@ -513,8 +513,7 @@ public struct TimelineView: View {
                         }
                     )
                 }
-                .frame(maxWidth: ClarityTokens.Layout.textMeasure, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         )
         .onChange(of: store.selectedRoomId) { _, _ in

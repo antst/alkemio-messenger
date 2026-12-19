@@ -191,6 +191,27 @@ final class VisualQAScreenshotTests: XCTestCase {
             to: outputDir,
             settleSeconds: 0.25
         )
+
+        // 11. Wide-window (1800×900) fluid full-width scalability check (Light & Dark)
+        let wideSize = CGSize(width: 1800, height: 900)
+        try capture(
+            MessengerShellView(store: shellStore)
+                .frame(width: wideSize.width, height: wideSize.height),
+            name: "11-clarity-shell-wide-1800-light.png",
+            appearance: .aqua,
+            to: outputDir,
+            size: wideSize,
+            settleSeconds: 0.25
+        )
+        try capture(
+            MessengerShellView(store: shellStore)
+                .frame(width: wideSize.width, height: wideSize.height),
+            name: "11-clarity-shell-wide-1800-dark.png",
+            appearance: .darkAqua,
+            to: outputDir,
+            size: wideSize,
+            settleSeconds: 0.25
+        )
     }
 
     // MARK: - Lightbox & Inline Fixtures
@@ -743,10 +764,9 @@ final class VisualQAScreenshotTests: XCTestCase {
                             .padding(.leading, 52)
                         }
                     }
-                    .frame(maxWidth: ClarityTokens.Layout.textMeasure, alignment: .leading)
-                    .padding(.horizontal, 28)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, ClarityTokens.Space.s20)
                     .padding(.bottom, 20)
-                    .frame(maxWidth: .infinity)
                 }
 
                 // Unified single-pill Clarity ComposerBar
@@ -906,18 +926,20 @@ final class VisualQAScreenshotTests: XCTestCase {
         name: String,
         appearance: NSAppearance.Name,
         to directory: URL,
+        size: CGSize? = nil,
         settleSeconds: TimeInterval = 0.08
     ) throws {
+        let renderSize = size ?? Self.canvasSize
         let wrapped = view
             .tint(ClarityTokens.Colors.accent)
             .environment(\.colorScheme, appearance == .darkAqua ? .dark : .light)
 
         let hosting = NSHostingView(rootView: wrapped)
         hosting.appearance = NSAppearance(named: appearance)
-        hosting.frame = NSRect(origin: .zero, size: Self.canvasSize)
+        hosting.frame = NSRect(origin: .zero, size: renderSize)
 
         let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: Self.canvasSize),
+            contentRect: NSRect(origin: .zero, size: renderSize),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false

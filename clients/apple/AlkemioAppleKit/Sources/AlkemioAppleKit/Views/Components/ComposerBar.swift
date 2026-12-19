@@ -1,10 +1,12 @@
 import SwiftUI
 
-/// Reusable unified single-pill Clarity Composer Bar (Slice 3).
+/// Reusable fluid-width Clarity Composer Bar.
 ///
-/// Wraps `ComposerTextInput` inside a sleek `surfaceRaised` rounded pill (`14 pt` radius,
-/// `1 pt` `separator` border) centered within `ClarityTokens.Layout.textMeasure` (`680 pt`) with
-/// Lucide attach, emoji, and accent Send buttons.
+/// Places the Attach (`paperclip`) button outside the leading edge and the Send (`arrow-up`)
+/// button outside the trailing edge of the `surfaceRaised` rounded text pill (`14 pt` radius,
+/// `1 pt` `separator` border), scaling fluidly across the full chat pane width inside `20 pt`
+/// (`ClarityTokens.Space.s20`) horizontal padding so macOS Writing Tools affordances on the
+/// focused `NSTextView` never overlap the Attach button.
 public struct ComposerBar<EmojiPopoverContent: View>: View {
     public let placeholder: String
     @Binding public var text: String
@@ -66,58 +68,81 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
     }
 
     public var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        HStack(alignment: .bottom, spacing: ClarityTokens.Space.s8) {
             if let onAttach {
                 Button(action: onAttach) {
-                    ClarityIconView(.composerAttach, size: 16, lineWidth: 1.75)
+                    ClarityIconView(.composerAttach, size: 17, lineWidth: 1.75)
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            ClarityTokens.Colors.surfaceRaised,
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help("Attach file or image")
                 .accessibilityLabel("Attach file or image")
+                .padding(.bottom, 3)
             }
 
-            ComposerTextInput(
-                placeholder: placeholder,
-                text: $text,
-                contextID: contextID,
-                sendKeyBehavior: sendKeyBehavior,
-                maxLines: maxLines,
-                fontSize: ClarityTokens.Typography.body.size,
-                insertionRequest: insertionRequest,
-                onConsumeInsertion: onConsumeInsertion,
-                isInsertionStillValid: isInsertionStillValid,
-                onTextEdited: onTextEdited,
-                onPasteAttachments: onPasteAttachments,
-                onAutocompleteKey: onAutocompleteKey,
-                onUpArrowInEmptyComposer: onUpArrowInEmptyComposer,
-                onEscape: onEscape,
-                onSend: onSubmit
+            HStack(alignment: .bottom, spacing: ClarityTokens.Space.s8) {
+                ComposerTextInput(
+                    placeholder: placeholder,
+                    text: $text,
+                    contextID: contextID,
+                    sendKeyBehavior: sendKeyBehavior,
+                    maxLines: maxLines,
+                    fontSize: ClarityTokens.Typography.body.size,
+                    insertionRequest: insertionRequest,
+                    onConsumeInsertion: onConsumeInsertion,
+                    isInsertionStillValid: isInsertionStillValid,
+                    onTextEdited: onTextEdited,
+                    onPasteAttachments: onPasteAttachments,
+                    onAutocompleteKey: onAutocompleteKey,
+                    onUpArrowInEmptyComposer: onUpArrowInEmptyComposer,
+                    onEscape: onEscape,
+                    onSend: onSubmit
+                )
+
+                Button {
+                    showEmojiPicker.toggle()
+                } label: {
+                    ClarityIconView(.composerEmoji, size: 17, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Insert emoji")
+                .accessibilityLabel("Insert emoji")
+                .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
+                    emojiPopoverContent()
+                }
+            }
+            .padding(.leading, ClarityTokens.Space.s12)
+            .padding(.trailing, ClarityTokens.Space.s8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
             )
-
-            Button {
-                showEmojiPicker.toggle()
-            } label: {
-                ClarityIconView(.composerEmoji, size: 17, lineWidth: 1.75)
-                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    .frame(width: 30, height: 30)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Insert emoji")
-            .accessibilityLabel("Insert emoji")
-            .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
-                emojiPopoverContent()
-            }
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
 
             Button(action: onSubmit) {
                 ZStack {
                     Circle()
                         .fill(canSubmit ? ClarityTokens.Colors.accent : ClarityTokens.Colors.separator)
-                        .frame(width: 30, height: 30)
-                    ClarityIconView(.composerSend, size: 15, lineWidth: 2)
+                        .frame(width: 34, height: 34)
+                    ClarityIconView(.composerSend, size: 16, lineWidth: 2)
                         .foregroundStyle(
                             canSubmit
                                 ? ClarityTokens.Colors.textOnAccent
@@ -129,19 +154,10 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
             .disabled(!canSubmit)
             .help(sendKeyBehavior.sendButtonTooltip)
             .accessibilityLabel("Send message")
+            .padding(.bottom, 3)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(
-            ClarityTokens.Colors.surfaceRaised,
-            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
-                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-        )
-        .frame(maxWidth: ClarityTokens.Layout.textMeasure)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, ClarityTokens.Space.s20)
+        .padding(.vertical, ClarityTokens.Space.s12)
     }
 }
