@@ -587,67 +587,87 @@ public enum AttachmentFileActions {
         }
     }
 
-    /// Root temp directory for deterministic macOS `openAttachment` staged copies (swept on sign-out).
-    public static var stagedOpenRootDirectory: URL {
+    /// Root temp directory for deterministic macOS `openAttachment` staged copies, scoped per
+    /// `MessengerStore` instance so signing out of one running client never deletes another
+    /// client's staged files.
+    public static func stagedOpenRootDirectory(scopeId: String = "default") -> URL {
         FileManager.default.temporaryDirectory
-            .appendingPathComponent("alkemio-open", isDirectory: true)
+            .appendingPathComponent("alkemio-open-\(scopeId)", isDirectory: true)
     }
 
-    /// Root temp directory for ephemeral Save As / iOS share-sheet copies (cleaned up immediately by caller).
-    private static var ephemeralOpenRootDirectory: URL {
+    /// Root temp directory for ephemeral Save As / iOS share-sheet copies, scoped per instance.
+    private static func ephemeralOpenRootDirectory(scopeId: String = "default") -> URL {
         FileManager.default.temporaryDirectory
-            .appendingPathComponent("alkemio-open-ephemeral", isDirectory: true)
+            .appendingPathComponent("alkemio-open-ephemeral-\(scopeId)", isDirectory: true)
     }
 
-    /// Sweeps all staged attachment copies on session teardown / sign-out so no sensitive files
-    /// linger across accounts or sessions.
-    public static func cleanupStagedOpenFiles() {
-        try? FileManager.default.removeItem(at: stagedOpenRootDirectory)
-        try? FileManager.default.removeItem(at: ephemeralOpenRootDirectory)
+    /// Sweeps all staged attachment copies for a single `MessengerStore` instance on session
+    /// teardown / sign-out so no sensitive files linger across accounts or sessions without
+    /// touching other running client instances.
+    public static func cleanupStagedOpenFiles(scopeId: String) {
+        try? FileManager.default.removeItem(at: stagedOpenRootDirectory(scopeId: scopeId))
+        try? FileManager.default.removeItem(at: ephemeralOpenRootDirectory(scopeId: scopeId))
     }
 
-    /// Stages an isolated copy in a dedicated temp directory with the attachment's real
-    /// filename so external apps (Preview, PowerPoint, Keynote, etc.) open it with the proper
-    /// title and in-place edits in external apps can never mutate Messenger's cached original.
+    private static func copyReadOnly(from cachedURL: URL, to dest: URL, in dir: URL) throws {
+        let fm = FileManager.default
+        let tmp = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
+        do {
+            try fm.copyItem(at: cachedURL, to: tmp)
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o444))], ofItemAtPath: tmp.path)
+            try fm.moveItem(at: tmp, to: dest)
+        } catch {
+            try? fm.removeItem(at: tmp)
+            throw error
+        }
+    }
+
+    /// Stages an isolated read-only (`0o444`) copy in a dedicated temp directory with the
+    /// attachment's real filename so external apps (Preview, PowerPoint, Keynote, etc.) open it
+    /// with the proper title and in-place edits in external apps can never mutate Messenger's
+    /// cached original.
     ///
     /// When `contentKey` is provided (e.g. `mxcUri` for macOS open), stages into a deterministic
-    /// per-content-key subdirectory under `stagedOpenRootDirectory` and reuses an existing valid
-    /// copy instead of duplicating files on disk on repeated opens.
+    /// per-content-key subdirectory under `stagedOpenRootDirectory(scopeId:)` and reuses an
+    /// existing regular file ONLY when its bytes match `cachedURL` (`contentsEqual`). If the
+    /// staged file was modified externally, preserves the user's edited file untouched and stages
+    /// the original into a fresh non-colliding sibling directory.
     public static func stageOpenableCopy(
         cachedURL: URL,
         filename: String?,
         mimeType: String?,
-        contentKey: String? = nil
+        contentKey: String? = nil,
+        scopeId: String = "default"
     ) throws -> URL {
         let fm = FileManager.default
         let safeName = sanitizedFilename(filename, fallbackMimeType: mimeType)
         if let contentKey, !contentKey.isEmpty {
             let digest = SHA256.hash(data: Data("\(contentKey)|\(safeName)".utf8))
             let hex = digest.map { String(format: "%02x", $0) }.joined()
-            let dir = stagedOpenRootDirectory.appendingPathComponent(hex, isDirectory: true)
+            let root = stagedOpenRootDirectory(scopeId: scopeId)
+            let dir = root.appendingPathComponent(hex, isDirectory: true)
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let dest = dir.appendingPathComponent(safeName)
-            let sourceAttrs = try fm.attributesOfItem(atPath: cachedURL.path)
-            let sourceSize = (sourceAttrs[.size] as? NSNumber)?.int64Value
-            if fm.fileExists(atPath: dest.path),
-               let existingAttrs = try? fm.attributesOfItem(atPath: dest.path),
-               (existingAttrs[.type] as? FileAttributeType) == .typeRegular,
-               sourceSize != nil,
-               (existingAttrs[.size] as? NSNumber)?.int64Value == sourceSize
-            {
-                return dest
+            if fm.fileExists(atPath: dest.path) {
+                if let existingAttrs = try? fm.attributesOfItem(atPath: dest.path),
+                   (existingAttrs[.type] as? FileAttributeType) == .typeRegular,
+                   fm.contentsEqual(atPath: dest.path, andPath: cachedURL.path)
+                {
+                    return dest
+                }
+                // External modification or non-regular entry at deterministic path: preserve it
+                // untouched and stage the original bytes into a fresh non-colliding directory.
+                let fallbackDir = root.appendingPathComponent("\(hex)-\(UUID().uuidString)", isDirectory: true)
+                try fm.createDirectory(at: fallbackDir, withIntermediateDirectories: true)
+                let fallbackDest = fallbackDir.appendingPathComponent(safeName)
+                try copyReadOnly(from: cachedURL, to: fallbackDest, in: fallbackDir)
+                return fallbackDest
             }
-            let tmp = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
-            do {
-                try fm.copyItem(at: cachedURL, to: tmp)
-                _ = try fm.replaceItemAt(dest, withItemAt: tmp)
-                return dest
-            } catch {
-                try? fm.removeItem(at: tmp)
-                throw error
-            }
+            try copyReadOnly(from: cachedURL, to: dest, in: dir)
+            return dest
         }
-        let dir = ephemeralOpenRootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let dir = ephemeralOpenRootDirectory(scopeId: scopeId)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent(safeName)
         try fm.copyItem(at: cachedURL, to: dest)
@@ -714,7 +734,8 @@ public enum AttachmentFileActions {
                     cachedURL: localURL,
                     filename: filename,
                     mimeType: mimeType,
-                    contentKey: reuseByContentKey ? mxcUri : nil
+                    contentKey: reuseByContentKey ? mxcUri : nil,
+                    scopeId: store.stagingScopeId
                 )
             } catch {
                 if attempt == 0 && isFileMissingError(error) {

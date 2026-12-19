@@ -504,6 +504,9 @@ public final class MessengerStore {
             ?? threadItems.first(where: { $0.id == rootId })
     }
 
+    /// Unique per-instance scope identifier for temporary staged attachment copies so tearing down
+    /// one running `MessengerStore` never deletes another running client's staged/exporting files.
+    public let stagingScopeId: String = UUID().uuidString
     /// Invoked whenever the user selects a conversation (or signs out, passing `nil`), keyed by
     /// `connectionConfig.homeserverURL`, so the host app can reopen the last selected chat on launch.
     public var onSelectedRoomChanged: ((String?, String) -> Void)?
@@ -1161,7 +1164,7 @@ public final class MessengerStore {
         notificationSessionToken = UUID().uuidString
         publishDockBadgeIfChanged()
         onClearAllNotifications?()
-        AttachmentFileActions.cleanupStagedOpenFiles()
+        AttachmentFileActions.cleanupStagedOpenFiles(scopeId: stagingScopeId)
         onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)
         pendingInitialRoomRestore = nil
         selectedRoomId = nil
@@ -1411,13 +1414,37 @@ public final class MessengerStore {
                 includeArchived: showArchivedRooms
             ).map(sanitizingInFlightMainDraft)
             rooms = loaded
+            let didLoadAllNonArchived: Bool
             if selectedFilter == .all && !showArchivedRooms {
                 allNonArchivedRooms = loaded
+                didLoadAllNonArchived = true
+            } else if let unfilteredNonArchived = try? client.cachedConversations(
+                filter: .all,
+                includeArchived: false
+            ).map(sanitizingInFlightMainDraft) {
+                allNonArchivedRooms = unfilteredNonArchived
+                didLoadAllNonArchived = true
             } else {
-                allNonArchivedRooms = ((try? client.cachedConversations(
-                    filter: .all,
-                    includeArchived: false
-                )) ?? loaded).map(sanitizingInFlightMainDraft)
+                // Unfiltered non-archived read failed under a narrowed filter or archive view:
+                // preserve previously known non-archived rooms and update matching non-archived
+                // entries from `loaded` in-place so the Dock badge never undercounts and
+                // notification snapshots are never pruned.
+                var mergedById = Dictionary(uniqueKeysWithValues: allNonArchivedRooms.map { ($0.id, $0) })
+                for room in loaded where !room.isArchived {
+                    mergedById[room.id] = room
+                }
+                var mergedOrder: [FfiRoomSummary] = []
+                var seen: Set<String> = []
+                for room in allNonArchivedRooms {
+                    if let updated = mergedById[room.id], seen.insert(room.id).inserted {
+                        mergedOrder.append(updated)
+                    }
+                }
+                for room in loaded where !room.isArchived && seen.insert(room.id).inserted {
+                    mergedOrder.append(room)
+                }
+                allNonArchivedRooms = mergedOrder
+                didLoadAllNonArchived = false
             }
             if let joinedAll = try? client.cachedConversations(
                 filter: .all,
@@ -1440,7 +1467,10 @@ public final class MessengerStore {
                 reconcileJoinedRoomsSnapshot(mergedJoinedById, authoritative: false)
             }
             restorePendingInitialSelectedRoomIfAvailable()
-            processRoomNotificationsAndBadge(for: allNonArchivedRooms)
+            processRoomNotificationsAndBadge(
+                for: allNonArchivedRooms,
+                authoritative: didLoadAllNonArchived
+            )
             if reconcileActiveRoomReadState {
                 reconcileActiveRoomReadStateFromRoomsSnapshot()
             }
@@ -1556,10 +1586,14 @@ public final class MessengerStore {
         )
     }
 
-    private func processRoomNotificationsAndBadge(for latestRooms: [FfiRoomSummary]) {
+    private func processRoomNotificationsAndBadge(
+        for latestRooms: [FfiRoomSummary],
+        authoritative: Bool
+    ) {
         publishDockBadgeIfChanged()
 
         if !hasPrimedNotificationSnapshot {
+            guard authoritative else { return }
             hasPrimedNotificationSnapshot = true
             lastRoomNotificationSnapshot = Dictionary(
                 uniqueKeysWithValues: latestRooms.map {
@@ -1569,7 +1603,9 @@ public final class MessengerStore {
             return
         }
 
-        var nextSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?)] = [:]
+        var nextSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?)] = authoritative
+            ? [:]
+            : lastRoomNotificationSnapshot
         nextSnapshot.reserveCapacity(latestRooms.count)
         for room in latestRooms {
             let prev = lastRoomNotificationSnapshot[room.id]

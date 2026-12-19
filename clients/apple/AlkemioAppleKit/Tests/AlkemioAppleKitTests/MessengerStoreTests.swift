@@ -13629,55 +13629,168 @@ final class MessengerStoreTests: XCTestCase {
         restoreMock.rooms[0].isArchived = false
         restoreStore.selectFilter(.all)
 
-        // Round 39 #2: Deterministic per-content-key staging reuses the same path on repeated opens
-        // (zero duplicate directories), deletes the staged file on failed open, and sweeps on teardown.
+        // Round 40 #1 & #2: Per-instance staging root, read-only 0o444 staged copies, byte-exact
+        // reuse without overwriting same-size or different-size external edits, failed-open
+        // cleanup, and isolated per-instance teardown sweep.
         #if os(macOS)
         let sampleSource = FileManager.default.temporaryDirectory
-            .appendingPathComponent("alkemio-r39-src-\(UUID().uuidString).pdf")
+            .appendingPathComponent("alkemio-r40-src-\(UUID().uuidString).pdf")
         try Data("PDF-TEST-CONTENT".utf8).write(to: sampleSource)
         defer { try? FileManager.default.removeItem(at: sampleSource) }
+
+        let scopeA = UUID().uuidString
+        let scopeB = UUID().uuidString
+        defer {
+            AttachmentFileActions.cleanupStagedOpenFiles(scopeId: scopeA)
+            AttachmentFileActions.cleanupStagedOpenFiles(scopeId: scopeB)
+        }
 
         let openURL1 = try AttachmentFileActions.stageOpenableCopy(
             cachedURL: sampleSource,
             filename: "Quarterly Spec.pdf",
             mimeType: "application/pdf",
-            contentKey: "mxc://alkem.io/r39-spec"
+            contentKey: "mxc://alkem.io/r40-spec",
+            scopeId: scopeA
         )
         let openURL2 = try AttachmentFileActions.stageOpenableCopy(
             cachedURL: sampleSource,
             filename: "Quarterly Spec.pdf",
             mimeType: "application/pdf",
-            contentKey: "mxc://alkem.io/r39-spec"
+            contentKey: "mxc://alkem.io/r40-spec",
+            scopeId: scopeA
         )
-        XCTAssertEqual(openURL1, openURL2, "Repeated opens for the same attachment must reuse the deterministic staged path")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: openURL1.path))
+        XCTAssertEqual(openURL1, openURL2, "Repeated opens for unchanged attachment must reuse the deterministic staged path")
+        let attrs1 = try FileManager.default.attributesOfItem(atPath: openURL1.path)
+        XCTAssertEqual((attrs1[.posixPermissions] as? NSNumber)?.int16Value, Int16(0o444), "Staged open copy must be read-only (0o444)")
 
-        XCTAssertFalse(
-            AttachmentFileActions.openStagedFileOnMac(openURL1, opener: { _ in false }),
-            "Failed NSWorkspace open must propagate false"
-        )
-        XCTAssertFalse(
-            FileManager.default.fileExists(atPath: openURL1.path),
-            "Failed macOS open must immediately delete the staged attachment copy"
-        )
-        XCTAssertFalse(
-            FileManager.default.fileExists(atPath: openURL1.deletingLastPathComponent().path),
-            "Failed macOS open must immediately remove its staged directory"
-        )
-
-        let openURL3 = try AttachmentFileActions.stageOpenableCopy(
+        // Same-size external modification: must neither return the modified file nor overwrite it.
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: openURL1.path)
+        try Data("MOD-TEST-CONTENT".utf8).write(to: openURL1)
+        let openURLSameSizeFallback = try AttachmentFileActions.stageOpenableCopy(
             cachedURL: sampleSource,
             filename: "Quarterly Spec.pdf",
             mimeType: "application/pdf",
-            contentKey: "mxc://alkem.io/r39-spec"
+            contentKey: "mxc://alkem.io/r40-spec",
+            scopeId: scopeA
         )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: openURL3.path))
-        AttachmentFileActions.cleanupStagedOpenFiles()
+        XCTAssertNotEqual(openURLSameSizeFallback, openURL1, "Same-size external modification must not be reused as original")
+        XCTAssertEqual(try Data(contentsOf: openURL1), Data("MOD-TEST-CONTENT".utf8), "Same-size external modification must not be overwritten")
+        XCTAssertEqual(try Data(contentsOf: openURLSameSizeFallback), Data("PDF-TEST-CONTENT".utf8), "Fallback copy must hold original bytes")
+
+        // Different-size external modification: must also be preserved untouched.
+        try Data("USER-EDITED-LONGER-CONTENT".utf8).write(to: openURL1)
+        let openURLDiffSizeFallback = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: "Quarterly Spec.pdf",
+            mimeType: "application/pdf",
+            contentKey: "mxc://alkem.io/r40-spec",
+            scopeId: scopeA
+        )
+        XCTAssertNotEqual(openURLDiffSizeFallback, openURL1)
+        XCTAssertEqual(try Data(contentsOf: openURL1), Data("USER-EDITED-LONGER-CONTENT".utf8), "Different-size external modification must be preserved")
+        XCTAssertEqual(try Data(contentsOf: openURLDiffSizeFallback), Data("PDF-TEST-CONTENT".utf8))
+
+        // Failed macOS open immediately deletes its staged copy & directory.
         XCTAssertFalse(
-            FileManager.default.fileExists(atPath: openURL3.path),
-            "Session teardown cleanup must sweep staged attachment copies"
+            AttachmentFileActions.openStagedFileOnMac(openURLDiffSizeFallback, opener: { _ in false }),
+            "Failed NSWorkspace open must propagate false"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: openURLDiffSizeFallback.path),
+            "Failed macOS open must immediately delete the staged attachment copy"
+        )
+
+        // Two client instances' teardowns must NOT delete each other's staged files.
+        let openURLScopeB = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: "Quarterly Spec.pdf",
+            mimeType: "application/pdf",
+            contentKey: "mxc://alkem.io/r40-spec",
+            scopeId: scopeB
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: openURLScopeB.path))
+        AttachmentFileActions.cleanupStagedOpenFiles(scopeId: scopeA)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: openURL1.path),
+            "Tearing down scopeA must sweep scopeA's staged files"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: openURLScopeB.path),
+            "Tearing down scopeA must NOT delete scopeB's staged files"
         )
         #endif
+
+        // Round 40 #3: Transient failure of unfiltered non-archived cache read under a narrowed
+        // filter must NOT undercount the Dock badge or prune notification snapshots (no duplicate
+        // notifications upon recovery).
+        let badgeMock = MockAlkemioClient()
+        badgeMock.restoreResult = true
+        badgeMock.rooms = [
+            FfiRoomSummary(
+                id: "!grp-unread:alkem.io",
+                matrixRoomId: "!grp-unread:alkem.io",
+                kind: .group,
+                title: "Unread Group",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 3,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: "Group ping",
+                lastMessageTsMs: 5_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+            FfiRoomSummary(
+                id: "!dm-read:alkem.io",
+                matrixRoomId: "!dm-read:alkem.io",
+                kind: .direct,
+                title: "Direct Peer",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: "Hi",
+                lastMessageTsMs: 4_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+        ]
+        var emittedNotifications: [IncomingMessageNotification] = []
+        var emittedBadges: [String?] = []
+        let badgeStore = MessengerStore(
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemorySecureStore(),
+            clientFactory: { _, _ in badgeMock }
+        )
+        badgeStore.onIncomingUnreadNotification = { emittedNotifications.append($0) }
+        badgeStore.onUnreadBadgeChanged = { emittedBadges.append($0) }
+        await badgeStore.bootstrap()
+        XCTAssertEqual(badgeStore.dockBadgeLabel, "3")
+        XCTAssertTrue(emittedNotifications.isEmpty, "Initial baseline priming must not fire notifications")
+
+        // Narrow to `.direct` while unfiltered non-archived read transiently fails.
+        badgeMock.cachedConversationsUnfilteredNonArchivedError = FfiError.Storage(message: "transient busy")
+        badgeStore.selectFilter(.direct)
+        XCTAssertEqual(
+            badgeStore.dockBadgeLabel,
+            "3",
+            "Dock badge must not undercount when unfiltered non-archived cache read fails under .direct filter"
+        )
+
+        // Recover unfiltered read with the exact same unread group: must NOT fire a duplicate notification.
+        badgeMock.cachedConversationsUnfilteredNonArchivedError = nil
+        badgeStore.selectFilter(.all)
+        XCTAssertEqual(badgeStore.dockBadgeLabel, "3")
+        XCTAssertTrue(
+            emittedNotifications.isEmpty,
+            "Recovering from a transient unfiltered cache read failure must NOT fire duplicate notifications for already-seen unread rooms"
+        )
 
         // Failed logout preserves the saved room (teardown did not commit).
         restoreMock.logoutError = FfiError.Storage(message: "keychain locked")
