@@ -113,15 +113,24 @@ public enum TimelineViewportPlanner {
         return true
     }
 
-    /// Cancels a pending message jump on manual user scrolling ONLY when the target row is already
-    /// loaded in the timeline AND the scroll is not the continuation of an ongoing live-scroll
-    /// gesture that began while the target was still unloaded (e.g. paginating page 2).
+    /// Cancels a pending message jump on manual user scrolling ONLY when the jump has not already
+    /// been handled, the target row is already loaded in the timeline, AND the scroll is not the
+    /// continuation of an ongoing live-scroll / pagination-assisted gesture that began while the
+    /// target was still unloaded.
     public static func shouldCancelPendingJumpOnUserScroll(
         scrollToMessageId: String?,
+        isPendingJump: Bool = true,
         targetExistsInTimeline: Bool,
         isOngoingPreservedGesture: Bool = false
     ) -> Bool {
-        scrollToMessageId != nil && targetExistsInTimeline && !isOngoingPreservedGesture
+        scrollToMessageId != nil && isPendingJump && targetExistsInTimeline && !isOngoingPreservedGesture
+    }
+
+    /// Pagination-assisted jumps (where the user scrolled up via mouse wheel / trackpad to load
+    /// an older page containing the target) snap synchronously so subsequent discrete wheel ticks
+    /// cannot cancel an in-flight animation.
+    public static func shouldAnimatePendingJump(isPaginationAssisted: Bool) -> Bool {
+        !isPaginationAssisted
     }
 
     public static func shouldAnimateTailAppend(
@@ -538,6 +547,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         private var handledScrollToMessageNonce: UInt64 = 0
         private var activeAnimatedJumpNonce: UInt64?
         private var activeLiveScrollPreservesPendingJumpNonce: UInt64?
+        private var paginationAssistedJumpNonce: UInt64?
         private var lastScrollToBottomTrigger: UInt64 = 0
         private var snappedUnreadDividerForRoomId: String?
         private var hasCompletedInitialPositioning: Bool = false
@@ -602,11 +612,19 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
         func handleUserScrollInterrupt() {
             guard programmaticScrollDepth == 0 else { return }
-            let preservesCurrentJump = isUserLiveScrolling
-                && activeLiveScrollPreservesPendingJumpNonce == parent.scrollToMessageNonce
+            let isPending = parent.scrollToMessageId != nil
+                && parent.scrollToMessageNonce != handledScrollToMessageNonce
+            let targetExists = parent.scrollToMessageId.flatMap { entryIndex(forMessageId: $0) } != nil
+            if isPending && !targetExists {
+                paginationAssistedJumpNonce = parent.scrollToMessageNonce
+            }
+            let preservesCurrentJump = (isUserLiveScrolling
+                && activeLiveScrollPreservesPendingJumpNonce == parent.scrollToMessageNonce)
+                || (!isUserLiveScrolling && paginationAssistedJumpNonce == parent.scrollToMessageNonce)
             if TimelineViewportPlanner.shouldCancelPendingJumpOnUserScroll(
                 scrollToMessageId: parent.scrollToMessageId,
-                targetExistsInTimeline: parent.scrollToMessageId.flatMap { entryIndex(forMessageId: $0) } != nil,
+                isPendingJump: isPending,
+                targetExistsInTimeline: targetExists,
                 isOngoingPreservedGesture: preservesCurrentJump
             ) {
                 let nonce = parent.scrollToMessageNonce
@@ -651,10 +669,12 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                   let idx = entryIndex(forMessageId: targetId)
             else { return false }
             let nonce = parent.scrollToMessageNonce
+            let isPaginationAssisted = paginationAssistedJumpNonce == nonce
+            if isPaginationAssisted {
+                paginationAssistedJumpNonce = nil
+            }
             handledScrollToMessageNonce = nonce
             snappedUnreadDividerForRoomId = parent.roomId
-            invalidateInFlightAnimations()
-            activeAnimatedJumpNonce = nonce
             let rect = tv.rect(ofRow: idx)
             let bounds = scrollBounds()
             let targetY = TimelineViewportPlanner.centeredMessageOffsetY(
@@ -663,7 +683,10 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 minOffsetY: bounds.minOffsetY,
                 maxOffsetY: bounds.maxOffsetY
             )
-            setOffsetY(targetY, animated: true) { [weak self] in
+            let animateJump = TimelineViewportPlanner.shouldAnimatePendingJump(
+                isPaginationAssisted: isPaginationAssisted
+            )
+            setOffsetY(targetY, animated: animateJump, activeJumpNonce: nonce) { [weak self] in
                 guard let self else { return }
                 let wasActiveJump = self.activeAnimatedJumpNonce == nonce
                 if wasActiveJump {
@@ -812,13 +835,17 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.isUserLiveScrolling = true
+                    let isPending = self.parent.scrollToMessageId != nil
+                        && self.parent.scrollToMessageNonce != self.handledScrollToMessageNonce
                     let targetExists = self.parent.scrollToMessageId.flatMap { self.entryIndex(forMessageId: $0) } != nil
-                    if self.parent.scrollToMessageId != nil && !targetExists {
+                    if isPending && !targetExists {
                         self.activeLiveScrollPreservesPendingJumpNonce = self.parent.scrollToMessageNonce
+                        self.paginationAssistedJumpNonce = self.parent.scrollToMessageNonce
                     } else {
                         self.activeLiveScrollPreservesPendingJumpNonce = nil
                         if TimelineViewportPlanner.shouldCancelPendingJumpOnUserScroll(
                             scrollToMessageId: self.parent.scrollToMessageId,
+                            isPendingJump: isPending,
                             targetExistsInTimeline: targetExists
                         ) {
                             let nonce = self.parent.scrollToMessageNonce
@@ -932,9 +959,14 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             animated: Bool,
             isTailFollow: Bool = false,
             pendingReadReceipt: Bool = false,
+            activeJumpNonce: UInt64? = nil,
             onCompleted: (() -> Void)? = nil
         ) {
             guard let sv = scrollView else {
+                if let activeJumpNonce {
+                    invalidateInFlightAnimations()
+                    activeAnimatedJumpNonce = activeJumpNonce
+                }
                 onCompleted?()
                 return
             }
@@ -946,11 +978,16 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             )
             let clipView = sv.contentView
             if abs(clipView.bounds.origin.y - clamped) <= 0.25 {
+                if let activeJumpNonce {
+                    invalidateInFlightAnimations()
+                    activeAnimatedJumpNonce = activeJumpNonce
+                }
                 onCompleted?()
                 return
             }
             if animated {
                 invalidateInFlightAnimations()
+                activeAnimatedJumpNonce = activeJumpNonce
                 isAnimatingTailFollow = isTailFollow
                 tailFollowPendingReadReceipt = isTailFollow && pendingReadReceipt
                 let capturedEpoch = animationEpoch
@@ -997,6 +1034,10 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 })
                 sv.reflectScrolledClipView(clipView)
             } else {
+                if let activeJumpNonce {
+                    invalidateInFlightAnimations()
+                    activeAnimatedJumpNonce = activeJumpNonce
+                }
                 withProgrammaticScroll {
                     NSAnimationContext.runAnimationGroup { ctx in
                         ctx.duration = 0
@@ -1287,6 +1328,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 hasDeferredReadReceiptWhileInactive = false
                 isUserLiveScrolling = false
                 activeLiveScrollPreservesPendingJumpNonce = nil
+                paginationAssistedJumpNonce = nil
                 handledScrollToMessageNonce = 0
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                 heightCache.removeAll()
@@ -1460,6 +1502,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             if newParent.scrollToBottomTrigger != lastScrollToBottomTrigger {
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                 let canceledNonce = newParent.scrollToMessageId != nil ? newParent.scrollToMessageNonce : nil
+                paginationAssistedJumpNonce = nil
                 handledScrollToMessageNonce = newParent.scrollToMessageNonce
                 snappedUnreadDividerForRoomId = newParent.roomId
                 invalidateInFlightAnimations()
@@ -2089,9 +2132,14 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             animated: Bool,
             isTailFollow: Bool = false,
             pendingReadReceipt: Bool = false,
+            activeJumpNonce: UInt64? = nil,
             onCompleted: ((Bool) -> Void)? = nil
         ) {
             guard let cv = collectionView else {
+                if let activeJumpNonce {
+                    invalidateInFlightAnimations()
+                    activeAnimatedJumpNonce = activeJumpNonce
+                }
                 onCompleted?(false)
                 return
             }
@@ -2102,11 +2150,16 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 maxOffsetY: bounds.maxOffsetY
             )
             if abs(cv.contentOffset.y - clamped) <= 0.5 {
+                if let activeJumpNonce {
+                    invalidateInFlightAnimations()
+                    activeAnimatedJumpNonce = activeJumpNonce
+                }
                 onCompleted?(true)
                 return
             }
             if animated {
                 invalidateInFlightAnimations()
+                activeAnimatedJumpNonce = activeJumpNonce
                 isAnimatingTailFollow = isTailFollow
                 tailFollowPendingReadReceipt = isTailFollow && pendingReadReceipt
                 let capturedEpoch = animationEpoch
@@ -2137,6 +2190,10 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     }
                 )
             } else {
+                if let activeJumpNonce {
+                    invalidateInFlightAnimations()
+                    activeAnimatedJumpNonce = activeJumpNonce
+                }
                 withProgrammaticScroll {
                     cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: clamped), animated: false)
                 }
@@ -2221,8 +2278,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     minOffsetY: bounds.minOffsetY,
                     maxOffsetY: bounds.maxOffsetY
                 )
-                activeAnimatedJumpNonce = nonce
-                setOffsetY(targetY, animated: animated) { [weak self] finished in
+                setOffsetY(targetY, animated: animated, activeJumpNonce: nonce) { [weak self] finished in
                     guard let self else { return }
                     let wasActiveJump = self.activeAnimatedJumpNonce == nonce
                     if wasActiveJump {
@@ -2714,8 +2770,11 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         // MARK: - UIScrollViewDelegate
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            let isPending = parent.scrollToMessageId != nil
+                && parent.scrollToMessageNonce != handledScrollToMessageNonce
             if TimelineViewportPlanner.shouldCancelPendingJumpOnUserScroll(
                 scrollToMessageId: parent.scrollToMessageId,
+                isPendingJump: isPending,
                 targetExistsInTimeline: parent.scrollToMessageId.flatMap { entryIndex(forMessageId: $0) } != nil
             ) {
                 let nonce = parent.scrollToMessageNonce

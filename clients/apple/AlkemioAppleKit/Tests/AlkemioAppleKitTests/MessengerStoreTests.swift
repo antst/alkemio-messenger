@@ -10089,6 +10089,22 @@ final class MessengerStoreTests: XCTestCase {
             ),
             "Ongoing live-scroll gesture that began while target was unloaded must not cancel the jump mid-gesture when page 2 arrives"
         )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldCancelPendingJumpOnUserScroll(
+                scrollToMessageId: targetEventId,
+                isPendingJump: false,
+                targetExistsInTimeline: true
+            ),
+            "Scrolling after a jump has already settled must not spuriously re-cancel its highlight"
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldAnimatePendingJump(isPaginationAssisted: true),
+            "Pagination-assisted jump must snap synchronously so subsequent discrete wheel ticks cannot cancel it"
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldAnimatePendingJump(isPaginationAssisted: false),
+            "Direct in-room jump should animate smoothly"
+        )
 
         mockClient.timelines[roomA] = [
             makeTestItem(id: targetEventId, roomId: roomA, body: "Linked target", ts: 1000)
