@@ -42,13 +42,19 @@ int main(int argc, char *argv[]) {
 
     const QString scene = parser.value(sceneOpt);
     const bool startAuth = parser.isSet(demoOpt) &&
-                           (scene == QLatin1String("shell") || scene == QLatin1String("lightbox"));
+                           (scene == QLatin1String("shell") ||
+                            scene == QLatin1String("lightbox") ||
+                            scene == QLatin1String("media") ||
+                            scene == QLatin1String("reactor"));
     auto backend = std::make_unique<alkemio::bridge::MockAlkemioBackend>(startAuth);
     auto platform = alkemio::platform::createPlatformShim();
 
     alkemio::bridge::AlkemioController controller(std::move(backend), std::move(platform));
     controller.setThemePreference(parser.value(themeOpt));
     controller.bootstrap();
+    if (scene == QLatin1String("media")) {
+        controller.selectRoom(QStringLiteral("room-core-team"));
+    }
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("alkemio-media"),

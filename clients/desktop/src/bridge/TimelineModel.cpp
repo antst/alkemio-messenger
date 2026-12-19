@@ -41,6 +41,19 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
     case MediaFriendlyLabelRole:
         return UserFacingError::friendlyMimeLabel(item.mediaMimeType, item.isVoiceNote);
     case MediaFilenameRole: return item.mediaFilename;
+    case MediaKindRole: {
+        if (!item.mediaKind.isEmpty()) return item.mediaKind;
+        if (item.isVoiceNote || item.mediaMimeType.startsWith(QLatin1String("audio/"))) return QStringLiteral("audio");
+        if (item.mediaMimeType.startsWith(QLatin1String("video/"))) return QStringLiteral("video");
+        if (item.mediaMimeType.startsWith(QLatin1String("image/"))) return QStringLiteral("image");
+        if (!item.mediaMxcUri.isEmpty() || !item.mediaFilename.isEmpty()) return QStringLiteral("file");
+        return QString();
+    }
+    case MediaPreviewSourceRole: return item.mediaPreviewSource;
+    case MediaWidthRole: return item.mediaWidth;
+    case MediaHeightRole: return item.mediaHeight;
+    case MediaSizeBytesRole: return static_cast<qint64>(item.mediaSizeBytes);
+    case MediaDurationMsRole: return static_cast<qint64>(item.mediaDurationMs);
     case IsVoiceNoteRole: return item.isVoiceNote;
     case IsEditedRole: return item.isEdited;
     case IsRedactedRole: return item.isRedacted;
@@ -92,6 +105,12 @@ QHash<int, QByteArray> TimelineModel::roleNames() const {
         {MediaMxcUriRole, "mediaMxcUri"},
         {MediaFriendlyLabelRole, "mediaFriendlyLabel"},
         {MediaFilenameRole, "mediaFilename"},
+        {MediaKindRole, "mediaKind"},
+        {MediaPreviewSourceRole, "mediaPreviewSource"},
+        {MediaWidthRole, "mediaWidth"},
+        {MediaHeightRole, "mediaHeight"},
+        {MediaSizeBytesRole, "mediaSizeBytes"},
+        {MediaDurationMsRole, "mediaDurationMs"},
         {IsVoiceNoteRole, "isVoiceNote"},
         {IsEditedRole, "isEdited"},
         {IsRedactedRole, "isRedacted"},

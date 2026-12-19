@@ -56,9 +56,11 @@ ApplicationWindow {
     }
 
     MessengerShell {
+        id: shellView
         anchors.fill: parent
         visible: AlkemioApp && AlkemioApp.authState === "ready"
         appController: AlkemioApp
+        onOpenLightboxRequested: (items, idx) => rootLightbox.openAt(items, idx)
     }
 
     // Full-window Media Lightbox overlay (opened interactively or via `--scene lightbox` visual QA)
@@ -68,9 +70,11 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
-        if (typeof AlkemioInitialScene !== "undefined" && AlkemioInitialScene === "lightbox") {
+        if (typeof AlkemioInitialScene === "undefined") return
+        if (AlkemioInitialScene === "lightbox") {
             rootLightbox.openAt([
                 {
+                    mediaKind: "image",
                     source: "qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png",
                     width: 512,
                     height: 512,
@@ -81,6 +85,7 @@ ApplicationWindow {
                     caption: "Alkemio Clarity desktop mark"
                 },
                 {
+                    mediaKind: "image",
                     source: "qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png",
                     width: 512,
                     height: 512,
@@ -91,6 +96,8 @@ ApplicationWindow {
                     caption: "Design preview"
                 }
             ], 0)
+        } else if (AlkemioInitialScene === "reactor") {
+            shellView.showVisualQaReactorAndHover()
         }
     }
 

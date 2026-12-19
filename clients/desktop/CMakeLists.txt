@@ -165,6 +165,11 @@ target_link_libraries(alkemio_clarity_qml PRIVATE
     Qt6::Svg
 )
 
+set_source_files_properties(
+    qml/Timeline/MediaPlaybackController.qml
+    PROPERTIES QT_QML_SINGLETON_TYPE TRUE
+)
+
 qt_add_qml_module(alkemio_app_qml
     URI Alkemio.App
     VERSION 1.0
@@ -178,6 +183,8 @@ qt_add_qml_module(alkemio_app_qml
         qml/Timeline/HoverToolbar.qml
         qml/Timeline/ReactorFlyout.qml
         qml/Timeline/MediaLightboxOverlay.qml
+        qml/Timeline/MediaPlaybackController.qml
+        qml/Timeline/MediaCard.qml
 )
 
 target_link_libraries(alkemio_app_qml PRIVATE
@@ -185,6 +192,7 @@ target_link_libraries(alkemio_app_qml PRIVATE
     Qt6::Gui
     Qt6::Quick
     Qt6::QuickControls2
+    Qt6::Multimedia
     alkemio_clarity_qmlplugin
 )
 
@@ -254,6 +262,14 @@ if(ALKEMIO_DESKTOP_BUILD_TESTS)
             $<TARGET_FILE:alkemio-desktop> --demo --scene shell --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/shell-dark.png"
         COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
             $<TARGET_FILE:alkemio-desktop> --demo --scene lightbox --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/lightbox-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene media --theme light --capture "${ALKEMIO_QA_OUT_DIR}/media-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene media --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/media-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene reactor --theme light --capture "${ALKEMIO_QA_OUT_DIR}/reactor-hover-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene reactor --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/reactor-hover-dark.png"
         DEPENDS alkemio-desktop
         COMMENT "Rendering offscreen Alkemio Clarity Visual QA PNGs into ${ALKEMIO_QA_OUT_DIR}"
     )

@@ -81,6 +81,25 @@ Item {
         id: lightbox
     }
 
+    MediaCard {
+        id: voiceCardProbe
+        mediaId: "voice-1"
+        mediaKind: "audio"
+        isVoiceNote: true
+        filename: "voice-note.ogg"
+        friendlyLabel: "Voice message"
+        durationMs: 154000
+    }
+
+    MediaCard {
+        id: fileCardProbe
+        mediaId: "file-1"
+        mediaKind: "file"
+        filename: "Q4-Design-Architecture.pdf"
+        friendlyLabel: "PDF"
+        sizeBytes: 1258291
+    }
+
     TestCase {
         name: "ClarityComponentsAndSignIn"
         when: windowShown
@@ -202,6 +221,38 @@ Item {
 
             lightbox.close()
             compare(lightbox.open, false)
+        }
+
+        function test_media_playback_controller_and_cards() {
+            // Duration formatting handles both mm:ss and hour-long h:mm:ss
+            compare(MediaPlaybackController.formatDuration(154000), "02:34")
+            compare(MediaPlaybackController.formatDuration(3909000), "1:05:09")
+            compare(MediaPlaybackController.formatFileSize(1258291), "1.2 MB")
+
+            // Playback speed cycles 1x -> 1.5x -> 2x -> 1x
+            MediaPlaybackController.playbackSpeed = 1.0
+            compare(MediaPlaybackController.speedLabel(), "1×")
+            compare(MediaPlaybackController.cycleSpeed(), 1.5)
+            compare(MediaPlaybackController.speedLabel(), "1.5×")
+            compare(MediaPlaybackController.cycleSpeed(), 2.0)
+            compare(MediaPlaybackController.speedLabel(), "2×")
+            compare(MediaPlaybackController.cycleSpeed(), 1.0)
+
+            // Voice card shows "Voice message" and duration, NEVER a raw MIME type
+            const voiceTitle = findChild(voiceCardProbe, "audioTitleText")
+            const voiceDur = findChild(voiceCardProbe, "audioDurationText")
+            compare(voiceTitle.text, ClarityStrings.mediaVoiceMessage)
+            compare(voiceDur.text, "02:34")
+            verify(voiceDur.text.indexOf("/") === -1)
+
+            // File card shows friendly label + size
+            const fileMeta = findChild(fileCardProbe, "fileCardMeta")
+            compare(fileMeta.text, "PDF · 1.2 MB")
+
+            // Reserved visual size respects max 420x320 while preserving aspect ratio
+            const sz = voiceCardProbe.computeReservedSize(1280, 720, 420, 320)
+            compare(sz.width, 420)
+            compare(sz.height, 236)
         }
     }
 }

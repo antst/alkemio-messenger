@@ -9,6 +9,32 @@ Item {
 
     property var appController: null
 
+    signal openLightboxRequested(var items, int startIndex)
+
+    function showVisualQaReactorAndHover() {
+        qaShowcaseTimer.start()
+    }
+
+    Timer {
+        id: qaShowcaseTimer
+        interval: 60
+        repeat: false
+        onTriggered: {
+            timelineHoverToolbar.targetMessageId = "msg-maya-2"
+            timelineHoverToolbar.anchorRowY = 124
+            timelineHoverToolbar.active = true
+            reactorFlyout.openForPill(timelineListView, [
+                { emoji: "🎉", displayName: "Maya Lin", isSelf: false, monogram: "ML", colorIndex: 1 },
+                { emoji: "🎉", displayName: "Liam Patel", isSelf: false, monogram: "LP", colorIndex: 2 },
+                { emoji: "🎉", displayName: "Noah Kim", isSelf: false, monogram: "NK", colorIndex: 4 },
+                { emoji: "🔥", displayName: "You", isSelf: true, monogram: "AM", colorIndex: 0 }
+            ], "all")
+            // Position cleanly 8 px below the 3rd message's reaction pills for Visual QA inspection
+            reactorFlyout.x = 420
+            reactorFlyout.y = 326
+        }
+    }
+
     readonly property bool inspectorOpen: appController && appController.inspectorMode.length > 0
 
     RowLayout {
@@ -562,6 +588,16 @@ Item {
                                 required property int senderAvatarColorIndex
                                 required property string timeText
                                 required property string bodyPlain
+                                required property string mediaMxcUri
+                                required property string mediaFriendlyLabel
+                                required property string mediaFilename
+                                required property string mediaKind
+                                required property string mediaPreviewSource
+                                required property int mediaWidth
+                                required property int mediaHeight
+                                required property double mediaSizeBytes
+                                required property double mediaDurationMs
+                                required property bool isVoiceNote
                                 required property bool isEdited
                                 required property bool mentionsMe
                                 required property int threadReplyCount
@@ -714,15 +750,55 @@ Item {
                                                 }
 
                                                 Text {
+                                                    visible: text.length > 0
                                                     width: parent.width
-                                                    text: msgDelegate.isEdited
-                                                          ? (msgDelegate.bodyPlain + " " + ClarityStrings.timelineEdited)
-                                                          : msgDelegate.bodyPlain
+                                                    text: {
+                                                        // Never duplicate attachment filename as caption (Clarity §3.5 / WP-UI1)
+                                                        if (msgDelegate.mediaKind.length > 0 &&
+                                                            msgDelegate.mediaFilename.length > 0 &&
+                                                            msgDelegate.bodyPlain.trim() === msgDelegate.mediaFilename.trim()) {
+                                                            return ""
+                                                        }
+                                                        if (msgDelegate.bodyPlain.length === 0) return ""
+                                                        return msgDelegate.isEdited
+                                                               ? (msgDelegate.bodyPlain + " " + ClarityStrings.timelineEdited)
+                                                               : msgDelegate.bodyPlain
+                                                    }
                                                     color: ClarityTokens.textPrimary
                                                     font.pixelSize: ClarityTokens.fontSize_body
                                                     lineHeight: ClarityTokens.lineHeight_body
                                                     lineHeightMode: Text.FixedHeight
                                                     wrapMode: Text.Wrap
+                                                }
+
+                                                MediaCard {
+                                                    visible: msgDelegate.mediaKind.length > 0
+                                                    mediaId: msgDelegate.messageId
+                                                    mediaKind: msgDelegate.mediaKind
+                                                    mediaSource: msgDelegate.mediaMxcUri.length > 0
+                                                                 ? ("image://alkemio-media/" + encodeURIComponent(msgDelegate.mediaMxcUri))
+                                                                 : msgDelegate.mediaPreviewSource
+                                                    previewSource: msgDelegate.mediaPreviewSource
+                                                    filename: msgDelegate.mediaFilename
+                                                    friendlyLabel: msgDelegate.mediaFriendlyLabel
+                                                    isVoiceNote: msgDelegate.isVoiceNote
+                                                    mediaWidth: msgDelegate.mediaWidth
+                                                    mediaHeight: msgDelegate.mediaHeight
+                                                    sizeBytes: msgDelegate.mediaSizeBytes
+                                                    durationMs: msgDelegate.mediaDurationMs
+                                                    onOpenLightboxRequested: {
+                                                        root.openLightboxRequested([{
+                                                            mediaKind: msgDelegate.mediaKind,
+                                                            source: msgDelegate.mediaPreviewSource,
+                                                            width: msgDelegate.mediaWidth,
+                                                            height: msgDelegate.mediaHeight,
+                                                            senderName: msgDelegate.senderName,
+                                                            senderMonogram: msgDelegate.senderAvatarMonogram,
+                                                            senderColorIndex: msgDelegate.senderAvatarColorIndex,
+                                                            dateText: msgDelegate.timeText,
+                                                            caption: msgDelegate.bodyPlain
+                                                        }], 0)
+                                                    }
                                                 }
 
                                                 Flow {

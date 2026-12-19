@@ -128,6 +128,12 @@ struct TimelineItemDto {
     QString mediaMxcUri;
     QString mediaMimeType;
     QString mediaFilename;
+    QString mediaKind; // "", "image", "video", "audio", "file"
+    QString mediaPreviewSource; // local/qrc preview URL when available
+    int mediaWidth = 0;
+    int mediaHeight = 0;
+    std::int64_t mediaSizeBytes = 0;
+    std::int64_t mediaDurationMs = 0;
     bool isVoiceNote = false;
     bool isRedacted = false;
     bool isEdited = false;

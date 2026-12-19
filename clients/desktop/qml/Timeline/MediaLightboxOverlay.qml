@@ -1,6 +1,7 @@
 import QtQuick 6.8
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtMultimedia
 import Alkemio.Clarity
 
 // Full-window Alkemio Clarity Media Lightbox Overlay backed 100% by ClarityTokens/Strings/Icons.
@@ -22,12 +23,13 @@ Item {
     signal showInChatRequested(var item)
 
     readonly property var currentItem: (currentIndex >= 0 && currentIndex < items.length) ? items[currentIndex] : null
+    readonly property bool isVideoItem: currentItem !== null && currentItem.mediaKind === "video"
     readonly property real intrinsicWidth: {
-        if (mediaImage.implicitWidth > 0) return mediaImage.implicitWidth
+        if (!isVideoItem && mediaImage.implicitWidth > 0) return mediaImage.implicitWidth
         return (currentItem && currentItem.width > 0) ? currentItem.width : 800
     }
     readonly property real intrinsicHeight: {
-        if (mediaImage.implicitHeight > 0) return mediaImage.implicitHeight
+        if (!isVideoItem && mediaImage.implicitHeight > 0) return mediaImage.implicitHeight
         return (currentItem && currentItem.height > 0) ? currentItem.height : 600
     }
 
@@ -51,6 +53,8 @@ Item {
     }
 
     function close() {
+        lightboxVideoPlayer.stop()
+        MediaPlaybackController.releasePlayback("lightbox-video")
         open = false
         hudTimer.stop()
     }
@@ -203,10 +207,27 @@ Item {
         x: (root.width - width) / 2 + root.panX
         y: (root.height - height) / 2 + root.panY
 
+        MediaPlayer {
+            id: lightboxVideoPlayer
+            source: (root.open && root.isVideoItem && root.currentItem && root.currentItem.source)
+                    ? root.currentItem.source : ""
+            videoOutput: lightboxVideoOut
+            audioOutput: AudioOutput {}
+            playbackRate: MediaPlaybackController.playbackSpeed
+        }
+
+        VideoOutput {
+            id: lightboxVideoOut
+            anchors.fill: parent
+            visible: root.isVideoItem
+            fillMode: VideoOutput.PreserveAspectFit
+        }
+
         Image {
             id: mediaImage
             anchors.fill: parent
-            source: root.currentItem && root.currentItem.source ? root.currentItem.source : ""
+            visible: !root.isVideoItem
+            source: (!root.isVideoItem && root.currentItem && root.currentItem.source) ? root.currentItem.source : ""
             fillMode: Image.PreserveAspectFit
             smooth: true
             asynchronous: true
@@ -218,7 +239,7 @@ Item {
         }
 
         Rectangle {
-            visible: mediaImage.status === Image.Error
+            visible: !root.isVideoItem && mediaImage.status === Image.Error
             anchors.centerIn: parent
             width: 280
             height: 120
@@ -389,28 +410,88 @@ Item {
         }
     }
 
-    // Bottom-center HUD counter pill
-    Rectangle {
-        objectName: "lightboxCounterPill"
-        visible: root.hudVisible && root.items.length > 0
+    // Bottom-center video playback controls + position counter pill
+    Column {
         anchors.bottom: parent.bottom
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottomMargin: ClarityTokens.space_s20
-        radius: height / 2
-        color: ClarityTokens.surfaceHud
-        implicitHeight: 30
-        implicitWidth: counterTxt.implicitWidth + ClarityTokens.space_s20
+        spacing: ClarityTokens.space_s8
 
-        Text {
-            id: counterTxt
-            anchors.centerIn: parent
-            text: ClarityStrings.format(ClarityStrings.mediaPositionCounter, {
-                index: root.currentIndex + 1,
-                total: root.items.length
-            })
-            color: "#FFFFFF"
-            font.pixelSize: ClarityTokens.fontSize_secondary
-            font.weight: Font.Medium
+        Rectangle {
+            visible: root.hudVisible && root.isVideoItem
+            anchors.horizontalCenter: parent.horizontalCenter
+            radius: height / 2
+            color: ClarityTokens.surfaceHud
+            implicitHeight: 40
+            implicitWidth: 380
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: ClarityTokens.space_s12
+                anchors.rightMargin: ClarityTokens.space_s12
+                spacing: ClarityTokens.space_s8
+
+                ClarityButton {
+                    variant: "icon"
+                    onDarkSurface: true
+                    iconSource: lightboxVideoPlayer.playbackState === MediaPlayer.PlayingState
+                                ? ClarityIcons.mediaPause : ClarityIcons.mediaPlay
+                    accessibleLabel: lightboxVideoPlayer.playbackState === MediaPlayer.PlayingState ? "Pause" : "Play"
+                    onClicked: {
+                        if (lightboxVideoPlayer.playbackState === MediaPlayer.PlayingState) {
+                            lightboxVideoPlayer.pause()
+                        } else {
+                            MediaPlaybackController.claimPlayback("lightbox-video")
+                            lightboxVideoPlayer.play()
+                        }
+                    }
+                }
+
+                Slider {
+                    Layout.fillWidth: true
+                    from: 0
+                    to: Math.max(1, lightboxVideoPlayer.duration)
+                    value: lightboxVideoPlayer.position
+                    onMoved: lightboxVideoPlayer.position = Math.round(value)
+                }
+
+                Text {
+                    text: MediaPlaybackController.formatDuration(lightboxVideoPlayer.position) + " / " +
+                          MediaPlaybackController.formatDuration(lightboxVideoPlayer.duration)
+                    color: "#FFFFFF"
+                    font.pixelSize: ClarityTokens.fontSize_caption
+                }
+
+                ClarityButton {
+                    variant: "ghost"
+                    onDarkSurface: true
+                    implicitHeight: 26
+                    text: MediaPlaybackController.speedLabel(MediaPlaybackController.playbackSpeed)
+                    onClicked: MediaPlaybackController.cycleSpeed()
+                }
+            }
+        }
+
+        Rectangle {
+            objectName: "lightboxCounterPill"
+            visible: root.hudVisible && root.items.length > 0
+            anchors.horizontalCenter: parent.horizontalCenter
+            radius: height / 2
+            color: ClarityTokens.surfaceHud
+            implicitHeight: 30
+            implicitWidth: counterTxt.implicitWidth + ClarityTokens.space_s20
+
+            Text {
+                id: counterTxt
+                anchors.centerIn: parent
+                text: ClarityStrings.format(ClarityStrings.mediaPositionCounter, {
+                    index: root.currentIndex + 1,
+                    total: root.items.length
+                })
+                color: "#FFFFFF"
+                font.pixelSize: ClarityTokens.fontSize_secondary
+                font.weight: Font.Medium
+            }
         }
     }
 }
