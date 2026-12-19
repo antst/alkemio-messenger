@@ -6012,6 +6012,19 @@ impl MessengerEngine {
         rt.matrix.list_banned_members(room_id).await
     }
 
+    /// Leaves `room_id` on the homeserver and cleans up local state for that membership.
+    ///
+    /// Pre-dispatch fencing: captures `initial_gen = room_membership_gen(room_id)` before
+    /// acquiring `archive_op_lock -> call_lock` and re-verifies equality before call teardown
+    /// and `POST .../leave`, aborting with `Unavailable` if the room departed, rejoined, or
+    /// newly entered SQLite while queued.
+    ///
+    /// Note on Matrix CS API semantics: `POST /_matrix/client/v3/rooms/{roomId}/leave` carries
+    /// only the room ID (no server-side membership-generation precondition). Once dispatched,
+    /// `remove_room_locally_fenced` prevents a late HTTP 200 from deleting a replacement
+    /// membership that Sliding Sync already installed after a server-side leave+rejoin; if
+    /// another client instead rejoined before the server processed `POST .../leave`, the next
+    /// Sliding Sync tick converges local state to the server's authoritative membership.
     pub async fn leave_room(&self, room_id: RoomId) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
         let initial_gen = rt.store.room_membership_gen(room_id)?;
@@ -6032,9 +6045,7 @@ impl MessengerEngine {
         }
         let _archive_guard = archive_lock.lock().await;
         self.ensure_same_runtime(&rt).await?;
-        if let Some(gen_before) = initial_gen
-            && rt.store.room_membership_gen(room_id)? != Some(gen_before)
-        {
+        if rt.store.room_membership_gen(room_id)? != initial_gen {
             return Err(DomainError::Unavailable(
                 "conversation is no longer available".into(),
             ));
@@ -6044,9 +6055,7 @@ impl MessengerEngine {
         // leaving the call and departing the room.
         let _call_guard = self.call_lock.lock().await;
         self.ensure_same_runtime(&rt).await?;
-        if let Some(gen_before) = initial_gen
-            && rt.store.room_membership_gen(room_id)? != Some(gen_before)
-        {
+        if rt.store.room_membership_gen(room_id)? != initial_gen {
             return Err(DomainError::Unavailable(
                 "conversation is no longer available".into(),
             ));
@@ -6055,37 +6064,20 @@ impl MessengerEngine {
         let leave_counters = leave_scope.counters.clone();
         let _ = self.leave_call_locked(room_id, None).await;
         // Re-check after `leave_call_locked` (which awaits HTTP) so a departure + rejoin
-        // arriving during call teardown never sends `POST .../leave` for the replacement
-        // membership.
+        // (or newly cached membership on a cache-miss call) arriving during call teardown
+        // never sends `POST .../leave` for a different membership.
         self.ensure_same_runtime(&rt).await?;
-        if let Some(gen_before) = initial_gen
-            && rt.store.room_membership_gen(room_id)? != Some(gen_before)
-        {
+        if rt.store.room_membership_gen(room_id)? != initial_gen {
             drop(leave_scope);
             return Err(DomainError::Unavailable(
                 "conversation is no longer available".into(),
             ));
         }
         rt.matrix.leave_room(room_id).await?;
-        let replaced_membership = self.ensure_same_runtime(&rt).await.is_ok()
-            && !rt.store.is_retired()
-            && match initial_gen {
-                Some(expected_gen) => rt
-                    .store
-                    .room_membership_gen(room_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|cur| cur != expected_gen),
-                None => rt
-                    .store
-                    .room_membership_gen(room_id)
-                    .ok()
-                    .flatten()
-                    .is_some(),
-            };
-        if !replaced_membership {
-            rt.matrix.clear_room_in_memory_cache(room_id).await;
-        }
+        // In-memory preview/typing/peer-read caches in `MatrixAdapter` are retained against
+        // `live_joined` on every Sliding Sync tick (`snapshot_rooms_incremental`), so we do
+        // NOT clear them asynchronously here (which would race with a concurrent rejoin's
+        // newly synced preview, typing, or receipt state).
         // If `leave_call_locked` failed transiently before `leave_room` succeeded, drop the
         // stale `active_calls` handle now under strict `runtime -> active_calls` lock ordering.
         let stale_call = {
@@ -6264,9 +6256,7 @@ impl MessengerEngine {
             .store
             .get_room_with_archive_fence(room_id)?
             .map(|(_, fence)| fence);
-        if let Some(gen_before) = initial_gen
-            && locked_fence.map(|(mgen, _)| mgen) != Some(gen_before)
-        {
+        if locked_fence.map(|(mgen, _)| mgen) != initial_gen {
             return Err(DomainError::Unavailable(
                 "conversation is no longer available".into(),
             ));
@@ -13914,8 +13904,11 @@ mod tests {
             Some(rejoined_gen)
         );
 
-        // C3. If a room departs and rejoins while `POST .../leave` is already in flight, fenced
-        //     local cleanup (`remove_room_locally_fenced`) preserves the replacement membership.
+        // C3. Late HTTP 200 local cleanup fencing: if the server already completed `POST .../leave`
+        //     before a subsequent rejoin and Sliding Sync installed the replacement membership
+        //     before the HTTP response returned, `remove_room_locally_fenced` preserves the
+        //     replacement local row. (Matrix `POST /leave` itself is room-scoped with no
+        //     server-side membership-generation precondition.)
         *rt.archive_lock_wait_notify.lock().unwrap() = None;
         ops.lock().unwrap().clear();
         let engine_c3 = engine.clone();
@@ -13934,8 +13927,46 @@ mod tests {
         assert_eq!(
             rt.store.room_membership_gen(room_id).unwrap(),
             Some(replacement_gen),
-            "in-flight leave_room local cleanup must not remove a replacement membership row"
+            "late leave_room HTTP 200 local cleanup must not remove an already-installed replacement row"
         );
+
+        // C4. A `leave_room` queued on a cache miss (`initial_gen == None`) aborts with
+        //     `Unavailable` and sends ZERO `POST .../leave` if the room enters SQLite while
+        //     waiting on `archive_op_lock`.
+        ops.lock().unwrap().clear();
+        let room_leave_miss = RoomId(Uuid::new_v4());
+        let held_miss = rt.archive_op_lock(room_leave_miss).lock_owned().await;
+        let miss_leave_notify = Arc::new(tokio::sync::Notify::new());
+        *rt.archive_lock_wait_notify.lock().unwrap() = Some(miss_leave_notify.clone());
+        let engine_c4 = engine.clone();
+        let mut leave_miss_task =
+            tokio::spawn(async move { engine_c4.leave_room(room_leave_miss).await });
+        tokio::select! {
+            _ = miss_leave_notify.notified() => {}
+            res = &mut leave_miss_task => panic!("leave_miss_task exited before lock: {res:?}"),
+        }
+        rt.store
+            .upsert_room(&make_dm(room_leave_miss, false))
+            .unwrap();
+        let observed_gen = rt
+            .store
+            .room_membership_gen(room_leave_miss)
+            .unwrap()
+            .unwrap();
+        drop(held_miss);
+        assert!(matches!(
+            leave_miss_task.await.unwrap(),
+            Err(DomainError::Unavailable(_))
+        ));
+        assert!(
+            ops.lock().unwrap().is_empty(),
+            "cache-miss leave_room must not dispatch POST /leave for a newly observed membership"
+        );
+        assert_eq!(
+            rt.store.room_membership_gen(room_leave_miss).unwrap(),
+            Some(observed_gen)
+        );
+        *rt.archive_lock_wait_notify.lock().unwrap() = None;
 
         // D. Cache miss in `set_room_archived` (`locked_fence == None`) never performs an unfenced
         //    SQLite write if the room enters cache while `PUT` is in flight.
