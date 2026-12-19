@@ -630,7 +630,13 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         }
         return searchResults
     }
-    func searchUsers(term: String, limit: UInt32) async throws -> [FfiUserDirectoryEntry] { [] }
+    var searchUsersHook: ((String) async throws -> [FfiUserDirectoryEntry])?
+    func searchUsers(term: String, limit: UInt32) async throws -> [FfiUserDirectoryEntry] {
+        if let searchUsersHook {
+            return try await searchUsersHook(term)
+        }
+        return []
+    }
     func sendMediaFile(req: FfiSendMediaRequest) async throws -> FfiOutboxReceipt {
         if !sendMediaGateQueue.isEmpty {
             let gate = sendMediaGateQueue.removeFirst()
@@ -15462,6 +15468,61 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.errorBanner, "Something went wrong. Try again.")
         store.handleCoreEvent(.error(message: "M_FORBIDDEN: not allowed"))
         XCTAssertEqual(store.errorBanner, "Something went wrong. Try again.")
+
+        // searchUsers immediately clears prior results while a new query is pending and on failure.
+        let alice = FfiUserDirectoryEntry(
+            actorId: "actor-alice",
+            matrixUserId: "@actor-alice:alkem.io",
+            displayName: "Alice",
+            avatarMxc: nil,
+            avatarMonogram: "A",
+            avatarColorIndex: 0
+        )
+        mock.searchUsersHook = { term in
+            term == "Alice" ? [alice] : []
+        }
+        await store.searchUsers(term: "Alice")
+        XCTAssertEqual(store.userDirectoryResults.map(\.actorId), ["actor-alice"])
+        XCTAssertFalse(store.isSearchingUsers)
+
+        var bobContinuation: CheckedContinuation<[FfiUserDirectoryEntry], Error>?
+        var bobStartedWaiter: CheckedContinuation<Bool, Never>?
+        var bobExitedEarly = false
+        mock.searchUsersHook = { _ in
+            try await withCheckedThrowingContinuation { cont in
+                bobContinuation = cont
+                bobStartedWaiter?.resume(returning: true)
+                bobStartedWaiter = nil
+            }
+        }
+        let bobTask = Task {
+            defer {
+                bobExitedEarly = true
+                bobStartedWaiter?.resume(returning: false)
+                bobStartedWaiter = nil
+            }
+            await store.searchUsers(term: "Bob")
+        }
+        if bobContinuation == nil && !bobExitedEarly {
+            let started = await withCheckedContinuation { cont in
+                bobStartedWaiter = cont
+            }
+            XCTAssertTrue(started)
+        }
+        XCTAssertTrue(
+            store.userDirectoryResults.isEmpty,
+            "Starting a new search must immediately clear previous query results while pending"
+        )
+        XCTAssertTrue(store.isSearchingUsers)
+
+        bobContinuation?.resume(throwing: FfiError.Network(message: "offline"))
+        bobContinuation = nil
+        await bobTask.value
+        XCTAssertTrue(
+            store.userDirectoryResults.isEmpty,
+            "Failed search must keep userDirectoryResults empty instead of showing stale results"
+        )
+        XCTAssertFalse(store.isSearchingUsers)
 
         await store.signOut()
     }

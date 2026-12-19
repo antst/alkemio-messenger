@@ -178,6 +178,17 @@ public struct NewChatSheet: View {
                 }
             }
             .listStyle(.inset)
+        } else if !trimmedQuery.isEmpty && store.isSearchingUsers && store.userDirectoryResults.isEmpty {
+            VStack(spacing: 8) {
+                Spacer()
+                ProgressView()
+                    .controlSize(.small)
+                Text("Searching…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
         } else if !trimmedQuery.isEmpty && store.userDirectoryResults.isEmpty {
             VStack(spacing: 6) {
                 Spacer()
