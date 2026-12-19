@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     is_pinned INTEGER NOT NULL DEFAULT 0,
     is_muted INTEGER NOT NULL DEFAULT 0,
     is_archived INTEGER NOT NULL DEFAULT 0,
+    archive_rev INTEGER NOT NULL DEFAULT 0,
     is_marked_unread INTEGER NOT NULL DEFAULT 0,
     marked_unread_rev INTEGER NOT NULL DEFAULT 0,
     unread_count INTEGER NOT NULL DEFAULT 0,
@@ -556,6 +557,7 @@ impl LocalStore {
             "marked_unread_rev",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        ensure_column(&conn, "rooms", "archive_rev", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "drafts", "draft_rev", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(
             &conn,
@@ -1316,6 +1318,7 @@ impl LocalStore {
                     is_pinned = excluded.is_pinned,
                     is_muted = excluded.is_muted,
                     is_archived = excluded.is_archived,
+                    archive_rev = CASE WHEN rooms.is_archived != excluded.is_archived THEN rooms.archive_rev + 1 ELSE rooms.archive_rev END,
                     is_marked_unread = excluded.is_marked_unread,
                     unread_count = excluded.unread_count,
                     last_message_ts_ms = excluded.last_message_ts_ms,
@@ -2940,27 +2943,34 @@ impl LocalStore {
     }
 
     pub fn get_room(&self, room_id: RoomId) -> DomainResult<Option<RoomSummary>> {
-        Ok(self.get_room_with_gen(room_id)?.map(|(room, _)| room))
+        Ok(self
+            .get_room_with_archive_fence(room_id)?
+            .map(|(room, _)| room))
     }
 
-    /// Reads a cached room summary together with its `membership_gen` atomically in a single query.
-    pub fn get_room_with_gen(&self, room_id: RoomId) -> DomainResult<Option<(RoomSummary, i64)>> {
+    /// Reads a cached room summary together with `(membership_gen, archive_rev)` atomically in
+    /// a single query so callers can fence follow-up archive mutations against both leave/rejoin
+    /// and newer same-membership Archive/Unarchive updates.
+    pub fn get_room_with_archive_fence(
+        &self,
+        room_id: RoomId,
+    ) -> DomainResult<Option<(RoomSummary, (i64, i64))>> {
         let conn = self.lock()?;
-        let row: Option<(String, i64, i64)> = conn
+        let row: Option<(String, i64, i64, i64)> = conn
             .query_row(
-                "SELECT summary_json, is_archived, membership_gen FROM rooms WHERE id = ?1",
+                "SELECT summary_json, is_archived, membership_gen, archive_rev FROM rooms WHERE id = ?1",
                 params![room_id.0.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(sql_err)?;
-        let Some((s, is_archived, membership_gen)) = row else {
+        let Some((s, is_archived, membership_gen, archive_rev)) = row else {
             return Ok(None);
         };
         let mut room: RoomSummary = serde_json::from_str(&s).map_err(ser_err)?;
         room.is_archived = is_archived != 0;
         apply_direct_peer_kind_on(&conn, &mut room)?;
-        Ok(Some((room, membership_gen)))
+        Ok(Some((room, (membership_gen, archive_rev))))
     }
 
     /// Finds an existing 1-on-1 direct chat with `peer_actor_id` (including archived chats,
@@ -2970,20 +2980,21 @@ impl LocalStore {
         peer_actor_id: ActorId,
     ) -> DomainResult<Option<RoomSummary>> {
         Ok(self
-            .find_direct_room_with_gen_by_peer(peer_actor_id)?
+            .find_direct_room_with_archive_fence_by_peer(peer_actor_id)?
             .map(|(room, _)| room))
     }
 
-    /// Atomic variant of [`Self::find_direct_room_by_peer`] returning `(RoomSummary, membership_gen)`
-    /// from a single SQLite row read so callers can fence follow-up mutations without a TOCTOU gap.
-    pub fn find_direct_room_with_gen_by_peer(
+    /// Atomic variant of [`Self::find_direct_room_by_peer`] returning
+    /// `(RoomSummary, (membership_gen, archive_rev))` from a single SQLite row read so callers
+    /// can fence follow-up mutations against both leave/rejoin and concurrent Archive actions.
+    pub fn find_direct_room_with_archive_fence_by_peer(
         &self,
         peer_actor_id: ActorId,
-    ) -> DomainResult<Option<(RoomSummary, i64)>> {
+    ) -> DomainResult<Option<(RoomSummary, (i64, i64))>> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT summary_json, is_archived, membership_gen
+                "SELECT summary_json, is_archived, membership_gen, archive_rev
                  FROM rooms
                  WHERE kind = 'direct'
                  ORDER BY is_archived ASC, COALESCE(last_message_ts_ms, 0) DESC",
@@ -2995,16 +3006,17 @@ impl LocalStore {
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)? != 0,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })
             .map_err(sql_err)?;
         for row in rows {
-            let (summary_json, is_archived, membership_gen) = row.map_err(sql_err)?;
+            let (summary_json, is_archived, membership_gen, archive_rev) = row.map_err(sql_err)?;
             let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
             room.is_archived = is_archived;
             if room.direct_peer_id == Some(peer_actor_id) {
                 apply_direct_peer_kind_on(&conn, &mut room)?;
-                return Ok(Some((room, membership_gen)));
+                return Ok(Some((room, (membership_gen, archive_rev))));
             }
         }
         Ok(None)
@@ -3368,7 +3380,7 @@ impl LocalStore {
         room.is_archived = archived;
         let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
         tx.execute(
-            "UPDATE rooms SET is_archived = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            "UPDATE rooms SET is_archived = ?1, archive_rev = archive_rev + 1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
             params![archived as i64, updated_json, now_ms(), room_key],
         )
         .map_err(sql_err)?;
@@ -3377,29 +3389,31 @@ impl LocalStore {
     }
 
     /// Fenced variant of [`Self::set_room_archived`]: mutates `is_archived` ONLY when `room_id`
-    /// still exists at `expected_membership_gen`, so a delayed unarchive can never mutate a
-    /// leave/rejoin replacement row.
+    /// still exists at `expected_fence = (membership_gen, archive_rev)`, so a delayed unarchive
+    /// can never mutate a leave/rejoin replacement row OR overwrite a newer same-membership
+    /// Archive action.
     pub fn set_room_archived_fenced(
         &self,
         room_id: RoomId,
         archived: bool,
-        expected_membership_gen: i64,
+        expected_fence: (i64, i64),
     ) -> DomainResult<Option<RoomSummary>> {
+        let (expected_membership_gen, expected_archive_rev) = expected_fence;
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
-        let Some((current_gen, raw)): Option<(i64, String)> = tx
+        let Some((current_gen, current_archive_rev, raw)): Option<(i64, i64, String)> = tx
             .query_row(
-                "SELECT membership_gen, summary_json FROM rooms WHERE id = ?1",
+                "SELECT membership_gen, archive_rev, summary_json FROM rooms WHERE id = ?1",
                 params![room_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(sql_err)?
         else {
             return Ok(None);
         };
-        if current_gen != expected_membership_gen {
+        if current_gen != expected_membership_gen || current_archive_rev != expected_archive_rev {
             return Ok(None);
         }
         let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
@@ -3407,13 +3421,14 @@ impl LocalStore {
         let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
         let updated = tx
             .execute(
-                "UPDATE rooms SET is_archived = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4 AND membership_gen = ?5",
+                "UPDATE rooms SET is_archived = ?1, archive_rev = archive_rev + 1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4 AND membership_gen = ?5 AND archive_rev = ?6",
                 params![
                     archived as i64,
                     updated_json,
                     now_ms(),
                     room_key,
-                    expected_membership_gen
+                    expected_membership_gen,
+                    expected_archive_rev
                 ],
             )
             .map_err(sql_err)?;
@@ -13953,15 +13968,26 @@ mod tests {
                 .is_none()
         );
 
-        // `set_room_archived_fenced` updates only when `membership_gen` still matches,
-        // preventing delayed unarchive from mutating a leave/rejoin replacement row.
-        let archived_gen = store
-            .room_membership_gen(only_archived.id)
+        // `set_room_archived_fenced` updates only when `(membership_gen, archive_rev)` still
+        // matches, preventing delayed unarchive from mutating a leave/rejoin replacement row OR
+        // overwriting a newer same-membership Archive action.
+        let (_, (archived_gen, archived_rev)) = store
+            .get_room_with_archive_fence(only_archived.id)
             .unwrap()
             .unwrap();
         assert!(
             store
-                .set_room_archived_fenced(only_archived.id, false, archived_gen + 999)
+                .set_room_archived_fenced(
+                    only_archived.id,
+                    false,
+                    (archived_gen + 999, archived_rev)
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .set_room_archived_fenced(only_archived.id, false, (archived_gen, archived_rev + 1))
                 .unwrap()
                 .is_none()
         );
@@ -13972,9 +13998,22 @@ mod tests {
                 .unwrap()
                 .is_archived
         );
+        // Simulate a newer Archive action bumping `archive_rev` within the same membership_gen.
+        store.set_room_archived(only_archived.id, true).unwrap();
         assert!(
             store
-                .set_room_archived_fenced(only_archived.id, false, archived_gen)
+                .set_room_archived_fenced(only_archived.id, false, (archived_gen, archived_rev))
+                .unwrap()
+                .is_none(),
+            "stale archive_rev must not overwrite a newer same-membership Archive"
+        );
+        let (_, fresh_fence) = store
+            .get_room_with_archive_fence(only_archived.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .set_room_archived_fenced(only_archived.id, false, fresh_fence)
                 .unwrap()
                 .is_some()
         );

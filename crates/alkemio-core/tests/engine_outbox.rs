@@ -21763,6 +21763,22 @@ async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_un
         "stale unarchive must not overwrite rejoined membership archive state"
     );
 
+    // 2. Within the SAME membership_gen, a newer Archive action committed while unarchive is
+    //    paused bumps `archive_rev` so the stale unarchive must NOT overwrite `is_archived = true`.
+    let engine_t2 = engine.clone();
+    let mut open_task2 = tokio::spawn(async move { engine_t2.open_or_create_direct(peer).await });
+    tokio::select! {
+        _ = unarchive_entered.notified() => {}
+        res = &mut open_task2 => panic!("open_task2 exited before unarchive: {res:?}"),
+    }
+    engine.set_room_archived(room_id, true).await.unwrap();
+    release_unarchive.notify_one();
+    assert_eq!(open_task2.await.unwrap().unwrap(), room_id);
+    assert!(
+        store.get_room(room_id).unwrap().unwrap().is_archived,
+        "stale unarchive must not overwrite a newer same-membership Archive action"
+    );
+
     engine.shutdown().await.unwrap();
     srv.abort();
 }

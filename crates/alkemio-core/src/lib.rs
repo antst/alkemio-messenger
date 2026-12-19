@@ -5753,12 +5753,14 @@ impl MessengerEngine {
     pub async fn open_or_create_direct(&self, peer: ActorId) -> DomainResult<RoomId> {
         let rt = self.require_runtime().await?;
 
-        if let Some((existing, expected_gen)) = rt.store.find_direct_room_with_gen_by_peer(peer)? {
+        if let Some((existing, expected_fence)) =
+            rt.store.find_direct_room_with_archive_fence_by_peer(peer)?
+        {
             if existing.is_archived {
-                self.unarchive_direct_room_best_effort(&rt, existing.id, Some(expected_gen))
+                self.unarchive_direct_room_best_effort(&rt, existing.id, Some(expected_fence))
                     .await;
                 self.ensure_same_runtime(&rt).await?;
-                if rt.store.room_membership_gen(existing.id)? != Some(expected_gen) {
+                if rt.store.room_membership_gen(existing.id)? != Some(expected_fence.0) {
                     return Err(DomainError::Unavailable(
                         "conversation is no longer available".into(),
                     ));
@@ -5770,18 +5772,18 @@ impl MessengerEngine {
         match rt.matrix.create_direct(peer).await {
             Ok(room_id) => Ok(room_id),
             Err(DomainError::Forbidden(msg)) if is_duplicate_direct_room_error(&msg) => {
-                if let Some((existing, expected_gen)) =
-                    rt.store.find_direct_room_with_gen_by_peer(peer)?
+                if let Some((existing, expected_fence)) =
+                    rt.store.find_direct_room_with_archive_fence_by_peer(peer)?
                 {
                     if existing.is_archived {
                         self.unarchive_direct_room_best_effort(
                             &rt,
                             existing.id,
-                            Some(expected_gen),
+                            Some(expected_fence),
                         )
                         .await;
                         self.ensure_same_runtime(&rt).await?;
-                        if rt.store.room_membership_gen(existing.id)? != Some(expected_gen) {
+                        if rt.store.room_membership_gen(existing.id)? != Some(expected_fence.0) {
                             return Err(DomainError::Unavailable(
                                 "conversation is no longer available".into(),
                             ));
@@ -5795,28 +5797,28 @@ impl MessengerEngine {
                 if let Some(candidates) = direct_map.get(&peer)
                     && !candidates.is_empty()
                 {
-                    let mut chosen: Option<(RoomId, bool, Option<i64>)> = None;
+                    let mut chosen = None;
                     for &rid in candidates {
-                        if let Some((cached, mgen)) = rt.store.get_room_with_gen(rid)? {
+                        if let Some((cached, fence)) = rt.store.get_room_with_archive_fence(rid)? {
                             if !cached.is_archived {
-                                chosen = Some((rid, false, Some(mgen)));
+                                chosen = Some((rid, false, Some(fence)));
                                 break;
                             }
                             if chosen.is_none() {
-                                chosen = Some((rid, true, Some(mgen)));
+                                chosen = Some((rid, true, Some(fence)));
                             }
                         }
                     }
                     // An uncached candidate may be archived on the server; `DELETE .../tags/m.lowpriority`
                     // is idempotent, so unarchive it best-effort on the server while keeping Sliding Sync
                     // as the sole authoritative writer of `rooms` (no unfenced SQLite write).
-                    let (room_id, needs_unarchive, expected_gen) =
+                    let (room_id, needs_unarchive, expected_fence) =
                         chosen.unwrap_or((candidates[0], true, None));
                     if needs_unarchive {
-                        self.unarchive_direct_room_best_effort(&rt, room_id, expected_gen)
+                        self.unarchive_direct_room_best_effort(&rt, room_id, expected_fence)
                             .await;
                         self.ensure_same_runtime(&rt).await?;
-                        if let Some(gen_before) = expected_gen
+                        if let Some((gen_before, _)) = expected_fence
                             && rt.store.room_membership_gen(room_id)? != Some(gen_before)
                         {
                             return Err(DomainError::Unavailable(
@@ -5839,15 +5841,15 @@ impl MessengerEngine {
         &self,
         rt: &Arc<ActiveRuntime>,
         room_id: RoomId,
-        expected_membership_gen: Option<i64>,
+        expected_archive_fence: Option<(i64, i64)>,
     ) {
         match rt.matrix.set_room_archived(room_id, false).await {
             Ok(()) => {
-                if let Some(expected_gen) = expected_membership_gen
+                if let Some(expected_fence) = expected_archive_fence
                     && self.ensure_same_runtime(rt).await.is_ok()
                     && rt
                         .store
-                        .set_room_archived_fenced(room_id, false, expected_gen)
+                        .set_room_archived_fenced(room_id, false, expected_fence)
                         .ok()
                         .flatten()
                         .is_some()
