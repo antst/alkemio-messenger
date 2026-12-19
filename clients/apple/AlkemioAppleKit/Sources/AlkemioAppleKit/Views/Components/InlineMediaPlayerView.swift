@@ -84,13 +84,40 @@ public enum AVPlayableFileResolver {
     }
 }
 
+/// Coordinates one-at-a-time media playback across inline audio, voice notes, and video players.
+@MainActor
+public final class MediaPlaybackCoordinator {
+    public static let shared = MediaPlaybackCoordinator()
+
+    private var activeId: UUID?
+    private var pauseActive: (() -> Void)?
+
+    private init() {}
+
+    public func activate(id: UUID, onPause: @escaping () -> Void) {
+        if let existing = activeId, existing != id {
+            pauseActive?()
+        }
+        activeId = id
+        pauseActive = onPause
+    }
+
+    public func deactivate(id: UUID) {
+        guard activeId == id else { return }
+        activeId = nil
+        pauseActive = nil
+    }
+}
+
 /// Inline `AVKit` video player card for `video/*` message attachments.
 public struct InlineVideoPlayerView: View {
     public let mxcUri: String
     public let filename: String?
     public let mimeType: String?
     public let store: MessengerStore
+    public let onOpenLightbox: (() -> Void)?
 
+    @State private var playbackId = UUID()
     @State private var player: AVPlayer?
     @State private var loadTask: Task<Void, Never>?
     @State private var loadGeneration: UInt64 = 0
@@ -103,78 +130,113 @@ public struct InlineVideoPlayerView: View {
         mxcUri: String,
         filename: String?,
         mimeType: String?,
-        store: MessengerStore
+        store: MessengerStore,
+        onOpenLightbox: (() -> Void)? = nil
     ) {
         self.mxcUri = mxcUri
         self.filename = filename
         self.mimeType = mimeType
         self.store = store
+        self.onOpenLightbox = onOpenLightbox
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let player {
-                VideoPlayer(player: player)
-                    .frame(width: 360, height: 210)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(Color.primary.opacity(0.10), lineWidth: 1)
-                    )
-            } else {
-                Button {
-                    startLoadAndPlay()
-                } label: {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.primary.opacity(0.08))
-                            .frame(width: 320, height: 180)
-                        VStack(spacing: 8) {
-                            if isLoading {
-                                let progress = store.activeDownloadProgress(mxcUri: mxcUri, thumbWidth: nil, thumbHeight: nil)
-                                if let fraction = progress?.fractionCompleted {
-                                    ProgressView(value: fraction)
-                                        .progressViewStyle(.linear)
-                                        .frame(width: 140)
-                                    Text("Downloading \(Int((fraction * 100).rounded()))%")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 5) {
+            ZStack(alignment: .topTrailing) {
+                if let player {
+                    VideoPlayer(player: player)
+                        .frame(width: 360, height: 210)
+                        .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                .stroke(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                } else {
+                    Button {
+                        startLoadAndPlay()
+                    } label: {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                .fill(ClarityTokens.Colors.surfaceRaised)
+                                .frame(width: 340, height: 192)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                        .stroke(ClarityTokens.Colors.separator, lineWidth: 1)
+                                )
+                            VStack(spacing: 10) {
+                                if isLoading {
+                                    let progress = store.activeDownloadProgress(mxcUri: mxcUri, thumbWidth: nil, thumbHeight: nil)
+                                    if let fraction = progress?.fractionCompleted {
+                                        ProgressView(value: fraction)
+                                            .progressViewStyle(.linear)
+                                            .frame(width: 140)
+                                        Text("Downloading \(Int((fraction * 100).rounded()))%")
+                                            .font(ClarityTokens.Typography.caption.font)
+                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                    } else {
+                                        ProgressView()
+                                            .controlSize(.regular)
+                                        Text("Loading video…")
+                                            .font(ClarityTokens.Typography.caption.font)
+                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                    }
+                                    Button(ClarityStrings.signinCancel) {
+                                        cancelLoading()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
                                 } else {
-                                    ProgressView()
-                                        .controlSize(.regular)
-                                    Text("Loading video…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    ZStack {
+                                        Circle()
+                                            .fill(loadFailed ? ClarityTokens.Colors.warning.opacity(0.18) : ClarityTokens.Colors.accent)
+                                            .frame(width: 48, height: 48)
+                                        if loadFailed {
+                                            Image(systemName: "exclamationmark.triangle.fill")
+                                                .font(.system(size: 20, weight: .semibold))
+                                                .foregroundStyle(ClarityTokens.Colors.warning)
+                                        } else {
+                                            ClarityIconView(.mediaPlay, size: 20, lineWidth: 2)
+                                                .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                                .offset(x: 1.5)
+                                        }
+                                    }
+                                    Text(loadFailed ? "Failed to load — Click to retry" : (filename ?? "Play Video"))
+                                        .font(ClarityTokens.Typography.rowTitle.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 14)
                                 }
-                                Button("Cancel") {
-                                    cancelLoading()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            } else {
-                                Image(systemName: loadFailed ? "exclamationmark.triangle.fill" : "play.circle.fill")
-                                    .font(.system(size: 40))
-                                    .foregroundStyle(loadFailed ? Color.orange : Color.accentColor)
-                                Text(loadFailed ? "Failed to load — Click to retry" : (filename ?? "Play Video"))
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 12)
                             }
                         }
                     }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+
+                if let onOpenLightbox {
+                    Button {
+                        player?.pause()
+                        MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
+                        onOpenLightbox()
+                    } label: {
+                        ClarityIconView(.mediaMaximize, size: 13, lineWidth: 1.8)
+                            .foregroundStyle(Color.white)
+                            .frame(width: 28, height: 28)
+                            .background(ClarityTokens.Colors.surfaceHud, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(8)
+                    .help("Open in lightbox")
+                }
             }
 
             if let filename, !filename.isEmpty, player != nil {
                 HStack(spacing: 6) {
                     Image(systemName: "film")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     Text(filename)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         .lineLimit(1)
                 }
             }
@@ -237,6 +299,9 @@ public struct InlineVideoPlayerView: View {
             )
             let newPlayer = AVPlayer(url: playable)
             player = newPlayer
+            MediaPlaybackCoordinator.shared.activate(id: playbackId) {
+                newPlayer.pause()
+            }
             newPlayer.play()
         }
     }
@@ -253,6 +318,7 @@ public struct InlineVideoPlayerView: View {
     }
 
     private func teardownPlayer() {
+        MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
@@ -263,7 +329,7 @@ public struct InlineVideoPlayerView: View {
     }
 }
 
-/// Inline Telegram-style audio / voice-note player with play/pause, scrubber, and duration.
+/// Inline audio / voice-note player with Clarity styling, one-at-a-time playback, scrubber, and 1×/1.5×/2× speed toggle.
 public struct InlineAudioPlayerView: View {
     public let mxcUri: String
     public let filename: String?
@@ -271,6 +337,7 @@ public struct InlineAudioPlayerView: View {
     public let isVoiceNote: Bool
     public let store: MessengerStore
 
+    @State private var playbackId = UUID()
     @State private var player: AVPlayer?
     @State private var loadTask: Task<Void, Never>?
     @State private var loadGeneration: UInt64 = 0
@@ -280,6 +347,7 @@ public struct InlineAudioPlayerView: View {
     @State private var isLoading: Bool = false
     @State private var loadFailed: Bool = false
     @State private var isPlaying: Bool = false
+    @State private var playbackRate: Float = 1.0
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
     @State private var isScrubbing: Bool = false
@@ -298,6 +366,25 @@ public struct InlineAudioPlayerView: View {
         self.store = store
     }
 
+    private var speedLabel: String {
+        if playbackRate == 1.5 { return "1.5×" }
+        if playbackRate >= 2.0 { return "2×" }
+        return "1×"
+    }
+
+    private func cyclePlaybackRate() {
+        if playbackRate < 1.25 {
+            playbackRate = 1.5
+        } else if playbackRate < 1.75 {
+            playbackRate = 2.0
+        } else {
+            playbackRate = 1.0
+        }
+        if isPlaying, let player {
+            player.rate = playbackRate
+        }
+    }
+
     public var body: some View {
         HStack(spacing: 10) {
             Button {
@@ -309,8 +396,8 @@ public struct InlineAudioPlayerView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 34, height: 34)
+                        .fill(ClarityTokens.Colors.accent)
+                        .frame(width: 36, height: 36)
                     if isLoading {
                         let progress = store.activeDownloadProgress(mxcUri: mxcUri, thumbWidth: nil, thumbHeight: nil)
                         if let fraction = progress?.fractionCompleted {
@@ -318,9 +405,8 @@ public struct InlineAudioPlayerView: View {
                                 .trim(from: 0, to: fraction)
                                 .stroke(Color.white, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                                 .rotationEffect(.degrees(-90))
-                                .frame(width: 26, height: 26)
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .bold))
+                                .frame(width: 28, height: 28)
+                            ClarityIconView(.actionClose, size: 10, lineWidth: 2.2)
                                 .foregroundStyle(.white)
                         } else {
                             ProgressView()
@@ -328,8 +414,7 @@ public struct InlineAudioPlayerView: View {
                                 .tint(.white)
                         }
                     } else {
-                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 13, weight: .semibold))
+                        ClarityIconView(isPlaying ? .mediaPause : .mediaPlay, size: 14, lineWidth: 2)
                             .foregroundStyle(.white)
                             .offset(x: isPlaying ? 0 : 1)
                     }
@@ -340,13 +425,32 @@ public struct InlineAudioPlayerView: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Image(systemName: isVoiceNote ? "waveform" : "music.note")
-                        .font(.caption2)
-                        .foregroundStyle(Color.accentColor)
-                    Text(loadFailed ? "Failed to load audio" : (filename ?? (isVoiceNote ? "Voice Note" : "Audio")))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(loadFailed ? .red : .primary)
+                    ClarityIconView(.composerAudio, size: 12, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                    Text(loadFailed ? "Failed to load audio" : (filename ?? (isVoiceNote ? ClarityStrings.mediaVoiceMessage : ClarityStrings.mediaAudioMessage)))
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(loadFailed ? ClarityTokens.Colors.danger : ClarityTokens.Colors.textPrimary)
                         .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        cyclePlaybackRate()
+                    } label: {
+                        Text(speedLabel)
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(playbackRate > 1.0 ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(playbackRate > 1.0 ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceCanvas)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(playbackRate > 1.0 ? ClarityTokens.Colors.accent.opacity(0.35) : ClarityTokens.Colors.separator, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Playback speed (\(speedLabel))")
                 }
 
                 Slider(
@@ -370,25 +474,29 @@ public struct InlineAudioPlayerView: View {
 
                 HStack {
                     Text(AVPlayableFileResolver.formatDuration(currentTime))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     Spacer()
                     if duration > 0 {
                         Text(AVPlayableFileResolver.formatDuration(duration))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     } else if let mimeType, !mimeType.isEmpty {
                         Text(UserFacingError.friendlyMimeLabel(mimeType: mimeType, isVoiceNote: isVoiceNote))
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     }
                 }
             }
-            .frame(width: 220)
+            .frame(width: 240)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(ClarityTokens.Colors.surfaceRaised, in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                .stroke(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
         .onAppear {
             isViewActive = true
         }
@@ -420,6 +528,7 @@ public struct InlineAudioPlayerView: View {
             if isPlaying {
                 player.pause()
                 isPlaying = false
+                MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
             } else {
                 Task { @MainActor in
                     if duration > 0 && currentTime >= duration - 0.05 {
@@ -427,7 +536,11 @@ public struct InlineAudioPlayerView: View {
                         currentTime = 0
                     }
                     guard self.player === player, self.isViewActive else { return }
-                    player.play()
+                    MediaPlaybackCoordinator.shared.activate(id: playbackId) {
+                        player.pause()
+                        self.isPlaying = false
+                    }
+                    player.playImmediately(atRate: playbackRate)
                     isPlaying = true
                 }
             }
@@ -512,15 +625,21 @@ public struct InlineAudioPlayerView: View {
                     guard self.player === newPlayer, self.loadGeneration == myGen else { return }
                     isPlaying = false
                     currentTime = duration
+                    MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
                 }
             }
             player = newPlayer
-            newPlayer.play()
+            MediaPlaybackCoordinator.shared.activate(id: playbackId) {
+                newPlayer.pause()
+                self.isPlaying = false
+            }
+            newPlayer.playImmediately(atRate: playbackRate)
             isPlaying = true
         }
     }
 
     private func teardownPlayer() {
+        MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil

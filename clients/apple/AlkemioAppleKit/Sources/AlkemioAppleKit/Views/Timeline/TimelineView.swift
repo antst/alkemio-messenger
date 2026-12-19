@@ -23,6 +23,22 @@ public struct TimelineView: View {
     @State private var selectedMentionIndex: Int = 0
     @State private var dismissedMentionQuery: String?
 
+    // Timeline-level overlay state (§3.5 Floating Hover Toolbar, §3.6 Pill-Anchored Reaction Popover)
+    @State private var overlayBridge = TimelineOverlayCoordinateBridge()
+    @State private var timelineViewportSize: CGSize = .zero
+    @State private var hoveredRow: (item: FfiTimelineItem, isOutgoing: Bool, rect: CGRect)?
+    @State private var hoverShowTask: Task<Void, Never>?
+    @State private var hoverHideTask: Task<Void, Never>?
+    @State private var isPointerInHoverToolbar: Bool = false
+    @State private var reactionPopoverTarget: (item: FfiTimelineItem, initialEmoji: String?, anchorRect: CGRect)?
+    @State private var reactionPopoverSenders: [FfiReactionSender] = []
+    @State private var reactionPopoverLoading: Bool = false
+    @State private var reactionPopoverError: String?
+    @State private var reactionPopoverFetchTask: Task<Void, Never>?
+    @State private var emojiPickerTarget: (item: FfiTimelineItem, anchorRect: CGRect)?
+
+    private static let timelineOverlayCoordinateSpace = "alkemioTimelineOverlay"
+
     /// Returns `true` only when a media item's body is a plain-text Matrix filename fallback
     /// with no HTML formatting and no user/room mentions (matching Rust `optional_caption` 1:1).
     public static func isRedundantAttachmentFilename(for item: FfiTimelineItem) -> Bool {
@@ -77,8 +93,23 @@ public struct TimelineView: View {
                     Divider()
                 }
 
-                ZStack {
+                ZStack(alignment: .topLeading) {
                     messageList(room: room)
+                        .background(
+                            ZStack {
+                                TimelineOverlayContainerProbe(bridge: overlayBridge)
+                                GeometryReader { geo in
+                                    Color.clear
+                                        .onAppear { timelineViewportSize = geo.size }
+                                        .onChange(of: geo.size) { _, newSize in
+                                            timelineViewportSize = newSize
+                                        }
+                                }
+                            }
+                            .allowsHitTesting(false)
+                        )
+
+                    timelineFloatingOverlays
 
                     if isDropTargeted {
                         RoundedRectangle(cornerRadius: 12)
@@ -92,6 +123,7 @@ public struct TimelineView: View {
                             .padding(12)
                     }
                 }
+                .coordinateSpace(name: Self.timelineOverlayCoordinateSpace)
                 .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                     handleDroppedFiles(providers, targetRoomId: room.id)
                 }
@@ -432,6 +464,17 @@ public struct TimelineView: View {
                         replyTarget: row.replyTarget,
                         replyTargetSenderName: row.replyTargetSenderName,
                         store: store,
+                        overlayCoordinateSpaceName: Self.timelineOverlayCoordinateSpace,
+                        overlayBridge: overlayBridge,
+                        onRowHoverChanged: { hovering, rect in
+                            handleRowHover(item: row.item, isOutgoing: row.isOutgoing, hovering: hovering, rect: rect)
+                        },
+                        onInspectReactions: { initialEmoji, anchorRect in
+                            openReactionPopover(for: row.item, initialEmoji: initialEmoji, anchorRect: anchorRect)
+                        },
+                        onOpenEmojiPicker: { anchorRect in
+                            openEmojiPicker(for: row.item, anchorRect: anchorRect)
+                        },
                         onRequestDelete: {
                             pendingDeleteTarget = (item: row.item, sessionEpoch: store.sessionEpoch)
                         }
@@ -442,17 +485,21 @@ public struct TimelineView: View {
         .onChange(of: store.selectedRoomId) { _, _ in
             pendingDeleteTarget = nil
             positionedRoomId = nil
+            dismissAllTimelineOverlays()
         }
         .onChange(of: store.roomSelectionEpoch) { _, _ in
             pendingDeleteTarget = nil
             positionedRoomId = nil
+            dismissAllTimelineOverlays()
         }
         .onChange(of: store.sessionEpoch) { _, _ in
             pendingDeleteTarget = nil
             positionedRoomId = nil
+            dismissAllTimelineOverlays()
         }
         .onDisappear {
             pendingDeleteTarget = nil
+            dismissAllTimelineOverlays()
         }
         .confirmationDialog(
             "Delete this message?",
@@ -946,6 +993,294 @@ struct StagedAttachmentChipView: View {
     }
 }
 
+private extension TimelineView {
+    // MARK: - Timeline Floating Overlays (§3.5 Floating Hover Toolbar & §3.6 Pill-Anchored Reaction Popover)
+
+    @ViewBuilder
+    var timelineFloatingOverlays: some View {
+        // 1. Non-colliding Floating Hover Toolbar above hovered row's top-right edge
+        if let hovered = hoveredRow,
+           !hovered.item.isRedacted,
+           reactionPopoverTarget == nil,
+           emojiPickerTarget == nil,
+           timelineViewportSize.width > 0,
+           timelineViewportSize.height > 0
+        {
+            let toolbarOrigin = ClarityAnchoredPlacement.hoverToolbarOrigin(
+                rowRect: hovered.rect,
+                containerSize: timelineViewportSize
+            )
+            FloatingHoverToolbarView(
+                item: hovered.item,
+                isOutgoing: hovered.isOutgoing,
+                onQuickReact: { emoji in
+                    RecentEmojiStore.shared.record(emoji)
+                    Task { await store.toggleReaction(on: hovered.item, emoji: emoji) }
+                },
+                onOpenEmojiPicker: {
+                    let anchor = CGRect(
+                        x: toolbarOrigin.x + ClarityTokens.Layout.hoverToolbarWidth * 0.5,
+                        y: toolbarOrigin.y,
+                        width: 28,
+                        height: ClarityTokens.Layout.hoverToolbarHeight
+                    )
+                    openEmojiPicker(for: hovered.item, anchorRect: anchor)
+                },
+                onReply: { store.beginReply(to: hovered.item) },
+                onOpenThread: { store.openThread(rootMessageId: hovered.item.id) },
+                onForward: { store.forwardMessageTarget = hovered.item },
+                onCopy: { copyPlainText(hovered.item.bodyPlain) },
+                onInspectReactions: {
+                    let anchor = CGRect(
+                        x: toolbarOrigin.x,
+                        y: toolbarOrigin.y,
+                        width: ClarityTokens.Layout.hoverToolbarWidth,
+                        height: ClarityTokens.Layout.hoverToolbarHeight
+                    )
+                    openReactionPopover(for: hovered.item, initialEmoji: nil, anchorRect: anchor)
+                },
+                onEdit: { store.beginEdit(item: hovered.item) },
+                onDelete: {
+                    pendingDeleteTarget = (item: hovered.item, sessionEpoch: store.sessionEpoch)
+                },
+                onHoverChanged: { hoveringToolbar in
+                    isPointerInHoverToolbar = hoveringToolbar
+                    if hoveringToolbar {
+                        hoverHideTask?.cancel()
+                        hoverHideTask = nil
+                    } else {
+                        scheduleHoverToolbarHide()
+                    }
+                }
+            )
+            .offset(x: toolbarOrigin.x, y: toolbarOrigin.y)
+            .zIndex(20)
+            .transition(.opacity)
+        }
+
+        // 2. Pill-Anchored Tabbed Reaction Popover (§3.6)
+        if let target = reactionPopoverTarget,
+           timelineViewportSize.width > 0,
+           timelineViewportSize.height > 0
+        {
+            let liveItem = store.timeline.first(where: { $0.id == target.item.id }) ?? target.item
+            let expectedRows: Int = {
+                if reactionPopoverLoading { return Int(ClarityTokens.Layout.reactionPopoverMinRows) }
+                if reactionPopoverError != nil { return Int(ClarityTokens.Layout.reactionPopoverMinRows) }
+                if let initial = target.initialEmoji {
+                    let count = reactionPopoverSenders.filter { $0.emojiKey == initial }.count
+                    return max(count, Int(liveItem.reactions.first(where: { $0.key == initial })?.count ?? 0))
+                }
+                let groupSum = liveItem.reactions.reduce(0) { $0 + Int($1.count) }
+                return max(reactionPopoverSenders.count, groupSum)
+            }()
+            let popoverSize = CGSize(
+                width: ClarityTokens.Layout.reactionPopoverWidth,
+                height: ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: expectedRows)
+            )
+            let origin = ClarityAnchoredPlacement.popoverOrigin(
+                anchor: target.anchorRect,
+                contentSize: popoverSize,
+                containerSize: timelineViewportSize
+            )
+
+            Color.clear
+                .contentShape(Rectangle())
+                .frame(width: timelineViewportSize.width, height: timelineViewportSize.height)
+                .onTapGesture {
+                    dismissReactionPopover()
+                }
+                .zIndex(30)
+
+            ReactionPopoverView(
+                reactions: liveItem.reactions,
+                senders: reactionPopoverSenders,
+                isLoading: reactionPopoverLoading,
+                loadError: reactionPopoverError,
+                currentActorId: store.myActorId,
+                store: store,
+                initialFilterEmoji: target.initialEmoji,
+                onRetry: {
+                    loadReactionPopoverSenders(for: liveItem, forceRefresh: true)
+                },
+                onSelectActor: { actorId in
+                    dismissReactionPopover()
+                    Task { await store.openActorProfile(actorId: actorId) }
+                }
+            )
+            .offset(x: origin.x, y: origin.y)
+            .zIndex(31)
+            .background(
+                Button("") { dismissReactionPopover() }
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+            )
+        }
+
+        // 3. Anchored Emoji Picker
+        if let pickerTarget = emojiPickerTarget,
+           timelineViewportSize.width > 0,
+           timelineViewportSize.height > 0
+        {
+            let pickerSize = CGSize(width: 300, height: 320)
+            let origin = ClarityAnchoredPlacement.popoverOrigin(
+                anchor: pickerTarget.anchorRect,
+                contentSize: pickerSize,
+                containerSize: timelineViewportSize
+            )
+
+            Color.clear
+                .contentShape(Rectangle())
+                .frame(width: timelineViewportSize.width, height: timelineViewportSize.height)
+                .onTapGesture {
+                    emojiPickerTarget = nil
+                }
+                .zIndex(35)
+
+            EmojiPickerView { emoji in
+                let targetItem = pickerTarget.item
+                emojiPickerTarget = nil
+                RecentEmojiStore.shared.record(emoji)
+                Task { await store.toggleReaction(on: targetItem, emoji: emoji) }
+            }
+            .background(
+                ClarityTokens.Colors.surfaceOverlay,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+            .offset(x: origin.x, y: origin.y)
+            .zIndex(36)
+            .background(
+                Button("") { emojiPickerTarget = nil }
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+            )
+        }
+    }
+
+    private func handleRowHover(item: FfiTimelineItem, isOutgoing: Bool, hovering: Bool, rect: CGRect) {
+        if hovering {
+            hoverHideTask?.cancel()
+            hoverHideTask = nil
+            if hoveredRow?.item.id == item.id {
+                hoveredRow = (item: item, isOutgoing: isOutgoing, rect: rect)
+                return
+            }
+            hoverShowTask?.cancel()
+            hoverShowTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(ClarityTokens.Motion.hoverToolbarShowMs))
+                guard !Task.isCancelled else { return }
+                withAnimation(ClarityTokens.Motion.fast) {
+                    hoveredRow = (item: item, isOutgoing: isOutgoing, rect: rect)
+                }
+            }
+        } else {
+            hoverShowTask?.cancel()
+            hoverShowTask = nil
+            if hoveredRow?.item.id == item.id {
+                scheduleHoverToolbarHide()
+            }
+        }
+    }
+
+    private func scheduleHoverToolbarHide() {
+        hoverHideTask?.cancel()
+        hoverHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(ClarityTokens.Motion.hoverToolbarExitGraceMs))
+            guard !Task.isCancelled, !isPointerInHoverToolbar else { return }
+            withAnimation(ClarityTokens.Motion.fast) {
+                hoveredRow = nil
+            }
+        }
+    }
+
+    private func openReactionPopover(for item: FfiTimelineItem, initialEmoji: String?, anchorRect: CGRect) {
+        emojiPickerTarget = nil
+        hoveredRow = nil
+        let safeAnchor = anchorRect.isEmpty
+            ? CGRect(x: timelineViewportSize.width * 0.5, y: timelineViewportSize.height * 0.5, width: 40, height: 26)
+            : anchorRect
+        reactionPopoverTarget = (item: item, initialEmoji: initialEmoji, anchorRect: safeAnchor)
+        loadReactionPopoverSenders(for: item, forceRefresh: false)
+    }
+
+    private func loadReactionPopoverSenders(for item: FfiTimelineItem, forceRefresh: Bool) {
+        reactionPopoverFetchTask?.cancel()
+        reactionPopoverLoading = true
+        reactionPopoverError = nil
+        let roomId = item.roomId
+        let eventId = item.id
+        let capturedSession = store.sessionEpoch
+        reactionPopoverFetchTask = Task { @MainActor in
+            do {
+                let loaded = try await store.fetchMessageReactions(
+                    roomId: roomId,
+                    targetEventId: eventId,
+                    forceRefresh: forceRefresh
+                )
+                guard !Task.isCancelled,
+                      store.sessionEpoch == capturedSession,
+                      reactionPopoverTarget?.item.id == eventId
+                else { return }
+                reactionPopoverSenders = loaded
+                reactionPopoverLoading = false
+                reactionPopoverError = nil
+            } catch {
+                guard !Task.isCancelled,
+                      store.sessionEpoch == capturedSession,
+                      reactionPopoverTarget?.item.id == eventId
+                else { return }
+                reactionPopoverLoading = false
+                reactionPopoverError = UserFacingError.message(for: error)
+            }
+        }
+    }
+
+    private func dismissReactionPopover() {
+        reactionPopoverFetchTask?.cancel()
+        reactionPopoverFetchTask = nil
+        reactionPopoverTarget = nil
+        reactionPopoverLoading = false
+        reactionPopoverError = nil
+    }
+
+    private func openEmojiPicker(for item: FfiTimelineItem, anchorRect: CGRect) {
+        dismissReactionPopover()
+        hoveredRow = nil
+        let safeAnchor = anchorRect.isEmpty
+            ? CGRect(x: timelineViewportSize.width * 0.5, y: timelineViewportSize.height * 0.5, width: 32, height: 26)
+            : anchorRect
+        emojiPickerTarget = (item: item, anchorRect: safeAnchor)
+    }
+
+    private func dismissAllTimelineOverlays() {
+        hoverShowTask?.cancel()
+        hoverShowTask = nil
+        hoverHideTask?.cancel()
+        hoverHideTask = nil
+        isPointerInHoverToolbar = false
+        hoveredRow = nil
+        emojiPickerTarget = nil
+        dismissReactionPopover()
+    }
+
+    private func copyPlainText(_ text: String) {
+        guard !text.isEmpty else { return }
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
+    }
+}
+
 /// Telegram-style message row with avatar grouping, reply preview, media rendering + lightbox,
 /// hover quick-reactions + full Unicode emoji picker, thread launcher, and send-state feedback.
 struct MessageRowView: View {
@@ -959,15 +1294,25 @@ struct MessageRowView: View {
     let replyTarget: FfiTimelineItem?
     let replyTargetSenderName: String?
     let store: MessengerStore
+    let overlayCoordinateSpaceName: String
+    let overlayBridge: TimelineOverlayCoordinateBridge?
+    let onRowHoverChanged: (Bool, CGRect) -> Void
+    let onInspectReactions: (String?, CGRect) -> Void
+    let onOpenEmojiPicker: (CGRect) -> Void
     let onRequestDelete: () -> Void
 
     @State private var isHovered: Bool = false
-    @State private var showReactionPicker: Bool = false
-    @State private var showReactionSenders: Bool = false
-    @State private var reactionSenders: [FfiReactionSender] = []
-    @State private var isLoadingReactionSenders: Bool = false
+    @State private var rowAnchorBox = TimelineRectAnchorBox()
+    @State private var fallbackRowRect: CGRect = .zero
 
     private let quickEmojis = EmojiCatalog.defaultQuickEmojis
+
+    private var resolvedRowRect: CGRect {
+        if let bridge = overlayBridge, let view = rowAnchorBox.view, let r = bridge.rectInOverlay(for: view) {
+            return r
+        }
+        return fallbackRowRect
+    }
 
     private var mentionsCurrentUser: Bool {
         if item.mentionsRoom { return true }
@@ -1118,63 +1463,26 @@ struct MessageRowView: View {
                     }
                 }
 
-                // Reactions & Thread Summary footer
+                // Reactions & Thread Summary footer (§3.6 — pill-anchored popover, no separate person.2 button)
                 if !item.reactions.isEmpty || item.threadReplyCount > 0 {
-                    HStack(spacing: 6) {
-                        ForEach(item.reactions, id: \.key) { reaction in
-                            Button {
-                                Task { await store.toggleReaction(on: item, emoji: reaction.key) }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Text(reaction.key)
-                                    Text("\(reaction.count)")
-                                        .font(.caption2.weight(.semibold))
+                    VStack(alignment: .leading, spacing: 5) {
+                        if !item.reactions.isEmpty {
+                            ReactionPillsBarView(
+                                item: item,
+                                isRowHovered: isHovered,
+                                coordinateSpaceName: overlayCoordinateSpaceName,
+                                overlayBridge: overlayBridge,
+                                store: store,
+                                onToggleReaction: { emoji in
+                                    Task { await store.toggleReaction(on: item, emoji: emoji) }
+                                },
+                                onInspectReactions: { emoji, pillRect in
+                                    onInspectReactions(emoji, pillRect)
+                                },
+                                onOpenEmojiPicker: { pillRect in
+                                    onOpenEmojiPicker(pillRect)
                                 }
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(
-                                    reaction.reactedByMe
-                                        ? Color.accentColor.opacity(0.22)
-                                        : Color.primary.opacity(0.06),
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().stroke(
-                                        reaction.reactedByMe ? Color.accentColor : Color.clear,
-                                        lineWidth: 1
-                                    )
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .help(reactionTooltip(reaction))
-                        }
-
-                        if !item.reactions.isEmpty && !item.isRedacted {
-                            Button {
-                                showReactionPicker = true
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 5)
-                                    .background(Color.primary.opacity(0.06), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Add reaction")
-
-                            Button {
-                                openReactionSenders()
-                            } label: {
-                                Image(systemName: "person.2")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 5)
-                                    .background(Color.primary.opacity(0.06), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .help("See who reacted")
+                            )
                         }
 
                         if item.threadReplyCount > 0 {
@@ -1182,21 +1490,19 @@ struct MessageRowView: View {
                                 store.openThread(rootMessageId: item.id)
                             } label: {
                                 HStack(spacing: 4) {
-                                    Image(systemName: "bubble.left.and.bubble.right")
-                                        .font(.caption2)
+                                    ClarityIconView(.messageThread, size: 12, lineWidth: 1.75)
                                     Text(
                                         item.threadReplyCount == 1
                                             ? "1 reply"
                                             : "\(item.threadReplyCount) replies"
                                     )
-                                    .font(.caption.weight(.medium))
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 9))
+                                    .font(ClarityTokens.Typography.caption.font)
+                                    ClarityIconView(.actionChevronRight, size: 10, lineWidth: 1.8)
                                 }
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(ClarityTokens.Colors.accent)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(Color.accentColor.opacity(0.10), in: Capsule())
+                                .background(ClarityTokens.Colors.surfaceSelected, in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -1210,69 +1516,43 @@ struct MessageRowView: View {
         .padding(.vertical, showSenderHeader ? 4 : 1)
         .padding(.horizontal, 4)
         .background(
-            isHighlighted
-                ? Color.accentColor.opacity(0.14)
-                : (mentionsCurrentUser
-                    ? Color.accentColor.opacity(0.08)
-                    : (isHovered ? Color.primary.opacity(0.03) : Color.clear)),
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
-        .background(alignment: .topTrailing) {
-            // Mount popover anchors lazily on hover (and keep mounted while either popover is
-            // open) so room switches never instantiate 100+ hidden popover hosts up front while
-            // still preventing AppKit NSPopover detachment on hover exit.
-            if isHovered || showReactionPicker || showReactionSenders {
-                HStack(spacing: 4) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        isHighlighted
+                            ? ClarityTokens.Colors.surfaceSelected
+                            : (mentionsCurrentUser
+                                ? ClarityTokens.Colors.surfaceSelected.opacity(0.6)
+                                : (isHovered ? ClarityTokens.Colors.surfaceHover : Color.clear))
+                    )
+                TimelineRectAnchorProbe(box: rowAnchorBox)
+                    .allowsHitTesting(false)
+                GeometryReader { geo in
                     Color.clear
-                        .frame(width: 24, height: 22)
-                        .popover(isPresented: $showReactionPicker, arrowEdge: .bottom) {
-                            EmojiPickerView { emoji in
-                                showReactionPicker = false
-                                Task { await store.toggleReaction(on: item, emoji: emoji) }
-                            }
-                        }
-                    Color.clear
-                        .frame(width: 24, height: 22)
-                        .popover(isPresented: $showReactionSenders, arrowEdge: .bottom) {
-                            reactionSendersPopover
+                        .onAppear { fallbackRowRect = geo.frame(in: .named(overlayCoordinateSpaceName)) }
+                        .onChange(of: geo.frame(in: .named(overlayCoordinateSpaceName))) { _, newRect in
+                            fallbackRowRect = newRect
                         }
                 }
-                .offset(x: -56, y: -12)
                 .allowsHitTesting(false)
             }
-        }
-        .overlay(alignment: .topTrailing) {
-            if !item.isRedacted && (isHovered || showReactionPicker) {
-                hoverActionBar
-                    .offset(x: -4, y: -12)
+        )
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                onRowHoverChanged(false, .zero)
             }
         }
-        .onDisappear {
-            showReactionPicker = false
-            showReactionSenders = false
-            isHovered = false
-        }
         .onChange(of: store.selectedRoomId) { _, _ in
-            showReactionPicker = false
-            showReactionSenders = false
             isHovered = false
         }
         .onChange(of: item.id) { _, _ in
-            showReactionPicker = false
-            showReactionSenders = false
-            reactionSenders = []
-            isLoadingReactionSenders = false
             isHovered = false
-        }
-        .onChange(of: item.isRedacted) { _, redacted in
-            if redacted {
-                showReactionPicker = false
-                showReactionSenders = false
-            }
         }
         .contentShape(Rectangle())
         .onHover { hovering in
             isHovered = hovering
+            onRowHoverChanged(hovering, resolvedRowRect)
         }
         .onTapGesture(count: 2) {
             if !item.isRedacted {
@@ -1293,8 +1573,8 @@ struct MessageRowView: View {
                         RecentEmojiStore.shared.record(emoji)
                         Task { await store.toggleReaction(on: item, emoji: emoji) }
                     },
-                    onMoreEmojis: { showReactionPicker = true },
-                    onWhoReacted: { openReactionSenders() },
+                    onMoreEmojis: { onOpenEmojiPicker(resolvedRowRect) },
+                    onWhoReacted: { onInspectReactions(nil, resolvedRowRect) },
                     onReply: { store.beginReply(to: item) },
                     onQuoteReply: { snippet in store.beginQuotedReply(to: item, quote: snippet) },
                     onForward: { store.forwardMessageTarget = item },
@@ -1366,7 +1646,12 @@ struct MessageRowView: View {
                     }
                     Divider()
                     Button("More Emojis…") {
-                        showReactionPicker = true
+                        onOpenEmojiPicker(resolvedRowRect)
+                    }
+                }
+                if !item.reactions.isEmpty {
+                    Button(ClarityStrings.timelineViewReactions) {
+                        onInspectReactions(nil, resolvedRowRect)
                     }
                 }
                 Button("Reply") {
@@ -1394,163 +1679,23 @@ struct MessageRowView: View {
         #endif
     }
 
-    private var hoverActionBar: some View {
-        HStack(spacing: 2) {
-            ForEach(quickEmojis, id: \.self) { emoji in
-                Button {
-                    RecentEmojiStore.shared.record(emoji)
-                    Task { await store.toggleReaction(on: item, emoji: emoji) }
-                } label: {
-                    Text(emoji)
-                        .font(.system(size: 13))
-                        .frame(width: 24, height: 22)
-                }
-                .buttonStyle(.plain)
-            }
-
-            Button {
-                showReactionPicker.toggle()
-            } label: {
-                Image(systemName: "face.smiling")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 22)
-            }
-            .buttonStyle(.plain)
-            .help("More reactions")
-
-            Divider()
-                .frame(height: 14)
-                .padding(.horizontal, 2)
-
-            Button {
-                store.beginReply(to: item)
-            } label: {
-                Image(systemName: "arrowshape.turn.up.left")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 22)
-            }
-            .buttonStyle(.plain)
-            .help("Reply")
-
-            if item.sendState == .sent {
-                Button {
-                    store.forwardMessageTarget = item
-                } label: {
-                    Image(systemName: "arrowshape.turn.up.right")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 22)
-                }
-                .buttonStyle(.plain)
-                .help("Forward…")
-            }
-
-            Button {
-                store.openThread(rootMessageId: item.id)
-            } label: {
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 22)
-            }
-            .buttonStyle(.plain)
-            .help("Reply in thread")
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 1))
-        .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
-    }
-
-    private func openReactionSenders() {
-        showReactionSenders = true
-        isLoadingReactionSenders = true
-        let roomId = item.roomId
-        let eventId = item.id
-        Task {
-            let loaded = await store.loadMessageReactions(roomId: roomId, targetEventId: eventId)
-            guard self.item.id == eventId,
-                  self.item.roomId == roomId,
-                  self.showReactionSenders
-            else { return }
-            reactionSenders = loaded
-            isLoadingReactionSenders = false
-        }
-    }
-
-    @ViewBuilder
-    private var reactionSendersPopover: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Reactions")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            if isLoadingReactionSenders {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 10)
-            } else if reactionSenders.isEmpty {
-                Text("No reactions yet")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 6)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(reactionSenders, id: \.eventId) { sender in
-                            Button {
-                                showReactionSenders = false
-                                Task { await store.openActorProfile(actorId: sender.actorId) }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    AvatarView(
-                                        monogram: sender.avatarMonogram,
-                                        colorIndex: sender.avatarColorIndex,
-                                        avatarMxc: sender.avatarMxc,
-                                        size: 24,
-                                        store: store
-                                    )
-                                    Text(
-                                        sender.displayName
-                                            ?? store.displayName(for: sender.actorId, fallback: nil)
-                                    )
-                                    .font(.subheadline)
-                                    .lineLimit(1)
-                                    Spacer(minLength: 8)
-                                    Text(sender.emojiKey)
-                                        .font(.system(size: 15))
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .frame(maxHeight: 220)
-            }
-        }
-        .padding(12)
-        .frame(width: 240)
-    }
-
-    private func reactionTooltip(_ reaction: FfiReactionGroup) -> String {
-        let countLabel = reaction.count == 1 ? "1 reaction" : "\(reaction.count) reactions"
-        let actionHint = reaction.reactedByMe ? "Click to remove your reaction" : "Click to react"
-        return "\(reaction.key) · \(countLabel) — \(actionHint)"
-    }
-
     @ViewBuilder
     private var mediaAttachmentView: some View {
         if let mxcUri = item.mediaMxcUri {
             let mime = (item.mediaMimeType ?? "").lowercased()
             if mime.hasPrefix("image/") {
                 Button {
-                    store.lightboxMedia = LightboxMediaItem(
+                    store.lightboxMedia = LightboxMediaItem.from(item: item) ?? LightboxMediaItem(
                         mxcUri: mxcUri,
-                        filename: item.mediaFilename
+                        filename: item.mediaFilename,
+                        mimeType: item.mediaMimeType,
+                        isVideo: false,
+                        messageId: item.id,
+                        senderName: senderDisplayName,
+                        senderAvatarMxc: senderAvatarMxc,
+                        senderAvatarMonogram: item.senderAvatarMonogram,
+                        senderAvatarColorIndex: item.senderAvatarColorIndex,
+                        timestampMs: item.timestampMs
                     )
                 } label: {
                     CachedMediaImageView(mxcUri: mxcUri, store: store)
@@ -1562,7 +1707,21 @@ struct MessageRowView: View {
                     mxcUri: mxcUri,
                     filename: item.mediaFilename,
                     mimeType: item.mediaMimeType,
-                    store: store
+                    store: store,
+                    onOpenLightbox: {
+                        store.lightboxMedia = LightboxMediaItem.from(item: item) ?? LightboxMediaItem(
+                            mxcUri: mxcUri,
+                            filename: item.mediaFilename,
+                            mimeType: item.mediaMimeType,
+                            isVideo: true,
+                            messageId: item.id,
+                            senderName: senderDisplayName,
+                            senderAvatarMxc: senderAvatarMxc,
+                            senderAvatarMonogram: item.senderAvatarMonogram,
+                            senderAvatarColorIndex: item.senderAvatarColorIndex,
+                            timestampMs: item.timestampMs
+                        )
+                    }
                 )
             } else if item.isVoiceNote || mime.hasPrefix("audio/") {
                 InlineAudioPlayerView(

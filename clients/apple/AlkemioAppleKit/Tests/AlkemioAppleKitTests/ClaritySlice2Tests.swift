@@ -1,0 +1,156 @@
+import AlkemioFFI
+import XCTest
+@testable import AlkemioAppleKit
+
+@MainActor
+final class ClaritySlice2Tests: XCTestCase {
+    func testReactionPopoverHeightClampsBetweenMin3AndMax8Rows() {
+        let minExpected = ClarityTokens.Layout.reactionPopoverTabHeight + 1 + 12 + 3 * ClarityTokens.Layout.reactionPopoverRowHeight
+        let midExpected = ClarityTokens.Layout.reactionPopoverTabHeight + 1 + 12 + 6 * ClarityTokens.Layout.reactionPopoverRowHeight
+        let maxExpected = ClarityTokens.Layout.reactionPopoverTabHeight + 1 + 12 + 8 * ClarityTokens.Layout.reactionPopoverRowHeight
+
+        XCTAssertEqual(ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: 0), minExpected)
+        XCTAssertEqual(ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: 1), minExpected)
+        XCTAssertEqual(ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: 3), minExpected)
+        XCTAssertEqual(ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: 6), midExpected)
+        XCTAssertEqual(ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: 8), maxExpected)
+        XCTAssertEqual(ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: 25), maxExpected)
+    }
+
+    func testPopoverOriginAnchorsAboveBottomMessagePillWithoutClipping() {
+        let container = CGSize(width: 900, height: 700)
+        let popoverSize = CGSize(
+            width: ClarityTokens.Layout.reactionPopoverWidth,
+            height: ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: 6)
+        )
+        // Pill near bottom-left of timeline (the old broken case that squeezed to 1.2 rows)
+        let bottomPill = CGRect(x: 64, y: 650, width: 48, height: 26)
+        let origin = ClarityAnchoredPlacement.popoverOrigin(
+            anchor: bottomPill,
+            contentSize: popoverSize,
+            containerSize: container,
+            margin: 8,
+            gap: 6
+        )
+
+        // Must open ABOVE the pill, fully inside viewport with >= 8pt margin
+        XCTAssertLessThanOrEqual(origin.y + popoverSize.height, bottomPill.minY - 6 + 0.5)
+        XCTAssertGreaterThanOrEqual(origin.y, 8)
+        XCTAssertGreaterThanOrEqual(origin.x, 8)
+        XCTAssertLessThanOrEqual(origin.x + popoverSize.width, container.width - 8)
+    }
+
+    func testPopoverOriginFlipsBelowWhenNearTopAndClampsRightEdge() {
+        let container = CGSize(width: 900, height: 700)
+        let popoverSize = CGSize(width: 300, height: 260)
+        let topRightPill = CGRect(x: 820, y: 30, width: 52, height: 26)
+
+        let origin = ClarityAnchoredPlacement.popoverOrigin(
+            anchor: topRightPill,
+            contentSize: popoverSize,
+            containerSize: container,
+            margin: 8,
+            gap: 6
+        )
+
+        // Not enough room above -> flips below the pill
+        XCTAssertEqual(origin.y, topRightPill.maxY + 6, accuracy: 0.5)
+        // Clamped >= 8pt from right edge
+        XCTAssertEqual(origin.x, container.width - popoverSize.width - 8, accuracy: 0.5)
+    }
+
+    func testHoverToolbarOriginFloatsAboveTopRightWithoutOverlappingShortMessage() {
+        let container = CGSize(width: 900, height: 700)
+        let toolbarSize = CGSize(
+            width: ClarityTokens.Layout.hoverToolbarWidth,
+            height: ClarityTokens.Layout.hoverToolbarHeight
+        )
+        let midRow = CGRect(x: 16, y: 240, width: 868, height: 48)
+        let origin = ClarityAnchoredPlacement.hoverToolbarOrigin(
+            rowRect: midRow,
+            toolbarSize: toolbarSize,
+            containerSize: container
+        )
+
+        // Positioned above the top-right edge of the row
+        XCTAssertLessThan(origin.y, midRow.minY)
+        XCTAssertGreaterThanOrEqual(origin.x, 8)
+        XCTAssertLessThanOrEqual(origin.x + toolbarSize.width, container.width - 8)
+
+        // Near the very top of the viewport -> flips cleanly below the row
+        let topRow = CGRect(x: 16, y: 10, width: 868, height: 44)
+        let topOrigin = ClarityAnchoredPlacement.hoverToolbarOrigin(
+            rowRect: topRow,
+            toolbarSize: toolbarSize,
+            containerSize: container
+        )
+        XCTAssertGreaterThanOrEqual(topOrigin.y, topRow.maxY)
+        XCTAssertLessThanOrEqual(topOrigin.y + toolbarSize.height, container.height - 8)
+    }
+
+    func testReactionTooltipFormatting() {
+        XCTAssertEqual(
+            ClarityAnchoredPlacement.reactionTooltipText(previewSenders: [], totalCount: 1),
+            "1 reaction"
+        )
+        XCTAssertEqual(
+            ClarityAnchoredPlacement.reactionTooltipText(previewSenders: [], totalCount: 4),
+            "4 reactions"
+        )
+        XCTAssertEqual(
+            ClarityAnchoredPlacement.reactionTooltipText(previewSenders: ["Alice"], totalCount: 1),
+            "Alice"
+        )
+        XCTAssertEqual(
+            ClarityAnchoredPlacement.reactionTooltipText(previewSenders: ["Alice", "Bob"], totalCount: 2),
+            "Alice and Bob"
+        )
+        XCTAssertEqual(
+            ClarityAnchoredPlacement.reactionTooltipText(previewSenders: ["Alice", "Bob", "Carol"], totalCount: 3),
+            "Alice, Bob and Carol"
+        )
+        XCTAssertEqual(
+            ClarityAnchoredPlacement.reactionTooltipText(previewSenders: ["Alice", "Bob", "Carol"], totalCount: 6),
+            "Alice, Bob and 4 others"
+        )
+    }
+
+    func testFitToWindowScaleFitsLargeImagesAndNeverUpscalesSmallImages() {
+        let viewport = CGSize(width: 1200, height: 800)
+
+        // Large 2400x1600 landscape image -> fits cleanly inside viewport with padding
+        let largeScale = ClarityAnchoredPlacement.fitToWindowScale(
+            imageSize: CGSize(width: 2400, height: 1600),
+            viewportSize: viewport,
+            padding: 48
+        )
+        XCTAssertLessThan(largeScale, 1.0)
+        XCTAssertLessThanOrEqual(2400 * largeScale, viewport.width - 96 + 0.5)
+        XCTAssertLessThanOrEqual(1600 * largeScale, viewport.height - 96 + 0.5)
+
+        // Small 200x150 image -> NEVER upscaled past 1.0 (100%)
+        let smallScale = ClarityAnchoredPlacement.fitToWindowScale(
+            imageSize: CGSize(width: 200, height: 150),
+            viewportSize: viewport,
+            padding: 48
+        )
+        XCTAssertEqual(smallScale, 1.0, accuracy: 0.0001)
+    }
+
+    func testMediaPlaybackCoordinatorPausesPreviousPlayer() {
+        let coordinator = MediaPlaybackCoordinator.shared
+        let idA = UUID()
+        let idB = UUID()
+        var pausedA = false
+        var pausedB = false
+
+        coordinator.activate(id: idA) { pausedA = true }
+        XCTAssertFalse(pausedA)
+
+        coordinator.activate(id: idB) { pausedB = true }
+        XCTAssertTrue(pausedA, "Activating player B must pause player A")
+        XCTAssertFalse(pausedB)
+
+        coordinator.deactivate(id: idB)
+    }
+}

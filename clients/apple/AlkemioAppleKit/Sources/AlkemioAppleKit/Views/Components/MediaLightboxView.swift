@@ -1,3 +1,6 @@
+import AVFoundation
+import AVKit
+import AlkemioFFI
 import Foundation
 import SwiftUI
 #if os(macOS)
@@ -6,179 +9,697 @@ import AppKit
 import UIKit
 #endif
 
-/// Full-screen / modal lightbox payload for inspecting images in full resolution.
+/// Full-window lightbox payload for inspecting images and videos in the active room.
 public struct LightboxMediaItem: Identifiable, Equatable, Sendable {
     public let id: String
     public let mxcUri: String
     public let filename: String
+    public let mimeType: String?
+    public let isVideo: Bool
+    public let messageId: String?
+    public let senderName: String?
+    public let senderAvatarMxc: String?
+    public let senderAvatarMonogram: String
+    public let senderAvatarColorIndex: UInt8
+    public let timestampMs: Int64?
 
-    public init(mxcUri: String, filename: String?) {
-        self.id = mxcUri
+    public init(
+        mxcUri: String,
+        filename: String?,
+        mimeType: String? = nil,
+        isVideo: Bool = false,
+        messageId: String? = nil,
+        senderName: String? = nil,
+        senderAvatarMxc: String? = nil,
+        senderAvatarMonogram: String = "",
+        senderAvatarColorIndex: UInt8 = 0,
+        timestampMs: Int64? = nil
+    ) {
+        self.id = messageId.map { "\($0):\(mxcUri)" } ?? mxcUri
         self.mxcUri = mxcUri
-        self.filename = (filename?.isEmpty == false ? filename! : "image.png")
+        let defaultName = isVideo ? "video.mp4" : "image.png"
+        self.filename = (filename?.isEmpty == false ? filename! : defaultName)
+        self.mimeType = mimeType
+        self.isVideo = isVideo || (mimeType?.lowercased().hasPrefix("video/") == true)
+        self.messageId = messageId
+        self.senderName = senderName
+        self.senderAvatarMxc = senderAvatarMxc
+        self.senderAvatarMonogram = senderAvatarMonogram
+        self.senderAvatarColorIndex = senderAvatarColorIndex
+        self.timestampMs = timestampMs
+    }
+
+    public static func from(item: FfiTimelineItem) -> LightboxMediaItem? {
+        guard !item.isRedacted, let mxc = item.mediaMxcUri, !mxc.isEmpty else { return nil }
+        let mime = item.mediaMimeType?.lowercased() ?? ""
+        let isImage = mime.hasPrefix("image/")
+        let isVideo = mime.hasPrefix("video/")
+        guard isImage || isVideo else { return nil }
+        return LightboxMediaItem(
+            mxcUri: mxc,
+            filename: item.mediaFilename,
+            mimeType: item.mediaMimeType,
+            isVideo: isVideo,
+            messageId: item.id,
+            senderName: item.senderName ?? item.senderId,
+            senderAvatarMxc: item.senderAvatarMxc,
+            senderAvatarMonogram: item.senderAvatarMonogram,
+            senderAvatarColorIndex: item.senderAvatarColorIndex,
+            timestampMs: item.timestampMs
+        )
     }
 }
 
-/// Telegram-style full-resolution image viewer with zoom, Copy Image, and Save As.
+/// Full-window fit-to-window media lightbox for images and videos (§3.7).
 public struct MediaLightboxView: View {
-    let media: LightboxMediaItem
-    let store: MessengerStore
-    let onDismiss: () -> Void
+    public let initialMedia: LightboxMediaItem
+    public let store: MessengerStore
+    public let galleryOverride: [LightboxMediaItem]?
+    public let previewImageOverride: Image?
+    public let previewImageSizeOverride: CGSize?
+    public let onDismiss: () -> Void
 
+    @State private var currentItem: LightboxMediaItem
     @State private var localURL: URL?
-    @State private var zoomScale: CGFloat = 1.0
+    @State private var loadedImage: Image?
+    @State private var loadedImageSize: CGSize = .zero
+    @State private var videoPlayer: AVPlayer?
+    @State private var videoPlaybackId = UUID()
+
+    /// `nil` means Fit-to-Window; non-nil is an explicit zoom scale (`1.0` = 100%, up to `8.0` = 800%).
+    @State private var explicitZoomScale: CGFloat? = nil
+    @State private var pinchScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var dragStartOffset: CGSize = .zero
+
+    @State private var hudVisible: Bool = true
+    @State private var hudHideTask: Task<Void, Never>?
+    @State private var isHoveringHud: Bool = false
+    @State private var isHoveringLeftEdge: Bool = false
+    @State private var isHoveringRightEdge: Bool = false
     @State private var copied: Bool = false
     @State private var saveError: String?
 
     public init(
         media: LightboxMediaItem,
         store: MessengerStore,
+        galleryOverride: [LightboxMediaItem]? = nil,
+        previewImageOverride: Image? = nil,
+        previewImageSizeOverride: CGSize? = nil,
         onDismiss: @escaping () -> Void
     ) {
-        self.media = media
+        self.initialMedia = media
         self.store = store
+        self.galleryOverride = galleryOverride
+        self.previewImageOverride = previewImageOverride
+        self.previewImageSizeOverride = previewImageSizeOverride
         self.onDismiss = onDismiss
+        _currentItem = State(initialValue: media)
+        _loadedImage = State(initialValue: previewImageOverride)
+        _loadedImageSize = State(initialValue: previewImageSizeOverride ?? .zero)
+    }
+
+    private var galleryItems: [LightboxMediaItem] {
+        if let galleryOverride, !galleryOverride.isEmpty {
+            return galleryOverride
+        }
+        let fromTimeline = store.timeline.compactMap(LightboxMediaItem.from(item:))
+        if fromTimeline.contains(where: { $0.id == currentItem.id || $0.mxcUri == currentItem.mxcUri }) {
+            return fromTimeline
+        }
+        return [currentItem]
+    }
+
+    private var currentIndex: Int? {
+        galleryItems.firstIndex(where: { $0.id == currentItem.id })
+            ?? galleryItems.firstIndex(where: { $0.mxcUri == currentItem.mxcUri })
+    }
+
+    private var canGoPrevious: Bool {
+        guard let idx = currentIndex else { return false }
+        return idx > 0
+    }
+
+    private var canGoNext: Bool {
+        guard let idx = currentIndex else { return false }
+        return idx + 1 < galleryItems.count
+    }
+
+    private func navigate(delta: Int) {
+        guard let idx = currentIndex else { return }
+        let nextIdx = idx + delta
+        guard galleryItems.indices.contains(nextIdx) else { return }
+        teardownVideoPlayer()
+        resetTransform()
+        currentItem = galleryItems[nextIdx]
+        revealHudTemporarily()
+    }
+
+    private func resetTransform() {
+        explicitZoomScale = nil
+        pinchScale = 1.0
+        panOffset = .zero
+        dragStartOffset = .zero
+    }
+
+    private func effectiveScale(fitScale: CGFloat) -> CGFloat {
+        let base = explicitZoomScale ?? fitScale
+        return min(max(base * pinchScale, min(fitScale, 0.25)), 8.0)
+    }
+
+    private func revealHudTemporarily() {
+        hudVisible = true
+        hudHideTask?.cancel()
+        guard !isHoveringHud else { return }
+        hudHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled, !isHoveringHud else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                hudVisible = false
+            }
+        }
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            // Top toolbar
-            HStack(spacing: 12) {
-                Text(media.filename)
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                HStack(spacing: 4) {
-                    Button {
-                        zoomScale = max(0.5, zoomScale - 0.25)
-                    } label: {
-                        Image(systemName: "minus.magnifyingglass")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(zoomScale <= 0.5)
+        GeometryReader { geo in
+            let viewportSize = geo.size
+            let mediaBounds = CGSize(
+                width: max(viewportSize.width - 72, 120),
+                height: max(viewportSize.height - 120, 120)
+            )
+            let fitScale = ClarityAnchoredPlacement.fitToWindowScale(
+                imageSize: loadedImageSize,
+                viewportSize: mediaBounds
+            )
+            let currentScale = effectiveScale(fitScale: fitScale)
+            let isZoomed = !currentItem.isVideo && currentScale > fitScale + 0.01
 
-                    Button("\(Int(zoomScale * 100))%") {
-                        zoomScale = 1.0
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .monospacedDigit()
-
-                    Button {
-                        zoomScale = min(4.0, zoomScale + 0.25)
-                    } label: {
-                        Image(systemName: "plus.magnifyingglass")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(zoomScale >= 4.0)
-                }
-
-                #if os(macOS)
-                Button {
-                    copyImageToClipboard()
-                } label: {
-                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(localURL == nil)
-
-                Button {
-                    saveImageAs()
-                } label: {
-                    Label("Save As…", systemImage: "square.and.arrow.down")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(localURL == nil)
-                #endif
-
-                Button {
-                    onDismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.bar)
-
-            if let saveError {
-                Text(saveError)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(.vertical, 4)
-            }
-
-            Divider()
-
-            // Image canvas
             ZStack {
-                Color.black.opacity(0.88)
-                if let localURL, let image = loadPlatformImage(from: localURL) {
-                    ScrollView([.horizontal, .vertical]) {
-                        image
-                            .resizable()
-                            .scaledToFit()
-                            .scaleEffect(zoomScale)
-                            .frame(
-                                minWidth: 680 * zoomScale,
-                                minHeight: 480 * zoomScale
-                            )
-                            .padding(20)
+                // Full-window dark backdrop over blur
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .overlay(ClarityTokens.Colors.surfaceStage.opacity(0.92))
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onDismiss()
                     }
+
+                // Active media stage
+                if currentItem.isVideo {
+                    videoStage(in: mediaBounds)
                 } else {
-                    VStack(spacing: 10) {
-                        let progress = store.activeDownloadProgress(
-                            mxcUri: media.mxcUri,
-                            thumbWidth: nil,
-                            thumbHeight: nil
-                        )
-                        if let fraction = progress?.fractionCompleted {
-                            ProgressView(value: fraction)
-                                .progressViewStyle(.linear)
-                                .frame(width: 200)
-                                .tint(.white)
-                            Text("Downloading original image… \(Int((fraction * 100).rounded()))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.white.opacity(0.8))
-                        } else {
-                            ProgressView()
-                                .controlSize(.large)
-                            Text("Loading original image…")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.75))
-                        }
-                        Button("Cancel") {
-                            Task {
-                                await store.cancelMediaDownload(
-                                    mxcUri: media.mxcUri,
-                                    thumbWidth: nil,
-                                    thumbHeight: nil
-                                )
-                                onDismiss()
+                    imageStage(
+                        fitScale: fitScale,
+                        currentScale: currentScale,
+                        isZoomed: isZoomed,
+                        mediaBounds: mediaBounds
+                    )
+                }
+
+                // Left / Right gallery chevrons
+                if galleryItems.count > 1 {
+                    HStack {
+                        galleryChevron(direction: -1, enabled: canGoPrevious, visible: hudVisible || isHoveringLeftEdge)
+                            .onHover { isHoveringLeftEdge = $0; if $0 { revealHudTemporarily() } }
+                        Spacer()
+                        galleryChevron(direction: 1, enabled: canGoNext, visible: hudVisible || isHoveringRightEdge)
+                            .onHover { isHoveringRightEdge = $0; if $0 { revealHudTemporarily() } }
+                    }
+                    .padding(.horizontal, 18)
+                }
+
+                // Floating top & bottom HUD
+                VStack(spacing: 0) {
+                    topHud(fitScale: fitScale, currentScale: currentScale)
+                        .opacity(hudVisible ? 1 : 0)
+                        .allowsHitTesting(hudVisible)
+                        .onHover { hovering in
+                            isHoveringHud = hovering
+                            if hovering {
+                                hudHideTask?.cancel()
+                                hudVisible = true
+                            } else {
+                                revealHudTemporarily()
                             }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+
+                    if let saveError {
+                        Text(saveError)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(ClarityTokens.Colors.danger.opacity(0.92), in: Capsule(style: .continuous))
+                            .padding(.top, 8)
+                    }
+
+                    Spacer()
+
+                    if let idx = currentIndex, galleryItems.count > 1 {
+                        Text(
+                            ClarityStrings.format(
+                                ClarityStrings.mediaPositionCounter,
+                                ["index": "\(idx + 1)", "total": "\(galleryItems.count)"]
+                            )
+                        )
+                        .font(ClarityTokens.Typography.rowTitle.font.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .continuous))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                        )
+                        .padding(.bottom, 18)
+                        .opacity(hudVisible ? 1 : 0)
                     }
                 }
+                .padding(.top, 16)
+                .padding(.horizontal, 18)
             }
+            .onContinuousHover { phase in
+                if case .active = phase {
+                    revealHudTemporarily()
+                }
+            }
+            // Keyboard shortcuts (hidden buttons)
+            .background(
+                Group {
+                    Button("") { onDismiss() }.keyboardShortcut(.escape, modifiers: [])
+                    if !currentItem.isVideo {
+                        Button("") { onDismiss() }.keyboardShortcut(.space, modifiers: [])
+                        Button("") { zoomStep(delta: 0.25, fitScale: fitScale) }.keyboardShortcut("+", modifiers: .command)
+                        Button("") { zoomStep(delta: 0.25, fitScale: fitScale) }.keyboardShortcut("=", modifiers: .command)
+                        Button("") { zoomStep(delta: -0.25, fitScale: fitScale) }.keyboardShortcut("-", modifiers: .command)
+                        Button("") { withAnimation(.easeOut(duration: 0.18)) { resetTransform() } }.keyboardShortcut("0", modifiers: .command)
+                        Button("") { withAnimation(.easeOut(duration: 0.18)) { explicitZoomScale = 1.0; panOffset = .zero; dragStartOffset = .zero } }.keyboardShortcut("1", modifiers: .command)
+                        #if os(macOS)
+                        Button("") { copyImageToClipboard() }.keyboardShortcut("c", modifiers: .command)
+                        #endif
+                    }
+                    #if os(macOS)
+                    Button("") { saveMediaAs() }.keyboardShortcut("s", modifiers: .command)
+                    #endif
+                    Button("") { navigate(delta: -1) }.keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("") { navigate(delta: 1) }.keyboardShortcut(.rightArrow, modifiers: [])
+                }
+                .opacity(0)
+                .frame(width: 0, height: 0)
+            )
         }
-        .frame(minWidth: 740, minHeight: 560)
-        .task(id: media.mxcUri) {
-            localURL = await store.resolveMediaURL(
-                mxcUri: media.mxcUri,
+        .onAppear {
+            revealHudTemporarily()
+        }
+        .onDisappear {
+            hudHideTask?.cancel()
+            teardownVideoPlayer()
+        }
+        .task(id: currentItem.id) {
+            await loadCurrentMedia()
+        }
+    }
+
+    @ViewBuilder
+    private func imageStage(
+        fitScale: CGFloat,
+        currentScale: CGFloat,
+        isZoomed: Bool,
+        mediaBounds: CGSize
+    ) -> some View {
+        if let image = loadedImage {
+            let renderedW = loadedImageSize.width > 0 ? loadedImageSize.width * currentScale : mediaBounds.width
+            let renderedH = loadedImageSize.height > 0 ? loadedImageSize.height * currentScale : mediaBounds.height
+            image
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: renderedW, height: renderedH)
+                .offset(isZoomed ? panOffset : .zero)
+                .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        if explicitZoomScale == nil {
+                            explicitZoomScale = 1.0
+                        } else {
+                            resetTransform()
+                        }
+                    }
+                    revealHudTemporarily()
+                }
+                .onTapGesture(count: 1) {
+                    revealHudTemporarily()
+                }
+                .gesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            pinchScale = value
+                            revealHudTemporarily()
+                        }
+                        .onEnded { value in
+                            let next = min(max((explicitZoomScale ?? fitScale) * value, min(fitScale, 0.25)), 8.0)
+                            pinchScale = 1.0
+                            if abs(next - fitScale) < 0.04 {
+                                resetTransform()
+                            } else {
+                                explicitZoomScale = next
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { value in
+                            guard isZoomed else { return }
+                            panOffset = CGSize(
+                                width: dragStartOffset.width + value.translation.width,
+                                height: dragStartOffset.height + value.translation.height
+                            )
+                        }
+                        .onEnded { _ in
+                            dragStartOffset = panOffset
+                        }
+                )
+        } else {
+            loadingPlaceholder(label: "Loading original image…")
+        }
+    }
+
+    @ViewBuilder
+    private func videoStage(in mediaBounds: CGSize) -> some View {
+        if let videoPlayer {
+            VideoPlayer(player: videoPlayer)
+                .frame(
+                    width: min(mediaBounds.width, 1080),
+                    height: min(mediaBounds.height, 640)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.5), radius: 24, y: 10)
+        } else {
+            loadingPlaceholder(label: "Loading video…")
+        }
+    }
+
+    private func loadingPlaceholder(label: String) -> some View {
+        VStack(spacing: 12) {
+            let progress = store.activeDownloadProgress(
+                mxcUri: currentItem.mxcUri,
                 thumbWidth: nil,
                 thumbHeight: nil
             )
+            if let fraction = progress?.fractionCompleted {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+                    .frame(width: 220)
+                    .tint(.white)
+                Text("\(label) \(Int((fraction * 100).rounded()))%")
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(.white.opacity(0.85))
+            } else {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.white)
+                Text(label)
+                    .font(ClarityTokens.Typography.bodySmall.font)
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+            Button(ClarityStrings.signinCancel) {
+                let uri = currentItem.mxcUri
+                Task {
+                    await store.cancelMediaDownload(mxcUri: uri, thumbWidth: nil, thumbHeight: nil)
+                    onDismiss()
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
+        .padding(24)
+        .background(ClarityTokens.Colors.surfaceHud, in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+    }
+
+    private func topHud(fitScale: CGFloat, currentScale: CGFloat) -> some View {
+        HStack(spacing: 12) {
+            // Top-left: sender avatar, name, date/filename
+            HStack(spacing: 10) {
+                AvatarView(
+                    monogram: currentItem.senderAvatarMonogram.isEmpty
+                        ? String((currentItem.senderName ?? "?").prefix(1)).uppercased()
+                        : currentItem.senderAvatarMonogram,
+                    colorIndex: currentItem.senderAvatarColorIndex,
+                    avatarMxc: currentItem.senderAvatarMxc,
+                    size: 30,
+                    store: store
+                )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(currentItem.senderName ?? currentItem.filename)
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(.white.opacity(0.95))
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(currentItem.filename)
+                            .lineLimit(1)
+                        if let ts = currentItem.timestampMs {
+                            Text("·")
+                            Text(formattedTimestamp(ts))
+                        }
+                    }
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(.white.opacity(0.68))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(ClarityTokens.Colors.surfaceHud, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
+            )
+
+            Spacer(minLength: 16)
+
+            // Top-right: zoom / Fit|100% / actions / Close
+            HStack(spacing: 4) {
+                if !currentItem.isVideo {
+                    hudIconButton(.mediaZoomOut, help: "Zoom Out (⌘−)") {
+                        zoomStep(delta: -0.25, fitScale: fitScale)
+                    }
+                    .disabled(currentScale <= min(fitScale, 0.25) + 0.01)
+
+                    fitActualToggle(currentScale: currentScale)
+
+                    hudIconButton(.mediaZoomIn, help: "Zoom In (⌘+)") {
+                        zoomStep(delta: 0.25, fitScale: fitScale)
+                    }
+                    .disabled(currentScale >= 8.0 - 0.01)
+
+                    Divider()
+                        .frame(height: 16)
+                        .overlay(Color.white.opacity(0.18))
+                        .padding(.horizontal, 4)
+                }
+
+                #if os(macOS)
+                if !currentItem.isVideo {
+                    hudIconButton(copied ? .actionCheck : .messageCopy, help: copied ? "Copied" : "Copy Image (⌘C)") {
+                        copyImageToClipboard()
+                    }
+                    .disabled(localURL == nil)
+                }
+
+                hudIconButton(.mediaDownload, help: "\(ClarityStrings.mediaSaveAs) (⌘S)") {
+                    saveMediaAs()
+                }
+                .disabled(localURL == nil)
+
+                hudIconButton(.mediaShare, help: ClarityStrings.mediaShare) {
+                    shareCurrentMedia()
+                }
+                .disabled(localURL == nil)
+                #else
+                if let localURL {
+                    ShareLink(item: localURL) {
+                        ClarityIconView(.mediaShare, size: 15, lineWidth: 1.75)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 30, height: 30)
+                    }
+                }
+                #endif
+
+                if let messageId = currentItem.messageId {
+                    hudIconButton(.navChats, help: ClarityStrings.mediaShowInChat) {
+                        onDismiss()
+                        store.jumpToMessage(id: messageId)
+                    }
+                }
+
+                Divider()
+                    .frame(height: 16)
+                    .overlay(Color.white.opacity(0.18))
+                    .padding(.horizontal, 4)
+
+                hudIconButton(.actionClose, help: "\(ClarityStrings.inspectorClose) (Esc)") {
+                    onDismiss()
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(ClarityTokens.Colors.surfaceHud, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
+            )
+        }
+    }
+
+    private func hudIconButton(_ icon: ClarityIcon, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            ClarityIconView(icon, size: 15, lineWidth: 1.75)
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(width: 30, height: 30)
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private func fitActualToggle(currentScale: CGFloat) -> some View {
+        let isFit = explicitZoomScale == nil
+        let actualLabel = isFit ? ClarityStrings.mediaActualSize : "\(Int((currentScale * 100).rounded()))%"
+        return HStack(spacing: 2) {
+            Button(ClarityStrings.mediaFit) {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    resetTransform()
+                }
+            }
+            .buttonStyle(.plain)
+            .font(ClarityTokens.Typography.caption.font)
+            .foregroundStyle(isFit ? Color.black : Color.white.opacity(0.88))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                isFit ? Color.white : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+
+            Button(actualLabel) {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    explicitZoomScale = 1.0
+                    panOffset = .zero
+                    dragStartOffset = .zero
+                }
+            }
+            .buttonStyle(.plain)
+            .font(ClarityTokens.Typography.caption.font)
+            .foregroundStyle(!isFit ? Color.black : Color.white.opacity(0.88))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                !isFit ? Color.white : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+        }
+        .padding(2)
+        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func galleryChevron(direction: Int, enabled: Bool, visible: Bool) -> some View {
+        Button {
+            navigate(delta: direction)
+        } label: {
+            ClarityIconView(direction < 0 ? .actionChevronLeft : .actionChevronRight, size: 20, lineWidth: 2)
+                .foregroundStyle(.white.opacity(enabled ? 0.92 : 0.3))
+                .frame(width: 40, height: 40)
+                .background(ClarityTokens.Colors.surfaceHud, in: Circle())
+                .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(visible && enabled ? 1 : 0)
+        .animation(.easeOut(duration: 0.18), value: visible)
+    }
+
+    private func zoomStep(delta: CGFloat, fitScale: CGFloat) {
+        let base = explicitZoomScale ?? fitScale
+        let next = min(max(base + delta, min(fitScale, 0.25)), 8.0)
+        withAnimation(.easeOut(duration: 0.15)) {
+            if abs(next - fitScale) < 0.04 {
+                resetTransform()
+            } else {
+                explicitZoomScale = next
+            }
+        }
+        revealHudTemporarily()
+    }
+
+    private func formattedTimestamp(_ timestampMs: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1000.0)
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private func loadCurrentMedia() async {
+        if previewImageOverride != nil && currentItem.id == initialMedia.id {
+            loadedImage = previewImageOverride
+            loadedImageSize = previewImageSizeOverride ?? .zero
+            return
+        }
+        localURL = nil
+        loadedImage = nil
+        loadedImageSize = .zero
+        teardownVideoPlayer()
+
+        let targetMxc = currentItem.mxcUri
+        let resolved: URL?
+        if let cached = store.cachedMediaURL(mxcUri: targetMxc, thumbWidth: nil, thumbHeight: nil) {
+            resolved = cached
+        } else {
+            resolved = await store.resolveMediaURL(mxcUri: targetMxc, thumbWidth: nil, thumbHeight: nil)
+        }
+        guard !Task.isCancelled, currentItem.mxcUri == targetMxc, let resolved else { return }
+        localURL = resolved
+
+        if currentItem.isVideo {
+            let playable = AVPlayableFileResolver.playableURL(
+                for: resolved,
+                filename: currentItem.filename,
+                mimeType: currentItem.mimeType
+            )
+            let player = AVPlayer(url: playable)
+            videoPlayer = player
+            MediaPlaybackCoordinator.shared.activate(id: videoPlaybackId) {
+                player.pause()
+            }
+            player.play()
+        } else {
+            #if os(macOS)
+            if let nsImage = NSImage(contentsOf: resolved) {
+                loadedImage = Image(nsImage: nsImage)
+                if let rep = nsImage.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+                    loadedImageSize = CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+                } else {
+                    loadedImageSize = nsImage.size
+                }
+            }
+            #elseif canImport(UIKit)
+            if let uiImage = UIImage(contentsOfFile: resolved.path) {
+                loadedImage = Image(uiImage: uiImage)
+                loadedImageSize = CGSize(
+                    width: uiImage.size.width * uiImage.scale,
+                    height: uiImage.size.height * uiImage.scale
+                )
+            }
+            #endif
+        }
+    }
+
+    private func teardownVideoPlayer() {
+        MediaPlaybackCoordinator.shared.deactivate(id: videoPlaybackId)
+        videoPlayer?.pause()
+        videoPlayer?.replaceCurrentItem(with: nil)
+        videoPlayer = nil
     }
 
     /// Captures the exact filesystem target approved by the user in `NSSavePanel` at validation
@@ -241,9 +762,6 @@ public struct MediaLightboxView: View {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EEXIST)
                 }
             case .replaceExisting(let expectedDev, let expectedIno):
-                // Note: XNU has no kernel-atomic inode-conditional rename syscall; pre-commit
-                // `lstat` `(dev, ino)` verification + `replaceItemAt` is Apple's canonical
-                // crash-safe replacement path once the user explicitly approved Replace in NSSavePanel.
                 var st = stat()
                 if lstat(destinationURL.path, &st) == 0 {
                     guard st.st_dev == expectedDev && st.st_ino == expectedIno else {
@@ -264,9 +782,6 @@ public struct MediaLightboxView: View {
         }
     }
 
-    /// Global serial FIFO export queue so overlapping Save As operations always complete in strict
-    /// approval order regardless of case-insensitive APFS aliases, Unicode normalization, symlinks,
-    /// or hardlinks.
     private actor DestinationExportQueue {
         static let shared = DestinationExportQueue()
         private var tail: Task<Void, Never>?
@@ -296,9 +811,6 @@ public struct MediaLightboxView: View {
         }
     }
 
-    /// Off-main-actor globally FIFO-serialized async wrapper around `saveImageAtomically(from:to:target:)`
-    /// so large exports never block `@MainActor` and overlapping exports always finish in strict
-    /// approval order.
     public nonisolated static func saveImageAtomicallyAsync(
         from sourceURL: URL,
         to destinationURL: URL,
@@ -326,15 +838,14 @@ public struct MediaLightboxView: View {
         }
     }
 
-    private func saveImageAs() {
+    private func saveMediaAs() {
         guard let localURL else { return }
         let panel = NSSavePanel()
         let targetDelegate = SavePanelTargetDelegate()
         panel.delegate = targetDelegate
-        panel.nameFieldStringValue = media.filename
+        panel.nameFieldStringValue = currentItem.filename
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dest = panel.url else { return }
-        // Fail-closed: if panel validation did not record an explicit target, refuse overwrites.
         let approvedTarget = targetDelegate.approvedTarget ?? .mustNotExist
         Task { @MainActor in
             do {
@@ -345,9 +856,16 @@ public struct MediaLightboxView: View {
                 )
                 saveError = nil
             } catch {
-                saveError = "Couldn't save image. \(UserFacingError.message(for: error))"
+                saveError = "Couldn't save file. \(UserFacingError.message(for: error))"
             }
         }
+    }
+
+    private func shareCurrentMedia() {
+        guard let localURL, let contentView = NSApp.keyWindow?.contentView else { return }
+        let picker = NSSharingServicePicker(items: [localURL])
+        let anchorRect = NSRect(x: contentView.bounds.maxX - 120, y: contentView.bounds.maxY - 60, width: 1, height: 1)
+        picker.show(relativeTo: anchorRect, of: contentView, preferredEdge: .minY)
     }
     #endif
 }

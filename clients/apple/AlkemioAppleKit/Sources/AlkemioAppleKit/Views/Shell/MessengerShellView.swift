@@ -45,11 +45,6 @@ public struct MessengerShellView: View {
         .sheet(isPresented: $store.showActorProfileSheet) {
             ActorProfileSheet(store: store)
         }
-        .sheet(item: $store.lightboxMedia) { media in
-            MediaLightboxView(media: media, store: store) {
-                store.lightboxMedia = nil
-            }
-        }
         .sheet(isPresented: $store.showScreenSharePicker) {
             ScreenSharePickerSheet(
                 isSwitching: store.activeScreenShareSource != nil,
@@ -62,6 +57,16 @@ public struct MessengerShellView: View {
                 }
             )
         }
+        .overlay {
+            if let media = store.lightboxMedia {
+                MediaLightboxView(media: media, store: store) {
+                    store.lightboxMedia = nil
+                }
+                .transition(.opacity)
+                .zIndex(100)
+            }
+        }
+        .tint(ClarityTokens.Colors.accent)
         .task(id: store.sessionState) {
             if store.sessionState == .signedIn && store.myProfile == nil {
                 await store.loadMyProfile(silent: true)

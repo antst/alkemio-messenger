@@ -942,7 +942,8 @@ final class MessengerStoreTests: XCTestCase {
                 key: "👍",
                 count: 1,
                 reactedByMe: true,
-                myReactionEventId: "react-existing"
+                myReactionEventId: "react-existing",
+                previewSenders: ["Alice"]
             )
         ]
         mockClient.rooms = [dmRoom]
@@ -2645,7 +2646,7 @@ final class MessengerStoreTests: XCTestCase {
             threadRootId: nil,
             threadReplyCount: 0,
             reactions: [
-                FfiReactionGroup(key: "👍", count: 1, reactedByMe: false, myReactionEventId: nil)
+                FfiReactionGroup(key: "👍", count: 1, reactedByMe: false, myReactionEventId: nil, previewSenders: [])
             ],
             sendState: .sent
         )

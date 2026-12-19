@@ -3305,6 +3305,7 @@ public final class MessengerStore {
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == item.roomId else {
                 return
             }
+            reactionSendersCacheByEventId.removeValue(forKey: item.id)
             refreshCachedTimeline(for: item.roomId)
             if case .thread(let rootId) = inspectorMode {
                 refreshCachedThread(roomId: item.roomId, rootId: rootId)
@@ -3336,6 +3337,7 @@ public final class MessengerStore {
             guard self.sessionEpoch == capturedEpoch, self.selectedRoomId == item.roomId else {
                 return
             }
+            reactionSendersCacheByEventId.removeValue(forKey: item.id)
             refreshCachedTimeline(for: item.roomId)
         } catch {
             errorBanner = describeError(error)
@@ -4116,7 +4118,23 @@ public final class MessengerStore {
     /// Participates in `activeProfileOperations` retirement tracking (clearing `ClientBox` before
     /// signalling `endProfileOperation`) and checks `sessionEpoch` so a stalled lookup cannot hold
     /// the old engine open across sign-out or server switch.
-    public func loadMessageReactions(roomId: String, targetEventId: String) async -> [FfiReactionSender] {
+    private var reactionSendersCacheByEventId: [String: (sessionEpoch: UInt64, senders: [FfiReactionSender])] = [:]
+
+    public func cachedReactionSenders(for eventId: String) -> [FfiReactionSender]? {
+        guard let entry = reactionSendersCacheByEventId[eventId], entry.sessionEpoch == sessionEpoch else {
+            return nil
+        }
+        return entry.senders
+    }
+
+    public func fetchMessageReactions(
+        roomId: String,
+        targetEventId: String,
+        forceRefresh: Bool = false
+    ) async throws -> [FfiReactionSender] {
+        if !forceRefresh, let cached = cachedReactionSenders(for: targetEventId) {
+            return cached
+        }
         guard sessionState == .signedIn, client != nil else { return [] }
         let clientBox = ClientBox(client)
         let opId = beginProfileOperation()
@@ -4125,20 +4143,21 @@ public final class MessengerStore {
             endProfileOperation(opId)
         }
         let capturedSession = sessionEpoch
-        do {
-            guard let senders = try await clientBox.client?.listMessageReactions(
-                roomUuid: roomId,
-                targetUuid: targetEventId
-            ) else {
-                return []
-            }
-            guard sessionEpoch == capturedSession else {
-                return []
-            }
-            return senders
-        } catch {
+        guard let senders = try await clientBox.client?.listMessageReactions(
+            roomUuid: roomId,
+            targetUuid: targetEventId
+        ) else {
             return []
         }
+        guard sessionEpoch == capturedSession else {
+            return []
+        }
+        reactionSendersCacheByEventId[targetEventId] = (sessionEpoch: capturedSession, senders: senders)
+        return senders
+    }
+
+    public func loadMessageReactions(roomId: String, targetEventId: String) async -> [FfiReactionSender] {
+        (try? await fetchMessageReactions(roomId: roomId, targetEventId: targetEventId, forceRefresh: true)) ?? []
     }
 
     // MARK: - Room Management & Directory
