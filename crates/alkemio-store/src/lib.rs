@@ -8308,7 +8308,7 @@ fn preview_for_timeline_item(item: &TimelineItem) -> Option<String> {
                 None => "File".to_string(),
             })
         }
-        MessageContent::Call(_) => Some("Call".to_string()),
+        MessageContent::Call(c) => Some(c.display_text().to_string()),
         MessageContent::Redacted => None,
     }
 }

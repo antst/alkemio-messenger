@@ -14,12 +14,13 @@ use alkemio_auth::{
 use alkemio_domain::{
     ActorId, ActorKind, ActorProfile, AgentKind, AuthSession, ChatFilter, DeviceId, DomainError,
     DomainResult, Draft, HierarchyNode, HierarchyScope, IncomingCall, LiveKitJoinCredentials,
-    MatrixIdCodec, MediaAttachment, MediaVariant, Mentions, MessageBody, MessageContent, MessageId,
-    ObservedActorProfile, OutboxItem, OutboxPayload, OutboxState, PresenceState,
-    PushSubscriptionInfo, PushTransport, ReactionSender, RoomId, RoomKind, RoomMember,
-    RoomMemberRole, RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
-    UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
+    MatrixIdCodec, MediaAttachment, MediaVariant, MentionPillTarget, Mentions, MessageBody,
+    MessageContent, MessageId, ObservedActorProfile, OutboxItem, OutboxPayload, OutboxState,
+    PresenceState, PushSubscriptionInfo, PushTransport, ReactionSender, RoomId, RoomKind,
+    RoomMember, RoomMemberRole, RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem,
+    TimelinePage, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
     compute_avatar_color_index, compute_avatar_monogram, format_message_markdown,
+    format_message_markdown_with_mentions,
 };
 
 mod url_preview;
@@ -3886,7 +3887,7 @@ impl MessengerEngine {
         require_target_membership_gen: Option<i64>,
     ) -> DomainResult<OutboxItem> {
         if body.html.is_none() {
-            body.html = format_message_markdown(&body.plain);
+            body.html = format_outgoing_body_html(rt, &body);
         }
         let now = now_ms();
         let txn_id = Uuid::new_v4();
@@ -4394,7 +4395,7 @@ impl MessengerEngine {
         let _mutation_guard = mutation_lock.lock().await;
         self.ensure_same_runtime(&rt).await?;
         if new_body.html.is_none() {
-            new_body.html = format_message_markdown(&new_body.plain);
+            new_body.html = format_outgoing_body_html(&rt, &new_body);
         }
         let baseline_fence = rt.store.snapshot_local_edit_fence(room_id)?;
         let edit_id = rt
@@ -9642,6 +9643,43 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn format_outgoing_body_html(rt: &ActiveRuntime, body: &MessageBody) -> Option<String> {
+    if body.mentions.user_ids.is_empty() {
+        return format_message_markdown(&body.plain);
+    }
+    let profiles = rt
+        .store
+        .get_actor_profiles(&body.mentions.user_ids)
+        .unwrap_or_default();
+    let codec = rt.matrix.codec();
+    let mut targets = Vec::with_capacity(body.mentions.user_ids.len() * 2);
+    for &actor_id in &body.mentions.user_ids {
+        let matrix_user_id = codec.format_user(actor_id);
+        let matrix_to_url = format!("https://matrix.to/#/{matrix_user_id}");
+        if let Some(display_name) = profiles
+            .get(&actor_id)
+            .and_then(|p| p.display_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let token = if display_name.starts_with('@') {
+                display_name.to_string()
+            } else {
+                format!("@{display_name}")
+            };
+            targets.push(MentionPillTarget {
+                token,
+                matrix_to_url: matrix_to_url.clone(),
+            });
+        }
+        targets.push(MentionPillTarget {
+            token: matrix_user_id,
+            matrix_to_url,
+        });
+    }
+    format_message_markdown_with_mentions(&body.plain, &targets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12892,6 +12930,238 @@ mod tests {
         let bodies = uploaded_bodies.lock().unwrap().clone();
         assert!(bodies.contains(&cached_payload));
         assert!(bodies.contains(&uncached_payload));
+
+        engine.force_shutdown().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn outgoing_send_and_edit_emit_matrix_to_mention_pills_in_formatted_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server_name = "alkem.io".to_string();
+        let actor_id = ActorId(Uuid::new_v4());
+        let alice_id = ActorId(Uuid::new_v4());
+        let room_id = RoomId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new(&server_name).unwrap();
+        let alice_mxid = codec.format_user(alice_id);
+        let alice_matrix_to = format!("https://matrix.to/#/{alice_mxid}");
+
+        let sent_payloads: Arc<StdMutex<Vec<serde_json::Value>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let sent_srv = sent_payloads.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let sent_srv = sent_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let first_line = header_str.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                    }
+                    let body_bytes =
+                        &raw[header_end..header_end.saturating_add(content_len).min(raw.len())];
+                    if path.contains("/send/m.room.message/") {
+                        if let Ok(json_body) =
+                            serde_json::from_slice::<serde_json::Value>(body_bytes)
+                        {
+                            sent_srv.lock().unwrap().push(json_body);
+                        }
+                        let resp_body = format!(r#"{{"event_id":"${}"}}"#, Uuid::new_v4());
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            server_name.clone(),
+            dir.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine = Arc::new(
+            MessengerEngine::new(cfg, Arc::new(alkemio_auth::InMemorySecureStore::default()))
+                .unwrap(),
+        );
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: server_name.clone(),
+                actor_id,
+                matrix_user_id: codec.format_user(actor_id),
+                device_id: DeviceId("DEVMENT".into()),
+                access_token: "ment-at".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+
+        let account_dir = account_storage_dir(
+            dir.path(),
+            &base,
+            &base.join("/graphql").unwrap(),
+            &server_name,
+            actor_id,
+        );
+        let store = LocalStore::open(&account_dir, 1024 * 1024).unwrap();
+        store
+            .upsert_room(&RoomSummary {
+                id: room_id,
+                matrix_room_id: codec.format_room(room_id),
+                kind: RoomKind::Group,
+                title: "Mentions Room".into(),
+                topic: None,
+                avatar_mxc: None,
+                avatar_monogram: "MR".into(),
+                avatar_color_index: 0,
+                unread_count: 0,
+                highlight_count: 0,
+                last_message_id: None,
+                last_message_preview: None,
+                last_message_ts_ms: Some(1_000),
+                typing_actors: vec![],
+                is_pinned: false,
+                is_muted: false,
+                is_archived: false,
+                is_marked_unread: false,
+                draft_text: None,
+                peer_presence: None,
+                fully_read_event_id: None,
+                fully_read_up_to_ts_ms: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
+                direct_peer_id: None,
+                is_virtual_contributor: false,
+                active_call_id: None,
+                active_call_participants: vec![],
+                active_call_memberships: vec![],
+                context: None,
+                capabilities: alkemio_domain::RoomCapabilities::default(),
+            })
+            .unwrap();
+        store
+            .upsert_actor_profiles(&[ObservedActorProfile {
+                actor_id: alice_id,
+                display_name: Some("Alice Smith".into()),
+                avatar_mxc: None,
+            }])
+            .unwrap();
+
+        let item = engine
+            .enqueue_text_message(
+                room_id,
+                MessageBody {
+                    plain: "Hey @Alice Smith, please review!".into(),
+                    html: None,
+                    mentions: Mentions {
+                        user_ids: vec![alice_id],
+                        room: false,
+                    },
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let expected_send_html =
+            format!("<p>Hey <a href=\"{alice_matrix_to}\">@Alice Smith</a>, please review!</p>");
+        match &item.payload {
+            OutboxPayload::Text { body, .. } => {
+                assert_eq!(body.html.as_deref(), Some(expected_send_html.as_str()));
+            }
+            other => panic!("expected Text payload, got {other:?}"),
+        }
+
+        // Wait for outbox worker to send initial message, then edit it with a mention too.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if !sent_payloads.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let target_id = MessageId(Uuid::new_v4());
+        engine
+            .edit_message(
+                room_id,
+                target_id,
+                MessageBody {
+                    plain: "Updated for @Alice Smith".into(),
+                    html: None,
+                    mentions: Mentions {
+                        user_ids: vec![alice_id],
+                        room: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let payloads = sent_payloads.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["format"], "org.matrix.custom.html");
+        assert_eq!(payloads[0]["formatted_body"], expected_send_html);
+        assert_eq!(
+            payloads[0]["m.mentions"]["user_ids"],
+            serde_json::json!([alice_mxid])
+        );
+        assert_eq!(
+            payloads[1]["m.new_content"]["format"],
+            "org.matrix.custom.html"
+        );
+        assert_eq!(
+            payloads[1]["m.new_content"]["formatted_body"],
+            format!("<p>Updated for <a href=\"{alice_matrix_to}\">@Alice Smith</a></p>")
+        );
 
         engine.force_shutdown().await;
         srv.abort();

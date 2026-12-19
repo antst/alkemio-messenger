@@ -39,6 +39,17 @@ pub enum InlineSpan {
     Link { label: String, url: String },
 }
 
+/// Descriptor for injecting a standard Matrix HTML mention pill
+/// (`<a href="https://matrix.to/#/@<uuid>:<server>">@Name</a>`) into formatted HTML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionPillTarget {
+    /// Mention token as written in plain text, including leading `@`
+    /// (e.g. `"@Alice Smith"` or `"@<uuid>:alkem.io"`).
+    pub token: String,
+    /// Validated `https://matrix.to/#/@<uuid>:<server>` URL.
+    pub matrix_to_url: String,
+}
+
 /// Converts Markdown & safe inline markup (bold `**`, italic `*`, underline `<u>`,
 /// strikethrough `~~`, inline code `` ` ``, spoiler `||`, links `[label](url)`, quotes `> `,
 /// bullet/numbered lists, and fenced code blocks) into safe Matrix `org.matrix.custom.html`.
@@ -46,8 +57,28 @@ pub enum InlineSpan {
 /// Returns `None` when the input contains only plain text (including bare URLs with no explicit
 /// Markdown markup) so simple messages stay compact on the wire without redundant HTML fields.
 pub fn format_message_markdown(plain: &str) -> Option<String> {
-    let parsed = parse_markdown_document(plain);
-    if !parsed.has_explicit_markup {
+    format_message_markdown_with_mentions(plain, &[])
+}
+
+/// Same as [`format_message_markdown`], additionally rewriting unambiguous `@DisplayName` /
+/// `@user:server` mention tokens inside plain text spans (`InlineSpan::Text`) into standard Matrix
+/// `<a href="https://matrix.to/#/@...">@DisplayName</a>` mention links so Element X, `client-web`,
+/// and Alkemio shells render real mention pills.
+///
+/// Rewriting runs strictly over parsed `InlineSpan::Text` spans (never inside inline code,
+/// fenced code blocks, spoilers, or existing links), skips ambiguous display names shared by
+/// multiple distinct target URLs, and matches longest tokens first on safe token boundaries.
+pub fn format_message_markdown_with_mentions(
+    plain: &str,
+    mentions: &[MentionPillTarget],
+) -> Option<String> {
+    let mut parsed = parse_markdown_document(plain);
+    let injected_mentions = if mentions.is_empty() {
+        false
+    } else {
+        inject_mentions_in_blocks(&mut parsed.blocks, mentions)
+    };
+    if !parsed.has_explicit_markup && !injected_mentions {
         return None;
     }
 
@@ -100,6 +131,135 @@ pub fn format_message_markdown(plain: &str) -> Option<String> {
         }
     }
     Some(html)
+}
+
+fn inject_mentions_in_blocks(blocks: &mut [RichBlock], mentions: &[MentionPillTarget]) -> bool {
+    // Deduplicate identical `(token, url)` pairs and exclude ambiguous tokens that map to
+    // multiple distinct user URLs so we never mis-link a mention to the wrong user.
+    let mut by_token: HashMap<&str, Option<&str>> = HashMap::new();
+    for m in mentions {
+        let token = m.token.as_str();
+        let url = m.matrix_to_url.trim();
+        if token.len() <= 1 || !token.starts_with('@') || !is_safe_link_url(url) {
+            continue;
+        }
+        match by_token.get(token) {
+            None => {
+                by_token.insert(token, Some(url));
+            }
+            Some(Some(existing)) if *existing == url => {}
+            Some(_) => {
+                by_token.insert(token, None);
+            }
+        }
+    }
+    let mut targets: Vec<(&str, &str)> = by_token
+        .into_iter()
+        .filter_map(|(token, url)| url.map(|u| (token, u)))
+        .collect();
+    if targets.is_empty() {
+        return false;
+    }
+    // Longest token first so `"@Alice Smith"` wins over `"@Alice"`.
+    targets.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+
+    let mut any_injected = false;
+    for block in blocks {
+        match block {
+            RichBlock::Paragraph { spans } | RichBlock::Quote { spans } => {
+                if inject_mentions_in_spans(spans, &targets) {
+                    any_injected = true;
+                }
+            }
+            RichBlock::BulletList { items } | RichBlock::OrderedList { items, .. } => {
+                for item in items {
+                    if inject_mentions_in_spans(item, &targets) {
+                        any_injected = true;
+                    }
+                }
+            }
+            RichBlock::CodeBlock { .. } => {}
+        }
+    }
+    any_injected
+}
+
+fn inject_mentions_in_spans(spans: &mut Vec<InlineSpan>, targets: &[(&str, &str)]) -> bool {
+    let mut injected = false;
+    let original = std::mem::take(spans);
+    for span in original {
+        match span {
+            InlineSpan::Text(text) => {
+                let (rewritten, changed) = inject_mentions_in_text(&text, targets);
+                if changed {
+                    injected = true;
+                }
+                spans.extend(rewritten);
+            }
+            other => spans.push(other),
+        }
+    }
+    injected
+}
+
+fn is_mention_preceding_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(ch) => !ch.is_alphanumeric() && !matches!(ch, '_' | '.' | '+' | '-'),
+    }
+}
+
+fn is_mention_following_boundary(next: Option<char>) -> bool {
+    match next {
+        None => true,
+        Some(ch) => !ch.is_alphanumeric() && ch != '_',
+    }
+}
+
+fn inject_mentions_in_text(text: &str, targets: &[(&str, &str)]) -> (Vec<InlineSpan>, bool) {
+    if !text.contains('@') {
+        return (vec![InlineSpan::Text(text.to_string())], false);
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut segment_start = 0usize;
+    let mut injected = false;
+
+    while cursor < text.len() {
+        let Some(rel_at) = text[cursor..].find('@') else {
+            break;
+        };
+        let at_idx = cursor + rel_at;
+        let prev_char = text[..at_idx].chars().next_back();
+        if is_mention_preceding_boundary(prev_char) {
+            let rest = &text[at_idx..];
+            if let Some(&(token, url)) = targets.iter().find(|&&(token, _)| {
+                rest.starts_with(token)
+                    && is_mention_following_boundary(rest[token.len()..].chars().next())
+            }) {
+                if at_idx > segment_start {
+                    out.push(InlineSpan::Text(text[segment_start..at_idx].to_string()));
+                }
+                out.push(InlineSpan::Link {
+                    label: token.to_string(),
+                    url: url.to_string(),
+                });
+                injected = true;
+                cursor = at_idx + token.len();
+                segment_start = cursor;
+                continue;
+            }
+        }
+        cursor = at_idx + 1;
+    }
+
+    if !injected {
+        return (vec![InlineSpan::Text(text.to_string())], false);
+    }
+    if segment_start < text.len() {
+        out.push(InlineSpan::Text(text[segment_start..].to_string()));
+    }
+    (out, true)
 }
 
 fn render_spans_html(out: &mut String, spans: &[InlineSpan]) {
@@ -2645,5 +2805,95 @@ mod tests {
             t4.elapsed()
         );
         assert!(!blocks4.is_empty());
+    }
+
+    #[test]
+    fn format_message_markdown_with_mentions_emits_matrix_to_pills_safely() {
+        let alice_url = "https://matrix.to/#/@11111111-1111-1111-1111-111111111111:alkem.io";
+        let alice_smith_url = "https://matrix.to/#/@22222222-2222-2222-2222-222222222222:alkem.io";
+        let targets = vec![
+            MentionPillTarget {
+                token: "@Alice".into(),
+                matrix_to_url: alice_url.into(),
+            },
+            MentionPillTarget {
+                token: "@Alice Smith".into(),
+                matrix_to_url: alice_smith_url.into(),
+            },
+        ];
+
+        // Plain text with mentions produces Matrix HTML pills, longest match first.
+        let html = format_message_markdown_with_mentions(
+            "Hey @Alice Smith and (@Alice), check https://alkem.io!",
+            &targets,
+        )
+        .expect("mentions should emit formatted_body");
+        assert_eq!(
+            html,
+            format!(
+                "<p>Hey <a href=\"{alice_smith_url}\">@Alice Smith</a> and (<a href=\"{alice_url}\">@Alice</a>), check <a href=\"https://alkem.io\">https://alkem.io</a>!</p>"
+            )
+        );
+
+        // Round-trips cleanly into InlineSpan::Link pills via parse_message_blocks.
+        let blocks = parse_message_blocks(&MessageBody {
+            plain: "Hey @Alice Smith and (@Alice), check https://alkem.io!".into(),
+            html: Some(html),
+            mentions: Mentions::default(),
+        });
+        assert_eq!(
+            blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("Hey ".into()),
+                    InlineSpan::Link {
+                        label: "@Alice Smith".into(),
+                        url: alice_smith_url.into(),
+                    },
+                    InlineSpan::Text(" and (".into()),
+                    InlineSpan::Link {
+                        label: "@Alice".into(),
+                        url: alice_url.into(),
+                    },
+                    InlineSpan::Text("), check ".into()),
+                    InlineSpan::Link {
+                        label: "https://alkem.io".into(),
+                        url: "https://alkem.io".into(),
+                    },
+                    InlineSpan::Text("!".into()),
+                ]
+            }]
+        );
+
+        // Must NOT rewrite emails, partial words, inline code, fenced code, or spoilers.
+        assert_eq!(
+            format_message_markdown_with_mentions("Contact foo@Alice or @Aliceson today", &targets),
+            None
+        );
+        let protected = format_message_markdown_with_mentions(
+            "Code `@Alice` and ||@Alice|| with **bold**\n```\n@Alice\n```",
+            &targets,
+        )
+        .unwrap();
+        assert!(
+            !protected.contains("matrix.to"),
+            "code spans, code blocks, and spoilers must never be rewritten into mention links: {protected}"
+        );
+
+        // Ambiguous display name shared by two distinct users is skipped safely.
+        let ambiguous = vec![
+            MentionPillTarget {
+                token: "@Alex".into(),
+                matrix_to_url: alice_url.into(),
+            },
+            MentionPillTarget {
+                token: "@Alex".into(),
+                matrix_to_url: alice_smith_url.into(),
+            },
+        ];
+        assert_eq!(
+            format_message_markdown_with_mentions("Hi @Alex!", &ambiguous),
+            None
+        );
     }
 }

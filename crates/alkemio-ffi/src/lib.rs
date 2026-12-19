@@ -819,7 +819,7 @@ impl From<TimelineItem> for FfiTimelineItem {
                 )
             }
             MessageContent::Call(c) => (
-                format!("Call {}", c.call_id),
+                c.display_text().to_string(),
                 None,
                 Vec::new(),
                 Vec::new(),
@@ -2254,4 +2254,49 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alkemio_domain::{CallSummary, MessageContent, SendState, TimelineItem};
+
+    #[test]
+    fn ffi_timeline_item_uses_human_readable_call_copy() {
+        let room_id = RoomId(Uuid::new_v4());
+        let sender_id = ActorId(Uuid::new_v4());
+        for (is_video, expected) in [
+            (Some(true), "Started a video call"),
+            (Some(false), "Started a voice call"),
+            (None, "Started a call"),
+        ] {
+            let id = MessageId(Uuid::new_v4());
+            let ffi = FfiTimelineItem::from(TimelineItem {
+                id,
+                matrix_event_id: format!("${}", id.0),
+                room_id,
+                sender_id,
+                sender_name: Some("Alice".into()),
+                sender_avatar_mxc: None,
+                sender_avatar_monogram: "A".into(),
+                sender_avatar_color_index: 0,
+                timestamp_ms: 1_000,
+                content: MessageContent::Call(CallSummary {
+                    call_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                    active_participants: vec![sender_id],
+                    is_video,
+                }),
+                is_edited: false,
+                reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                send_state: SendState::Sent,
+                local_echo_id: None,
+                server_ts_observed: true,
+            });
+            assert_eq!(ffi.body_plain, expected);
+            assert!(!ffi.body_plain.contains("550e8400"));
+        }
+    }
 }

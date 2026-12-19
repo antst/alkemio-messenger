@@ -76,6 +76,22 @@ pub fn decode_timeline_event(
                     .unwrap_or_default()
                     .to_string(),
                 active_participants: vec![sender_id],
+                is_video: raw_content
+                    .get("m.call.intent")
+                    .and_then(Value::as_str)
+                    .and_then(|intent| {
+                        if intent.eq_ignore_ascii_case("video")
+                            || intent.eq_ignore_ascii_case("m.video")
+                        {
+                            Some(true)
+                        } else if intent.eq_ignore_ascii_case("audio")
+                            || intent.eq_ignore_ascii_case("m.audio")
+                        {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }),
             }),
             _ => return None,
         }
@@ -591,5 +607,39 @@ mod tests {
             extract_redaction_target_event(&codec, &redaction_raw),
             Some(edit_id)
         );
+    }
+
+    #[test]
+    fn decodes_call_notification_intent_for_human_readable_copy() {
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let me = ActorId(Uuid::new_v4());
+        let caller = ActorId(Uuid::new_v4());
+
+        for (intent, expected_video, expected_text) in [
+            (Some("video"), Some(true), "Started a video call"),
+            (Some("audio"), Some(false), "Started a voice call"),
+            (None, None, "Started a call"),
+        ] {
+            let mut content = json!({ "call_id": "call-123" });
+            if let Some(i) = intent {
+                content["m.call.intent"] = json!(i);
+            }
+            let raw = json!({
+                "type": "org.matrix.msc4075.rtc.notification",
+                "event_id": codec.format_event(MessageId(Uuid::new_v4())),
+                "sender": codec.format_user(caller),
+                "origin_server_ts": 1000,
+                "content": content,
+            });
+            let item = decode_timeline_event(&codec, room_id, me, &raw).expect("call event");
+            match item.content {
+                MessageContent::Call(summary) => {
+                    assert_eq!(summary.is_video, expected_video);
+                    assert_eq!(summary.display_text(), expected_text);
+                }
+                other => panic!("expected Call, got {other:?}"),
+            }
+        }
     }
 }

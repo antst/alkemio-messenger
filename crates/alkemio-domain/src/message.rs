@@ -56,6 +56,18 @@ pub enum MessageContent {
 pub struct CallSummary {
     pub call_id: String,
     pub active_participants: Vec<ActorId>,
+    #[serde(default)]
+    pub is_video: Option<bool>,
+}
+
+impl CallSummary {
+    pub fn display_text(&self) -> &'static str {
+        match self.is_video {
+            Some(true) => "Started a video call",
+            Some(false) => "Started a voice call",
+            None => "Started a call",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
