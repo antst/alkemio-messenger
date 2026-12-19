@@ -15523,6 +15523,50 @@ final class MessengerStoreTests: XCTestCase {
             "Failed search must keep userDirectoryResults empty instead of showing stale results"
         )
         XCTAssertFalse(store.isSearchingUsers)
+        XCTAssertEqual(
+            store.userSearchError,
+            "You're offline. We'll keep trying.",
+            "Failed search must populate userSearchError so the sheet shows an error + Try Again instead of No one found"
+        )
+
+        // Empty query clears userSearchError cleanly.
+        await store.searchUsers(term: "")
+        XCTAssertNil(store.userSearchError)
+
+        // clearUserDirectorySearch() (used by AddMembersSheet dismissal) invalidates an in-flight search.
+        var addMemberContinuation: CheckedContinuation<[FfiUserDirectoryEntry], Error>?
+        var addMemberStartedWaiter: CheckedContinuation<Bool, Never>?
+        var addMemberExitedEarly = false
+        mock.searchUsersHook = { _ in
+            try await withCheckedThrowingContinuation { cont in
+                addMemberContinuation = cont
+                addMemberStartedWaiter?.resume(returning: true)
+                addMemberStartedWaiter = nil
+            }
+        }
+        let addMemberSearchTask = Task {
+            defer {
+                addMemberExitedEarly = true
+                addMemberStartedWaiter?.resume(returning: false)
+                addMemberStartedWaiter = nil
+            }
+            await store.searchUsers(term: "Alice")
+        }
+        if addMemberContinuation == nil && !addMemberExitedEarly {
+            let started = await withCheckedContinuation { cont in
+                addMemberStartedWaiter = cont
+            }
+            XCTAssertTrue(started)
+        }
+        store.clearUserDirectorySearch()
+        addMemberContinuation?.resume(returning: [alice])
+        addMemberContinuation = nil
+        await addMemberSearchTask.value
+        XCTAssertTrue(
+            store.userDirectoryResults.isEmpty,
+            "clearUserDirectorySearch must invalidate in-flight search results so Add Members dismissal cannot leak stale rows"
+        )
+        XCTAssertNil(store.userSearchError)
 
         await store.signOut()
     }

@@ -280,10 +280,7 @@ public final class MessengerStore {
         didSet {
             if !showNewChatSheet {
                 newChatActionEpoch &+= 1
-                userSearchEpoch &+= 1
-                isSearchingUsers = false
-                userDirectoryResults = []
-                userDirectoryQuery = ""
+                clearUserDirectorySearch()
             }
         }
     }
@@ -390,6 +387,7 @@ public final class MessengerStore {
     /// never displayed while a new query is in flight or after an error/sheet dismissal.
     private var userSearchEpoch: UInt64 = 0
     public private(set) var isSearchingUsers: Bool = false
+    public private(set) var userSearchError: String? = nil
     /// Unfiltered non-archived rooms snapshot used for Dock badge count & notification diffing
     /// so switching sidebar filter pills (e.g. `Groups` or `Unread`) never skews badge totals.
     private var allNonArchivedRooms: [FfiRoomSummary] = []
@@ -1281,10 +1279,7 @@ public final class MessengerStore {
         pendingUnreadOpenAwaitingRealSummary = false
         pendingOpeningRoomId = nil
         newChatActionEpoch &+= 1
-        userSearchEpoch &+= 1
-        isSearchingUsers = false
-        userDirectoryResults = []
-        userDirectoryQuery = ""
+        clearUserDirectorySearch()
         pinnedSearchMessage = nil
         threadItems = []
         threadComposerText = ""
@@ -5177,11 +5172,22 @@ public final class MessengerStore {
         }
     }
 
+    /// Invalidates any in-flight `searchUsers` lookup and resets directory search state
+    /// (used when dismissing New Chat, Add Members, or tearing down a session).
+    public func clearUserDirectorySearch() {
+        userSearchEpoch &+= 1
+        isSearchingUsers = false
+        userDirectoryQuery = ""
+        userDirectoryResults = []
+        userSearchError = nil
+    }
+
     public func searchUsers(term: String) async {
         userDirectoryQuery = term
         userSearchEpoch &+= 1
         let capturedSearchEpoch = userSearchEpoch
         userDirectoryResults = []
+        userSearchError = nil
         guard let client else {
             isSearchingUsers = false
             return
@@ -5196,17 +5202,22 @@ public final class MessengerStore {
         do {
             let results = try await client.searchUsers(term: trimmed, limit: 20)
             guard self.sessionEpoch == capturedEpoch,
-                  self.userSearchEpoch == capturedSearchEpoch
+                  self.userSearchEpoch == capturedSearchEpoch,
+                  self.userDirectoryQuery == term
             else { return }
             isSearchingUsers = false
+            userSearchError = nil
             userDirectoryResults = results
         } catch {
             guard self.sessionEpoch == capturedEpoch,
-                  self.userSearchEpoch == capturedSearchEpoch
+                  self.userSearchEpoch == capturedSearchEpoch,
+                  self.userDirectoryQuery == term
             else { return }
             isSearchingUsers = false
             userDirectoryResults = []
-            errorBanner = describeError(error)
+            let message = describeError(error)
+            userSearchError = message
+            errorBanner = message
         }
     }
 
@@ -5215,10 +5226,7 @@ public final class MessengerStore {
     /// or repopulate stale directory entries.
     public func cancelNewChatActions() {
         newChatActionEpoch &+= 1
-        userSearchEpoch &+= 1
-        isSearchingUsers = false
-        userDirectoryResults = []
-        userDirectoryQuery = ""
+        clearUserDirectorySearch()
     }
 
     @discardableResult

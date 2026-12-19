@@ -189,6 +189,23 @@ public struct NewChatSheet: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity)
+        } else if !trimmedQuery.isEmpty, let searchError = store.userSearchError, store.userDirectoryResults.isEmpty {
+            VStack(spacing: 10) {
+                Spacer()
+                Text(searchError)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                Button("Try Again") {
+                    let retryTerm = searchText
+                    Task { await store.searchUsers(term: retryTerm) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
         } else if !trimmedQuery.isEmpty && store.userDirectoryResults.isEmpty {
             VStack(spacing: 6) {
                 Spacer()

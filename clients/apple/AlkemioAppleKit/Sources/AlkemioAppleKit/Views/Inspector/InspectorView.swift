@@ -1065,11 +1065,32 @@ private struct AddMembersSheet: View {
             .padding(12)
 
             List {
+                let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
                 let candidates = store.userDirectoryResults.filter { !existingMemberIds.contains($0.actorId) }
-                if candidates.isEmpty {
-                    Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                         ? "Type a name to search users."
-                         : "No matching users found.")
+                if !trimmedQuery.isEmpty && store.isSearchingUsers && candidates.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Searching…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !trimmedQuery.isEmpty, let searchError = store.userSearchError, candidates.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(searchError)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Try Again") {
+                            let retryTerm = query
+                            Task { await store.searchUsers(term: retryTerm) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                } else if candidates.isEmpty {
+                    Text(trimmedQuery.isEmpty
+                         ? "Type a name to search people."
+                         : "No one found for \"\(trimmedQuery)\"")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -1090,7 +1111,8 @@ private struct AddMembersSheet: View {
                                     size: 28,
                                     store: store
                                 )
-                                Text(user.displayName ?? user.actorId)
+                                let trimmedName = user.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                Text(trimmedName.isEmpty ? "Unknown person" : trimmedName)
                                     .font(.subheadline)
                                 Spacer()
                                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -1126,8 +1148,7 @@ private struct AddMembersSheet: View {
         }
         .frame(width: 400, height: 420)
         .onDisappear {
-            store.userDirectoryQuery = ""
-            store.userDirectoryResults = []
+            store.clearUserDirectorySearch()
         }
     }
 }
