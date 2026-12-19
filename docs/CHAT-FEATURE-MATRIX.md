@@ -18,7 +18,7 @@ Legend:
 | 1.1 | Multiline input (`Shift+Enter` always newline) | P0 | N/A | **Done** | `ComposerTextInput` (`NSTextView`) in main & thread composers |
 | 1.2 | Configurable send key (`Enter` vs `⌘/Ctrl+Enter`) | P0 | N/A | **Done** | Persisted via UserDefaults + Settings picker |
 | 1.3 | Per-room persistent drafts (survive restart) | P0 | **Done** | **Done** | `alkemio-store` drafts table + debounced save |
-| 1.4 | Per-thread drafts (isolated by room + thread root) | P0 | Partial (in-mem) | **Done** | Move persistence to `alkemio-store` for restart survival |
+| 1.4 | Per-thread drafts (isolated by room + thread root) | P0 | **Done** | **Done** | Shipped in WP-M3b (`eede248`): `alkemio-store` `thread_drafts` table with revision-fenced `clear_draft_rev` & restart survival |
 | 1.5 | **Inline & fenced Markdown code** (`` `code` ``, ```` ```lang ````) | P0 | **Done** | **Done** | Pure client-side HTML generation + safe parser + copy button |
 | 1.6 | **Full Markdown formatting** (`**bold**`, `*italic*`, `~~strike~~`, `[text](url)`, `> quote`, bullet/numbered lists, `\|\|spoiler\|\|`) | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`), ADR-0010 CommonMark §6.1 code-before-spoiler + safe Matrix HTML parser & preview spoiler masking |
 | 1.7 | **Right-click text "Transformations" context menu** (Bold, Italic, Strikethrough, Monospace, Quote, Spoiler, Create Link, Clear Formatting + `⌘B`/`⌘I`/`⌘⇧X`/`⌘⇧M`/`⌘K`) | P0 | N/A | **Done** | Shipped in WP-M2d (`23ba84b`) on `AlkemioComposerNSTextView` with Apple Intelligence Writing Tools preserved |
@@ -38,8 +38,8 @@ Legend:
 | 2.2 | **Copy-paste images & files from clipboard (`⌘V`)** | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): `NSPasteboard` PNG/TIFF/fileURL paste -> attachment staging preview with optional caption |
 | 2.3 | **Attachment staging preview + caption before send** (multi-file queue, image thumbnail, remove item, caption input) | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): unified across main composer, thread composer, drag-drop, paste, and file picker with failed-send caption & context preservation |
 | 2.4 | **Full-screen image / media lightbox viewer** (zoom, pan, copy image, Save As / Reveal in Finder, prev/next navigation) | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): click-to-zoom lightbox with Copy Image and atomic Save As |
-| 2.5 | **Upload / download progress indicator & cancel** | P1 | **Partial** | **Missing** | Show byte progress ring on outgoing/incoming media |
-| 2.6 | **Inline video & audio playback** | P1 | **Done** | **Missing** | Currently non-image media shows a generic file row; add `AVKit` inline video & audio player |
+| 2.5 | **Upload / download progress indicator & cancel** | P1 | **Done** | **Done** | Shipped in WP-M3b (`eede248`): streaming byte progress events (`CoreEvent::MediaTransferProgress`), `cancel_media_transfer`, and progress/cancel overlays in Apple UI |
+| 2.6 | **Inline video & audio playback** | P1 | **Done** | **Done** | Shipped in WP-M3b (`eede248`): inline `AVKit` video player & Telegram-style audio/voice-note scrubber with MIME-aware `AVPlayableFileResolver` |
 | 2.7 | **Voice notes recording + waveform mini-player** | P2 | **Partial** | **Missing** | `org.matrix.msc3245.voice` marker blocked on `alkem-io/server-go#266`; basic `m.audio` works today |
 | 2.8 | **Drag-out / Quick Look (`Space`) on media attachments** | P2 | N/A | **Missing** | Native macOS `QLPreviewPanel` integration |
 
@@ -51,7 +51,7 @@ Legend:
 |---|---|---|---|---|---|
 | 3.1 | **Clickable auto-detected URLs & emails in messages** | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): O(N) Markdown/HTML linkification with anti-spoofing labels |
 | 3.2 | **URL / Link preview cards (OpenGraph unfurling)** — title, description, site name, thumbnail image, toggleable in Settings (privacy control) | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): SSRF-safe public `http`/`https` OpenGraph fetcher, local static PNG image cache, SQLite TTL cache, spoiler/code/redacted URL exclusion, Settings toggle |
-| 3.3 | **Copy Link / Open in Browser context action on URLs** | P1 | N/A | **Missing** | Right-click URL action |
+| 3.3 | **Copy Link / Open in Browser context action on URLs** | P1 | N/A | **Done** | Shipped in WP-M3b (`eede248`): right-click `"Open Link in Browser"` / `"Copy Link"` on message links & URL preview cards |
 
 ---
 
@@ -73,15 +73,15 @@ Legend:
 |---|---|---|---|---|---|
 | 5.1 | Optimistic send + outbox retry/cancel + send-state icons | P0 | **Done** | **Done** | Local echo -> sent check -> error retry/cancel |
 | 5.2 | Reply with quote preview & jump-to-quoted-message | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): clickable quote bar scrolls to & briefly highlights target message |
-| 5.3 | Double-click message to reply (Telegram macOS) | P1 | N/A | **Missing** | Fast keyboard/mouse reply trigger |
+| 5.3 | Double-click message to reply (Telegram macOS) | P1 | N/A | **Done** | Shipped in WP-M3b (`eede248`): double-click reply on macOS & iOS |
 | 5.4 | Inline edit own message + `(edited)` marker | P0 | **Done** | **Done** | Works end-to-end |
 | 5.5 | Delete / redact own message (with confirmation) | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): explicit delete confirmation dialog |
-| 5.6 | **Copy message text & selectable partial text inside bubbles** | P0 | N/A | **Partial** | Add explicit "Copy Message" context menu + ensure smooth text selection across `RichMessageView` blocks |
-| 5.7 | **Forward message to another chat** | P1 | **Missing** | **Missing** | Picker sheet -> re-send text/media into chosen room |
+| 5.6 | **Copy message text & selectable partial text inside bubbles** | P0 | N/A | **Done** | Shipped in WP-M3b (`eede248`): explicit `"Copy Message"` action + selectable text inside native timeline cells |
+| 5.7 | **Forward message to another chat** | P1 | **Done** | **Done** | Shipped in WP-M3b (`eede248`): `forward_message` (mention stripping, source redaction fence, open-FD/bytes staging immune to LRU cache eviction) + Apple forward room picker |
 | 5.8 | **Multi-select messages** (copy / forward / delete batch) | P2 | N/A | **Missing** | Telegram-style bulk selection mode |
 | 5.9 | Threads inspector (open thread, reply, reply count badge, per-thread drafts) | P0 | **Done** | **Done** | Full thread support; add thread unread indicators |
 | 5.10 | **Scroll-to-bottom floating pill (`↓ N new`) + unread divider ("New Messages")** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): Telegram-exact upper-third (`y: 0.25`) `"Unread Messages"` divider, instant snap (zero scroll-through), non-eager `markRead`, floating `↓ N` button, causally sound `m.fully_read` / `m.read` tracking |
-| 5.11 | **Infinite scroll-up pagination with scroll-position preservation** | P0 | **Done** | **Partial** | Manual "Load older" button exists; upgrade to seamless automatic pagination without jump |
+| 5.11 | **Infinite scroll-up pagination with scroll-position preservation** | P0 | **Done** | **Done** | Shipped in WP-M3b (`eede248`, ADR-0012): native `NSTableView` (macOS) + `UICollectionView` (iOS) timeline container with exact `0.0pt` synchronous top-edge anchor restoration & automatic infinite scroll-up pagination |
 | 5.12 | **Sender avatar & name click -> rich GraphQL Actor Profile sheet** | P0 | **Done** | **Done** | ADR-0007 User / Organization / VC Agent profiles + own-profile editing |
 | 5.13 | **Virtual Contributor (AI Agent) badge & reset conversation** | P1 | **Done** | **Done** | Shipped in WP-M3 (`1a98657`): `actor_profiles.actor_kind` VC detection (`is_virtual_contributor`, `can_reset_conversation`), server-observed provenance reset cutoff & generation-fenced local cache clear + Apple AI badge & reset dialog |
 
@@ -95,7 +95,7 @@ Legend:
 | 6.2 | Instant last-message previews, timestamps, unread pills, draft badge | P0 | **Done** | **Done** | Populated directly from Sliding Sync `timeline_limit: 1` |
 | 6.3 | Filter tabs (`All`, `Unread`, `DM`, `Groups`) + Pin / Archive / Leave | P0 | **Done** | **Done** | Works end-to-end |
 | 6.4 | **Mute / unmute room & notification level** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): local per-room mute persisted in `alkemio-store`, chat list context menu + Room Info toggle, muted badge styling & notification/Dock-badge exclusion |
-| 6.5 | **Mark chat as unread / read from context menu** | P1 | **Partial** | **Missing** | Right-click room -> Mark as Read / Unread |
+| 6.5 | **Mark chat as unread / read from context menu** | P1 | **Done** | **Done** | Shipped in WP-M3b (`eede248`): persistent `is_marked_unread` + monotonic `marked_unread_rev` fence, right-click Mark as Unread/Read, and viewport-verified receipt clearing |
 | 6.6 | **Live typing indicator in chat list row & timeline header** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): live `"typing…"` indicator in chat row & timeline header |
 | 6.7 | **Read receipts (`✓` sent / `✓✓` read) & presence dots** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): outgoing `✓` / `✓✓` peer read checkmarks over `m.read` receipts + presence indicators |
 | 6.8 | In-room search + global Quick Switcher (`⌘K`) | P0 | **Done** | **Done** | Jump-to-message with highlight |
@@ -130,4 +130,5 @@ Legend:
 4. **2-Messenger Live E2E Verification** — **DONE**: verified 13/13 two-party steps (1.84s, 77ms first sync) + 8/8 single-party OIDC/refresh steps against live `alkem-io/server-go` `develop` (`1b8768b`), catching & fixing unbundled `/messages` `m.replace` edit folding.
 5. **WP-M2f — Prod Polish, Avatars, Mentions & Reliability** — **DONE (`ea0a85e`)**: Rust-owned DM avatars & monograms, `actor_profiles` sender/reply hydration, ADR-0011 cancellable non-blocking outbox retries + HTML error summarization, `list_message_reactions` reactor popover, `@` mentions (`server-go#232`), unnamed dynamic groups.
 6. **WP-M3 — LiveKit Calls, Teams-Style Screen Sharing, Room Moderation UI & Virtual Contributor Badge/Reset** — **DONE (`1a98657`)**: MatrixRTC `ActiveCallMembership` sync & `MSC4075`/`MSC4310` ring/decline signaling, LiveKit Swift SDK `2.21.0` calls + Teams-style `ScreenCaptureKit` display/window/system-audio screen sharing, capability-gated Room Info moderation (rename, avatar, invite, kick, ban/unban, Admin/Member roles), VC badge & generation-fenced conversation reset.
-7. **Now — WP-M3b (In-Chat P0/P1 Polish Pack)**: persistent per-thread drafts (`1.4`), upload/download progress & cancel (`2.5`), inline video/audio playback (`2.6`), URL Copy/Open context menu (`3.3`), double-click to reply (`5.3`), Copy Message + smooth rich-block selection (`5.6`), forward message (`5.7`), seamless automatic infinite scroll-up pagination without jump (`5.11`), and mark chat as unread/read (`6.5`).
+7. **WP-M3b — In-Chat P0/P1 Polish Pack & Native Timeline Container (ADR-0012)** — **DONE (`eede248`)**: persistent per-thread drafts (`1.4`), upload/download progress & cancel (`2.5`), inline video/audio playback (`2.6`), URL Copy/Open context menu (`3.3`), double-click to reply (`5.3`), Copy Message + smooth rich-block selection (`5.6`), forward message with eviction-safe open-FD/bytes staging (`5.7`), native `NSTableView`/`UICollectionView` timeline container with `0.0pt` exact infinite scroll-up pagination & viewport-verified read receipts (`5.11`), and local mark-as-unread/read (`6.5`).
+8. **Next — Live-Prod Polish Pack & WP-M4 (iOS / iPadOS Shell)**: human-readable call event copy, Matrix HTML `formatted_body` mention pills (`<a href="https://matrix.to/#/@<uuid>:<server>">`) + Apple `@user` keyboard completion, hide Call buttons for Virtual Contributors, `SPRoundedWindow` search auto-focus, followed by `AlkemioIOS` shell (PushKit/CallKit, NSE, iPadOS split-view).
