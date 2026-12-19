@@ -43,7 +43,7 @@ public struct TimelineView: View {
     }
 
     public var body: some View {
-        if let room = store.selectedRoom {
+        if let room = store.selectedRoom, !store.pendingUnreadOpenAwaitingRealSummary {
             VStack(spacing: 0) {
                 roomHeader(room)
                 Divider()

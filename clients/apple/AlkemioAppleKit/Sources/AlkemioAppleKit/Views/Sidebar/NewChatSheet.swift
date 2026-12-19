@@ -42,6 +42,7 @@ public struct NewChatSheet: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
+            .disabled(isCreatingGroup || openingActorId != nil)
 
             if let inlineError {
                 HStack(spacing: 8) {

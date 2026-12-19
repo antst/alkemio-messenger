@@ -15366,6 +15366,59 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(store.threadComposerText, "")
         XCTAssertEqual(store.composerText, "")
 
+        // Leave-first departure (leaveRoom) must clear the exact same room-scoped state.
+        mock.rooms = [realRoom]
+        store.handleCoreEvent(.roomsUpdated(rooms: [realRoom]))
+        store.selectRoom(roomId)
+        store.inspectorMode = .thread(rootMessageId: "m1")
+        store.threadComposerText = "Unsent thread reply"
+        store.composerText = "Unsent composer draft"
+        await store.leaveRoom(roomId: roomId)
+        XCTAssertNil(store.selectedRoomId, "leaveRoom must clear selectedRoomId")
+        XCTAssertEqual(store.inspectorMode, .none, "leaveRoom must close the inspector")
+        XCTAssertTrue(store.threadItems.isEmpty)
+        XCTAssertEqual(store.threadComposerText, "")
+        XCTAssertEqual(store.composerText, "")
+
+        // Slow DM open must not hijack a newer createGroup action (newChatActionEpoch fence).
+        var slowDmContinuation: CheckedContinuation<String, Error>?
+        var slowDmStartedWaiter: CheckedContinuation<Bool, Never>?
+        var slowDmExitedEarly = false
+        mock.openOrCreateDirectHook = { _ in
+            try await withCheckedThrowingContinuation { cont in
+                slowDmContinuation = cont
+                slowDmStartedWaiter?.resume(returning: true)
+                slowDmStartedWaiter = nil
+            }
+        }
+        let slowDmTask = Task {
+            defer {
+                slowDmExitedEarly = true
+                slowDmStartedWaiter?.resume(returning: false)
+                slowDmStartedWaiter = nil
+            }
+            return await store.startDirectMessage(with: "peer-slow")
+        }
+        if slowDmContinuation == nil && !slowDmExitedEarly {
+            let started = await withCheckedContinuation { cont in
+                slowDmStartedWaiter = cont
+            }
+            XCTAssertTrue(started, "Slow DM task exited before reaching openOrCreateDirectHook")
+        }
+        let createdGroup = await store.createGroup(name: "Design", topic: nil, memberActorIds: ["peer-2"])
+        XCTAssertTrue(createdGroup)
+        XCTAssertEqual(store.selectedRoomId, "group-Design")
+
+        slowDmContinuation?.resume(returning: "dm-peer-slow")
+        slowDmContinuation = nil
+        let slowDmResult = await slowDmTask.value
+        XCTAssertFalse(slowDmResult, "Stale DM open completing after newer createGroup must return false")
+        XCTAssertEqual(
+            store.selectedRoomId,
+            "group-Design",
+            "Stale DM open must not hijack selection from newer group creation"
+        )
+
         await store.signOut()
     }
 }

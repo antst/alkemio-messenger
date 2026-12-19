@@ -364,14 +364,18 @@ public final class MessengerStore {
         fullyReadEventId: String?,
         fullyReadUpToTsMs: Int64?
     )?
-    /// Set when the active room was opened from a locally seeded placeholder (or before its
-    /// summary was cached), deferring `markRead` and unread-divider reconciliation until the
-    /// first real (`isPlaceholder == false`) summary arrives from sync.
-    private var pendingUnreadOpenAwaitingRealSummary: Bool = false
+    /// Set when the active room was opened before its summary was cached, deferring
+    /// `TimelineView` mount, `markRead`, and unread-divider reconciliation until the first
+    /// authoritative `RoomSummary` arrives from sync.
+    public private(set) var pendingUnreadOpenAwaitingRealSummary: Bool = false
     /// Set only when `startDirectMessage` or `createGroup` opened a room whose summary has
     /// not yet arrived from Sliding Sync, so `TimelineView` renders `"Opening chat…"` with a
     /// Cancel escape hatch instead of spinning on unrelated departed rooms.
     public private(set) var pendingOpeningRoomId: String?
+    /// Monotonic epoch incremented on each `startDirectMessage`, `createGroup`, manual
+    /// `selectRoom`, and session teardown so a slower chat-creation RPC can never hijack a
+    /// newer action or manual room switch.
+    private var newChatActionEpoch: UInt64 = 0
     /// Unfiltered non-archived rooms snapshot used for Dock badge count & notification diffing
     /// so switching sidebar filter pills (e.g. `Groups` or `Unread`) never skews badge totals.
     private var allNonArchivedRooms: [FfiRoomSummary] = []
@@ -1262,6 +1266,7 @@ public final class MessengerStore {
         pendingUnreadOpenState = nil
         pendingUnreadOpenAwaitingRealSummary = false
         pendingOpeningRoomId = nil
+        newChatActionEpoch &+= 1
         pinnedSearchMessage = nil
         threadItems = []
         threadComposerText = ""
@@ -1571,7 +1576,7 @@ public final class MessengerStore {
                 for: allNonArchivedRooms,
                 authoritative: didLoadAllNonArchived
             )
-            if reconcileActiveRoomReadState {
+            if reconcileActiveRoomReadState || pendingUnreadOpenAwaitingRealSummary {
                 reconcileActiveRoomReadStateFromRoomsSnapshot()
             }
             if let ring = incomingCall {
@@ -1605,23 +1610,30 @@ public final class MessengerStore {
             bumpRoomLifetimeEpoch(for: departedId)
             evictThreadDrafts(forRoomId: departedId)
             if selectedRoomId == departedId && pendingOpeningRoomId != departedId {
-                selectedRoomId = nil
-                roomSelectionEpoch &+= 1
-                timeline = []
-                unreadDividerBeforeEventId = nil
-                pendingUnreadOpenState = nil
-                pendingUnreadOpenAwaitingRealSummary = false
-                inspectorMode = .none
-                threadItems = []
-                threadComposerText = ""
-                composerText = ""
-                composerMode = .normal
-                roomMembers = []
-                roomMembersByActorId = [:]
-                bannedMembers = []
-                pinnedSearchMessage = nil
+                clearSelectedRoomState()
             }
         }
+    }
+
+    /// Clears the active room selection along with all room-scoped inspector, thread,
+    /// composer, and member state so no stale panel lingers beside `"Select a chat"`.
+    private func clearSelectedRoomState() {
+        selectedRoomId = nil
+        pendingOpeningRoomId = nil
+        pendingUnreadOpenAwaitingRealSummary = false
+        roomSelectionEpoch &+= 1
+        timeline = []
+        unreadDividerBeforeEventId = nil
+        pendingUnreadOpenState = nil
+        inspectorMode = .none
+        threadItems = []
+        threadComposerText = ""
+        composerText = ""
+        composerMode = .normal
+        roomMembers = []
+        roomMembersByActorId = [:]
+        bannedMembers = []
+        pinnedSearchMessage = nil
     }
 
     private func refreshUnfilteredJoinedRooms(client: AlkemioClientProtocol) {
@@ -1631,6 +1643,7 @@ public final class MessengerStore {
         ).map(sanitizingInFlightMainDraft) {
             let nextById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
             reconcileJoinedRoomsSnapshot(nextById, authoritative: true)
+            reconcileActiveRoomReadStateFromRoomsSnapshot()
         }
     }
 
@@ -1694,6 +1707,7 @@ public final class MessengerStore {
             pendingUnreadOpenState = nil
         pendingUnreadOpenAwaitingRealSummary = false
         pendingOpeningRoomId = nil
+        newChatActionEpoch &+= 1
             if !(room?.isMarkedUnread ?? false) {
                 onRoomMarkedRead?(roomId)
             }
@@ -1802,6 +1816,7 @@ public final class MessengerStore {
             saveThreadDraft(roomId: prevRoomId, rootId: prevRoot, text: threadComposerText, immediate: true)
         }
         flushPendingThreadDraftNow()
+        newChatActionEpoch &+= 1
         roomSelectionEpoch &+= 1
         searchRequestEpoch &+= 1
         highlightClearTask?.cancel()
@@ -1930,14 +1945,10 @@ public final class MessengerStore {
     /// normal empty chat canvas.
     public func cancelPendingRoomOpen() {
         guard let pendingId = pendingOpeningRoomId else { return }
-        pendingOpeningRoomId = nil
         if selectedRoomId == pendingId {
-            selectedRoomId = nil
-            roomSelectionEpoch &+= 1
-            timeline = []
-            unreadDividerBeforeEventId = nil
-            pendingUnreadOpenState = nil
-            pendingUnreadOpenAwaitingRealSummary = false
+            clearSelectedRoomState()
+        } else {
+            pendingOpeningRoomId = nil
         }
     }
 
@@ -4268,6 +4279,7 @@ public final class MessengerStore {
                     pendingUnreadOpenState = nil
         pendingUnreadOpenAwaitingRealSummary = false
         pendingOpeningRoomId = nil
+        newChatActionEpoch &+= 1
                 }
                 onRoomMarkedRead?(roomId)
             }
@@ -4470,9 +4482,7 @@ public final class MessengerStore {
                 dismissIncomingCall()
             }
             if selectedRoomId == roomId {
-                selectedRoomId = nil
-                timeline = []
-                inspectorMode = .none
+                clearSelectedRoomState()
             }
             refreshCachedRooms()
         } catch {
@@ -5145,6 +5155,7 @@ public final class MessengerStore {
                 pendingUnreadOpenState = nil
         pendingUnreadOpenAwaitingRealSummary = false
         pendingOpeningRoomId = nil
+        newChatActionEpoch &+= 1
                 refreshCachedTimeline(for: roomId)
             }
             refreshCachedRooms()
@@ -5179,9 +5190,11 @@ public final class MessengerStore {
     public func startDirectMessage(with peerActorId: String) async -> Bool {
         guard let client else { return false }
         let capturedEpoch = sessionEpoch
+        newChatActionEpoch &+= 1
+        let capturedActionEpoch = newChatActionEpoch
         do {
             let roomId = try await client.openOrCreateDirect(peerActorUuid: peerActorId)
-            guard sessionEpoch == capturedEpoch else { return false }
+            guard sessionEpoch == capturedEpoch, newChatActionEpoch == capturedActionEpoch else { return false }
             showNewChatSheet = false
             refreshCachedRooms()
             let isCached = rooms.contains(where: { $0.id == roomId })
@@ -5191,7 +5204,7 @@ public final class MessengerStore {
             selectRoom(roomId)
             return true
         } catch {
-            guard sessionEpoch == capturedEpoch else { return false }
+            guard sessionEpoch == capturedEpoch, newChatActionEpoch == capturedActionEpoch else { return false }
             errorBanner = describeError(error)
             return false
         }
@@ -5201,6 +5214,8 @@ public final class MessengerStore {
     public func createGroup(name: String, topic: String?, memberActorIds: [String]) async -> Bool {
         guard let client else { return false }
         let capturedEpoch = sessionEpoch
+        newChatActionEpoch &+= 1
+        let capturedActionEpoch = newChatActionEpoch
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let trimmedTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         do {
@@ -5210,7 +5225,7 @@ public final class MessengerStore {
                 inviteeUuids: memberActorIds,
                 avatarMxc: nil
             )
-            guard sessionEpoch == capturedEpoch else { return false }
+            guard sessionEpoch == capturedEpoch, newChatActionEpoch == capturedActionEpoch else { return false }
             showNewChatSheet = false
             refreshCachedRooms()
             let isCached = rooms.contains(where: { $0.id == roomId })
@@ -5220,7 +5235,7 @@ public final class MessengerStore {
             selectRoom(roomId)
             return true
         } catch {
-            guard sessionEpoch == capturedEpoch else { return false }
+            guard sessionEpoch == capturedEpoch, newChatActionEpoch == capturedActionEpoch else { return false }
             errorBanner = describeError(error)
             return false
         }
