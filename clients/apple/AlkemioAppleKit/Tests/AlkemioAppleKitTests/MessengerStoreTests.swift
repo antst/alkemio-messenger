@@ -13464,24 +13464,35 @@ final class MessengerStoreTests: XCTestCase {
             "2,000 nested rejected `[a](` anchors must complete in linear time well under 1s (took \(nestedElapsed)s)"
         )
 
-        // Row height sanitization: NaN / infinity / greatestFiniteMagnitude / <= 0 must fall back
-        // to 44pt while genuinely tall finite rows (e.g. 150,000pt) are preserved without capping.
+        // Row height sanitization: NaN / infinity / greatestFiniteMagnitude / fractional sentinels
+        // (e.g. 0.37 * greatestFiniteMagnitude that would overflow when 3 rows sum) / <= 0 must
+        // fall back to 44pt while genuinely tall finite rows (e.g. 150,000pt) are preserved.
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(.nan), 44)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(.infinity), 44)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(-.infinity), 44)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(.greatestFiniteMagnitude), 44)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(0.37 * .greatestFiniteMagnitude), 44)
+        XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(CGFloat(Float.greatestFiniteMagnitude)), 44)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(0), 44)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(-12), 44)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(12.2), 24)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(61.2), 62)
         XCTAssertEqual(TimelineViewportPlanner.sanitizedRowHeight(150_000.0), 150_000.0)
+        XCTAssertTrue((TimelineViewportPlanner.maxRepresentableRowHeight * 3).isFinite)
 
         // Last selected chat restoration on launch:
-        // 1. Archived saved chat still resolves `store.selectedRoom` even with `showArchivedRooms == false`.
+        // 1. Archived saved chat still resolves `store.selectedRoom`, restores its draft, AND
+        //    computes its unread divider even with `showArchivedRooms == false`.
         // 2. Failed `logout()` does NOT wipe the saved room.
         // 3. Switching chats while `logout()` is suspended is still cleared when teardown commits.
+        // 4. Failed startup restore followed by signing into a different homeserver must NOT
+        //    reopen a same-UUID room on the new server or overwrite its saved room.
         let restoreMock = MockAlkemioClient()
         restoreMock.restoreResult = true
+        restoreMock.timelines["!room-2:alkem.io"] = [
+            makeMessage(id: "arch-evt-1", roomId: "!room-2:alkem.io", ts: 1_000, body: "Read msg"),
+            makeMessage(id: "arch-evt-2", roomId: "!room-2:alkem.io", ts: 2_000, body: "Unread archived msg"),
+        ]
         restoreMock.rooms = [
             FfiRoomSummary(
                 id: "!room-1:alkem.io",
@@ -13507,15 +13518,19 @@ final class MessengerStoreTests: XCTestCase {
                 title: "Beta Archived",
                 topic: nil,
                 avatarMxc: nil,
-                unreadCount: 0,
+                unreadCount: 1,
                 highlightCount: 0,
-                lastMessageId: nil,
-                lastMessagePreview: nil,
+                lastMessagePreview: "Unread archived msg",
                 lastMessageTsMs: 2_000,
+                typingActorIds: [],
                 isPinned: false,
                 isMuted: false,
                 isArchived: true,
-                draftText: nil
+                draftText: "Saved archived draft",
+                fullyReadEventId: "arch-evt-1",
+                fullyReadUpToTsMs: 1_000,
+                peerReadEventId: nil,
+                peerReadUpToTsMs: nil
             ),
         ]
         var persistedSelections: [(String?, String)] = []
@@ -13538,6 +13553,16 @@ final class MessengerStoreTests: XCTestCase {
             restoreStore.selectedRoom?.id,
             "!room-2:alkem.io",
             "An archived saved chat must still resolve `selectedRoom` even when `showArchivedRooms == false`"
+        )
+        XCTAssertEqual(
+            restoreStore.composerText,
+            "Saved archived draft",
+            "Reopening a hidden archived room must restore its persisted draft"
+        )
+        XCTAssertEqual(
+            restoreStore.unreadDividerBeforeEventId,
+            "arch-evt-2",
+            "Reopening a hidden archived room must restore its unread divider"
         )
         restoreStore.selectRoom("!room-1:alkem.io")
         XCTAssertEqual(persistedSelections.last?.0, "!room-1:alkem.io")
@@ -13564,6 +13589,66 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertNil(
             persistedSelections.last?.0,
             "Committed sign-out teardown must clear any room persisted before or during suspended logout"
+        )
+
+        // Cross-homeserver isolation: if startup restore fails on Server A and the user signs in
+        // to Server B, a same-UUID room on Server B must NOT be auto-opened or persisted.
+        let crossServerMock = MockAlkemioClient()
+        crossServerMock.restoreResult = false
+        crossServerMock.rooms = [
+            FfiRoomSummary(
+                id: "!same-uuid:server",
+                matrixRoomId: "!same-uuid:server",
+                kind: .group,
+                title: "Server B Room",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: nil,
+                lastMessageTsMs: 1_000,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            ),
+        ]
+        var crossServerPersisted: [(String?, String)] = []
+        let crossServerStore = MessengerStore(
+            connectionConfig: AppConnectionConfig(
+                homeserverURL: "https://server-a.example",
+                serverName: "server-a.example",
+                oauthClientID: "alkemio-apple",
+                oauthRedirectURI: "io.alkem.messenger:/callback"
+            ),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemorySecureStore(),
+            oauthAuthorizer: MockOAuthAuthorizer(),
+            initialSelectedRoomId: "!same-uuid:server",
+            clientFactory: { _, _ in crossServerMock }
+        )
+        crossServerStore.onSelectedRoomChanged = { roomId, homeserver in
+            crossServerPersisted.append((roomId, homeserver))
+        }
+        await crossServerStore.bootstrap()
+        XCTAssertEqual(crossServerStore.sessionState, .signedOut)
+        await crossServerStore.signIn(
+            with: AppConnectionConfig(
+                homeserverURL: "https://server-b.example",
+                serverName: "server-b.example",
+                oauthClientID: "alkemio-apple",
+                oauthRedirectURI: "io.alkem.messenger:/callback"
+            )
+        )
+        XCTAssertEqual(crossServerStore.sessionState, .signedIn)
+        XCTAssertNil(
+            crossServerStore.selectedRoomId,
+            "Pending initial room from Server A must NOT auto-open a same-UUID room after signing into Server B"
+        )
+        XCTAssertTrue(
+            crossServerPersisted.isEmpty,
+            "Signing into Server B must NOT overwrite Server B's saved room with Server A's pending room"
         )
 
         // Round 27 #1: Unquoted `"https://example.com/?q=o';https://other.example/path"` must

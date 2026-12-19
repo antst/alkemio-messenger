@@ -507,7 +507,7 @@ public final class MessengerStore {
     /// Invoked whenever the user selects a conversation (or signs out, passing `nil`), keyed by
     /// `connectionConfig.homeserverURL`, so the host app can reopen the last selected chat on launch.
     public var onSelectedRoomChanged: ((String?, String) -> Void)?
-    private var pendingInitialRoomRestoreId: String?
+    private var pendingInitialRoomRestore: (roomId: String, homeserverURL: String)?
 
     public init(
         connectionConfig: AppConnectionConfig = AppConnectionConfig(),
@@ -531,7 +531,9 @@ public final class MessengerStore {
         self.featureFlags = featureFlags
         self.sendKeyBehavior = sendKeyBehavior
         self.linkPreviewsEnabled = linkPreviewsEnabled
-        self.pendingInitialRoomRestoreId = initialSelectedRoomId
+        self.pendingInitialRoomRestore = initialSelectedRoomId.map {
+            (roomId: $0, homeserverURL: connectionConfig.homeserverURL)
+        }
         self.retireTimeoutMs = retireTimeoutMs
         self.callTransport = callTransport ?? LiveKitCallTransport()
         self.clientFactory = clientFactory
@@ -733,6 +735,9 @@ public final class MessengerStore {
                 if switchedServer {
                     connectionConfig = activeConfig
                     switchedToCandidateConfig = true
+                    if pendingInitialRoomRestore?.homeserverURL != activeConfig.homeserverURL {
+                        pendingInitialRoomRestore = nil
+                    }
                 }
             }
             let client = try ensureClient()
@@ -1157,7 +1162,7 @@ public final class MessengerStore {
         publishDockBadgeIfChanged()
         onClearAllNotifications?()
         onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)
-        pendingInitialRoomRestoreId = nil
+        pendingInitialRoomRestore = nil
         selectedRoomId = nil
         timeline = []
         timelineWindowLimit = Self.initialTimelineWindow
@@ -1382,13 +1387,19 @@ public final class MessengerStore {
     private func restorePendingInitialSelectedRoomIfAvailable() {
         guard sessionState == .signedIn,
               selectedRoomId == nil,
-              let restoreId = pendingInitialRoomRestoreId,
-              allJoinedRoomsById[restoreId] != nil
+              let pending = pendingInitialRoomRestore
         else {
             return
         }
-        pendingInitialRoomRestoreId = nil
-        selectRoom(restoreId)
+        guard pending.homeserverURL == connectionConfig.homeserverURL else {
+            pendingInitialRoomRestore = nil
+            return
+        }
+        guard allJoinedRoomsById[pending.roomId] != nil else {
+            return
+        }
+        pendingInitialRoomRestore = nil
+        selectRoom(pending.roomId)
     }
 
     private func refreshCachedRooms(reconcileActiveRoomReadState: Bool) {
@@ -1407,10 +1418,10 @@ public final class MessengerStore {
                     includeArchived: false
                 )) ?? loaded).map(sanitizingInFlightMainDraft)
             }
-            let joinedAll = (try? client.cachedConversations(
+            let joinedAll = ((try? client.cachedConversations(
                 filter: .all,
                 includeArchived: true
-            )) ?? allNonArchivedRooms
+            )) ?? allNonArchivedRooms).map(sanitizingInFlightMainDraft)
             let nextJoinedById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
             reconcileJoinedRoomsSnapshot(nextJoinedById)
             restorePendingInitialSelectedRoomIfAvailable()
@@ -1585,7 +1596,7 @@ public final class MessengerStore {
         highlightClearTask?.cancel()
         highlightClearTask = nil
         isSearching = false
-        pendingInitialRoomRestoreId = nil
+        pendingInitialRoomRestore = nil
         selectedRoomId = roomId
         if sessionState == .signedIn {
             onSelectedRoomChanged?(roomId, connectionConfig.homeserverURL)
@@ -1611,6 +1622,7 @@ public final class MessengerStore {
 
         let initialRoom = rooms.first(where: { $0.id == roomId })
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
+            ?? allJoinedRoomsById[roomId]
         let initialUnreadCount = initialRoom?.unreadCount ?? 0
         let initialFullyReadEventId = initialRoom?.fullyReadEventId
         let initialFullyReadUpToTsMs = initialRoom?.fullyReadUpToTsMs
