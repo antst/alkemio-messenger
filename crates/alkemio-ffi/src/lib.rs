@@ -13,6 +13,7 @@ use alkemio_domain::{
     RoomSummary, SearchHit, SendState, SyncStatus, TimelineItem, UpdateActorProfileInput,
     UrlPreview, UserDirectoryEntry, check_markdown_link_ranges as domain_check_link_ranges,
     check_markdown_prose_ranges as domain_check_prose_ranges, parse_message_blocks,
+    parse_message_blocks_for_edit as domain_parse_blocks_for_edit,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -1243,6 +1244,17 @@ pub fn check_markdown_link_ranges(plain: String, ranges: Vec<FfiByteRange>) -> V
         .map(|r| (r.start_utf8 as usize, r.end_utf8 as usize))
         .collect();
     domain_check_link_ranges(&plain, &byte_ranges)
+}
+
+/// Parses a message's plain/HTML body for edit reconstruction, collapsing any inner styling runs
+/// within each single HTML `<a>...</a>` element into one `FfiInlineSpan::Link` while keeping
+/// separate adjacent `<a>` elements distinct.
+#[uniffi::export]
+pub fn parse_message_blocks_for_edit(plain: String, html: Option<String>) -> Vec<FfiRichBlock> {
+    domain_parse_blocks_for_edit(&plain, html.as_deref())
+        .into_iter()
+        .map(FfiRichBlock::from)
+        .collect()
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

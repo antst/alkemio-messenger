@@ -410,6 +410,19 @@ pub fn parse_message_blocks(body: &MessageBody) -> Vec<RichBlock> {
     parse_markdown_document(&body.plain).blocks
 }
 
+/// Parses a message's plain/HTML body for edit reconstruction, collapsing any inner styling runs
+/// within each single HTML `<a>...</a>` element into one `InlineSpan::Link` so clients preserve
+/// exact `<a>` element boundaries without heuristic span coalescing.
+pub fn parse_message_blocks_for_edit(plain: &str, html: Option<&str>) -> Vec<RichBlock> {
+    if let Some(raw_html) = html.filter(|s| !s.trim().is_empty())
+        && let Some(blocks) = parse_matrix_html_blocks_inner(raw_html, true)
+        && has_rich_markup(&blocks)
+    {
+        return blocks;
+    }
+    parse_markdown_document(plain).blocks
+}
+
 fn has_rich_markup(blocks: &[RichBlock]) -> bool {
     blocks.iter().any(|block| match block {
         RichBlock::CodeBlock { .. }
@@ -2105,11 +2118,11 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             continue;
         }
 
-        let opened_by_single_quote = pos > 0 && bytes[pos - 1] == b'\'';
         let after = &text[pos..];
         // Allow internal apostrophes inside URLs & `mailto:` addresses (e.g.
-        // `https://example.com/o'connor/next`, `mailto:o'connor@example.com?subject=Review`),
-        // while still terminating cleanly at a closing single quote (e.g.
+        // `https://example.com/o'connor/next`, `'https://example.com/o'/next'`,
+        // `mailto:o'connor@example.com?subject=Review`), while terminating cleanly at a closing
+        // single quote followed by whitespace, punctuation, delimiter, or EOF (e.g.
         // `'mailto:o'connor@example.com',https://example.com/docs`, `'https://example.com/docs'`).
         let mut raw_end = after.len();
         for (idx, c) in after.char_indices() {
@@ -2119,15 +2132,14 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             }
             if c == '\'' {
                 let next_ch = after[idx + 1..].chars().next();
-                let is_closing_quote = if opened_by_single_quote {
-                    next_ch.is_none_or(|n| !n.is_ascii_alphanumeric())
-                } else {
-                    next_ch.is_none_or(|n| {
-                        n.is_whitespace()
-                            || n.is_control()
-                            || matches!(n, '<' | '>' | '"' | ',' | ';' | ')' | ']')
-                    })
-                };
+                let is_closing_quote = next_ch.is_none_or(|n| {
+                    n.is_whitespace()
+                        || n.is_control()
+                        || matches!(
+                            n,
+                            '<' | '>' | '"' | ',' | ';' | '.' | '!' | '?' | ':' | ')' | ']'
+                        )
+                });
                 if is_closing_quote {
                     raw_end = idx;
                     break;
@@ -2314,7 +2326,12 @@ impl ActiveLink {
         }
     }
 
-    fn flush_into(&mut self, cur_spans: &mut Vec<InlineSpan>, emit_empty_fallback: bool) {
+    fn flush_into(
+        &mut self,
+        cur_spans: &mut Vec<InlineSpan>,
+        emit_empty_fallback: bool,
+        collapse_anchor_styles: bool,
+    ) {
         let mut segs = std::mem::take(&mut self.segments);
         if self.emitted_url {
             for (text, _) in segs {
@@ -2348,10 +2365,17 @@ impl ActiveLink {
         }
         if start_idx >= end_idx {
             if emit_empty_fallback && !self.had_spoiler {
-                cur_spans.push(
-                    self.outer_styles
-                        .into_span(self.href.clone(), self.href.clone()),
-                );
+                if collapse_anchor_styles {
+                    cur_spans.push(InlineSpan::Link {
+                        label: self.href.clone(),
+                        url: self.href.clone(),
+                    });
+                } else {
+                    cur_spans.push(
+                        self.outer_styles
+                            .into_span(self.href.clone(), self.href.clone()),
+                    );
+                }
                 self.emitted_url = true;
             }
             return;
@@ -2359,10 +2383,22 @@ impl ActiveLink {
         let active_segs = &mut segs[start_idx..end_idx];
         let full_label: String = active_segs.iter().map(|(t, _)| t.as_str()).collect();
         let lower = full_label.to_ascii_lowercase();
-        if (lower.starts_with("http://") || lower.starts_with("https://"))
-            && full_label != self.href
-            && let Some((last_text, _)) = active_segs.last_mut()
-        {
+        let needs_anti_spoof = (lower.starts_with("http://") || lower.starts_with("https://"))
+            && full_label != self.href;
+        if collapse_anchor_styles {
+            let label = if needs_anti_spoof {
+                format!("{full_label} ({})", self.href)
+            } else {
+                full_label
+            };
+            cur_spans.push(InlineSpan::Link {
+                label,
+                url: self.href.clone(),
+            });
+            self.emitted_url = true;
+            return;
+        }
+        if needs_anti_spoof && let Some((last_text, _)) = active_segs.last_mut() {
             last_text.push_str(&format!(" ({})", self.href));
         }
         for (seg_text, seg_styles) in active_segs.iter_mut() {
@@ -2379,6 +2415,13 @@ enum ActiveListKind {
 }
 
 fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
+    parse_matrix_html_blocks_inner(html, false)
+}
+
+fn parse_matrix_html_blocks_inner(
+    html: &str,
+    collapse_anchor_styles: bool,
+) -> Option<Vec<RichBlock>> {
     let mut blocks: Vec<RichBlock> = Vec::new();
     let mut cur_spans: Vec<InlineSpan> = Vec::new();
     let mut in_pre = false;
@@ -2660,7 +2703,11 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                                     }
                                     if let Some(ref mut link) = active_link {
                                         link.had_spoiler = true;
-                                        link.flush_into(&mut cur_spans, false);
+                                        link.flush_into(
+                                            &mut cur_spans,
+                                            false,
+                                            collapse_anchor_styles,
+                                        );
                                     }
                                 }
                                 spoiler_depth += 1;
@@ -2708,7 +2755,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                                 ));
                             }
                         } else if let Some(mut link) = active_link.take() {
-                            link.flush_into(&mut cur_spans, true);
+                            link.flush_into(&mut cur_spans, true, collapse_anchor_styles);
                             if let Some(&top) = style_stack.last() {
                                 active_style = Some((top, String::new()));
                             }
@@ -2841,7 +2888,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
     flush_spoiler(&mut cur_spans, &mut spoiler_buf);
     flush_style(&mut cur_spans, &mut active_style);
     if let Some(mut link) = active_link.take() {
-        link.flush_into(&mut cur_spans, true);
+        link.flush_into(&mut cur_spans, true, collapse_anchor_styles);
     }
     if in_inline_code && !inline_code_buf.is_empty() {
         cur_spans.push(InlineSpan::Code(inline_code_buf));
@@ -4569,6 +4616,58 @@ mod tests {
         assert_eq!(
             check_markdown_prose_ranges(apo_quoted, &[(aq_s, aq_e)]),
             vec![true]
+        );
+
+        let quoted_http_apo = "'https://example.com/o'/next'";
+        let qha_s = quoted_http_apo.find("https://").unwrap();
+        let qha_stale_e = qha_s + "https://example.com/o'".len();
+        let qha_full_e = qha_s + "https://example.com/o'/next".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                quoted_http_apo,
+                &[(qha_s, qha_stale_e), (qha_s, qha_full_e)]
+            ),
+            vec![false, true]
+        );
+
+        // `parse_message_blocks_for_edit` collapses inner style runs inside ONE `<a>` into a
+        // single `InlineSpan::Link`, while keeping two separate adjacent same-URL `<a>` elements
+        // distinct (`URL=https://example.com/docs` + `(more)`).
+        let collapsed_single = parse_message_blocks_for_edit(
+            "https://example.com/o'/next",
+            Some(
+                "<a href=\"https://dest.example\">https://example.com/o<strong>'/next</strong></a>",
+            ),
+        );
+        assert_eq!(
+            collapsed_single,
+            vec![RichBlock::Paragraph {
+                spans: vec![InlineSpan::Link {
+                    label: "https://example.com/o'/next (https://dest.example)".into(),
+                    url: "https://dest.example".into(),
+                }],
+            }]
+        );
+        let distinct_adjacent = parse_message_blocks_for_edit(
+            "URL=https://example.com/docs(more)",
+            Some(
+                "<a href=\"https://dest.example\">URL=https://example.com/docs</a><a href=\"https://dest.example\"><strong>(more)</strong></a>",
+            ),
+        );
+        assert_eq!(
+            distinct_adjacent,
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Link {
+                        label: "URL=https://example.com/docs".into(),
+                        url: "https://dest.example".into(),
+                    },
+                    InlineSpan::Link {
+                        label: "(more)".into(),
+                        url: "https://dest.example".into(),
+                    },
+                ],
+            }]
         );
 
         // Bare URLs immediately after non-ASCII / CJK text (`参照https://example.com/docs`)
