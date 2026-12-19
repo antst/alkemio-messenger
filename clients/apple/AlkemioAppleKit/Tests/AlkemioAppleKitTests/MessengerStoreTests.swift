@@ -11583,6 +11583,138 @@ final class MessengerStoreTests: XCTestCase {
             "Ale"
         )
 
+        // Round 12 #1: Adjacent separate Markdown links to the same URL (`[@Alex](…)[@Alex](…)`)
+        // must NOT be coalesced; unrelated edit preserves `userIds = [alex2Id]`, deleting one drops
+        // `userIds = []`.
+        let oneMd = "[@Alex](\(profileURL))"
+        let adjacentMdPlain = "\(oneMd)\(oneMd)"
+        let adjacentMdItem = FfiTimelineItem(
+            id: "evt-edit-adjacent-md-links",
+            matrixEventId: "$evt-edit-adjacent-md-links",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_698,
+            bodyPlain: adjacentMdPlain,
+            bodyHtml: "<a href=\"\(profileURL)\">@Alex</a><a href=\"\(profileURL)\">@Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .link(label: "@Alex", url: profileURL),
+                    .link(label: "@Alex", url: profileURL),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let adjacentMdSels = MentionParser.reconstructSelections(from: adjacentMdItem)
+        XCTAssertEqual(adjacentMdSels.count, 2, "Adjacent separate Markdown links must NOT coalesce")
+        let adjacentMdUnrelated = MentionParser.extractMentions(
+            in: adjacentMdPlain + "!",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                adjacentMdSels,
+                from: adjacentMdPlain,
+                to: adjacentMdPlain + "!",
+                edit: TextEditRange(replacedRange: adjacentMdPlain.count..<adjacentMdPlain.count, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(adjacentMdUnrelated.userIds, [alex2Id])
+        let adjacentMdDeletedOne = MentionParser.extractMentions(
+            in: oneMd,
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                adjacentMdSels,
+                from: adjacentMdPlain,
+                to: oneMd,
+                edit: TextEditRange(replacedRange: oneMd.count..<adjacentMdPlain.count, replacementLength: 0)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            adjacentMdDeletedOne.userIds.isEmpty,
+            "Deleting one of two adjacent Markdown mention links must drop alex2Id from userIds"
+        )
+
+        // Round 12 #2: Wrapping a lone Markdown link `[Alex](matrix.to…)` in bold `**...**`
+        // (`**[Alex](...)**`) fails `checkMarkdownLinkRanges` and drops `alex2Id` from `userIds`,
+        // while an unrelated edit (`See [Alex](...) today`) preserves `alex2Id`.
+        let loneMdPlain = "See [Alex](\(profileURL))"
+        let loneMdItem = FfiTimelineItem(
+            id: "evt-edit-lone-md-link",
+            matrixEventId: "$evt-edit-lone-md-link",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_699,
+            bodyPlain: loneMdPlain,
+            bodyHtml: "See <a href=\"\(profileURL)\">Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "Alex", url: profileURL),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let loneMdSels = MentionParser.reconstructSelections(from: loneMdItem)
+        let loneMdUnrelated = MentionParser.extractMentions(
+            in: "\(loneMdPlain) today",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                loneMdSels,
+                from: loneMdPlain,
+                to: "\(loneMdPlain) today",
+                edit: TextEditRange(replacedRange: loneMdPlain.count..<loneMdPlain.count, replacementLength: 6)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(loneMdUnrelated.userIds, [alex2Id])
+
+        let boldWrappedMdPlain = "See **[Alex](\(profileURL))**"
+        let boldWrappedMdSels = MentionParser.reconcileSelections(
+            MentionParser.reconcileSelections(
+                loneMdSels,
+                from: loneMdPlain,
+                to: "See **[Alex](\(profileURL))",
+                edit: TextEditRange(replacedRange: 4..<4, replacementLength: 2)
+            ),
+            from: "See **[Alex](\(profileURL))",
+            to: boldWrappedMdPlain,
+            edit: TextEditRange(replacedRange: (loneMdPlain.count + 2)..<(loneMdPlain.count + 2), replacementLength: 2)
+        )
+        let boldWrappedMdExtract = MentionParser.extractMentions(
+            in: boldWrappedMdPlain,
+            members: [alex2],
+            selections: boldWrappedMdSels,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            boldWrappedMdExtract.userIds.isEmpty,
+            "Wrapping [Alex](...) in **...** makes it literal bold text, so checkMarkdownLinkRanges must drop alex2Id"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the

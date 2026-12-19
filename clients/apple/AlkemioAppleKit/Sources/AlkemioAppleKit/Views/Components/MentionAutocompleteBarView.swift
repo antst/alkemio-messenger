@@ -426,7 +426,9 @@ public enum MentionParser {
             claimedRanges.contains { $0.overlaps(range) }
         }
 
-        // 1. Collect valid occurrence-bound selections and validate prose eligibility via Rust.
+        // 1. Collect valid occurrence-bound selections and validate eligibility via Rust:
+        //    - Normal prose selections -> `checkMarkdownProseRanges`
+        //    - Exact Markdown `[label](url)` syntax selections -> `checkMarkdownLinkRanges`
         let sortedSelections = selections.sorted {
             if $0.length != $1.length { return $0.length > $1.length }
             return $0.location < $1.location
@@ -434,24 +436,42 @@ public enum MentionParser {
         let validSelections = sortedSelections.filter {
             isValidSelectionOccurrence($0, at: $0.location, in: chars)
         }
-        let selectionProseFlags: [Bool]
-        if validSelections.isEmpty {
-            selectionProseFlags = []
-        } else {
-            let ranges = validSelections.map { sel in
-                FfiByteRange(
-                    startUtf8: utf8Offsets[sel.location],
-                    endUtf8: utf8Offsets[sel.endLocation]
-                )
+        var selectionEligibilityFlags = Array(repeating: false, count: validSelections.count)
+        var proseIndices: [Int] = []
+        var proseRanges: [FfiByteRange] = []
+        var markdownLinkIndices: [Int] = []
+        var markdownLinkRanges: [FfiByteRange] = []
+        for (idx, sel) in validSelections.enumerated() {
+            let byteRange = FfiByteRange(
+                startUtf8: utf8Offsets[sel.location],
+                endUtf8: utf8Offsets[sel.endLocation]
+            )
+            if case .preservedActor(_, _, _, _, isMarkdownSyntax: true) = sel.target {
+                markdownLinkIndices.append(idx)
+                markdownLinkRanges.append(byteRange)
+            } else {
+                proseIndices.append(idx)
+                proseRanges.append(byteRange)
             }
-            selectionProseFlags = checkMarkdownProseRanges(plain: text, ranges: ranges)
+        }
+        if !proseRanges.isEmpty {
+            let flags = checkMarkdownProseRanges(plain: text, ranges: proseRanges)
+            for (i, selIdx) in proseIndices.enumerated() where i < flags.count {
+                selectionEligibilityFlags[selIdx] = flags[i]
+            }
+        }
+        if !markdownLinkRanges.isEmpty {
+            let flags = checkMarkdownLinkRanges(plain: text, ranges: markdownLinkRanges)
+            for (i, selIdx) in markdownLinkIndices.enumerated() where i < flags.count {
+                selectionEligibilityFlags[selIdx] = flags[i]
+            }
         }
 
         var preservedRoomGroups: [UUID: (count: Int, required: Int)] = [:]
         var preservedActorGroups: [UUID: (actorId: String, required: Int, items: [(span: Range<Int>, url: String, isMarkdownSyntax: Bool)])] = [:]
         var preservedActorGroupOrder: [UUID] = []
         for (idx, sel) in validSelections.enumerated() {
-            guard idx < selectionProseFlags.count, selectionProseFlags[idx] else { continue }
+            guard idx < selectionEligibilityFlags.count, selectionEligibilityFlags[idx] else { continue }
             let span = sel.location..<sel.endLocation
             guard !isClaimed(span) else { continue }
             switch sel.target {
@@ -822,11 +842,14 @@ public enum MentionParser {
             return nil
         }
 
-        func linkLabelAndUrl(_ span: FfiInlineSpan) -> (label: String, url: String)? {
+        func linkSpanInfo(
+            _ span: FfiInlineSpan
+        ) -> (label: String, url: String, style: (Bool, Bool, Bool, Bool))? {
             switch span {
-            case .link(let label, let urlString),
-                 .styledLink(let label, let urlString, _, _, _, _):
-                return (label, urlString)
+            case .link(let label, let urlString):
+                return (label, urlString, (false, false, false, false))
+            case .styledLink(let label, let urlString, let b, let i, let u, let s):
+                return (label, urlString, (b, i, u, s))
             default:
                 return nil
             }
@@ -845,18 +868,43 @@ public enum MentionParser {
                     advanceCursorPastInlineCode(s)
                 case .spoiler(let s):
                     advanceCursor(past: s, excludeFromRoomMention: true)
-                case .link(let firstLabel, let urlString),
-                     .styledLink(let firstLabel, let urlString, _, _, _, _):
-                    // Coalesce immediately consecutive `.link`/`.styledLink` spans sharing the
-                    // exact same `urlString` (e.g. `<a href="...">down<strong>load</strong></a>`
-                    // -> `"download"`) so word-boundary matching succeeds on partially styled links.
-                    var label = firstLabel
-                    while spanIdx < spans.count,
-                          let nextLink = linkLabelAndUrl(spans[spanIdx]),
-                          nextLink.url == urlString
-                    {
-                        label += nextLink.label
-                        spanIdx += 1
+                case .link, .styledLink:
+                    guard let firstInfo = linkSpanInfo(span) else { continue }
+                    let urlString = firstInfo.url
+                    // Coalesce immediately consecutive `.link`/`.styledLink` spans ONLY when:
+                    // 1. The first span is NOT already an exact Markdown `[label](url)` link at
+                    //    `searchCursor` (so adjacent `[@Alex](…)[@Alex](…)` stay separate), AND
+                    // 2. Adjacent spans share the exact same `urlString` AND have DIFFERENT style
+                    //    tuples `(bold, italic, underline, strikethrough)` (since Rust's
+                    //    `ActiveLink::push_text` already merges identical-style runs within a
+                    //    single `<a>`, two adjacent identical-style spans must be separate links).
+                    var label = firstInfo.label
+                    let firstTrimmed = firstInfo.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let firstIsMarkdownLink: Bool = {
+                        guard !firstTrimmed.isEmpty else { return false }
+                        let isMatrixUser = URL(string: urlString)
+                            .flatMap { MessengerStore.parseMatrixLink($0) }
+                            .map { if case .user = $0 { return true }; return false } ?? false
+                        guard let range = findLinkOccurrence(
+                            token: firstTrimmed,
+                            from: searchCursor,
+                            caseInsensitive: isMatrixUser
+                        ) else {
+                            return false
+                        }
+                        return markdownLinkRange(wrapping: range, url: urlString) != nil
+                    }()
+                    if !firstIsMarkdownLink {
+                        var lastStyle = firstInfo.style
+                        while spanIdx < spans.count,
+                              let nextInfo = linkSpanInfo(spans[spanIdx]),
+                              nextInfo.url == urlString,
+                              nextInfo.style != lastStyle
+                        {
+                            label += nextInfo.label
+                            lastStyle = nextInfo.style
+                            spanIdx += 1
+                        }
                     }
                     let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
