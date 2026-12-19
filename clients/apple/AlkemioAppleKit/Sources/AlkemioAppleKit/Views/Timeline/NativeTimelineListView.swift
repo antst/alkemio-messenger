@@ -133,6 +133,20 @@ public enum TimelineViewportPlanner {
         !isPaginationAssisted
     }
 
+    /// Returns true ONLY when the viewport is already settled at `targetOffsetY` with no active
+    /// programmatic scroll animation in flight. While an animation is running, the model layer
+    /// (`contentOffset` / `bounds.origin`) already equals the previous target even though the
+    /// visible presentation layer has not arrived yet, so short-circuiting would falsely complete
+    /// a jump or read receipt before the viewport settles.
+    public static func canShortCircuitOffsetChange(
+        currentOffsetY: CGFloat,
+        targetOffsetY: CGFloat,
+        programmaticAnimationCount: Int,
+        tolerance: CGFloat
+    ) -> Bool {
+        programmaticAnimationCount == 0 && abs(currentOffsetY - targetOffsetY) <= tolerance
+    }
+
     public static func shouldAnimateTailAppend(
         hasCompletedInitialPositioning: Bool,
         hadPreviousTail: Bool,
@@ -977,7 +991,12 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 maxOffsetY: bounds.maxOffsetY
             )
             let clipView = sv.contentView
-            if abs(clipView.bounds.origin.y - clamped) <= 0.25 {
+            if TimelineViewportPlanner.canShortCircuitOffsetChange(
+                currentOffsetY: clipView.bounds.origin.y,
+                targetOffsetY: clamped,
+                programmaticAnimationCount: programmaticAnimationCount,
+                tolerance: 0.25
+            ) {
                 if let activeJumpNonce {
                     invalidateInFlightAnimations()
                     activeAnimatedJumpNonce = activeJumpNonce
@@ -2149,7 +2168,13 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 minOffsetY: bounds.minOffsetY,
                 maxOffsetY: bounds.maxOffsetY
             )
-            if abs(cv.contentOffset.y - clamped) <= 0.5 {
+            let hadActiveAnimation = programmaticAnimationCount > 0
+            if TimelineViewportPlanner.canShortCircuitOffsetChange(
+                currentOffsetY: cv.contentOffset.y,
+                targetOffsetY: clamped,
+                programmaticAnimationCount: programmaticAnimationCount,
+                tolerance: 0.5
+            ) {
                 if let activeJumpNonce {
                     invalidateInFlightAnimations()
                     activeAnimatedJumpNonce = activeJumpNonce
@@ -2160,6 +2185,17 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             if animated {
                 invalidateInFlightAnimations()
                 activeAnimatedJumpNonce = activeJumpNonce
+                if hadActiveAnimation {
+                    let presY = cv.layer.presentation()?.bounds.origin.y
+                    UIView.performWithoutAnimation {
+                        cv.layer.removeAllAnimations()
+                        if let presY {
+                            withProgrammaticScroll {
+                                cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: presY), animated: false)
+                            }
+                        }
+                    }
+                }
                 isAnimatingTailFollow = isTailFollow
                 tailFollowPendingReadReceipt = isTailFollow && pendingReadReceipt
                 let capturedEpoch = animationEpoch
@@ -2195,6 +2231,9 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                     activeAnimatedJumpNonce = activeJumpNonce
                 }
                 withProgrammaticScroll {
+                    if hadActiveAnimation {
+                        cv.layer.removeAllAnimations()
+                    }
                     cv.setContentOffset(CGPoint(x: cv.contentOffset.x, y: clamped), animated: false)
                 }
                 onCompleted?(true)

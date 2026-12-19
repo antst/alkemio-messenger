@@ -10105,6 +10105,24 @@ final class MessengerStoreTests: XCTestCase {
             TimelineViewportPlanner.shouldAnimatePendingJump(isPaginationAssisted: false),
             "Direct in-room jump should animate smoothly"
         )
+        XCTAssertFalse(
+            TimelineViewportPlanner.canShortCircuitOffsetChange(
+                currentOffsetY: 420,
+                targetOffsetY: 420,
+                programmaticAnimationCount: 1,
+                tolerance: 0.5
+            ),
+            "Model-layer equality while an animation is in flight must not short-circuit completion before the presentation layer settles"
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.canShortCircuitOffsetChange(
+                currentOffsetY: 420,
+                targetOffsetY: 420.2,
+                programmaticAnimationCount: 0,
+                tolerance: 0.5
+            ),
+            "Settled viewport within tolerance and no active animation may short-circuit cleanly"
+        )
 
         mockClient.timelines[roomA] = [
             makeTestItem(id: targetEventId, roomId: roomA, body: "Linked target", ts: 1000)
