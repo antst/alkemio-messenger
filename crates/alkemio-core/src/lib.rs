@@ -996,9 +996,23 @@ struct ActiveRuntime {
     /// Active cancellable media uploads & downloads keyed by transfer ID.
     active_transfers: ActiveTransfers,
     next_transfer_attempt: Arc<AtomicU64>,
+    /// Per-room lock serializing `set_room_archived` and `open_or_create_direct`'s best-effort
+    /// unarchive so Matrix `PUT`/`DELETE .../tags/m.lowpriority` requests for the same room
+    /// never race on the server.
+    archive_op_locks: Arc<StdMutex<HashMap<RoomId, Arc<Mutex<()>>>>>,
 }
 
 impl ActiveRuntime {
+    fn archive_op_lock(&self, room_id: RoomId) -> Arc<Mutex<()>> {
+        let mut map = self
+            .archive_op_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(room_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     fn begin_room_reset(&self, room_id: RoomId) -> RoomResetGuard {
         begin_room_reset_in(&self.room_reset_state, room_id)
     }
@@ -2699,6 +2713,7 @@ impl MessengerEngine {
                 room_reset_state: Arc::new(StdMutex::new(HashMap::new())),
                 active_transfers: Arc::new(StdMutex::new(HashMap::new())),
                 next_transfer_attempt: Arc::new(AtomicU64::new(1)),
+                archive_op_locks: Arc::new(StdMutex::new(HashMap::new())),
             });
 
             // Atomically replace `runtime` + `active_store`, drain any previous session's
@@ -5843,6 +5858,25 @@ impl MessengerEngine {
         room_id: RoomId,
         expected_archive_fence: Option<(i64, i64)>,
     ) {
+        let archive_lock = rt.archive_op_lock(room_id);
+        let _archive_guard = archive_lock.lock().await;
+        if let Some(expected_fence) = expected_archive_fence {
+            // Re-verify `(membership_gen, archive_rev)` inside the per-room archive lock BEFORE
+            // issuing Matrix `DELETE .../tags/m.lowpriority` so a delayed open never undoes a
+            // newer Archive on the server OR in SQLite.
+            if self.ensure_same_runtime(rt).await.is_err()
+                || rt.store.is_retired()
+                || rt
+                    .store
+                    .get_room_with_archive_fence(room_id)
+                    .ok()
+                    .flatten()
+                    .map(|(_, fence)| fence)
+                    != Some(expected_fence)
+            {
+                return;
+            }
+        }
         match rt.matrix.set_room_archived(room_id, false).await {
             Ok(()) => {
                 if let Some(expected_fence) = expected_archive_fence
@@ -6120,6 +6154,8 @@ impl MessengerEngine {
 
     pub async fn set_room_archived(&self, room_id: RoomId, archived: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
+        let archive_lock = rt.archive_op_lock(room_id);
+        let _archive_guard = archive_lock.lock().await;
         rt.matrix.set_room_archived(room_id, archived).await?;
         if self.ensure_same_runtime(&rt).await.is_ok()
             && rt.store.set_room_archived(room_id, archived)?.is_some()
@@ -8728,7 +8764,7 @@ async fn drain_outbox_once(
                 let _ = events.send_for_session(
                     rt.session_epoch,
                     CoreEvent::Error {
-                        message: format!("Failed to send message: {}", error),
+                        message: user_facing_send_error(&error),
                     },
                 );
             }
@@ -8749,6 +8785,35 @@ async fn drain_outbox_once(
     }
 
     earliest_future_retry_ms
+}
+
+fn user_facing_send_error(error: &DomainError) -> String {
+    match error {
+        DomainError::Network(_) => {
+            "Couldn't send your message. Check your internet connection and try again.".into()
+        }
+        DomainError::Unavailable(_) => {
+            "Couldn't send your message — Alkemio is temporarily unavailable. Try again in a moment."
+                .into()
+        }
+        DomainError::RateLimited { .. } => {
+            "You're sending messages too quickly. Wait a moment and try again.".into()
+        }
+        DomainError::Forbidden(_) => {
+            "You don't have permission to send messages in this chat.".into()
+        }
+        DomainError::Unauthenticated(_) => {
+            "Your session expired. Sign in again to continue.".into()
+        }
+        DomainError::SecondFactorRequired => {
+            "Two-factor verification is required before sending messages.".into()
+        }
+        DomainError::NotFound(_) => "This chat is no longer available.".into(),
+        DomainError::InvalidId(_)
+        | DomainError::InvalidConfig(_)
+        | DomainError::Storage(_)
+        | DomainError::Protocol(_) => "Couldn't send your message. Try again.".into(),
+    }
 }
 
 async fn dispatch_outbox_item(

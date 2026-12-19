@@ -21644,8 +21644,10 @@ async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_un
 
     let unarchive_entered = Arc::new(tokio::sync::Notify::new());
     let release_unarchive = Arc::new(tokio::sync::Notify::new());
+    let server_archived = Arc::new(AtomicBool::new(true));
     let unarchive_entered_s = unarchive_entered.clone();
     let release_unarchive_s = release_unarchive.clone();
+    let server_archived_s = server_archived.clone();
 
     let srv = tokio::spawn(async move {
         loop {
@@ -21654,6 +21656,7 @@ async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_un
             };
             let unarchive_entered = unarchive_entered_s.clone();
             let release_unarchive = release_unarchive_s.clone();
+            let server_archived = server_archived_s.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -21662,11 +21665,30 @@ async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_un
                 }
                 let raw = String::from_utf8_lossy(&buf[..n]);
                 let first_line = raw.lines().next().unwrap_or("");
-                if first_line.starts_with("DELETE ") && first_line.contains("/tags/m.lowpriority") {
+                let (status, body) = if first_line.starts_with("DELETE ")
+                    && first_line.contains("/tags/m.lowpriority")
+                {
                     unarchive_entered.notify_one();
                     release_unarchive.notified().await;
-                }
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    server_archived.store(false, Ordering::SeqCst);
+                    ("200 OK", "{}")
+                } else if first_line.starts_with("PUT ")
+                    && first_line.contains("/tags/m.lowpriority")
+                {
+                    server_archived.store(true, Ordering::SeqCst);
+                    ("200 OK", "{}")
+                } else if first_line.starts_with("PUT ") && first_line.contains("/send/") {
+                    (
+                        "403 Forbidden",
+                        r#"{"errcode":"M_FORBIDDEN","error":"HTTP 403 raw protocol error"}"#,
+                    )
+                } else {
+                    ("200 OK", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 let _ = socket.write_all(resp.as_bytes()).await;
             });
         }
@@ -21763,20 +21785,63 @@ async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_un
         "stale unarchive must not overwrite rejoined membership archive state"
     );
 
-    // 2. Within the SAME membership_gen, a newer Archive action committed while unarchive is
-    //    paused bumps `archive_rev` so the stale unarchive must NOT overwrite `is_archived = true`.
+    // 2. Within the SAME membership_gen, a concurrent Archive action is serialized by
+    //    `archive_op_lock` after the in-flight unarchive `DELETE`, so BOTH the stateful server
+    //    and SQLite end up `is_archived == true` (never undone by the delayed `DELETE`).
+    server_archived.store(true, Ordering::SeqCst);
     let engine_t2 = engine.clone();
     let mut open_task2 = tokio::spawn(async move { engine_t2.open_or_create_direct(peer).await });
     tokio::select! {
         _ = unarchive_entered.notified() => {}
         res = &mut open_task2 => panic!("open_task2 exited before unarchive: {res:?}"),
     }
-    engine.set_room_archived(room_id, true).await.unwrap();
+    let engine_arch = engine.clone();
+    let archive_task =
+        tokio::spawn(async move { engine_arch.set_room_archived(room_id, true).await });
+    tokio::task::yield_now().await;
     release_unarchive.notify_one();
     assert_eq!(open_task2.await.unwrap().unwrap(), room_id);
+    archive_task.await.unwrap().unwrap();
+    assert!(
+        server_archived.load(Ordering::SeqCst),
+        "per-room archive lock must prevent delayed DELETE from undoing newer Archive on server"
+    );
     assert!(
         store.get_room(room_id).unwrap().unwrap().is_archived,
-        "stale unarchive must not overwrite a newer same-membership Archive action"
+        "stale unarchive must not overwrite a newer same-membership Archive action in SQLite"
+    );
+
+    // 3. Outbox send failure emits plain user-facing CoreEvent::Error (zero raw protocol jargon).
+    let mut rx = engine.subscribe();
+    engine
+        .enqueue_text_message(
+            room_id,
+            MessageBody {
+                plain: "hello".into(),
+                html: None,
+                mentions: Mentions::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let err_msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(CoreEvent::Error { message }) = rx.recv().await {
+                break message;
+            }
+        }
+    })
+    .await
+    .expect("must receive CoreEvent::Error on send 403");
+    assert!(
+        !err_msg.contains("M_FORBIDDEN") && !err_msg.contains("HTTP "),
+        "CoreEvent::Error must not leak raw protocol error text: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("permission"),
+        "expected plain-language permission message, got: {err_msg}"
     );
 
     engine.shutdown().await.unwrap();
