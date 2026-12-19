@@ -576,9 +576,9 @@ public enum AttachmentFileActions {
         }
     }
 
-    /// Stages a hardlinked/copied file in a dedicated temp directory with the attachment's real
-    /// filename so macOS opens it in the right application (Preview, PowerPoint, Keynote, etc.)
-    /// with the proper title.
+    /// Stages an isolated copy in a dedicated temp directory with the attachment's real
+    /// filename so external apps (Preview, PowerPoint, Keynote, etc.) open it with the proper
+    /// title and in-place edits in external apps can never mutate Messenger's cached original.
     public static func stageOpenableCopy(
         cachedURL: URL,
         filename: String?,
@@ -590,28 +590,123 @@ public enum AttachmentFileActions {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent(safeName)
-        do {
-            try FileManager.default.linkItem(at: cachedURL, to: dest)
-        } catch {
-            try FileManager.default.copyItem(at: cachedURL, to: dest)
-        }
+        try FileManager.default.copyItem(at: cachedURL, to: dest)
         return dest
+    }
+
+    /// Returns true if an error represents a missing source file (`ENOENT`), e.g. when LRU cache
+    /// eviction unlinked a cached media file right before staging.
+    public static func isFileMissingError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isFileMissingError(underlying)
+        }
+        return false
+    }
+
+    /// Resolves `mxcUri` and stages an isolated temp copy, retrying `resolveMediaURL` once if
+    /// concurrent LRU cache eviction unlinked the cached file before the copy completed.
+    @MainActor
+    public static func resolveAndStageCopy(
+        mxcUri: String,
+        filename: String?,
+        mimeType: String?,
+        store: MessengerStore
+    ) async throws -> URL? {
+        let capturedEpoch = store.sessionEpoch
+        var forceResolve = false
+        for attempt in 0..<2 {
+            let localURL: URL?
+            if !forceResolve,
+               let cached = store.cachedMediaURL(mxcUri: mxcUri, thumbWidth: nil, thumbHeight: nil)
+            {
+                localURL = cached
+            } else {
+                localURL = await store.resolveMediaURL(mxcUri: mxcUri, thumbWidth: nil, thumbHeight: nil)
+            }
+            guard store.sessionEpoch == capturedEpoch else { return nil }
+            guard let localURL else { return nil }
+            do {
+                return try stageOpenableCopy(
+                    cachedURL: localURL,
+                    filename: filename,
+                    mimeType: mimeType
+                )
+            } catch {
+                if attempt == 0 && isFileMissingError(error) {
+                    forceResolve = true
+                    continue
+                }
+                throw error
+            }
+        }
+        return nil
     }
 
     #if os(macOS)
     @MainActor
     public static func saveAttachmentWithPanel(
-        cachedURL: URL,
+        mxcUri: String,
         filename: String?,
-        mimeType: String?
-    ) throws -> Bool {
+        mimeType: String?,
+        store: MessengerStore
+    ) async throws -> Bool {
+        let capturedEpoch = store.sessionEpoch
+        guard let stagedURL = try await resolveAndStageCopy(
+            mxcUri: mxcUri,
+            filename: filename,
+            mimeType: mimeType,
+            store: store
+        ) else {
+            return false
+        }
+        defer {
+            try? FileManager.default.removeItem(at: stagedURL.deletingLastPathComponent())
+        }
+        guard store.sessionEpoch == capturedEpoch else { return false }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = sanitizedFilename(filename, fallbackMimeType: mimeType)
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dest = panel.url else {
             return false
         }
-        try MediaLightboxView.saveImageAtomically(from: cachedURL, to: dest)
+        try MediaLightboxView.saveImageAtomically(from: stagedURL, to: dest)
+        return true
+    }
+    #elseif canImport(UIKit)
+    @MainActor
+    public static func presentFileOnIOS(_ fileURL: URL) -> Bool {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let rootVC = scene.windows.first(where: \.isKeyWindow)?.rootViewController
+                ?? scene.windows.first?.rootViewController
+        else {
+            return false
+        }
+        var topVC = rootVC
+        while let presented = topVC.presentedViewController {
+            topVC = presented
+        }
+        let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        if let popover = activityVC.popoverPresentationController {
+            popover.sourceView = topVC.view
+            popover.sourceRect = CGRect(
+                x: topVC.view.bounds.midX,
+                y: topVC.view.bounds.midY,
+                width: 1,
+                height: 1
+            )
+            popover.permittedArrowDirections = []
+        }
+        topVC.present(activityVC, animated: true)
         return true
     }
     #endif
@@ -726,29 +821,31 @@ public struct FileAttachmentCardView: View {
         let targetUri = mxcUri
         Task { @MainActor in
             defer { isOpening = false }
-            let cached = store.cachedMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
-            let localURL: URL?
-            if let cached {
-                localURL = cached
-            } else {
-                localURL = await store.resolveMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
-            }
-            guard store.sessionEpoch == capturedEpoch else { return }
-            guard let localURL else {
-                statusError = "Download failed"
-                return
-            }
             do {
-                let openURL = try AttachmentFileActions.stageOpenableCopy(
-                    cachedURL: localURL,
+                guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
+                    mxcUri: targetUri,
                     filename: filename,
-                    mimeType: mimeType
-                )
+                    mimeType: mimeType,
+                    store: store
+                ) else {
+                    if store.sessionEpoch == capturedEpoch {
+                        statusError = "Download failed"
+                    }
+                    return
+                }
                 #if os(macOS)
-                NSWorkspace.shared.open(openURL)
+                if !NSWorkspace.shared.open(openURL) {
+                    statusError = "Unable to open file"
+                }
+                #elseif canImport(UIKit)
+                if !AttachmentFileActions.presentFileOnIOS(openURL) {
+                    statusError = "Unable to open file"
+                }
                 #endif
             } catch {
-                statusError = "Unable to open file"
+                if store.sessionEpoch == capturedEpoch {
+                    statusError = "Unable to open file"
+                }
             }
         }
     }
@@ -762,26 +859,17 @@ public struct FileAttachmentCardView: View {
         let targetUri = mxcUri
         Task { @MainActor in
             defer { isSaving = false }
-            let cached = store.cachedMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
-            let localURL: URL?
-            if let cached {
-                localURL = cached
-            } else {
-                localURL = await store.resolveMediaURL(mxcUri: targetUri, thumbWidth: nil, thumbHeight: nil)
-            }
-            guard store.sessionEpoch == capturedEpoch else { return }
-            guard let localURL else {
-                statusError = "Download failed"
-                return
-            }
             do {
-                _ = try AttachmentFileActions.saveAttachmentWithPanel(
-                    cachedURL: localURL,
+                _ = try await AttachmentFileActions.saveAttachmentWithPanel(
+                    mxcUri: targetUri,
                     filename: filename,
-                    mimeType: mimeType
+                    mimeType: mimeType,
+                    store: store
                 )
             } catch {
-                statusError = "Save failed"
+                if store.sessionEpoch == capturedEpoch {
+                    statusError = "Save failed: \(error.localizedDescription)"
+                }
             }
         }
     }

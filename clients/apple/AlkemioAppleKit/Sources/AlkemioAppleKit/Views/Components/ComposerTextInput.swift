@@ -491,7 +491,8 @@ public struct ComposerTextInput: View {
                 onConsumeInsertion: onConsumeInsertion,
                 isInsertionStillValid: isInsertionStillValid,
                 onTextChanged: onTextChanged,
-                onTextEdited: onTextEdited
+                onTextEdited: onTextEdited,
+                onAutocompleteKey: onAutocompleteKey
             )
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1161,6 +1162,42 @@ private struct MacComposerTextView: NSViewRepresentable {
     }
 }
 #elseif canImport(UIKit)
+@MainActor
+private final class AlkemioComposerUITextView: UITextView {
+    var onAutocompleteKey: ((ComposerAutocompleteKeyAction) -> Bool)?
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if markedTextRange == nil, let onAutocompleteKey {
+            var handled = false
+            for press in presses {
+                guard let key = press.key else { continue }
+                let relevantModifiers = key.modifierFlags.intersection([.shift, .control, .alternate, .command])
+                guard relevantModifiers.isEmpty else { continue }
+                let action: ComposerAutocompleteKeyAction
+                switch key.keyCode {
+                case .keyboardUpArrow:
+                    action = .moveUp
+                case .keyboardDownArrow:
+                    action = .moveDown
+                case .keyboardTab, .keyboardReturnOrEnter, .keypadEnter:
+                    action = .accept
+                case .keyboardEscape:
+                    action = .dismiss
+                default:
+                    action = .none
+                }
+                if action != .none, onAutocompleteKey(action) {
+                    handled = true
+                }
+            }
+            if handled {
+                return
+            }
+        }
+        super.pressesBegan(presses, with: event)
+    }
+}
+
 private struct IOSComposerTextView: UIViewRepresentable {
     @Binding var text: String
     let contextID: String
@@ -1171,14 +1208,16 @@ private struct IOSComposerTextView: UIViewRepresentable {
     let isInsertionStillValid: ((ComposerInsertionRequest, String) -> Bool)?
     let onTextChanged: ((String) -> Void)?
     let onTextEdited: ((String, TextEditRange?) -> Void)?
+    let onAutocompleteKey: ((ComposerAutocompleteKeyAction) -> Bool)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
     func makeUIView(context: Context) -> UITextView {
-        let textView = UITextView()
+        let textView = AlkemioComposerUITextView()
         textView.delegate = context.coordinator
+        textView.onAutocompleteKey = onAutocompleteKey
         textView.backgroundColor = .clear
         textView.font = UIFont.systemFont(ofSize: fontSize)
         textView.textColor = .label
@@ -1191,6 +1230,9 @@ private struct IOSComposerTextView: UIViewRepresentable {
 
     func updateUIView(_ textView: UITextView, context: Context) {
         context.coordinator.parent = self
+        if let customView = textView as? AlkemioComposerUITextView {
+            customView.onAutocompleteKey = onAutocompleteKey
+        }
         let desiredFont = UIFont.systemFont(ofSize: fontSize)
         if textView.font != desiredFont {
             textView.font = desiredFont
@@ -1317,6 +1359,12 @@ private struct IOSComposerTextView: UIViewRepresentable {
             replacementText text: String
         ) -> Bool {
             guard !isProgrammaticChange else { return true }
+            if textView.markedTextRange == nil,
+               (text == "\n" || text == "\t"),
+               parent.onAutocompleteKey?(.accept) == true
+            {
+                return false
+            }
             let current = textView.text ?? ""
             if let swiftRange = Range(range, in: current) {
                 let start = current.distance(from: current.startIndex, to: swiftRange.lowerBound)

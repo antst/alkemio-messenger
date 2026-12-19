@@ -243,6 +243,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         return "group-\(name ?? "unnamed")"
     }
     var sentMentions: [(userIds: [String], mentionRoom: Bool)] = []
+    var sentMentionSpans: [[FfiMentionSpan]] = []
     var reactionSenders: [FfiReactionSender] = []
     func editMessage(
         roomUuid: String,
@@ -250,10 +251,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         plain: String,
         html: String?,
         mentionUserIds: [String],
+        mentionSpans: [FfiMentionSpan],
         mentionRoom: Bool
     ) async throws -> String {
         editedMessages.append((roomUuid, targetUuid, plain))
         sentMentions.append((mentionUserIds, mentionRoom))
+        sentMentionSpans.append(mentionSpans)
         return "edit-evt-1"
     }
     var storedThreadDrafts: [String: String] = [:]
@@ -631,6 +634,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         replyToUuid: String?,
         threadRootUuid: String?,
         mentionUserIds: [String],
+        mentionSpans: [FfiMentionSpan],
         mentionRoom: Bool
     ) async throws -> FfiOutboxReceipt {
         if let sendGate {
@@ -644,6 +648,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         }
         sentMessages.append((roomUuid, plain, replyToUuid, threadRootUuid))
         sentMentions.append((mentionUserIds, mentionRoom))
+        sentMentionSpans.append(mentionSpans)
         return FfiOutboxReceipt(txnId: "txn-1", localEchoId: "echo-1")
     }
     func setMemberRole(roomUuid: String, actorUuid: String, role: FfiMemberRole) async throws {
@@ -10376,6 +10381,13 @@ final class MessengerStoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: stagedOpenURL.deletingLastPathComponent()) }
         XCTAssertEqual(stagedOpenURL.lastPathComponent, "how-server-go-works.pdf")
         XCTAssertEqual(try Data(contentsOf: stagedOpenURL), Data("pptx-payload".utf8))
+        // Round 1 Finding #1: Mutating the staged copy must NEVER mutate the cached original.
+        try Data("edited-in-external-app".utf8).write(to: stagedOpenURL)
+        XCTAssertEqual(
+            try Data(contentsOf: tempCacheFile),
+            Data("pptx-payload".utf8),
+            "External edits to a staged openable attachment must not mutate Messenger's cached original"
+        )
 
         // 2. Composer `@mention` keyboard navigation resolution
         XCTAssertEqual(
@@ -10451,12 +10463,49 @@ final class MessengerStoreTests: XCTestCase {
         store.selectRoom(roomId)
         await store.loadMembers(for: roomId)
         store.openThread(rootMessageId: rootId)
-        store.onThreadComposerTextChanged("Hi @Pol")
+        store.onThreadComposerTextChanged("👋 @Pol")
         let query = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.threadComposerText))
         store.applyThreadMention(.member(peer), query: query, rootId: rootId)
-        XCTAssertEqual(store.threadComposerText, "Hi @Polina Boneva ")
+        XCTAssertEqual(store.threadComposerText, "👋 @Polina Boneva ")
         await store.sendThreadReply()
         XCTAssertEqual(mockClient.sentMentions.last?.userIds, ["actor-polina"])
+        // "👋 " is 5 UTF-8 bytes (4-byte emoji + 1-byte space); "@Polina Boneva" is 14 UTF-8 bytes -> 5..<19.
+        XCTAssertEqual(
+            mockClient.sentMentionSpans.last,
+            [FfiMentionSpan(startUtf8: 5, endUtf8: 19, actorUuid: "actor-polina")],
+            "Exact UTF-8 mention byte spans must account for multi-byte Unicode before the mention"
+        )
+
+        // Exact occurrence span preservation when `@Anna` is followed by literal ` Smith`
+        // while another member is named `Anna Smith`:
+        let anna = FfiRoomMember(
+            actorId: "actor-anna",
+            matrixUserId: "@actor-anna:alkem.io",
+            displayName: "Anna",
+            avatarMxc: nil,
+            role: .member,
+            presence: .online
+        )
+        let annaSmith = FfiRoomMember(
+            actorId: "actor-anna-smith",
+            matrixUserId: "@actor-anna-smith:alkem.io",
+            displayName: "Anna Smith",
+            avatarMxc: nil,
+            role: .member,
+            presence: .online
+        )
+        let exactAnna = MentionParser.extractMentions(
+            in: "@Anna Smith",
+            members: [anna, annaSmith],
+            selections: [SelectedMention(target: .actor(anna.actorId), token: "@Anna", location: 0)],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(exactAnna.userIds, ["actor-anna"])
+        XCTAssertEqual(
+            exactAnna.mentionSpans,
+            [FfiMentionSpan(startUtf8: 0, endUtf8: 5, actorUuid: "actor-anna")],
+            "Selected @Anna followed by literal ' Smith' must emit ONLY @Anna's exact byte span"
+        )
 
         // 4. Matrix mention links (`https://matrix.to/#/@...`) must be excluded from URL link
         // previews and external-browser link menus so real links later in the message still unfurl.

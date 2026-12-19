@@ -2760,7 +2760,7 @@ public final class MessengerStore {
                     replyToOverride: index == 0 ? replyTo : nil,
                     captionPlain: caption,
                     filenameOverride: att.filename,
-                    mentionOverrides: (index == 0 && !text.isEmpty) ? mentions : (userIds: [], mentionRoom: false),
+                    mentionOverrides: (index == 0 && !text.isEmpty) ? (userIds: mentions.userIds, mentionRoom: mentions.mentionRoom) : (userIds: [], mentionRoom: false),
                     clearDraftRev: (index == 0 && submittedMainDraftRev > 0) ? submittedMainDraftRev : nil,
                     expectedMembershipGen: batchMembershipGen
                 )
@@ -2848,6 +2848,7 @@ public final class MessengerStore {
                     replyToUuid: nil,
                     threadRootUuid: nil,
                     mentionUserIds: mentions.userIds,
+                    mentionSpans: mentions.mentionSpans,
                     mentionRoom: mentions.mentionRoom
                 )
             case .reply(let target):
@@ -2858,6 +2859,7 @@ public final class MessengerStore {
                     replyToUuid: target.id,
                     threadRootUuid: target.threadRootId,
                     mentionUserIds: mentions.userIds,
+                    mentionSpans: mentions.mentionSpans,
                     mentionRoom: mentions.mentionRoom
                 )
             case .edit(let target):
@@ -2867,6 +2869,7 @@ public final class MessengerStore {
                     plain: text,
                     html: nil,
                     mentionUserIds: mentions.userIds,
+                    mentionSpans: mentions.mentionSpans,
                     mentionRoom: mentions.mentionRoom
                 )
             }
@@ -2930,7 +2933,8 @@ public final class MessengerStore {
         let mimeType = guessMimeType(for: fileURL)
 
         let captionMentions = mentionOverrides ?? captionPlain.map {
-            resolveMentions(in: $0, roomId: roomId, selections: [])
+            let resolved = resolveMentions(in: $0, roomId: roomId, selections: [])
+            return (userIds: resolved.userIds, mentionRoom: resolved.mentionRoom)
         } ?? (userIds: [], mentionRoom: false)
 
         do {
@@ -3569,7 +3573,7 @@ public final class MessengerStore {
                     replyToOverride: nil,
                     captionPlain: caption,
                     filenameOverride: att.filename,
-                    mentionOverrides: (index == 0 && !text.isEmpty) ? threadMentions : (userIds: [], mentionRoom: false),
+                    mentionOverrides: (index == 0 && !text.isEmpty) ? (userIds: threadMentions.userIds, mentionRoom: threadMentions.mentionRoom) : (userIds: [], mentionRoom: false),
                     clearDraftRev: (index == 0 && submittedThreadDraftRev > 0) ? submittedThreadDraftRev : nil,
                     expectedMembershipGen: batchMembershipGen
                 )
@@ -3656,6 +3660,7 @@ public final class MessengerStore {
                 replyToUuid: nil,
                 threadRootUuid: rootId,
                 mentionUserIds: threadMentions.userIds,
+                mentionSpans: threadMentions.mentionSpans,
                 mentionRoom: threadMentions.mentionRoom
             )
             guard self.sessionEpoch == capturedEpoch,
@@ -3745,12 +3750,13 @@ public final class MessengerStore {
         pendingMentionsByScope[scope, default: []].append(selection)
     }
 
-    /// Extracts canonical `m.mentions` (`user_ids` + `room`) for an outgoing message or edit.
+    /// Extracts canonical `m.mentions` (`user_ids` + `room`) and exact UTF-8 mention spans for
+    /// an outgoing message or edit.
     public func resolveMentions(
         in text: String,
         roomId: String,
         selections: [SelectedMention]
-    ) -> (userIds: [String], mentionRoom: Bool) {
+    ) -> (userIds: [String], mentionSpans: [FfiMentionSpan], mentionRoom: Bool) {
         let members = cachedMembersByRoom[roomId] ?? (selectedRoomId == roomId ? roomMembers : [])
         let room = rooms.first(where: { $0.id == roomId })
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })

@@ -261,24 +261,39 @@ public enum MentionParser {
         return true
     }
 
-    /// Extracts deduplicated mentioned actor UUIDs and `mentionRoom` flag from the final message
-    /// text.
+    /// Extracts deduplicated mentioned actor UUIDs, exact UTF-8 byte spans for HTML mention pills,
+    /// and `mentionRoom` flag from the final message text.
     ///
     /// 1. Explicitly picked `selections` claim ONLY their own bound character occurrence (never
-    ///    other occurrences in the string), preserving the selected actor's identity for that span
-    ///    and requiring an active, unedited `.room` selection for `mentionRoom`.
+    ///    other occurrences in the string), preserving the selected actor's identity and exact
+    ///    UTF-8 byte span (even when two room members share a display name) and requiring an
+    ///    active, unedited `.room` selection for `mentionRoom`.
     /// 2. Known room `members` then match unclaimed spans longest-first for hand-typed `@Name`
     ///    mentions, so `@Anna Smith` never double-matches `@Anna` and picking `@Anna` once never
-    ///    suppresses a separate hand-typed `@Anna Smith`.
+    ///    suppresses a separate hand-typed `@Anna Smith`. Unambiguous display names also emit
+    ///    exact UTF-8 byte spans.
     public static func extractMentions(
         in text: String,
         members: [FfiRoomMember],
         selections: [SelectedMention],
         allowRoomMention: Bool
-    ) -> (userIds: [String], mentionRoom: Bool) {
+    ) -> (userIds: [String], mentionSpans: [FfiMentionSpan], mentionRoom: Bool) {
         let chars = Array(text)
+        var utf8Offsets: [UInt32] = []
+        utf8Offsets.reserveCapacity(chars.count + 1)
+        var byteCursor: UInt32 = 0
+        var strIdx = text.startIndex
+        while strIdx < text.endIndex {
+            utf8Offsets.append(byteCursor)
+            let nextIdx = text.index(after: strIdx)
+            byteCursor &+= UInt32(text.utf8.distance(from: strIdx, to: nextIdx))
+            strIdx = nextIdx
+        }
+        utf8Offsets.append(byteCursor)
+
         var seen = Set<String>()
         var userIds: [String] = []
+        var mentionSpans: [FfiMentionSpan] = []
         var mentionRoom = false
         var claimedRanges: [Range<Int>] = []
 
@@ -300,6 +315,13 @@ public enum MentionParser {
             switch sel.target {
             case .actor(let actorId):
                 claimedRanges.append(span)
+                mentionSpans.append(
+                    FfiMentionSpan(
+                        startUtf8: utf8Offsets[span.lowerBound],
+                        endUtf8: utf8Offsets[span.upperBound],
+                        actorUuid: actorId
+                    )
+                )
                 if seen.insert(actorId).inserted {
                     userIds.append(actorId)
                 }
@@ -312,27 +334,27 @@ public enum MentionParser {
         }
 
         // 2. Fallback for hand-typed `@DisplayName` tokens on unclaimed spans, longest-first.
-        func claimMemberTokens(_ label: String) -> Bool {
-            guard !label.isEmpty else { return false }
+        func claimMemberTokens(_ label: String) -> [Range<Int>] {
+            guard !label.isEmpty else { return [] }
             let token = "@\(label)"
             let tokenChars = Array(token)
             let tokenLen = tokenChars.count
-            guard tokenLen <= chars.count else { return false }
-            var matched = false
+            guard tokenLen <= chars.count else { return [] }
+            var matchedSpans: [Range<Int>] = []
             var idx = 0
             while idx + tokenLen <= chars.count {
                 if isValidOccurrence(token: token, at: idx, in: chars) {
                     let span = idx..<(idx + tokenLen)
                     if !isClaimed(span) {
                         claimedRanges.append(span)
-                        matched = true
+                        matchedSpans.append(span)
                         idx += tokenLen
                         continue
                     }
                 }
                 idx += 1
             }
-            return matched
+            return matchedSpans
         }
 
         let sortedMembers = members.compactMap { member -> (label: String, actorId: String)? in
@@ -343,13 +365,31 @@ public enum MentionParser {
             if $0.label.count != $1.label.count { return $0.label.count > $1.label.count }
             return $0.actorId < $1.actorId
         }
+        var labelCounts: [String: Int] = [:]
         for entry in sortedMembers {
-            if claimMemberTokens(entry.label), seen.insert(entry.actorId).inserted {
+            labelCounts[entry.label.lowercased(), default: 0] += 1
+        }
+        for entry in sortedMembers {
+            let matchedSpans = claimMemberTokens(entry.label)
+            guard !matchedSpans.isEmpty else { continue }
+            if seen.insert(entry.actorId).inserted {
                 userIds.append(entry.actorId)
+            }
+            if labelCounts[entry.label.lowercased()] == 1 {
+                for span in matchedSpans {
+                    mentionSpans.append(
+                        FfiMentionSpan(
+                            startUtf8: utf8Offsets[span.lowerBound],
+                            endUtf8: utf8Offsets[span.upperBound],
+                            actorUuid: entry.actorId
+                        )
+                    )
+                }
             }
         }
 
-        return (userIds, mentionRoom)
+        mentionSpans.sort { $0.startUtf8 < $1.startUtf8 }
+        return (userIds, mentionSpans, mentionRoom)
     }
 }
 

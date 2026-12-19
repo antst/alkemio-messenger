@@ -886,21 +886,22 @@ public struct InspectorView: View {
                                 Button {
                                     let capturedEpoch = store.sessionEpoch
                                     Task { @MainActor in
-                                        let localURL: URL?
-                                        if let cached = store.cachedMediaURL(mxcUri: mxc, thumbWidth: nil, thumbHeight: nil) {
-                                            localURL = cached
-                                        } else {
-                                            localURL = await store.resolveMediaURL(mxcUri: mxc, thumbWidth: nil, thumbHeight: nil)
-                                        }
-                                        guard store.sessionEpoch == capturedEpoch, let localURL else { return }
-                                        if let openURL = try? AttachmentFileActions.stageOpenableCopy(
-                                            cachedURL: localURL,
-                                            filename: item.mediaFilename,
-                                            mimeType: item.mediaMimeType
-                                        ) {
+                                        do {
+                                            guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
+                                                mxcUri: mxc,
+                                                filename: item.mediaFilename,
+                                                mimeType: item.mediaMimeType,
+                                                store: store
+                                            ) else { return }
                                             #if os(macOS)
                                             NSWorkspace.shared.open(openURL)
+                                            #elseif canImport(UIKit)
+                                            _ = AttachmentFileActions.presentFileOnIOS(openURL)
                                             #endif
+                                        } catch {
+                                            if store.sessionEpoch == capturedEpoch {
+                                                store.errorBanner = "Unable to open attachment: \(error.localizedDescription)"
+                                            }
                                         }
                                     }
                                 } label: {

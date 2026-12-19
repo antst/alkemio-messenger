@@ -1273,18 +1273,18 @@ struct MessageRowView: View {
                         {
                             let capturedEpoch = store.sessionEpoch
                             Task { @MainActor in
-                                let localURL: URL?
-                                if let cached = store.cachedMediaURL(mxcUri: mxc, thumbWidth: nil, thumbHeight: nil) {
-                                    localURL = cached
-                                } else {
-                                    localURL = await store.resolveMediaURL(mxcUri: mxc, thumbWidth: nil, thumbHeight: nil)
+                                do {
+                                    _ = try await AttachmentFileActions.saveAttachmentWithPanel(
+                                        mxcUri: mxc,
+                                        filename: item.mediaFilename,
+                                        mimeType: item.mediaMimeType,
+                                        store: store
+                                    )
+                                } catch {
+                                    if store.sessionEpoch == capturedEpoch {
+                                        store.errorBanner = "Save attachment failed: \(error.localizedDescription)"
+                                    }
                                 }
-                                guard store.sessionEpoch == capturedEpoch, let localURL else { return }
-                                _ = try? AttachmentFileActions.saveAttachmentWithPanel(
-                                    cachedURL: localURL,
-                                    filename: item.mediaFilename,
-                                    mimeType: item.mediaMimeType
-                                )
                             }
                         }
                     },
