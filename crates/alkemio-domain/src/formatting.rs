@@ -1911,8 +1911,8 @@ fn parse_non_code_inline(
                         .push((base_offset + i, base_offset + link_end));
                 }
                 spans.push(InlineSpan::Link {
-                    label: format_anti_spoof_label(label, url),
-                    url: url.to_string(),
+                    label: format_anti_spoof_label(label, &url),
+                    url,
                 });
                 has_explicit = true;
                 i = link_end;
@@ -1943,12 +1943,32 @@ fn parse_non_code_inline(
     (spans, has_explicit)
 }
 
+fn unescape_commonmark_ascii_punctuation(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_punctuation()
+        {
+            out.push(next);
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn try_parse_markdown_link_at<'a>(
     text: &'a str,
     index: &mut DelimiterIndex,
     open_bracket: usize,
     limit: usize,
-) -> Option<(&'a str, &'a str, usize)> {
+) -> Option<(&'a str, String, usize)> {
     if is_backslash_escaped(text.as_bytes(), open_bracket) {
         return None;
     }
@@ -1982,7 +2002,8 @@ fn try_parse_markdown_link_at<'a>(
     if paren_pos >= limit {
         return None;
     }
-    let url = &text[url_start..paren_pos];
+    let raw_url = &text[url_start..paren_pos];
+    let url = unescape_commonmark_ascii_punctuation(raw_url);
     let url_bytes = url.as_bytes();
     let has_safe_scheme = (url_bytes.len() > 8 && url_bytes[..8].eq_ignore_ascii_case(b"https://"))
         || (url_bytes.len() > 7 && url_bytes[..7].eq_ignore_ascii_case(b"http://"))
@@ -2030,9 +2051,7 @@ fn push_styled_text_with_mentions(
                     out.markdown_link_spans
                         .push((base_offset + j, base_offset + link_end));
                 }
-                spans.push(
-                    style.into_styled_link(format_anti_spoof_label(label, url), url.to_string()),
-                );
+                spans.push(style.into_styled_link(format_anti_spoof_label(label, &url), url));
                 j = link_end;
                 seg_start = j;
                 continue;
@@ -2068,12 +2087,9 @@ fn push_styled_plain_segment(
     in_single_quote: &mut bool,
     prose_out: Option<&mut ProseCollector>,
 ) {
-    let url_tokens = if prose_out.is_some() || !mentions.is_empty() {
-        scan_url_tokens_with_quote(inner, in_single_quote, false)
-    } else {
-        advance_single_quote_state(in_single_quote, inner, false);
-        Vec::new()
-    };
+    // Always scan URL tokens inside styled text so quote-state propagation matches 100% between
+    // rendering (`prose_out.is_none()`) and edit validation (`prose_out.is_some()`).
+    let url_tokens = scan_url_tokens_with_quote(inner, in_single_quote, false);
     if let Some(out) = prose_out {
         out.intervals.push((inner_start, inner_start + inner.len()));
         for &(u_s, u_t, _) in &url_tokens {
@@ -2338,11 +2354,24 @@ fn advance_single_quote_state(in_single_quote: &mut bool, slice: &str, followed_
                         .chars()
                         .next_back()
                         .is_some_and(|c| c.is_alphanumeric());
-                // Ignore contractions/possessives (`don't`, `parents'`) and decade abbreviations
-                // (`'90s`, `'00s`) so they never falsely open a single-quoted URL context.
+                // Ignore contractions/possessives (`don't`, `parents'`) and 2-digit decade
+                // abbreviations (`'90s`, `'00s`) so they never falsely open a single-quoted URL
+                // context, while still allowing quoted phrases starting with numbers
+                // (`'2026 docs: https://...'`).
+                let is_decade_abbrev = {
+                    let ab = &bytes[k + 1..];
+                    ab.len() >= 3
+                        && ab[0].is_ascii_digit()
+                        && ab[1].is_ascii_digit()
+                        && ab[2].eq_ignore_ascii_case(&b's')
+                        && slice[k + 4..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_alphanumeric())
+                };
                 let valid_open_next = match next_ch {
                     None => followed_by_inline,
-                    Some(c) => !c.is_whitespace() && !c.is_control() && !c.is_ascii_digit(),
+                    Some(c) => !c.is_whitespace() && !c.is_control() && !is_decade_abbrev,
                 };
                 if !prev_is_alnum && valid_open_next {
                     *in_single_quote = true;
@@ -4776,7 +4805,8 @@ mod tests {
                     .into()
             )
         );
-        // Backslash-escaped `\(` inside a Markdown link destination MUST NOT unbalance the paren stack.
+        // Backslash-escaped `\(` inside a Markdown link destination MUST NOT unbalance the paren
+        // stack AND MUST unescape to `(` in the emitted `href` (CommonMark §2.4 / Example 495).
         let escaped_paren_italic = "*[Docs](https://example.com/a\\(b)*";
         let epi_s = escaped_paren_italic.find("[Docs]").unwrap();
         let epi_e = epi_s + "[Docs](https://example.com/a\\(b)".len();
@@ -4786,7 +4816,7 @@ mod tests {
         );
         assert_eq!(
             format_message_markdown_with_mention_ranges(escaped_paren_italic, &[]),
-            Some("<p><em><a href=\"https://example.com/a\\(b\">Docs</a></em></p>".into())
+            Some("<p><em><a href=\"https://example.com/a(b\">Docs</a></em></p>".into())
         );
 
         // Closing an inner style (`<strong><em><strong>x</strong>y</em></strong>`) restores `em`
@@ -5406,6 +5436,56 @@ mod tests {
                         url: "https://example.com/a)b/next".into(),
                     },
                     InlineSpan::Text(")".into()),
+                ],
+            }]
+        );
+        // Apostrophe inside a bold URL MUST NOT open a prose single-quote context in rendering
+        // (must match edit validation 100% on the following unquoted URL).
+        let bold_apo_then_url = "**https://example.com/q='foo** https://example.com/files/parents'";
+        let batu_s = bold_apo_then_url.rfind("https://").unwrap();
+        let batu_stale_e = batu_s + "https://example.com/files/parents".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                bold_apo_then_url,
+                &[(batu_s, batu_stale_e), (batu_s, bold_apo_then_url.len())]
+            ),
+            vec![false, true]
+        );
+        assert_eq!(
+            format_message_markdown_with_mention_ranges(bold_apo_then_url, &[]),
+            Some(
+                "<p><strong>https://example.com/q='foo</strong> <a href=\"https://example.com/files/parents'\">https://example.com/files/parents'</a></p>"
+                    .into()
+            )
+        );
+        // Quoted phrases starting with digits (like `'2026 docs: ...'`) MUST still open a quote
+        // and split from a following comma-separated URL cleanly.
+        let year_quoted_pair = "'2026 docs: https://example.com/docs',https://other.example/path";
+        let yqp_1_s = year_quoted_pair.find("https://example.com/docs").unwrap();
+        let yqp_1_e = yqp_1_s + "https://example.com/docs".len();
+        let yqp_2_s = year_quoted_pair.find("https://other.example/path").unwrap();
+        let yqp_2_e = yqp_2_s + "https://other.example/path".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                year_quoted_pair,
+                &[(yqp_1_s, yqp_1_e), (yqp_2_s, yqp_2_e)]
+            ),
+            vec![true, true]
+        );
+        assert_eq!(
+            parse_message_blocks_for_edit(year_quoted_pair, None),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("'2026 docs: ".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/docs".into(),
+                        url: "https://example.com/docs".into(),
+                    },
+                    InlineSpan::Text("',".into()),
+                    InlineSpan::Link {
+                        label: "https://other.example/path".into(),
+                        url: "https://other.example/path".into(),
+                    },
                 ],
             }]
         );
