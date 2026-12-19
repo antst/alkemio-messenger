@@ -1,0 +1,346 @@
+#include "bridge/AlkemioController.h"
+#include "bridge/MockAlkemioBackend.h"
+#include "bridge/RoomListModel.h"
+#include "bridge/TimelineModel.h"
+#include "bridge/UserFacingError.h"
+#include "platform/PlatformShim.h"
+#ifdef Q_OS_LINUX
+#include "platform/linux/LinuxPlatformShim.h"
+#include "platform/linux/LinuxSecureStore.h"
+#endif
+
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QtTest>
+
+using namespace alkemio::bridge;
+using namespace alkemio::platform;
+
+namespace {
+
+class StubAppearanceShim final : public AppearanceShim {
+public:
+    bool dark = false;
+    bool reduced = false;
+    bool hc = false;
+    bool prefersDark() const override { return dark; }
+    bool prefersReducedMotion() const override { return reduced; }
+    bool prefersHighContrast() const override { return hc; }
+};
+
+class StubNotificationShim final : public NotificationShim {
+public:
+    QStringList clearedChats;
+    bool supportsPermissionQuery() const override { return false; }
+    void showNotification(const QString &, const QString &, const QString &, bool) override {}
+    void clearChatNotifications(const QString &chatId) override { clearedChats.append(chatId); }
+};
+
+class StubAppBadgeShim final : public AppBadgeShim {
+public:
+    int lastCount = 0;
+    void setUnreadCount(int count) override { lastCount = count; }
+    int unreadCount() const override { return lastCount; }
+};
+
+class StubAutostartShim final : public AutostartShim {
+public:
+    bool enabled = false;
+    bool isEnabled() const override { return enabled; }
+    bool setEnabled(bool e) override {
+        enabled = e;
+        return true;
+    }
+};
+
+class StubSecureStoreShim final : public SecureStoreShim {
+public:
+    QHash<QString, QString> kv;
+    SecureStoreResult get(const QString &key) override {
+        if (!kv.contains(key)) return {true, std::nullopt, {}};
+        return {true, kv.value(key), {}};
+    }
+    SecureStoreResult set(const QString &key, const QString &value) override {
+        kv.insert(key, value);
+        return {true, std::nullopt, {}};
+    }
+    SecureStoreResult remove(const QString &key) override {
+        kv.remove(key);
+        return {true, std::nullopt, {}};
+    }
+    QString writerScopeId() const override { return QStringLiteral("stub:test"); }
+};
+
+class StubPlatformShim final : public PlatformShim {
+public:
+    QUrl lastOpenedUrl;
+    StubAppearanceShim *appearanceRaw = nullptr;
+    StubNotificationShim *notifierRaw = nullptr;
+    StubAppBadgeShim *badgeRaw = nullptr;
+
+    StubPlatformShim() {
+        secureStore = std::make_unique<StubSecureStoreShim>();
+        auto app = std::make_unique<StubAppearanceShim>();
+        appearanceRaw = app.get();
+        appearance = std::move(app);
+        auto notif = std::make_unique<StubNotificationShim>();
+        notifierRaw = notif.get();
+        notifier = std::move(notif);
+        auto badge = std::make_unique<StubAppBadgeShim>();
+        badgeRaw = badge.get();
+        appBadge = std::move(badge);
+        autostart = std::make_unique<StubAutostartShim>();
+    }
+
+    bool openExternalUrl(const QUrl &url) override {
+        lastOpenedUrl = url;
+        return true;
+    }
+
+    QString platformName() const override { return QStringLiteral("stub"); }
+};
+
+} // namespace
+
+class DesktopBridgeTest : public QObject {
+    Q_OBJECT
+
+private slots:
+    void userFacingErrorHasZeroJargonAcrossAllKinds() {
+        const QVector<ErrorKind> allKinds = {
+            ErrorKind::InvalidArgument,
+            ErrorKind::Unauthenticated,
+            ErrorKind::SecondFactorRequired,
+            ErrorKind::Forbidden,
+            ErrorKind::NotFound,
+            ErrorKind::Network,
+            ErrorKind::Unavailable,
+            ErrorKind::Storage,
+            ErrorKind::RateLimited,
+            ErrorKind::Internal,
+        };
+        const QRegularExpression banned(
+            QStringLiteral("FfiError|Matrix|homeserver|OAuth|Sliding Sync|\\bDM\\b|Room Info"),
+            QRegularExpression::CaseInsensitiveOption);
+
+        for (const auto kind : allKinds) {
+            const QString msg = UserFacingError::message(kind, 4500);
+            QVERIFY2(!msg.trimmed().isEmpty(), "Error copy must not be empty");
+            QVERIFY2(!banned.match(msg).hasMatch(),
+                     qPrintable(QStringLiteral("Banned jargon in error copy: %1").arg(msg)));
+        }
+        QCOMPARE(UserFacingError::message(ErrorKind::RateLimited, 500),
+                 QStringLiteral("Slow down a little. Try again in 1 seconds."));
+        QCOMPARE(UserFacingError::message(ErrorKind::RateLimited, 5000),
+                 QStringLiteral("Slow down a little. Try again in 5 seconds."));
+    }
+
+    void friendlyMimeAndCallParticipantLabels() {
+        QCOMPARE(UserFacingError::friendlyMimeLabel(QStringLiteral("audio/ogg; codecs=opus"), true),
+                 QStringLiteral("Voice message"));
+        QCOMPARE(UserFacingError::friendlyMimeLabel(QStringLiteral("audio/mpeg"), false),
+                 QStringLiteral("Audio"));
+        QCOMPARE(UserFacingError::friendlyMimeLabel(QStringLiteral("application/pdf"), false),
+                 QStringLiteral("PDF"));
+        QVERIFY(!UserFacingError::friendlyMimeLabel(QStringLiteral("application/octet-stream"), false).contains('/'));
+
+        QCOMPARE(UserFacingError::callParticipantLabel(QStringLiteral("Alex Mercer (You)"), true),
+                 QStringLiteral("You"));
+        QCOMPARE(UserFacingError::callParticipantLabel(QStringLiteral("Maya Lin (You)"), false),
+                 QStringLiteral("Maya Lin"));
+        QCOMPARE(UserFacingError::callParticipantLabel(QStringLiteral("  (You) "), false),
+                 QStringLiteral("Unknown person"));
+
+        QCOMPARE(UserFacingError::participantInitials(QStringLiteral("Alex Mercer")),
+                 QStringLiteral("AM"));
+        QCOMPARE(UserFacingError::participantInitials(QStringLiteral("Alex Mercer (You)")),
+                 QStringLiteral("AM"));
+        QCOMPARE(UserFacingError::participantInitials(QStringLiteral("Maya")),
+                 QStringLiteral("M"));
+    }
+
+    void roomListFilteringAndUnifiedBadgeSummary() {
+        RoomListModel model;
+        QVector<RoomSummaryDto> rooms;
+
+        RoomSummaryDto r1;
+        r1.id = QStringLiteral("r1");
+        r1.kind = RoomKind::Direct;
+        r1.title = QStringLiteral("Maya Lin");
+        r1.unreadCount = 2;
+        r1.isPinned = true;
+        r1.lastMessageTsMs = 1000;
+
+        RoomSummaryDto r2;
+        r2.id = QStringLiteral("r2");
+        r2.kind = RoomKind::Group;
+        r2.title = QStringLiteral("Core Team");
+        r2.unreadCount = 3;
+        r2.highlightCount = 1;
+        r2.lastMessageTsMs = 2000;
+
+        RoomSummaryDto r3;
+        r3.id = QStringLiteral("r3");
+        r3.kind = RoomKind::Group;
+        r3.title = QStringLiteral("Muted Feed");
+        r3.unreadCount = 9;
+        r3.isMuted = true;
+        r3.lastMessageTsMs = 3000;
+
+        RoomSummaryDto r4;
+        r4.id = QStringLiteral("r4");
+        r4.kind = RoomKind::Direct;
+        r4.title = QStringLiteral("Archived Chat");
+        r4.unreadCount = 5;
+        r4.isArchived = true;
+        r4.lastMessageTsMs = 4000;
+
+        rooms = {r2, r3, r1, r4};
+        model.setRooms(rooms);
+
+        // Unified badge excludes muted (r3) and archived (r4): r1(2) + r2(3) = 5 msgs, 2 chats, 1 mention.
+        QCOMPARE(model.totalUnreadMessages(), 5);
+        QCOMPARE(model.totalUnreadChats(), 2);
+        QCOMPARE(model.totalMentions(), 1);
+
+        // Pinned room r1 sorts before unpinned newer rooms.
+        QCOMPARE(model.rowCount(), 3);
+        QCOMPARE(model.roomIdAt(0), QStringLiteral("r1"));
+
+        // Switching filter MUST NOT change the unified badge summary (rail == taskbar/title).
+        model.setFilter(QStringLiteral("people"));
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.roomIdAt(0), QStringLiteral("r1"));
+        QCOMPARE(model.totalUnreadMessages(), 5);
+        QCOMPARE(model.totalUnreadChats(), 2);
+
+        model.setFilter(QStringLiteral("groups"));
+        QCOMPARE(model.rowCount(), 2);
+        QCOMPARE(model.totalUnreadMessages(), 5);
+    }
+
+    void timelineGroupingAndZeroDriftPrependAnchor() {
+        TimelineModel model;
+        const qint64 base = 1700000000000LL;
+
+        TimelineItemDto m1;
+        m1.id = QStringLiteral("m1");
+        m1.senderId = QStringLiteral("u1");
+        m1.senderName = QStringLiteral("Maya");
+        m1.timestampMs = base;
+        m1.bodyPlain = QStringLiteral("Hello");
+
+        TimelineItemDto m2 = m1;
+        m2.id = QStringLiteral("m2");
+        m2.timestampMs = base + 60'000; // 1 min later -> continuation
+        m2.bodyPlain = QStringLiteral("Continuation");
+
+        TimelineItemDto m3 = m1;
+        m3.id = QStringLiteral("m3");
+        m3.timestampMs = base + 90'000; // unread divider forces new group
+        m3.bodyPlain = QStringLiteral("Unread");
+
+        model.setItems({m1, m2, m3}, QStringLiteral("m3"));
+        QCOMPARE(model.rowCount(), 3);
+        QCOMPARE(model.data(model.index(0), TimelineModel::IsGroupStartRole).toBool(), true);
+        QCOMPARE(model.data(model.index(1), TimelineModel::IsGroupStartRole).toBool(), false);
+        QCOMPARE(model.data(model.index(2), TimelineModel::ShowUnreadDividerRole).toBool(), true);
+        QCOMPARE(model.data(model.index(2), TimelineModel::IsGroupStartRole).toBool(), true);
+
+        // Prepend 2 older items and verify anchor shift + 0.0px restoration math.
+        TimelineItemDto o1 = m1;
+        o1.id = QStringLiteral("o1");
+        o1.timestampMs = base - 120'000;
+        TimelineItemDto o2 = m1;
+        o2.id = QStringLiteral("o2");
+        o2.timestampMs = base - 60'000;
+
+        const int inserted = model.prependItems({o1, o2});
+        QCOMPARE(inserted, 2);
+        QCOMPARE(model.rowCount(), 5);
+        QCOMPARE(model.indexOfMessage(QStringLiteral("m1")), 2);
+
+        // If m1 was at offset +14.5px from viewport top before prepend, and its new Y is 182.5px,
+        // restored contentY must be exactly 168.0px (0.0px visual drift).
+        QCOMPARE(TimelineModel::computeRestoredContentY(182.5, 14.5), 168.0);
+    }
+
+    void controllerSignInServerValidationAndBadges() {
+        auto backend = std::make_unique<MockAlkemioBackend>(false);
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *platformPtr = platform.get();
+
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        QCOMPARE(ctrl.serverUrl(), QStringLiteral("https://alkem.io"));
+        QCOMPARE(ctrl.isCustomServer(), false);
+
+        // Invalid custom URL is rejected with human copy.
+        QVERIFY(!ctrl.setCustomServerUrl(QStringLiteral("http://evil.example")).isEmpty());
+        QCOMPARE(ctrl.isCustomServer(), false);
+
+        // Valid custom HTTPS URL succeeds.
+        QCOMPARE(ctrl.setCustomServerUrl(QStringLiteral("https://acc.alkem.io/")), QString());
+        QCOMPARE(ctrl.isCustomServer(), true);
+        QCOMPARE(ctrl.serverHost(), QStringLiteral("acc.alkem.io"));
+
+        // Reset restores default alkem.io.
+        ctrl.resetServerToDefault();
+        QCOMPARE(ctrl.isCustomServer(), false);
+
+        // Sign-in launches external browser and supports cancel.
+        ctrl.beginSignIn();
+        QCOMPARE(ctrl.authState(), QStringLiteral("waiting_in_browser"));
+        QVERIFY(platformPtr->lastOpenedUrl.isValid());
+        ctrl.cancelSignIn();
+        QCOMPARE(ctrl.authState(), QStringLiteral("signed_out"));
+
+        // Completing sign-in transitions to ready and updates app badge & window title.
+        ctrl.beginSignIn();
+        ctrl.completePendingSignIn(QStringLiteral("auth-code-123"), QString());
+        QCOMPARE(ctrl.authState(), QStringLiteral("ready"));
+        QCOMPARE(platformPtr->badgeRaw->unreadCount(), ctrl.rooms()->totalUnreadMessages());
+        QCOMPARE(ctrl.windowTitle(), AppBadgeShim::formatWindowTitle(ctrl.rooms()->totalUnreadMessages()));
+    }
+
+#ifdef Q_OS_LINUX
+    void linuxSecureStoreFallbackAndAutostartRoundTrip() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        LinuxSecureStore store(QStringLiteral("test-profile"), tempDir.path(), /*forceFileFallback=*/true);
+        QVERIFY(store.usingFileFallback());
+        QVERIFY(store.writerScopeId().startsWith(QStringLiteral("file:")));
+
+        QCOMPARE(store.get(QStringLiteral("amsg.auth.session.head")).value.has_value(), false);
+        QVERIFY(store.set(QStringLiteral("amsg.auth.session.head"), QStringLiteral("slot-123")).ok);
+
+        const auto loaded = store.get(QStringLiteral("amsg.auth.session.head"));
+        QVERIFY(loaded.ok);
+        QVERIFY(loaded.value.has_value());
+        QCOMPARE(*loaded.value, QStringLiteral("slot-123"));
+
+        // Verify 0600 owner-only permissions on the fallback credential file.
+        const QFileDevice::Permissions perms = QFileInfo(store.fallbackFilePath()).permissions();
+        QVERIFY(perms & QFileDevice::ReadOwner);
+        QVERIFY(perms & QFileDevice::WriteOwner);
+        QVERIFY(!(perms & QFileDevice::ReadGroup));
+        QVERIFY(!(perms & QFileDevice::ReadOther));
+
+        QVERIFY(store.remove(QStringLiteral("amsg.auth.session.head")).ok);
+        QCOMPARE(store.get(QStringLiteral("amsg.auth.session.head")).value.has_value(), false);
+
+        // Autostart desktop entry round-trip in isolated temp dir.
+        LinuxAutostartShim autostart(tempDir.path());
+        QCOMPARE(autostart.isEnabled(), false);
+        QVERIFY(autostart.setEnabled(true));
+        QCOMPARE(autostart.isEnabled(), true);
+        QVERIFY(autostart.setEnabled(false));
+        QCOMPARE(autostart.isEnabled(), false);
+    }
+#endif
+};
+
+QTEST_MAIN(DesktopBridgeTest)
+#include "test_desktop_bridge.moc"

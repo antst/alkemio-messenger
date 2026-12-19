@@ -1,0 +1,72 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "linux-ninja-debug",
+      "displayName": "Linux Ninja Debug (Qt 6.8 LTS)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_PREFIX_PATH": "$env{HOME}/.local/Qt/6.8.3/gcc_64",
+        "ALKEMIO_DESKTOP_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "linux-offscreen-test",
+      "displayName": "Linux Offscreen CI Test (Qt 6.8 LTS)",
+      "inherits": "linux-ninja-debug",
+      "binaryDir": "${sourceDir}/build/linux-offscreen",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "windows-msvc-release",
+      "displayName": "Windows 11 MSVC Release (Qt 6.8 LTS)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ALKEMIO_DESKTOP_BUILD_TESTS": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "linux-ninja-debug",
+      "configurePreset": "linux-ninja-debug"
+    },
+    {
+      "name": "linux-offscreen-test",
+      "configurePreset": "linux-offscreen-test"
+    },
+    {
+      "name": "windows-msvc-release",
+      "configurePreset": "windows-msvc-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "linux-offscreen-test",
+      "configurePreset": "linux-offscreen-test",
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "QT_QPA_PLATFORM": "offscreen",
+        "LIBGL_ALWAYS_SOFTWARE": "1"
+      }
+    }
+  ]
+}

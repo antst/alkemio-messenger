@@ -1,0 +1,70 @@
+#pragma once
+
+#include "bridge/AlkemioBackend.h"
+
+#include <QHash>
+
+namespace alkemio::bridge {
+
+/// Deterministic in-memory backend for unit tests, QML tests, and offscreen Clarity captures.
+class MockAlkemioBackend final : public AlkemioBackend {
+    Q_OBJECT
+public:
+    explicit MockAlkemioBackend(bool startAuthenticated = false, QObject *parent = nullptr);
+
+    void restoreSession(std::function<void(BackendResult<bool>)> cb) override;
+    void beginLogin(const QString &serverUrl,
+                    std::function<void(BackendResult<LoginRequestDto>)> cb) override;
+    void cancelLogin() override;
+    void completeLogin(const QString &code,
+                       const QString &state,
+                       std::function<void(BackendResult<Unit>)> cb) override;
+    void logout(std::function<void(BackendResult<Unit>)> cb) override;
+
+    QVector<RoomSummaryDto> cachedConversations() const override { return m_rooms; }
+    QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const override;
+    QVector<RoomMemberDto> cachedMembers(const QString &roomId) const override;
+
+    void sendTextMessage(const QString &roomId,
+                         const QString &plainText,
+                         const QString &replyToId,
+                         std::function<void(BackendResult<TimelineItemDto>)> cb) override;
+    void toggleReaction(const QString &roomId,
+                        const QString &messageId,
+                        const QString &emojiKey,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+    void fetchOlderHistory(const QString &roomId,
+                           std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override;
+    void markRoomRead(const QString &roomId,
+                      std::function<void(BackendResult<Unit>)> cb) override;
+    void setRoomMuted(const QString &roomId,
+                      bool muted,
+                      std::function<void(BackendResult<Unit>)> cb) override;
+    void setRoomPinned(const QString &roomId,
+                       bool pinned,
+                       std::function<void(BackendResult<Unit>)> cb) override;
+    void openOrCreateDirect(const QString &peerActorId,
+                            std::function<void(BackendResult<QString>)> cb) override;
+    void fetchMediaPath(const QString &mxcUri,
+                        std::function<void(BackendResult<QString>)> cb) override;
+
+    void setNextError(std::optional<BackendError> error) { m_nextError = std::move(error); }
+    void registerMediaFixture(const QString &mxcUri, const QString &localPath) {
+        m_mediaPaths.insert(mxcUri, localPath);
+    }
+
+private:
+    void seedDemoData();
+
+    bool m_authenticated = false;
+    bool m_loginInFlight = false;
+    QString m_pendingState;
+    int m_nextMsgSeq = 100;
+    std::optional<BackendError> m_nextError;
+    QVector<RoomSummaryDto> m_rooms;
+    QHash<QString, QVector<TimelineItemDto>> m_timelines;
+    QHash<QString, QVector<RoomMemberDto>> m_members;
+    QHash<QString, QString> m_mediaPaths;
+};
+
+} // namespace alkemio::bridge

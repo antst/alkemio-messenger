@@ -1,0 +1,168 @@
+#pragma once
+
+#include <QString>
+#include <QStringList>
+#include <QVector>
+#include <cstdint>
+#include <optional>
+
+namespace alkemio::bridge {
+
+/// Mirrors `alkemio_ffi::FfiError` variants 1:1 (zero Matrix/Ruma/GQL leakage).
+enum class ErrorKind {
+    InvalidArgument,
+    Unauthenticated,
+    SecondFactorRequired,
+    Forbidden,
+    NotFound,
+    Network,
+    Unavailable,
+    Storage,
+    RateLimited,
+    Internal,
+};
+
+struct BackendError {
+    ErrorKind kind = ErrorKind::Internal;
+    QString rawMessage;
+    std::uint64_t retryAfterMs = 0;
+};
+
+enum class SyncStatusKind {
+    Idle,
+    Connecting,
+    Syncing,
+    Backoff,
+    Disconnected,
+};
+
+struct SyncStatusDto {
+    SyncStatusKind kind = SyncStatusKind::Idle;
+    std::uint64_t retryInMs = 0;
+};
+
+enum class RoomKind {
+    Direct,
+    Group,
+    Updates,
+    Comments,
+    Discussion,
+};
+
+enum class ChatFilterKind {
+    All,
+    Unread,
+    People,
+    Groups,
+    Archived,
+};
+
+enum class PresenceState {
+    Online,
+    Unavailable,
+    Offline,
+};
+
+enum class SendState {
+    LocalEcho,
+    Sent,
+    Failed,
+};
+
+enum class MemberRole {
+    Admin,
+    Moderator,
+    Member,
+    ReadOnly,
+};
+
+struct ReactionGroupDto {
+    QString key;
+    std::uint32_t count = 0;
+    bool reactedByMe = false;
+    QString myReactionEventId;
+    QStringList sampleReactorNames;
+};
+
+struct RoomSummaryDto {
+    QString id;
+    RoomKind kind = RoomKind::Direct;
+    QString title;
+    QString topic;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    std::uint32_t unreadCount = 0;
+    std::uint32_t highlightCount = 0;
+    QString lastMessageId;
+    QString lastMessagePreview;
+    std::optional<std::int64_t> lastMessageTsMs;
+    QStringList typingActorIds;
+    bool isPinned = false;
+    bool isMuted = false;
+    bool isArchived = false;
+    bool isMarkedUnread = false;
+    QString draftText;
+    QString directPeerId;
+    PresenceState peerPresence = PresenceState::Offline;
+    bool isAiAssistant = false;
+    QString activeCallId;
+    QStringList activeCallParticipants;
+    bool canEditInfo = false;
+    bool canInvite = false;
+    bool canKickBan = false;
+    bool canManageRoles = false;
+};
+
+struct TimelineItemDto {
+    QString id;
+    QString roomId;
+    QString senderId;
+    QString senderName;
+    QString senderAvatarMxc;
+    QString senderAvatarMonogram;
+    std::uint8_t senderAvatarColorIndex = 0;
+    bool isSelf = false;
+    std::int64_t timestampMs = 0;
+    QString bodyPlain;
+    QString mediaMxcUri;
+    QString mediaMimeType;
+    QString mediaFilename;
+    bool isVoiceNote = false;
+    bool isRedacted = false;
+    bool isEdited = false;
+    bool mentionsMe = false;
+    QString replyToId;
+    QString replyPreviewSender;
+    QString replyPreviewSnippet;
+    QString threadRootId;
+    std::uint32_t threadReplyCount = 0;
+    QVector<ReactionGroupDto> reactions;
+    SendState sendState = SendState::Sent;
+};
+
+struct RoomMemberDto {
+    QString actorId;
+    QString displayName;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    MemberRole role = MemberRole::Member;
+    PresenceState presence = PresenceState::Offline;
+};
+
+struct LoginRequestDto {
+    QString authorizeUrl;
+    QString state;
+    QString deviceId;
+};
+
+struct BadgeSummary {
+    int unreadMessages = 0;
+    int unreadChats = 0;
+    int mentions = 0;
+
+    bool operator==(const BadgeSummary &other) const = default;
+};
+
+} // namespace alkemio::bridge

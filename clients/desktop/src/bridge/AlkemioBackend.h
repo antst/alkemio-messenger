@@ -1,0 +1,78 @@
+#pragma once
+
+#include "bridge/BackendTypes.h"
+
+#include <QObject>
+#include <functional>
+#include <optional>
+#include <variant>
+
+namespace alkemio::bridge {
+
+template <typename T>
+struct BackendResult {
+    std::optional<T> value;
+    std::optional<BackendError> error;
+
+    bool isOk() const { return value.has_value() && !error.has_value(); }
+
+    static BackendResult ok(T val) { return BackendResult{std::move(val), std::nullopt}; }
+    static BackendResult err(BackendError e) { return BackendResult{std::nullopt, std::move(e)}; }
+};
+
+struct Unit {};
+
+/// Abstract backend interface mirrored directly from `alkemio-ffi`'s `AlkemioClient`.
+///
+/// Today backed by `MockAlkemioBackend` for headless Qt tests & Clarity UI verification;
+/// plugs straight into `crates/alkemio-cpp-bridge` (`cxx`) once WP-UI2 lands on `master`.
+class AlkemioBackend : public QObject {
+    Q_OBJECT
+public:
+    explicit AlkemioBackend(QObject *parent = nullptr) : QObject(parent) {}
+    ~AlkemioBackend() override = default;
+
+    virtual void restoreSession(std::function<void(BackendResult<bool>)> cb) = 0;
+    virtual void beginLogin(const QString &serverUrl,
+                            std::function<void(BackendResult<LoginRequestDto>)> cb) = 0;
+    virtual void cancelLogin() = 0;
+    virtual void completeLogin(const QString &code,
+                               const QString &state,
+                               std::function<void(BackendResult<Unit>)> cb) = 0;
+    virtual void logout(std::function<void(BackendResult<Unit>)> cb) = 0;
+
+    virtual QVector<RoomSummaryDto> cachedConversations() const = 0;
+    virtual QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const = 0;
+    virtual QVector<RoomMemberDto> cachedMembers(const QString &roomId) const = 0;
+
+    virtual void sendTextMessage(const QString &roomId,
+                                 const QString &plainText,
+                                 const QString &replyToId,
+                                 std::function<void(BackendResult<TimelineItemDto>)> cb) = 0;
+    virtual void toggleReaction(const QString &roomId,
+                                const QString &messageId,
+                                const QString &emojiKey,
+                                std::function<void(BackendResult<Unit>)> cb) = 0;
+    virtual void fetchOlderHistory(const QString &roomId,
+                                   std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) = 0;
+    virtual void markRoomRead(const QString &roomId,
+                              std::function<void(BackendResult<Unit>)> cb) = 0;
+    virtual void setRoomMuted(const QString &roomId,
+                              bool muted,
+                              std::function<void(BackendResult<Unit>)> cb) = 0;
+    virtual void setRoomPinned(const QString &roomId,
+                               bool pinned,
+                               std::function<void(BackendResult<Unit>)> cb) = 0;
+    virtual void openOrCreateDirect(const QString &peerActorId,
+                                    std::function<void(BackendResult<QString>)> cb) = 0;
+    virtual void fetchMediaPath(const QString &mxcUri,
+                                std::function<void(BackendResult<QString>)> cb) = 0;
+
+signals:
+    void syncStatusChanged(SyncStatusDto status);
+    void roomsUpdated(const QVector<RoomSummaryDto> &rooms);
+    void timelineUpdated(const QString &roomId);
+    void sessionChanged(bool authenticated);
+};
+
+} // namespace alkemio::bridge
