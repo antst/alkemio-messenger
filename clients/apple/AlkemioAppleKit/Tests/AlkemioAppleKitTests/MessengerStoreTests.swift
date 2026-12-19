@@ -15515,6 +15515,8 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertTrue(store.isSearchingUsers)
 
+        // searchUsers failure sets inline userSearchError without polluting workspace errorBanner.
+        store.errorBanner = nil
         bobContinuation?.resume(throwing: FfiError.Network(message: "offline"))
         bobContinuation = nil
         await bobTask.value
@@ -15527,6 +15529,10 @@ final class MessengerStoreTests: XCTestCase {
             store.userSearchError,
             "You're offline. We'll keep trying.",
             "Failed search must populate userSearchError so the sheet shows an error + Try Again instead of No one found"
+        )
+        XCTAssertNil(
+            store.errorBanner,
+            "Sheet-scoped searchUsers failure must not leak into the workspace errorBanner"
         )
 
         // Empty query clears userSearchError cleanly.

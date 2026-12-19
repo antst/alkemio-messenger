@@ -5215,9 +5215,7 @@ public final class MessengerStore {
             else { return }
             isSearchingUsers = false
             userDirectoryResults = []
-            let message = describeError(error)
-            userSearchError = message
-            errorBanner = message
+            userSearchError = describeError(error)
         }
     }
 
