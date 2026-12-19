@@ -283,33 +283,65 @@ pub enum PushRouteTarget {
     None,
 }
 
-/// Routes a push notification or Alkemio link URL cleanly:
-/// - `/?chat=<uuid>` (relative or on `homeserver_url`) -> `PushRouteTarget::OpenChat`
-/// - Any other valid `http`/`https` path on `homeserver_url` -> `PushRouteTarget::OpenExternalUrl`
-/// - Rejects non-HTTP(S) schemes (`javascript:`, `file:`, etc.).
-pub fn classify_push_url(raw_url: &str, homeserver_url: &str) -> PushRouteTarget {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return PushRouteTarget::None;
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
-    let Ok(base) = Url::parse(homeserver_url.trim()) else {
-        return PushRouteTarget::None;
+}
+
+/// Validates and resolves `raw_url` strictly against `homeserver_url`:
+/// - Rejects empty strings, protocol-relative URLs (`//evil.example/...`), and non-HTTP(S) schemes.
+/// - Joins single-leading-slash relative paths (`/hub/...`, `/?chat=...`) onto `homeserver_url`.
+/// - Requires exact same origin (`parsed.origin() == base.origin()`).
+/// - Allows `http://` ONLY for loopback hosts (`localhost`, `127.0.0.1`, `::1`).
+pub fn resolve_same_origin_url(raw_url: &str, homeserver_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return None;
+    }
+    let base = Url::parse(homeserver_url.trim()).ok()?;
+    let base_scheme_ok = match base.scheme() {
+        "https" => true,
+        "http" => is_loopback_host(&base),
+        _ => false,
     };
+    if !base_scheme_ok {
+        return None;
+    }
+
     let parsed = if trimmed.starts_with('/') {
-        match base.join(trimmed) {
-            Ok(u) => u,
-            Err(_) => return PushRouteTarget::None,
-        }
+        base.join(trimmed).ok()?
     } else {
-        match Url::parse(trimmed) {
-            Ok(u) => u,
-            Err(_) => return PushRouteTarget::None,
-        }
+        Url::parse(trimmed).ok()?
     };
 
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return PushRouteTarget::None;
+    let parsed_scheme_ok = match parsed.scheme() {
+        "https" => true,
+        "http" => is_loopback_host(&parsed),
+        _ => false,
+    };
+    if !parsed_scheme_ok || parsed.origin() != base.origin() {
+        return None;
     }
+
+    Some(parsed.to_string())
+}
+
+/// Routes a push notification or Alkemio link URL cleanly:
+/// - `/?chat=<uuid>` (relative or same-origin on `homeserver_url`) -> `PushRouteTarget::OpenChat`
+/// - Any other valid same-origin `https://` (or loopback `http://`) path on `homeserver_url`
+///   -> `PushRouteTarget::OpenExternalUrl`
+/// - Rejects cross-origin hosts, protocol-relative URLs, non-loopback `http://`, and non-HTTP(S) schemes.
+pub fn classify_push_url(raw_url: &str, homeserver_url: &str) -> PushRouteTarget {
+    let Some(resolved) = resolve_same_origin_url(raw_url, homeserver_url) else {
+        return PushRouteTarget::None;
+    };
+    let Ok(parsed) = Url::parse(&resolved) else {
+        return PushRouteTarget::None;
+    };
 
     // Check `/?chat=<uuid>` query param first (canonical Alkemio push URL for chats).
     for (k, v) in parsed.query_pairs() {
@@ -322,9 +354,7 @@ pub fn classify_push_url(raw_url: &str, homeserver_url: &str) -> PushRouteTarget
         }
     }
 
-    PushRouteTarget::OpenExternalUrl {
-        url: parsed.to_string(),
-    }
+    PushRouteTarget::OpenExternalUrl { url: resolved }
 }
 
 #[cfg(test)]
@@ -475,6 +505,43 @@ mod tests {
         assert_eq!(
             classify_push_url("javascript:alert(1)", "https://alkem.io"),
             PushRouteTarget::None
+        );
+        // Same-origin & security rejections:
+        assert_eq!(
+            classify_push_url(
+                &format!("https://evil.example/?chat={room_uuid}"),
+                "https://alkem.io"
+            ),
+            PushRouteTarget::None
+        );
+        assert_eq!(
+            classify_push_url("https://evil.example/hub/x", "https://alkem.io"),
+            PushRouteTarget::None
+        );
+        assert_eq!(
+            classify_push_url("//evil.example/hub/x", "https://alkem.io"),
+            PushRouteTarget::None
+        );
+        assert_eq!(
+            classify_push_url("http://alkem.io/hub/x", "https://alkem.io"),
+            PushRouteTarget::None
+        );
+        assert_eq!(
+            classify_push_url("/hub/x", "http://alkem.io"),
+            PushRouteTarget::None
+        );
+        // Loopback HTTP dev server is explicitly allowed when matching origin:
+        assert_eq!(
+            classify_push_url("/hub/dev-space", "http://127.0.0.1:8080"),
+            PushRouteTarget::OpenExternalUrl {
+                url: "http://127.0.0.1:8080/hub/dev-space".into()
+            }
+        );
+        assert_eq!(
+            classify_push_url("http://localhost:3000/hub/dev", "http://localhost:3000"),
+            PushRouteTarget::OpenExternalUrl {
+                url: "http://localhost:3000/hub/dev".into()
+            }
         );
     }
 }

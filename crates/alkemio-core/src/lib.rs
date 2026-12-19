@@ -5764,13 +5764,18 @@ impl MessengerEngine {
             return Ok(false);
         }
 
+        let private_receipt = !rt
+            .store
+            .get_app_preferences()
+            .map(|p| p.send_read_receipts)
+            .unwrap_or(true);
         let commit_payload = if let Some((event_id, event_server_ts)) = target_event {
             tokio::select! {
                 biased;
                 _ = rt_cancel.changed() => return Err(cancelled_err()),
                 _ = engine_cancel.changed() => return Err(cancelled_err()),
                 _ = room_reset_rx.changed() => return Ok(false),
-                res = rt.matrix.mark_room_read_unthreaded(room_id, event_id) => res?,
+                res = rt.matrix.mark_room_read_unthreaded(room_id, event_id, private_receipt) => res?,
             };
             if *rt_cancel.borrow() || *engine_cancel.borrow() {
                 return Err(cancelled_err());
@@ -10557,20 +10562,7 @@ fn extract_notification_payload_refs(
 }
 
 fn resolve_notification_browser_url(raw_url: &str, homeserver_url: &Url) -> Option<String> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed = if trimmed.starts_with('/') {
-        homeserver_url.join(trimmed).ok()?
-    } else {
-        Url::parse(trimmed).ok()?
-    };
-    if matches!(parsed.scheme(), "https" | "http") {
-        Some(parsed.to_string())
-    } else {
-        None
-    }
+    alkemio_domain::resolve_same_origin_url(raw_url, homeserver_url.as_str())
 }
 
 fn build_notification_title(

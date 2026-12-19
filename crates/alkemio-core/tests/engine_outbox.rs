@@ -21927,3 +21927,204 @@ async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_un
     engine.shutdown().await.unwrap();
     srv.abort();
 }
+
+#[tokio::test]
+async fn slice4_send_read_receipts_false_uses_private_read_markers_for_mark_room_as_read() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let me = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let ev_id = MessageId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let ev_wire = codec.format_event(ev_id);
+
+    let read_markers_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let receipt_paths: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rm_s = read_markers_bodies.clone();
+    let rp_s = receipt_paths.clone();
+    let ev_wire_s = ev_wire.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rm_c = rm_s.clone();
+            let rp_c = rp_s.clone();
+            let ev_wire_c = ev_wire_s.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let resp_body = if path.contains("/read_markers") {
+                    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(body) {
+                        rm_c.lock().unwrap().push(json_val);
+                    }
+                    "{}".to_string()
+                } else if path.contains("/receipt/") {
+                    rp_c.lock().unwrap().push(path.to_string());
+                    "{}".to_string()
+                } else if path.contains("/account_data/m.fully_read") {
+                    serde_json::json!({ "event_id": ev_wire_c }).to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = MessengerEngine::new(
+        EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        ),
+        Arc::new(InMemorySecureStore::default()),
+    )
+    .unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId(Uuid::new_v4().to_string()),
+            access_token: "tok-read-privacy".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let account_dir = alkemio_core::account_storage_dir(
+        tmp.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        "alkem.io",
+        me,
+    );
+    let store = alkemio_store::LocalStore::open(&account_dir, 1024 * 1024).unwrap();
+    let mut room = alkemio_domain::RoomSummary {
+        id: room_id,
+        matrix_room_id: codec.format_room(room_id),
+        kind: alkemio_domain::RoomKind::Direct,
+        title: "Privacy Room".into(),
+        topic: None,
+        avatar_mxc: None,
+        avatar_monogram: "PR".into(),
+        avatar_color_index: 0,
+        unread_count: 2,
+        highlight_count: 0,
+        last_message_id: Some(ev_id),
+        last_message_preview: Some("hello".into()),
+        last_message_ts_ms: Some(1_000),
+        typing_actors: vec![],
+        typing_names: vec![],
+        is_pinned: false,
+        is_muted: false,
+        is_archived: false,
+        is_marked_unread: false,
+        draft_text: None,
+        fully_read_event_id: None,
+        fully_read_up_to_ts_ms: None,
+        peer_read_event_id: None,
+        peer_read_up_to_ts_ms: None,
+        direct_peer_id: Some(ActorId(Uuid::new_v4())),
+        peer_presence: None,
+        is_virtual_contributor: false,
+        active_call_id: None,
+        active_call_participants: vec![],
+        active_call_memberships: vec![],
+        folder_ids: Vec::new(),
+        context: None,
+        capabilities: alkemio_domain::RoomCapabilities::default(),
+    };
+    store.upsert_room(&room).unwrap();
+    let mut msg = alkemio_domain::TimelineItem {
+        id: ev_id,
+        matrix_event_id: ev_wire.clone(),
+        room_id,
+        sender_id: ActorId(Uuid::new_v4()),
+        sender_name: Some("Peer".into()),
+        sender_avatar_mxc: None,
+        sender_avatar_monogram: "PE".into(),
+        sender_avatar_color_index: 0,
+        timestamp_ms: 1_000,
+        content: MessageContent::Text(MessageBody::plain("hello")),
+        is_edited: false,
+        reply_to: None,
+        thread_root_id: None,
+        thread_summary: None,
+        reactions: vec![],
+        send_state: SendState::Sent,
+        local_echo_id: None,
+        server_ts_observed: true,
+    };
+    store.upsert_message(&msg).unwrap();
+
+    // Disable public read receipts in device-local AppPreferences.
+    let mut prefs = engine.app_preferences().unwrap();
+    prefs.send_read_receipts = false;
+    engine.update_app_preferences(prefs).await.unwrap();
+
+    // 1. `mark_room_as_read` MUST send `m.read.private` + `m.fully_read` and ZERO public `m.read`.
+    assert!(engine.mark_room_as_read(room_id).await.unwrap());
+    {
+        let bodies = read_markers_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["m.fully_read"], ev_wire);
+        assert_eq!(bodies[0]["m.read.private"], ev_wire);
+        assert!(
+            bodies[0].get("m.read").is_none(),
+            "mark_room_as_read with send_read_receipts=false must not send public m.read: {:?}",
+            bodies[0]
+        );
+    }
+
+    // 2. `mark_read(..., private=false)` MUST ALSO upgrade to `m.read.private` and omit `m.read`.
+    read_markers_bodies.lock().unwrap().clear();
+    receipt_paths.lock().unwrap().clear();
+    room.unread_count = 1;
+    msg.timestamp_ms = 2_000;
+    store.upsert_room(&room).unwrap();
+    engine.mark_read(room_id, ev_id, false, None).await.unwrap();
+    {
+        let rpaths = receipt_paths.lock().unwrap();
+        assert_eq!(rpaths.len(), 1);
+        assert!(
+            rpaths[0].contains("/receipt/m.read.private/"),
+            "expected private receipt path, got {}",
+            rpaths[0]
+        );
+        let bodies = read_markers_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["m.fully_read"], ev_wire);
+        assert!(
+            bodies[0].get("m.read").is_none(),
+            "mark_read with send_read_receipts=false must omit public m.read: {:?}",
+            bodies[0]
+        );
+    }
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}

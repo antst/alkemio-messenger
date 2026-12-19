@@ -498,8 +498,11 @@ fn default_folder_revision() -> u64 {
 /// Enables instant (<16ms) paint of chat lists, timelines, threads, drafts,
 /// multi-level Space/Forum scopes, and crash-safe optimistic send queues.
 pub struct LocalStore {
-    conn: Mutex<Connection>,
+    // Declare `read_conn` BEFORE `conn` so Rust's declaration drop order closes the
+    // read-only WAL connection first, letting the primary read-write connection cleanly
+    // checkpoint and remove `-wal`/`-shm` sidecar files on drop.
     read_conn: Mutex<Connection>,
+    conn: Mutex<Connection>,
     retired: Arc<AtomicBool>,
     external_retired: Arc<AtomicBool>,
     room_reset_epoch: Arc<AtomicU64>,
@@ -4364,14 +4367,18 @@ impl LocalStore {
     }
 
     /// Lists cached conversations ordered Telegram-style: pinned first, then newest activity,
-    /// attaching any persisted local draft text. Uses the lock-free WAL read connection.
+    /// attaching any persisted local draft text. Uses a single deferred read transaction on the
+    /// lock-free WAL read connection so multi-table reads see one consistent snapshot.
     pub fn list_conversations(
         &self,
         filter: &ChatFilter,
         include_archived: bool,
     ) -> DomainResult<Vec<RoomSummary>> {
-        let conn = self.lock_read()?;
-        list_conversations_on(&conn, filter, include_archived)
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let res = list_conversations_on(&tx, filter, include_archived);
+        let _ = tx.finish();
+        res
     }
 
     /// Lists cached conversations atomically with this store's monotonic `room_reset_epoch`
@@ -4415,8 +4422,10 @@ impl LocalStore {
     }
 
     pub fn badge_summary(&self) -> DomainResult<BadgeSummary> {
-        let conn = self.lock_read()?;
-        let rooms = list_conversations_on(&conn, &ChatFilter::All, false)?;
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let rooms = list_conversations_on(&tx, &ChatFilter::All, false)?;
+        let _ = tx.finish();
         Ok(compute_badge_summary(&rooms))
     }
 
@@ -4472,11 +4481,13 @@ impl LocalStore {
     }
 
     pub fn list_chat_folders(&self) -> DomainResult<Vec<ChatFolderSummary>> {
-        let conn = self.lock_read()?;
-        let folders = load_active_chat_folders_on(&conn)?;
-        let all_non_archived = list_conversations_on(&conn, &ChatFilter::All, false)?;
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let folders = load_active_chat_folders_on(&tx)?;
+        let all_non_archived = list_conversations_on(&tx, &ChatFilter::All, false)?;
         // Also fetch non-conversation rooms that belong to any custom folder (Space-ready).
-        let extra_folder_rooms = load_non_conversation_folder_rooms_on(&conn)?;
+        let extra_folder_rooms = load_non_conversation_folder_rooms_on(&tx)?;
+        let _ = tx.finish();
 
         let mut out = Vec::with_capacity(folders.len());
         for folder in folders {
@@ -5957,29 +5968,31 @@ impl LocalStore {
     }
 
     /// Returns newest-window main timeline messages in ascending chronological order.
-    /// Uses the lock-free WAL read connection + partial main-timeline index.
+    /// Uses a single deferred read transaction on the lock-free WAL read connection + partial
+    /// main-timeline index so timeline rows, reactions, replies, and profiles share one snapshot.
     pub fn list_timeline(
         &self,
         room_id: RoomId,
         before_ts_ms: Option<i64>,
         limit: usize,
     ) -> DomainResult<Vec<TimelineItem>> {
-        let conn = self.lock_read()?;
-        let mut stmt = conn
-            .prepare_cached(
-                r#"
-                SELECT item_json, server_ts_observed FROM messages
-                WHERE room_id = ?1
-                  AND thread_root_id IS NULL
-                  AND (?2 IS NULL OR timestamp_ms < ?2)
-                ORDER BY timestamp_ms DESC
-                LIMIT ?3
-                "#,
-            )
-            .map_err(sql_err)?;
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut items: Vec<TimelineItem> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    r#"
+                    SELECT item_json, server_ts_observed FROM messages
+                    WHERE room_id = ?1
+                      AND thread_root_id IS NULL
+                      AND (?2 IS NULL OR timestamp_ms < ?2)
+                    ORDER BY timestamp_ms DESC
+                    LIMIT ?3
+                    "#,
+                )
+                .map_err(sql_err)?;
 
-        let mut items: Vec<TimelineItem> = stmt
-            .query_map(
+            stmt.query_map(
                 params![room_id.0.to_string(), before_ts_ms, limit as i64],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
@@ -5990,10 +6003,12 @@ impl LocalStore {
                 item.server_ts_observed = observed != 0;
                 Ok(item)
             })
-            .collect::<DomainResult<Vec<_>>>()?;
+            .collect::<DomainResult<Vec<_>>>()?
+        };
 
         items.reverse();
-        hydrate_timeline_items_on(&conn, &mut items)?;
+        hydrate_timeline_items_on(&tx, &mut items)?;
+        let _ = tx.finish();
         Ok(items)
     }
 
@@ -6008,19 +6023,21 @@ impl LocalStore {
         room_id: RoomId,
         message_id: MessageId,
     ) -> DomainResult<Option<TimelineItem>> {
-        let conn = self.lock_read()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT item_json, server_ts_observed FROM messages WHERE room_id = ?1 AND id = ?2",
-            )
-            .map_err(sql_err)?;
-        let raw: Option<(String, i64)> = stmt
-            .query_row(
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let raw: Option<(String, i64)> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT item_json, server_ts_observed FROM messages WHERE room_id = ?1 AND id = ?2",
+                )
+                .map_err(sql_err)?;
+            stmt.query_row(
                 params![room_id.0.to_string(), message_id.0.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(sql_err)?;
+            .map_err(sql_err)?
+        };
         let mut item = raw
             .map(|(s, observed)| -> DomainResult<TimelineItem> {
                 let mut it: TimelineItem = serde_json::from_str(&s).map_err(ser_err)?;
@@ -6029,8 +6046,9 @@ impl LocalStore {
             })
             .transpose()?;
         if let Some(ref mut it) = item {
-            hydrate_timeline_items_on(&conn, std::slice::from_mut(it))?;
+            hydrate_timeline_items_on(&tx, std::slice::from_mut(it))?;
         }
+        let _ = tx.finish();
         Ok(item)
     }
 
@@ -6041,20 +6059,21 @@ impl LocalStore {
         thread_root_id: MessageId,
         limit: usize,
     ) -> DomainResult<Vec<TimelineItem>> {
-        let conn = self.lock_read()?;
-        let mut stmt = conn
-            .prepare_cached(
-                r#"
-                SELECT item_json, server_ts_observed FROM messages
-                WHERE room_id = ?1 AND thread_root_id = ?2
-                ORDER BY timestamp_ms ASC
-                LIMIT ?3
-                "#,
-            )
-            .map_err(sql_err)?;
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut items: Vec<TimelineItem> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    r#"
+                    SELECT item_json, server_ts_observed FROM messages
+                    WHERE room_id = ?1 AND thread_root_id = ?2
+                    ORDER BY timestamp_ms ASC
+                    LIMIT ?3
+                    "#,
+                )
+                .map_err(sql_err)?;
 
-        let mut items: Vec<TimelineItem> = stmt
-            .query_map(
+            stmt.query_map(
                 params![
                     room_id.0.to_string(),
                     thread_root_id.0.to_string(),
@@ -6069,8 +6088,10 @@ impl LocalStore {
                 item.server_ts_observed = observed != 0;
                 Ok(item)
             })
-            .collect::<DomainResult<Vec<_>>>()?;
-        hydrate_timeline_items_on(&conn, &mut items)?;
+            .collect::<DomainResult<Vec<_>>>()?
+        };
+        hydrate_timeline_items_on(&tx, &mut items)?;
+        let _ = tx.finish();
         Ok(items)
     }
 

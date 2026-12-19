@@ -578,3 +578,72 @@ async fn notifications_list_resolve_refs_and_mark_read_contracts() {
             .all(|r| r.auth.as_deref() == Some("Bearer gql-jwt-notifs"))
     );
 }
+
+#[tokio::test]
+async fn graphql_resolve_notification_refs_tolerates_partial_errors_and_chunks_over_40_ids() {
+    let ids: Vec<Uuid> = (0..45).map(|_| Uuid::new_v4()).collect();
+    let forbidden_id = ids[1];
+    let last_id = ids[44];
+
+    let (base, recorded) = mock_gql(move |req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap_or_default();
+        let batch_ids: Vec<String> = body["variables"]["ids"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+
+        let mut data = serde_json::Map::new();
+        let mut meta = Vec::new();
+        let mut errors = Vec::new();
+        for (idx, id_str) in batch_ids.iter().enumerate() {
+            if id_str == &forbidden_id.to_string() {
+                errors.push(json!({
+                    "message": "forbidden",
+                    "extensions": { "code": "FORBIDDEN" }
+                }));
+                data.insert(format!("n{idx}"), Value::Null);
+            } else {
+                meta.push(json!({
+                    "id": id_str,
+                    "meta": { "displayName": format!("Name-{id_str}") }
+                }));
+                data.insert(
+                    format!("n{idx}"),
+                    json!({ "__typename": "Space", "url": format!("/hub/{id_str}") }),
+                );
+            }
+        }
+        data.insert("readMeta".to_string(), Value::Array(meta));
+        let mut payload = serde_json::Map::new();
+        payload.insert("data".to_string(), Value::Object(data));
+        if !errors.is_empty() {
+            payload.insert("errors".to_string(), Value::Array(errors));
+        }
+        (200, Value::Object(payload))
+    })
+    .await;
+
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("gql-jwt-partial".into())),
+    );
+    let resolved = client.resolve_notification_refs(&ids).await.unwrap();
+    // 45 unique IDs -> 2 chunked batches (40 + 5), zero silent truncation!
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+    // Forbidden node did not wipe out surviving names/URLs on the page.
+    assert_eq!(
+        resolved
+            .get(&ids[0])
+            .and_then(|r| r.display_name.as_deref()),
+        Some(format!("Name-{}", ids[0]).as_str())
+    );
+    assert_eq!(
+        resolved.get(&last_id).and_then(|r| r.url.as_deref()),
+        Some(format!("/hub/{last_id}").as_str())
+    );
+    assert!(!resolved.contains_key(&forbidden_id));
+}

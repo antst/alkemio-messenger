@@ -2070,3 +2070,45 @@ async fn custom_folder_tags_and_chat_folders_account_data_contracts() {
     );
     assert_eq!(reqs[3].auth.as_deref(), Some("Bearer tok-folders"));
 }
+
+#[tokio::test]
+async fn read_markers_private_uses_m_read_private_without_public_m_read() {
+    let (base, recorded) =
+        spawn_mock_server(|_req| (200, "application/json", b"{}".to_vec())).await;
+    let me = ActorId(Uuid::new_v4());
+    let room = RoomId(Uuid::new_v4());
+    let ev = MessageId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-read-priv".into())),
+    );
+    let ops = alkemio_matrix::messaging::MessagingOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: me,
+    };
+
+    ops.set_read_markers_with_privacy(room, ev, Some(ev), true)
+        .await
+        .unwrap();
+    ops.set_read_markers_with_privacy(room, ev, Some(ev), false)
+        .await
+        .unwrap();
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let priv_body: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(priv_body["m.fully_read"], codec.format_event(ev));
+    assert_eq!(priv_body["m.read.private"], codec.format_event(ev));
+    assert!(
+        priv_body.get("m.read").is_none(),
+        "private read_markers must never include public m.read: {priv_body}"
+    );
+
+    let pub_body: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(pub_body["m.fully_read"], codec.format_event(ev));
+    assert_eq!(pub_body["m.read"], codec.format_event(ev));
+    assert!(pub_body.get("m.read.private").is_none());
+}

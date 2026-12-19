@@ -600,6 +600,20 @@ impl<'a> MessagingOps<'a> {
         fully_read: MessageId,
         read_receipt: Option<MessageId>,
     ) -> DomainResult<()> {
+        self.set_read_markers_with_privacy(room_id, fully_read, read_receipt, false)
+            .await
+    }
+
+    /// Posts `/_matrix/client/v3/rooms/{roomId}/read_markers` with `m.fully_read` and either
+    /// `"m.read"` (`private == false`) or `"m.read.private"` (`private == true`), matching
+    /// `server-go` `send_state.go:121`'s strict-JSON request schema.
+    pub async fn set_read_markers_with_privacy(
+        &self,
+        room_id: RoomId,
+        fully_read: MessageId,
+        read_receipt: Option<MessageId>,
+        private: bool,
+    ) -> DomainResult<()> {
         let room = self.codec.format_room(room_id);
         let path = format!(
             "/_matrix/client/v3/rooms/{}/read_markers",
@@ -609,7 +623,8 @@ impl<'a> MessagingOps<'a> {
             "m.fully_read": self.codec.format_event(fully_read),
         });
         if let Some(rr) = read_receipt {
-            body["m.read"] = json!(self.codec.format_event(rr));
+            let key = if private { "m.read.private" } else { "m.read" };
+            body[key] = json!(self.codec.format_event(rr));
         }
         let _: Value = self.http.post_json(&path, &body).await?;
         Ok(())

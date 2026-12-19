@@ -720,7 +720,9 @@ impl AlkemioGraphqlClient {
     }
 
     /// Batch-resolves display names (`readMeta(ids:)`) and server-owned web `url`s (aliased
-    /// `node(id:)`) for UUIDs referenced in `Notification.payload.refs` in ONE GraphQL call.
+    /// `node(id:)`) for UUIDs referenced in `Notification.payload.refs` in chunked GraphQL calls
+    /// (40 unique UUIDs per batch so large pages never silently lose names, and tolerating partial
+    /// node-level GraphQL errors when an individual referenced object was deleted or forbidden).
     pub async fn resolve_notification_refs(
         &self,
         ids: &[Uuid],
@@ -728,89 +730,88 @@ impl AlkemioGraphqlClient {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        // Cap per-batch alias count safely to 40 unique UUIDs.
-        let mut unique: Vec<Uuid> = Vec::new();
+        let mut unique: Vec<Uuid> = Vec::with_capacity(ids.len());
+        let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
         for &id in ids {
-            if !unique.contains(&id) {
+            if seen.insert(id) {
                 unique.push(id);
-                if unique.len() >= 40 {
-                    break;
+            }
+        }
+
+        let mut out: HashMap<Uuid, ResolvedNotificationRef> = HashMap::new();
+        for chunk in unique.chunks(40) {
+            let mut query = String::from("query AlkemioResolveRefs($ids: [UUID!]!");
+            for idx in 0..chunk.len() {
+                query.push_str(&format!(", $n{idx}: UUID!"));
+            }
+            query.push_str(") { readMeta(ids: $ids) { id meta { displayName } }");
+            for idx in 0..chunk.len() {
+                query.push_str(&format!(
+                    " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ url }} ... on Space {{ url about {{ displayName }} }} ... on Post {{ url }} }}"
+                ));
+            }
+            query.push_str(" }");
+
+            let mut vars = serde_json::Map::new();
+            vars.insert(
+                "ids".to_string(),
+                json!(chunk.iter().map(Uuid::to_string).collect::<Vec<_>>()),
+            );
+            for (idx, id) in chunk.iter().enumerate() {
+                vars.insert(format!("n{idx}"), json!(id.to_string()));
+            }
+
+            let data: serde_json::Value = self
+                .execute_allow_partial_errors(&query, serde_json::Value::Object(vars))
+                .await?;
+
+            if let Some(meta_arr) = data.get("readMeta").and_then(|v| v.as_array()) {
+                for entry in meta_arr {
+                    let Some(id) = entry
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                    else {
+                        continue;
+                    };
+                    let display_name = entry
+                        .get("meta")
+                        .and_then(|m| m.get("displayName"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    out.entry(id).or_default().display_name = display_name;
                 }
             }
-        }
 
-        let mut query = String::from("query AlkemioResolveRefs($ids: [UUID!]!");
-        for idx in 0..unique.len() {
-            query.push_str(&format!(", $n{idx}: UUID!"));
-        }
-        query.push_str(") { readMeta(ids: $ids) { id meta { displayName } }");
-        for idx in 0..unique.len() {
-            query.push_str(&format!(
-                " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ url }} ... on Space {{ url about {{ displayName }} }} ... on Post {{ url }} }}"
-            ));
-        }
-        query.push_str(" }");
-
-        let mut vars = serde_json::Map::new();
-        vars.insert(
-            "ids".to_string(),
-            json!(unique.iter().map(Uuid::to_string).collect::<Vec<_>>()),
-        );
-        for (idx, id) in unique.iter().enumerate() {
-            vars.insert(format!("n{idx}"), json!(id.to_string()));
-        }
-
-        let data: serde_json::Value = self
-            .execute(&query, serde_json::Value::Object(vars))
-            .await?;
-        let mut out: HashMap<Uuid, ResolvedNotificationRef> = HashMap::new();
-
-        if let Some(meta_arr) = data.get("readMeta").and_then(|v| v.as_array()) {
-            for entry in meta_arr {
-                let Some(id) = entry
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                else {
+            for (idx, id) in chunk.iter().enumerate() {
+                let alias = format!("n{idx}");
+                let Some(node) = data.get(&alias).and_then(|v| v.as_object()) else {
                     continue;
                 };
-                let display_name = entry
-                    .get("meta")
-                    .and_then(|m| m.get("displayName"))
+                let entry = out.entry(*id).or_default();
+                if let Some(tn) = node.get("__typename").and_then(|v| v.as_str()) {
+                    entry.type_name = Some(tn.to_string());
+                }
+                if let Some(url) = node
+                    .get("url")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                out.entry(id).or_default().display_name = display_name;
-            }
-        }
-
-        for (idx, id) in unique.iter().enumerate() {
-            let alias = format!("n{idx}");
-            let Some(node) = data.get(&alias).and_then(|v| v.as_object()) else {
-                continue;
-            };
-            let entry = out.entry(*id).or_default();
-            if let Some(tn) = node.get("__typename").and_then(|v| v.as_str()) {
-                entry.type_name = Some(tn.to_string());
-            }
-            if let Some(url) = node
-                .get("url")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                entry.url = Some(url.to_string());
-            }
-            if entry.display_name.is_none()
-                && let Some(name) = node
-                    .get("about")
-                    .and_then(|a| a.get("displayName"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                entry.display_name = Some(name.to_string());
+                {
+                    entry.url = Some(url.to_string());
+                }
+                if entry.display_name.is_none()
+                    && let Some(name) = node
+                        .get("about")
+                        .and_then(|a| a.get("displayName"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    entry.display_name = Some(name.to_string());
+                }
             }
         }
 
@@ -823,6 +824,18 @@ impl AlkemioGraphqlClient {
         variables: serde_json::Value,
     ) -> DomainResult<T> {
         let (data, _) = self.execute_with_bearer(query, variables).await?;
+        Ok(data)
+    }
+
+    async fn execute_allow_partial_errors<T: for<'de> Deserialize<'de>>(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> DomainResult<T> {
+        let (data, _) = self
+            .execute_tracking_bearer_inner(query, variables, true)
+            .await
+            .map_err(|(err, _)| err)?;
         Ok(data)
     }
 
@@ -840,6 +853,16 @@ impl AlkemioGraphqlClient {
         &self,
         query: &str,
         variables: serde_json::Value,
+    ) -> Result<(T, String), (DomainError, Option<String>)> {
+        self.execute_tracking_bearer_inner(query, variables, false)
+            .await
+    }
+
+    async fn execute_tracking_bearer_inner<T: for<'de> Deserialize<'de>>(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+        allow_partial_errors: bool,
     ) -> Result<(T, String), (DomainError, Option<String>)> {
         let mut token = self.tokens.access_token().await.map_err(|e| (e, None))?;
 
@@ -909,6 +932,10 @@ impl AlkemioGraphqlClient {
                     Some(token.clone()),
                 )
             })?;
+
+            if allow_partial_errors && let Some(data) = envelope.data {
+                return Ok((data, token));
+            }
 
             if let Some(errors) = envelope.errors
                 && !errors.is_empty()
