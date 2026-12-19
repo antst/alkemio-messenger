@@ -350,10 +350,10 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         return FfiOutboxReceipt(txnId: "fwd-txn-\(forwardedMessages.count)", localEchoId: "fwd-echo-\(forwardedMessages.count)")
     }
     var fetchHistoryCalls: [String] = []
-    var fetchHistoryStartedWaiter: CheckedContinuation<Void, Never>?
+    var fetchHistoryStartedWaiter: CheckedContinuation<Bool, Never>?
     func fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt32) async throws -> FfiTimelinePage {
         fetchHistoryCalls.append(roomUuid)
-        fetchHistoryStartedWaiter?.resume()
+        fetchHistoryStartedWaiter?.resume(returning: true)
         fetchHistoryStartedWaiter = nil
         if let fetchHistoryGate {
             await fetchHistoryGate.enterAndWait()
@@ -15244,25 +15244,32 @@ final class MessengerStoreTests: XCTestCase {
             sendState: .sent
         )
         // Room is not yet in `rooms` when opened via startDirectMessage (awaiting Sliding Sync).
+        mock.restoreResult = true
         mock.rooms = []
         mock.timelines[roomId] = [msg1, msg2, msg3]
         mock.openOrCreateDirectHook = { _ in roomId }
 
+        var persistedSelections: [String?] = []
         let store = MessengerStore(
             dataDir: "/tmp/alkemio-slice1-r4-uncached",
             clientFactory: { _, _ in mock }
         )
+        store.onSelectedRoomChanged = { roomId, _ in
+            persistedSelections.append(roomId)
+        }
         await store.bootstrap()
         let opened = await store.startDirectMessage(with: "peer-1")
         XCTAssertTrue(opened)
 
         // While selectedRoom is nil (awaiting Sliding Sync):
         // - pendingOpeningRoomId matches roomId so TimelineView shows "Opening chat…" with Cancel.
+        // - onSelectedRoomChanged MUST NOT persist the uncached room ID yet.
         // - markRead MUST be deferred.
         // - fetchRoomHistory MUST NOT be called yet (avoiding dropped pages before membership_gen exists).
         XCTAssertNil(store.selectedRoom)
         XCTAssertEqual(store.selectedRoomId, roomId)
         XCTAssertEqual(store.pendingOpeningRoomId, roomId)
+        XCTAssertTrue(persistedSelections.isEmpty, "Uncached pending room must not be persisted as last-selected before summary arrives")
         XCTAssertNil(store.unreadDividerBeforeEventId)
         await store.markCurrentRoomReadIfNeeded()
         XCTAssertTrue(
@@ -15275,10 +15282,12 @@ final class MessengerStoreTests: XCTestCase {
             "selectRoom for an uncached room must NOT call fetchRoomHistory before Sliding Sync delivers the room"
         )
 
-        // Verify cancelPendingRoomOpen() clears pendingOpeningRoomId & selectedRoomId cleanly.
+        // Verify cancelPendingRoomOpen() clears pendingOpeningRoomId & selectedRoomId cleanly
+        // without having persisted the cancelled room ID.
         store.cancelPendingRoomOpen()
         XCTAssertNil(store.pendingOpeningRoomId)
         XCTAssertNil(store.selectedRoomId)
+        XCTAssertTrue(persistedSelections.isEmpty)
 
         // Re-open uncached room and deliver the real summary from Sliding Sync with 2 unread messages.
         let reopened = await store.startDirectMessage(with: "peer-1")
@@ -15309,15 +15318,23 @@ final class MessengerStoreTests: XCTestCase {
         mock.rooms = [realRoom]
         store.handleCoreEvent(.roomsUpdated(rooms: [realRoom]))
 
-        // Wait deterministically for the deferred fetchRoomHistory task launched on room arrival.
+        // Wait with a bounded timeout for the deferred fetchRoomHistory task launched on room arrival.
         if mock.fetchHistoryCalls.isEmpty {
-            await withCheckedContinuation { cont in
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                mock.fetchHistoryStartedWaiter?.resume(returning: false)
+                mock.fetchHistoryStartedWaiter = nil
+            }
+            let started = await withCheckedContinuation { cont in
                 mock.fetchHistoryStartedWaiter = cont
             }
+            timeoutTask.cancel()
+            XCTAssertTrue(started, "Deferred fetchRoomHistory did not start within 2s after real summary arrived")
         }
 
         XCTAssertEqual(store.selectedRoom?.id, roomId)
         XCTAssertNil(store.pendingOpeningRoomId, "Real summary arrival must clear pendingOpeningRoomId")
+        XCTAssertEqual(persistedSelections, [roomId], "Last-selected room must be persisted once real summary arrives")
         XCTAssertEqual(
             mock.fetchHistoryCalls,
             [roomId],
@@ -15334,13 +15351,20 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(mock.markedReadCalls.last?.roomId, roomId)
         XCTAssertEqual(mock.markedReadCalls.last?.eventId, "m3")
 
-        // Departing a previously open room clears selectedRoomId instead of leaving a spinner.
+        // Departing a previously open room clears selectedRoomId AND inspector/thread/composer state.
+        store.inspectorMode = .thread(rootMessageId: "m1")
+        store.threadComposerText = "Lingering reply"
+        store.composerText = "Unsent text"
         mock.rooms = []
         store.handleCoreEvent(.roomsUpdated(rooms: []))
         XCTAssertNil(
             store.selectedRoomId,
             "Departing an open room must clear selectedRoomId so TimelineView returns to Select a chat"
         )
+        XCTAssertEqual(store.inspectorMode, .none, "Departing an open room must close the inspector")
+        XCTAssertTrue(store.threadItems.isEmpty)
+        XCTAssertEqual(store.threadComposerText, "")
+        XCTAssertEqual(store.composerText, "")
 
         await store.signOut()
     }

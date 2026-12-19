@@ -1611,6 +1611,15 @@ public final class MessengerStore {
                 unreadDividerBeforeEventId = nil
                 pendingUnreadOpenState = nil
                 pendingUnreadOpenAwaitingRealSummary = false
+                inspectorMode = .none
+                threadItems = []
+                threadComposerText = ""
+                composerText = ""
+                composerMode = .normal
+                roomMembers = []
+                roomMembersByActorId = [:]
+                bannedMembers = []
+                pinnedSearchMessage = nil
             }
         }
     }
@@ -1644,6 +1653,9 @@ public final class MessengerStore {
         else { return }
         if realSummaryArrived {
             pendingUnreadOpenAwaitingRealSummary = false
+            if sessionState == .signedIn {
+                onSelectedRoomChanged?(roomId, connectionConfig.homeserverURL)
+            }
             pendingUnreadOpenState = (
                 unreadCount: room.unreadCount,
                 fullyReadEventId: room.fullyReadEventId,
@@ -1797,9 +1809,6 @@ public final class MessengerStore {
         isSearching = false
         pendingInitialRoomRestore = nil
         selectedRoomId = roomId
-        if sessionState == .signedIn {
-            onSelectedRoomChanged?(roomId, connectionConfig.homeserverURL)
-        }
         composerMode = .normal
         timelineWindowLimit = Self.initialTimelineWindow
         historyNextBatch = nil
@@ -1856,6 +1865,9 @@ public final class MessengerStore {
         // in SQLite (with its `membership_gen`), so early `/messages` responses are never
         // dropped while advancing `historyNextBatch`.
         if let initialRoom {
+            if sessionState == .signedIn {
+                onSelectedRoomChanged?(roomId, connectionConfig.homeserverURL)
+            }
             launchRoomHydrationTasks(
                 roomId: roomId,
                 room: initialRoom,
@@ -1878,7 +1890,12 @@ public final class MessengerStore {
             }
         }
         if cachedMembersByRoom[roomId] == nil || inspectorMode == .roomInfo {
-            Task {
+            Task { [weak self] in
+                guard let self,
+                      self.sessionEpoch == capturedEpoch,
+                      self.roomSelectionEpoch == capturedSelection,
+                      self.selectedRoomId == roomId
+                else { return }
                 await self.loadMembers(for: roomId, silent: self.inspectorMode != .roomInfo)
             }
         }
