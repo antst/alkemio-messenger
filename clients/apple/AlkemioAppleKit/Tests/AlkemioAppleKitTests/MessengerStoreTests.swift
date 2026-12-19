@@ -10081,6 +10081,14 @@ final class MessengerStoreTests: XCTestCase {
             ),
             "Manual scrolling must cancel a pending jump whose target is already in the timeline"
         )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldCancelPendingJumpOnUserScroll(
+                scrollToMessageId: targetEventId,
+                targetExistsInTimeline: true,
+                isOngoingPreservedGesture: true
+            ),
+            "Ongoing live-scroll gesture that began while target was unloaded must not cancel the jump mid-gesture when page 2 arrives"
+        )
 
         mockClient.timelines[roomA] = [
             makeTestItem(id: targetEventId, roomId: roomA, body: "Linked target", ts: 1000)
@@ -10266,6 +10274,32 @@ final class MessengerStoreTests: XCTestCase {
             store.scrollToMessageId,
             retryEventId,
             "selectSearchHit must remain pinned and cancel/fence an earlier jumpToMessage highlight timer"
+        )
+
+        // Round 89 Finding #3: Canceling a jump before execution or mid-animation clears
+        // scrollToMessageId immediately for matching nonce, while ignoring stale nonces.
+        store.jumpToMessage(id: retryEventId)
+        let activeNonce = store.scrollToMessageNonce
+        store.cancelPendingScrollToMessage(
+            roomId: roomC,
+            roomSelectionEpoch: store.roomSelectionEpoch,
+            sessionEpoch: store.sessionEpoch,
+            nonce: activeNonce - 1
+        )
+        XCTAssertEqual(
+            store.scrollToMessageId,
+            retryEventId,
+            "Stale cancel nonce must not clear a newer jump request"
+        )
+        store.cancelPendingScrollToMessage(
+            roomId: roomC,
+            roomSelectionEpoch: store.roomSelectionEpoch,
+            sessionEpoch: store.sessionEpoch,
+            nonce: activeNonce
+        )
+        XCTAssertNil(
+            store.scrollToMessageId,
+            "Matching cancel nonce must clear scrollToMessageId so row does not stay highlighted"
         )
 
         store.clearHighlightedSearchHit()

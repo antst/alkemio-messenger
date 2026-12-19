@@ -374,6 +374,14 @@ public struct TimelineView: View {
                     nonce: nonce
                 )
             },
+            onCancelScrollToMessage: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch, nonce in
+                store.cancelPendingScrollToMessage(
+                    roomId: reportedRoomId,
+                    roomSelectionEpoch: reportedSelectionEpoch,
+                    sessionEpoch: reportedSessionEpoch,
+                    nonce: nonce
+                )
+            },
             rowContent: { row in
                 VStack(alignment: .leading, spacing: 0) {
                     if row.showDateDivider {

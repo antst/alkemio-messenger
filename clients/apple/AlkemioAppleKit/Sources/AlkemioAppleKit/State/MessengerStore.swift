@@ -1838,6 +1838,25 @@ public final class MessengerStore {
         scheduleHighlightClear(for: messageId, nonce: nonce)
     }
 
+    /// Called by `NativeTimelineListView` when a pending or in-flight message jump is canceled
+    /// (manual user scroll, Jump-to-Bottom, animation interruption, or target removal before settle)
+    /// so `scrollToMessageId` never stays permanently highlighted or suppresses tail animations.
+    public func cancelPendingScrollToMessage(
+        roomId: String,
+        roomSelectionEpoch: UInt64,
+        sessionEpoch: UInt64,
+        nonce: UInt64
+    ) {
+        guard selectedRoomId == roomId,
+              self.roomSelectionEpoch == roomSelectionEpoch,
+              self.sessionEpoch == sessionEpoch,
+              scrollToMessageNonce == nonce
+        else { return }
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
+        scrollToMessageId = nil
+    }
+
     private func reconcilePendingJumpAfterHydration(
         capturedJumpNonce: UInt64,
         capturedJumpId: String?
