@@ -28,12 +28,15 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
         connect(m_backend.get(), &AlkemioBackend::roomsUpdated, this,
                 [this](const QVector<RoomSummaryDto> &rooms) {
                     m_rooms.setRooms(rooms);
+                    refreshFoldersAndBadges();
                     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
                         selectRoom(m_rooms.roomIdAt(0));
                     } else {
                         emit selectedRoomChanged();
                     }
                 });
+        connect(m_backend.get(), &AlkemioBackend::chatFoldersChanged, this,
+                [this]() { refreshFoldersAndBadges(); });
         connect(m_backend.get(), &AlkemioBackend::timelineUpdated, this,
                 [this](const QString &roomId) {
                     if (roomId == m_selectedRoomId) {
@@ -160,6 +163,9 @@ QString AlkemioController::selectedRoomSubtitle() const {
     }
     if (room->peerPresence == PresenceState::Online) {
         return QStringLiteral("Online");
+    }
+    if (room->peerPresence == PresenceState::Unavailable) {
+        return QStringLiteral("Away");
     }
     return QString();
 }
@@ -379,6 +385,175 @@ void AlkemioController::selectNextRoom(int delta) {
     selectRoom(m_rooms.roomIdAt(next));
 }
 
+void AlkemioController::selectFolder(const QString &folderId) {
+    const QString target = folderId.isEmpty() ? QStringLiteral("all") : folderId;
+    if (target == m_selectedFolderId) {
+        return;
+    }
+    m_selectedFolderId = target;
+    m_rooms.setFilter(target);
+    emit selectedFolderChanged();
+}
+
+void AlkemioController::selectFolderByIndex(int index) {
+    const QString fid = m_folders.folderIdAt(index);
+    if (!fid.isEmpty()) {
+        selectFolder(fid);
+    }
+}
+
+void AlkemioController::stepFolder(int delta) {
+    const int count = m_folders.rowCount();
+    if (count <= 1) return;
+    const int cur = m_folders.indexOfFolder(m_selectedFolderId);
+    const int next = (cur < 0) ? 0 : ((cur + delta) % count + count) % count;
+    selectFolder(m_folders.folderIdAt(next));
+}
+
+void AlkemioController::createFolder(const QString &title,
+                                     const QString &iconEmoji,
+                                     const QStringList &roomIds) {
+    if (!m_backend) return;
+    QPointer<AlkemioController> self(this);
+    m_backend->createChatFolder(title, iconEmoji, roomIds, [self](BackendResult<QString> res) {
+        if (!self) return;
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            return;
+        }
+        self->refreshFoldersAndBadges();
+        if (!res.value->isEmpty()) {
+            self->selectFolder(*res.value);
+        }
+    });
+}
+
+void AlkemioController::updateFolder(const QString &folderId,
+                                     const QString &title,
+                                     const QString &iconEmoji,
+                                     bool showsUnreadCount) {
+    if (!m_backend) return;
+    QPointer<AlkemioController> self(this);
+    m_backend->updateChatFolder(folderId, title, iconEmoji, showsUnreadCount, [self](BackendResult<Unit> res) {
+        if (!self) return;
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            return;
+        }
+        self->refreshFoldersAndBadges();
+    });
+}
+
+void AlkemioController::deleteFolder(const QString &folderId) {
+    if (!m_backend) return;
+    QPointer<AlkemioController> self(this);
+    m_backend->deleteChatFolder(folderId, [self, folderId](BackendResult<Unit> res) {
+        if (!self) return;
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            return;
+        }
+        if (self->m_selectedFolderId == folderId) {
+            self->selectFolder(QStringLiteral("all"));
+        }
+        self->refreshFoldersAndBadges();
+    });
+}
+
+void AlkemioController::toggleRoomInFolder(const QString &folderId,
+                                           const QString &roomId,
+                                           bool isMember) {
+    if (!m_backend) return;
+    QPointer<AlkemioController> self(this);
+    m_backend->setChatFolderMembership(folderId, roomId, isMember, [self](BackendResult<Unit> res) {
+        if (!self) return;
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            return;
+        }
+        self->refreshFoldersAndBadges();
+    });
+}
+
+void AlkemioController::markFolderRead(const QString &folderId) {
+    if (!m_backend) return;
+    QPointer<AlkemioController> self(this);
+    m_backend->markFolderRead(folderId, [self](BackendResult<Unit> res) {
+        if (!self) return;
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            return;
+        }
+        self->refreshFoldersAndBadges();
+    });
+}
+
+void AlkemioController::searchQuickSwitcher(const QString &query) {
+    if (!m_backend) {
+        m_quickSwitcher.setItems({});
+        return;
+    }
+    m_quickSwitcher.setItems(m_backend->quickSwitcherSearch(query, 20));
+}
+
+void AlkemioController::activateQuickSwitcherIndex(int index) {
+    const auto item = m_quickSwitcher.itemAt(index);
+    if (!item) return;
+    if (item->kind == QuickSwitcherKind::Folder) {
+        selectFolder(item->id);
+    } else {
+        selectFolder(QStringLiteral("all"));
+        selectRoom(item->id);
+    }
+}
+
+void AlkemioController::startReply(const QString &messageId,
+                                   const QString &senderName,
+                                   const QString &snippet) {
+    m_editingMessageId.clear();
+    m_editingInitialText.clear();
+    m_replyingToMessageId = messageId;
+    m_replyingToSender = senderName;
+    m_replyingToSnippet = snippet;
+    emit composerActionChanged();
+}
+
+void AlkemioController::startEdit(const QString &messageId, const QString &currentBody) {
+    m_replyingToMessageId.clear();
+    m_replyingToSender.clear();
+    m_replyingToSnippet.clear();
+    m_editingMessageId = messageId;
+    m_editingInitialText = currentBody;
+    emit composerActionChanged();
+}
+
+void AlkemioController::cancelComposerAction() {
+    if (m_replyingToMessageId.isEmpty() && m_editingMessageId.isEmpty()) return;
+    m_replyingToMessageId.clear();
+    m_replyingToSender.clear();
+    m_replyingToSnippet.clear();
+    m_editingMessageId.clear();
+    m_editingInitialText.clear();
+    emit composerActionChanged();
+}
+
+void AlkemioController::submitComposerText(const QString &text) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty() || !m_backend || m_selectedRoomId.isEmpty()) return;
+    if (!m_editingMessageId.isEmpty()) {
+        const QString targetId = m_editingMessageId;
+        cancelComposerAction();
+        QPointer<AlkemioController> self(this);
+        m_backend->editMessage(m_selectedRoomId, targetId, trimmed, [self](BackendResult<Unit> res) {
+            if (self && !res.isOk()) self->showErrorToast(*res.error);
+        });
+        return;
+    }
+    const QString replyId = m_replyingToMessageId;
+    cancelComposerAction();
+    sendMessage(trimmed, replyId);
+}
+
 void AlkemioController::sendMessage(const QString &text, const QString &replyToId) {
     if (!m_backend || m_selectedRoomId.isEmpty() || text.trimmed().isEmpty()) {
         return;
@@ -464,9 +639,19 @@ void AlkemioController::refreshRoomsAndSelection() {
         return;
     }
     m_rooms.setRooms(m_backend->cachedConversations());
+    refreshFoldersAndBadges();
     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
         selectRoom(m_rooms.roomIdAt(0));
     }
+}
+
+void AlkemioController::refreshFoldersAndBadges() {
+    if (!m_backend) {
+        return;
+    }
+    m_folders.setFolders(m_backend->listChatFolders());
+    m_rooms.setAuthoritativeBadgeSummary(m_backend->badgeSummary());
+    updateAppBadge();
 }
 
 void AlkemioController::updateAppBadge() {

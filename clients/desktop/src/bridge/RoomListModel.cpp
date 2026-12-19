@@ -34,11 +34,21 @@ QVariant RoomListModel::data(const QModelIndex &index, int role) const {
     case IsArchivedRole: return r.isArchived;
     case IsMarkedUnreadRole: return r.isMarkedUnread;
     case DraftTextRole: return r.draftText;
-    case IsTypingRole: return !r.typingActorIds.isEmpty();
+    case IsTypingRole: return !r.typingNames.isEmpty() || !r.typingActorIds.isEmpty();
+    case TypingTextRole: {
+        if (!r.typingNames.isEmpty()) {
+            if (r.typingNames.size() == 1) {
+                return QStringLiteral("%1 is typing…").arg(r.typingNames.first());
+            }
+            return QStringLiteral("%1 and %2 are typing…").arg(r.typingNames.at(0), r.typingNames.at(1));
+        }
+        return !r.typingActorIds.isEmpty() ? QStringLiteral("typing…") : QString();
+    }
     case IsOnlineRole: return r.kind == RoomKind::Direct && r.peerPresence == PresenceState::Online;
     case IsAiAssistantRole: return r.isAiAssistant;
     case HasActiveCallRole: return !r.activeCallId.isEmpty();
     case ActiveCallParticipantsRole: return r.activeCallParticipants;
+    case FolderIdsRole: return r.folderIds;
     default: return {};
     }
 }
@@ -62,17 +72,45 @@ QHash<int, QByteArray> RoomListModel::roleNames() const {
         {IsMarkedUnreadRole, "isMarkedUnread"},
         {DraftTextRole, "draftText"},
         {IsTypingRole, "isTyping"},
+        {TypingTextRole, "typingText"},
         {IsOnlineRole, "isOnline"},
         {IsAiAssistantRole, "isAiAssistant"},
         {HasActiveCallRole, "hasActiveCall"},
         {ActiveCallParticipantsRole, "activeCallParticipants"},
+        {FolderIdsRole, "folderIds"},
     };
 }
 
 void RoomListModel::setRooms(const QVector<RoomSummaryDto> &rooms) {
     m_allRooms = rooms;
-    recomputeBadgeSummary();
+    if (!m_hasAuthoritativeBadge) {
+        recomputeBadgeSummary();
+    }
     rebuildVisible();
+}
+
+void RoomListModel::setAuthoritativeBadgeSummary(BadgeSummary summary) {
+    m_hasAuthoritativeBadge = true;
+    if (summary != m_badge) {
+        m_badge = summary;
+        emit badgeSummaryChanged();
+    }
+}
+
+QVariantList RoomListModel::allRoomsForPicker() const {
+    QVariantList out;
+    for (const auto &r : m_allRooms) {
+        if (r.isArchived) continue;
+        QVariantMap m;
+        m.insert(QStringLiteral("roomId"), r.id);
+        m.insert(QStringLiteral("title"), r.title);
+        m.insert(QStringLiteral("monogram"), r.avatarMonogram);
+        m.insert(QStringLiteral("colorIndex"), static_cast<int>(r.avatarColorIndex));
+        m.insert(QStringLiteral("isGroup"), r.kind == RoomKind::Group);
+        m.insert(QStringLiteral("folderIds"), r.folderIds);
+        out.append(m);
+    }
+    return out;
 }
 
 std::optional<RoomSummaryDto> RoomListModel::roomById(const QString &roomId) const {
@@ -138,6 +176,11 @@ bool RoomListModel::matchesFilter(const RoomSummaryDto &room) const {
             }
         } else if (m_filter == QLatin1String("groups")) {
             if (room.kind != RoomKind::Group) {
+                return false;
+            }
+        } else if (m_filter != QLatin1String("all") && !m_filter.isEmpty()) {
+            // Custom folder ID match
+            if (!room.folderIds.contains(m_filter)) {
                 return false;
             }
         }

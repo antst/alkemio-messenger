@@ -1,7 +1,9 @@
 #pragma once
 
 #include "bridge/AlkemioBackend.h"
+#include "bridge/FolderListModel.h"
 #include "bridge/MemberListModel.h"
+#include "bridge/QuickSwitcherModel.h"
 #include "bridge/RoomListModel.h"
 #include "bridge/TimelineModel.h"
 #include "platform/PlatformShim.h"
@@ -30,8 +32,17 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(bool highContrast READ highContrast NOTIFY appearanceChanged)
 
     Q_PROPERTY(RoomListModel *rooms READ rooms CONSTANT)
+    Q_PROPERTY(FolderListModel *folders READ folders CONSTANT)
+    Q_PROPERTY(QuickSwitcherModel *quickSwitcher READ quickSwitcher CONSTANT)
     Q_PROPERTY(TimelineModel *timeline READ timeline CONSTANT)
     Q_PROPERTY(MemberListModel *members READ members CONSTANT)
+
+    Q_PROPERTY(QString selectedFolderId READ selectedFolderId NOTIFY selectedFolderChanged)
+    Q_PROPERTY(QString replyingToMessageId READ replyingToMessageId NOTIFY composerActionChanged)
+    Q_PROPERTY(QString replyingToSender READ replyingToSender NOTIFY composerActionChanged)
+    Q_PROPERTY(QString replyingToSnippet READ replyingToSnippet NOTIFY composerActionChanged)
+    Q_PROPERTY(QString editingMessageId READ editingMessageId NOTIFY composerActionChanged)
+    Q_PROPERTY(QString editingInitialText READ editingInitialText NOTIFY composerActionChanged)
 
     Q_PROPERTY(QString selectedRoomId READ selectedRoomId NOTIFY selectedRoomChanged)
     Q_PROPERTY(QString selectedRoomTitle READ selectedRoomTitle NOTIFY selectedRoomChanged)
@@ -74,8 +85,17 @@ public:
     bool highContrast() const;
 
     RoomListModel *rooms() { return &m_rooms; }
+    FolderListModel *folders() { return &m_folders; }
+    QuickSwitcherModel *quickSwitcher() { return &m_quickSwitcher; }
     TimelineModel *timeline() { return &m_timeline; }
     MemberListModel *members() { return &m_members; }
+
+    QString selectedFolderId() const { return m_selectedFolderId; }
+    QString replyingToMessageId() const { return m_replyingToMessageId; }
+    QString replyingToSender() const { return m_replyingToSender; }
+    QString replyingToSnippet() const { return m_replyingToSnippet; }
+    QString editingMessageId() const { return m_editingMessageId; }
+    QString editingInitialText() const { return m_editingInitialText; }
 
     QString selectedRoomId() const { return m_selectedRoomId; }
     QString selectedRoomTitle() const;
@@ -107,6 +127,22 @@ public:
 
     Q_INVOKABLE void selectRoom(const QString &roomId);
     Q_INVOKABLE void selectNextRoom(int delta);
+    Q_INVOKABLE void selectFolder(const QString &folderId);
+    Q_INVOKABLE void selectFolderByIndex(int index);
+    Q_INVOKABLE void stepFolder(int delta);
+    Q_INVOKABLE void createFolder(const QString &title, const QString &iconEmoji, const QStringList &roomIds);
+    Q_INVOKABLE void updateFolder(const QString &folderId, const QString &title, const QString &iconEmoji, bool showsUnreadCount);
+    Q_INVOKABLE void deleteFolder(const QString &folderId);
+    Q_INVOKABLE void toggleRoomInFolder(const QString &folderId, const QString &roomId, bool isMember);
+    Q_INVOKABLE void markFolderRead(const QString &folderId);
+    Q_INVOKABLE void searchQuickSwitcher(const QString &query);
+    Q_INVOKABLE void activateQuickSwitcherIndex(int index);
+
+    Q_INVOKABLE void startReply(const QString &messageId, const QString &senderName, const QString &snippet);
+    Q_INVOKABLE void startEdit(const QString &messageId, const QString &currentBody);
+    Q_INVOKABLE void cancelComposerAction();
+    Q_INVOKABLE void submitComposerText(const QString &text);
+
     Q_INVOKABLE void sendMessage(const QString &text, const QString &replyToId = QString());
     Q_INVOKABLE void toggleReaction(const QString &messageId, const QString &emojiKey);
     Q_INVOKABLE void loadOlderHistory();
@@ -120,6 +156,8 @@ signals:
     void syncStateChanged();
     void appearanceChanged();
     void selectedRoomChanged();
+    void selectedFolderChanged();
+    void composerActionChanged();
     void inspectorModeChanged();
     void windowTitleChanged();
     void toastChanged();
@@ -127,6 +165,7 @@ signals:
 private:
     void setAuthState(const QString &state);
     void refreshRoomsAndSelection();
+    void refreshFoldersAndBadges();
     void updateAppBadge();
     void showToastInternal(const QString &message, const QString &details = QString());
 
@@ -134,8 +173,17 @@ private:
     std::unique_ptr<alkemio::platform::PlatformShim> m_platform;
 
     RoomListModel m_rooms;
+    FolderListModel m_folders;
+    QuickSwitcherModel m_quickSwitcher;
     TimelineModel m_timeline;
     MemberListModel m_members;
+
+    QString m_selectedFolderId = QStringLiteral("all");
+    QString m_replyingToMessageId;
+    QString m_replyingToSender;
+    QString m_replyingToSnippet;
+    QString m_editingMessageId;
+    QString m_editingInitialText;
 
     QString m_authState = QStringLiteral("signed_out");
     QString m_serverUrl = QString::fromLatin1(kDefaultServerUrl);

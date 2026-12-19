@@ -10,9 +10,14 @@ Item {
     property var appController: null
 
     signal openLightboxRequested(var items, int startIndex)
+    signal openQuickSwitcherRequested()
 
     function showVisualQaReactorAndHover() {
         qaShowcaseTimer.start()
+    }
+
+    function showVisualQaFolderEditor() {
+        folderEditorDialog.openCreate("room-core-team")
     }
 
     Timer {
@@ -234,41 +239,23 @@ Item {
                                 text: ClarityCommands.chord_quickSwitcher
                                 color: ClarityTokens.textTertiary
                                 font.pixelSize: ClarityTokens.fontSize_caption
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.openQuickSwitcherRequested()
+                                }
                             }
                         }
                     }
 
-                    // Unified quiet Folder Strip
-                    Flickable {
+                    // Data-driven Unified Folder Strip (Built-ins + Custom Chat Folders, Clarity §6.2-§6.3)
+                    FolderStrip {
+                        id: folderStrip
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 34
-                        contentWidth: folderRow.implicitWidth + ClarityTokens.space_s24
-                        clip: true
-
-                        Row {
-                            id: folderRow
-                            anchors.verticalCenter: parent.verticalCenter
-                            x: ClarityTokens.space_s12
-                            spacing: ClarityTokens.space_s4
-
-                            Repeater {
-                                model: [
-                                    { key: "all", label: ClarityStrings.filterAll, count: 0 },
-                                    { key: "unread", label: ClarityStrings.filterUnread, count: root.appController ? root.appController.rooms.totalUnreadChats : 0 },
-                                    { key: "people", label: ClarityStrings.filterPeople, count: 0 },
-                                    { key: "groups", label: ClarityStrings.filterGroups, count: 0 }
-                                ]
-
-                                ClarityPill {
-                                    text: modelData.label
-                                    badgeCount: modelData.count
-                                    selected: root.appController && root.appController.rooms.filter === modelData.key
-                                    onClicked: {
-                                        if (root.appController) root.appController.rooms.filter = modelData.key
-                                    }
-                                }
-                            }
-                        }
+                        appController: root.appController
+                        onNewFolderRequested: folderEditorDialog.openCreate("")
+                        onEditFolderRequested: (folderId) => folderEditorDialog.openEdit(folderId)
                     }
 
                     Rectangle {
@@ -303,8 +290,10 @@ Item {
                             required property bool isMarkedUnread
                             required property string draftText
                             required property bool isTyping
+                            required property string typingText
                             required property bool isOnline
                             required property bool hasActiveCall
+                            required property var folderIds
 
                             readonly property bool isSelected: root.appController && root.appController.selectedRoomId === roomId
 
@@ -376,7 +365,11 @@ Item {
                                                 Layout.fillWidth: true
                                                 text: {
                                                     if (chatRowDelegate.hasActiveCall) return ClarityStrings.chatlistInCall
-                                                    if (chatRowDelegate.isTyping) return ClarityStrings.chatlistTyping
+                                                    if (chatRowDelegate.isTyping) {
+                                                        return chatRowDelegate.typingText.length > 0
+                                                               ? chatRowDelegate.typingText
+                                                               : ClarityStrings.chatlistTyping
+                                                    }
                                                     if (chatRowDelegate.draftText.length > 0) {
                                                         return ClarityStrings.chatlistDraftPrefix + " " + chatRowDelegate.draftText
                                                     }
@@ -418,10 +411,55 @@ Item {
                                     id: rowMouse
                                     anchors.fill: parent
                                     hoverEnabled: true
-                                    onClicked: {
-                                        if (root.appController) root.appController.selectRoom(chatRowDelegate.roomId)
+                                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                    onClicked: (mouse) => {
+                                        if (mouse.button === Qt.RightButton) {
+                                            chatRowContextMenu.openForRoom(
+                                                chatRowDelegate,
+                                                chatRowDelegate.roomId,
+                                                chatRowDelegate.folderIds || []
+                                            )
+                                        } else if (root.appController) {
+                                            root.appController.selectRoom(chatRowDelegate.roomId)
+                                        }
                                     }
                                 }
+                            }
+                        }
+
+                        // Calm empty-folder / empty-list state (Clarity §6.5)
+                        Column {
+                            visible: chatListView.count === 0
+                            anchors.centerIn: parent
+                            width: Math.min(220, parent.width - ClarityTokens.space_s32)
+                            spacing: ClarityTokens.space_s8
+
+                            Text {
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                text: {
+                                    const fid = root.appController ? root.appController.selectedFolderId : "all"
+                                    if (fid === "unread") return ClarityStrings.chatlistEmptyUnread
+                                    if (fid === "people") return ClarityStrings.chatlistEmptyPeople
+                                    if (fid === "groups") return ClarityStrings.chatlistEmptyGroups
+                                    if (fid === "all") return ClarityStrings.chatlistEmptyAll
+                                    return ClarityStrings.foldersEmptyTitle
+                                }
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                font.weight: Font.Medium
+                            }
+
+                            Text {
+                                visible: root.appController &&
+                                         ["all", "unread", "people", "groups"].indexOf(root.appController.selectedFolderId) < 0
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                text: ClarityStrings.foldersEmptyBody
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
                             }
                         }
                     }
@@ -855,79 +893,88 @@ Item {
                             onReactionPicked: (messageId, emoji) => {
                                 if (root.appController) root.appController.toggleReaction(messageId, emoji)
                             }
+                            onReplyRequested: (messageId) => {
+                                if (!root.appController) return
+                                const info = root.appController.timeline.messageInfo(messageId)
+                                if (info && info.messageId) {
+                                    root.appController.startReply(info.messageId, info.senderName || "", info.bodyPlain || "")
+                                    mainComposer.focusInput()
+                                }
+                            }
+                            onMoreRequested: (messageId, anchorItem) => {
+                                if (!root.appController) return
+                                const info = root.appController.timeline.messageInfo(messageId)
+                                if (info && info.messageId) {
+                                    messageMoreMenu.openForMessage(anchorItem, info)
+                                }
+                            }
                         }
 
                         ReactorFlyout {
                             id: reactorFlyout
                         }
-                    }
 
-                    // Unified ComposerBar
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: Math.max(60, composerRow.implicitHeight + ClarityTokens.space_s24)
-                        color: ClarityTokens.surfaceCanvas
+                        ClarityFlyout {
+                            id: messageMoreMenu
+                            width: 190
+                            property var targetInfo: ({})
 
-                        Rectangle {
-                            anchors.top: parent.top
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            height: Clarity.hairline(Screen.devicePixelRatio)
-                            color: ClarityTokens.separator
-                        }
-
-                        RowLayout {
-                            id: composerRow
-                            anchors.fill: parent
-                            anchors.margins: ClarityTokens.space_s12
-                            spacing: ClarityTokens.space_s8
-
-                            ClarityButton {
-                                variant: "icon"
-                                iconSource: ClarityIcons.actionPlus
-                                accessibleLabel: ClarityStrings.composerAttachFile
+                            function openForMessage(anchorItem, info) {
+                                targetInfo = info || {}
+                                openAnchoredTo(anchorItem)
                             }
 
-                            TextField {
-                                id: composerInput
-                                Layout.fillWidth: true
-                                Layout.minimumHeight: 36
-                                placeholderText: root.appController && root.appController.selectedRoomTitle.length > 0
-                                                 ? ClarityStrings.format(ClarityStrings.composerPlaceholderChat, { name: root.appController.selectedRoomTitle })
-                                                 : ClarityStrings.composerPlaceholderChat
-                                color: ClarityTokens.textPrimary
-                                placeholderTextColor: ClarityTokens.textTertiary
-                                font.pixelSize: ClarityTokens.fontSize_body
-                                leftPadding: ClarityTokens.space_s12
-                                rightPadding: ClarityTokens.space_s12
+                            ColumnLayout {
+                                width: parent.width
+                                spacing: ClarityTokens.space_s4
 
-                                background: Rectangle {
-                                    radius: ClarityTokens.radius_r14
-                                    color: ClarityTokens.surfaceRaised
-                                    border.width: composerInput.activeFocus ? 1.5 : Clarity.hairline(Screen.devicePixelRatio)
-                                    border.color: composerInput.activeFocus ? ClarityTokens.accent : ClarityTokens.separator
+                                ClarityButton {
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    implicitHeight: 32
+                                    iconSource: ClarityIcons.messageReply
+                                    text: ClarityStrings.timelineReply
+                                    onClicked: {
+                                        messageMoreMenu.close()
+                                        if (root.appController && messageMoreMenu.targetInfo.messageId) {
+                                            root.appController.startReply(
+                                                messageMoreMenu.targetInfo.messageId,
+                                                messageMoreMenu.targetInfo.senderName || "",
+                                                messageMoreMenu.targetInfo.bodyPlain || "")
+                                            mainComposer.focusInput()
+                                        }
+                                    }
                                 }
 
-                                onAccepted: sendBtn.clicked()
-                            }
-
-                            ClarityButton {
-                                id: sendBtn
-                                variant: "primary"
-                                implicitWidth: 32
-                                implicitHeight: 32
-                                cornerRadius: 16
-                                enabled: composerInput.text.trim().length > 0
-                                iconSource: ClarityIcons.composerSend
-                                accessibleLabel: "Send"
-                                onClicked: {
-                                    if (root.appController && composerInput.text.trim().length > 0) {
-                                        root.appController.sendMessage(composerInput.text)
-                                        composerInput.clear()
+                                ClarityButton {
+                                    visible: Boolean(messageMoreMenu.targetInfo.isSelf)
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    implicitHeight: 32
+                                    iconSource: ClarityIcons.messageEdit
+                                    text: ClarityStrings.timelineEditMessage
+                                    onClicked: {
+                                        messageMoreMenu.close()
+                                        if (root.appController && messageMoreMenu.targetInfo.messageId) {
+                                            root.appController.startEdit(
+                                                messageMoreMenu.targetInfo.messageId,
+                                                messageMoreMenu.targetInfo.bodyPlain || "")
+                                            mainComposer.focusInput()
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
+
+                    // Unified ComposerBar (Clarity §3.8: reply/edit strip, attachments, @mentions)
+                    ComposerBar {
+                        id: mainComposer
+                        Layout.fillWidth: true
+                        appController: root.appController
+                        placeholderText: root.appController && root.appController.selectedRoomTitle.length > 0
+                                         ? ClarityStrings.format(ClarityStrings.composerPlaceholderChat, { name: root.appController.selectedRoomTitle })
+                                         : ClarityStrings.composerPlaceholderChat
                     }
                 }
             }
@@ -1063,5 +1110,83 @@ Item {
                 }
             }
         }
+    }
+
+    // Right-click Chat Row -> "Add to Folder" context menu (Clarity §6.5)
+    ClarityFlyout {
+        id: chatRowContextMenu
+        width: 230
+
+        property string targetRoomId: ""
+        property var targetFolderIds: []
+        property var customFolders: []
+
+        function openForRoom(anchorItem, roomId, folderIds) {
+            targetRoomId = roomId
+            targetFolderIds = folderIds || []
+            customFolders = root.appController ? root.appController.folders.customFoldersList() : []
+            openAnchoredTo(anchorItem)
+        }
+
+        ColumnLayout {
+            width: parent.width
+            spacing: ClarityTokens.space_s4
+
+            Text {
+                Layout.fillWidth: true
+                Layout.leftMargin: ClarityTokens.space_s4
+                text: ClarityStrings.foldersAddToFolder
+                color: ClarityTokens.textSecondary
+                font.pixelSize: ClarityTokens.fontSize_caption
+                font.weight: ClarityTokens.fontWeight_caption
+            }
+
+            Repeater {
+                model: chatRowContextMenu.customFolders
+
+                ClarityButton {
+                    required property var modelData
+                    readonly property bool isMember: chatRowContextMenu.targetFolderIds.indexOf(modelData.folderId) >= 0
+
+                    Layout.fillWidth: true
+                    variant: "ghost"
+                    implicitHeight: 32
+                    active: isMember
+                    iconSource: isMember ? ClarityIcons.actionCheck : ClarityIcons.actionFolder
+                    text: (modelData.iconEmoji && modelData.iconEmoji.length > 0 ? (modelData.iconEmoji + " ") : "") + modelData.title
+                    onClicked: {
+                        if (root.appController) {
+                            root.appController.toggleRoomInFolder(modelData.folderId, chatRowContextMenu.targetRoomId, !isMember)
+                        }
+                        chatRowContextMenu.close()
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                height: Clarity.hairline(Screen.devicePixelRatio)
+                color: ClarityTokens.separator
+            }
+
+            ClarityButton {
+                Layout.fillWidth: true
+                variant: "ghost"
+                implicitHeight: 32
+                iconSource: ClarityIcons.actionFolderPlus
+                text: ClarityStrings.foldersNewFolder
+                onClicked: {
+                    const rid = chatRowContextMenu.targetRoomId
+                    chatRowContextMenu.close()
+                    folderEditorDialog.openCreate(rid)
+                }
+            }
+        }
+    }
+
+    // In-window Create / Edit Custom Folder Dialog (Clarity §6.4)
+    FolderEditorDialog {
+        id: folderEditorDialog
+        appController: root.appController
     }
 }

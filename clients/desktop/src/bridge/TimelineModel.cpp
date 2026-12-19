@@ -189,6 +189,20 @@ int TimelineModel::indexOfMessage(const QString &messageId) const {
     return -1;
 }
 
+QVariantMap TimelineModel::messageInfo(const QString &messageId) const {
+    const int idx = indexOfMessage(messageId);
+    if (idx < 0) {
+        return {};
+    }
+    const auto &it = m_items.at(idx);
+    return {
+        {QStringLiteral("messageId"), it.id},
+        {QStringLiteral("senderName"), it.senderName},
+        {QStringLiteral("bodyPlain"), it.bodyPlain},
+        {QStringLiteral("isSelf"), it.isSelf},
+    };
+}
+
 void TimelineModel::recomputePresentation() {
     m_flags.resize(m_items.size());
     for (int i = 0; i < m_items.size(); ++i) {
@@ -201,6 +215,13 @@ void TimelineModel::recomputePresentation() {
             f.showDateSeparator = true;
             f.dateLabel = formatDateLabel(cur.timestampMs);
             f.isGroupStart = true;
+        } else if (cur.hasServerGrouping) {
+            // Honor authoritative Rust Slice 3 grouping flags directly (zero duplicated grouping logic).
+            f.showDateSeparator = cur.startsNewDayUtc;
+            if (f.showDateSeparator) {
+                f.dateLabel = formatDateLabel(cur.timestampMs);
+            }
+            f.isGroupStart = f.showDateSeparator || f.showUnreadDivider || !cur.isGroupedWithPrevious;
         } else {
             const auto &prev = m_items.at(i - 1);
             const QDate prevDate = QDateTime::fromMSecsSinceEpoch(prev.timestampMs).date();

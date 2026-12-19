@@ -57,6 +57,19 @@ enum class ChatFilterKind {
     Archived,
 };
 
+enum class ChatFolderKind {
+    All,
+    Unread,
+    People,
+    Groups,
+    Custom,
+};
+
+enum class QuickSwitcherKind {
+    Chat,
+    Folder,
+};
+
 enum class PresenceState {
     Online,
     Unavailable,
@@ -98,6 +111,7 @@ struct RoomSummaryDto {
     QString lastMessagePreview;
     std::optional<std::int64_t> lastMessageTsMs;
     QStringList typingActorIds;
+    QStringList typingNames;
     bool isPinned = false;
     bool isMuted = false;
     bool isArchived = false;
@@ -108,6 +122,7 @@ struct RoomSummaryDto {
     bool isAiAssistant = false;
     QString activeCallId;
     QStringList activeCallParticipants;
+    QStringList folderIds;
     bool canEditInfo = false;
     bool canInvite = false;
     bool canKickBan = false;
@@ -145,6 +160,9 @@ struct TimelineItemDto {
     std::uint32_t threadReplyCount = 0;
     QVector<ReactionGroupDto> reactions;
     SendState sendState = SendState::Sent;
+    bool isGroupedWithPrevious = false;
+    bool startsNewDayUtc = false;
+    bool hasServerGrouping = false;
 };
 
 struct RoomMemberDto {
@@ -169,6 +187,34 @@ struct BadgeSummary {
     int mentions = 0;
 
     bool operator==(const BadgeSummary &other) const = default;
+};
+
+struct ChatFolderSummaryDto {
+    QString id;
+    ChatFolderKind kind = ChatFolderKind::Custom;
+    QString title;
+    QString iconEmoji;
+    std::uint32_t position = 0;
+    bool isHidden = false;
+    bool showsUnreadCount = true;
+    int chatCount = 0;
+    int unreadChatCount = 0;
+    int mutedUnreadChatCount = 0;
+    int mentionCount = 0;
+};
+
+struct QuickSwitcherItemDto {
+    QuickSwitcherKind kind = QuickSwitcherKind::Chat;
+    QString id;
+    QString title;
+    QString subtitle;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    QString iconEmoji;
+    int unreadCount = 0;
+    bool isMuted = false;
+    std::uint32_t matchScore = 0;
 };
 
 } // namespace alkemio::bridge

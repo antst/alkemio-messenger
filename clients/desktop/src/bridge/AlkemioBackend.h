@@ -42,9 +42,61 @@ public:
     virtual void logout(std::function<void(BackendResult<Unit>)> cb) = 0;
 
     virtual QVector<RoomSummaryDto> cachedConversations() const = 0;
+    virtual QVector<RoomSummaryDto> cachedConversationsInFolder(const QString &folderId,
+                                                                bool includeArchived = false) const {
+        Q_UNUSED(folderId);
+        Q_UNUSED(includeArchived);
+        return cachedConversations();
+    }
+    virtual BadgeSummary badgeSummary() const { return {}; }
+    virtual QVector<ChatFolderSummaryDto> listChatFolders() const { return {}; }
+    virtual QVector<QuickSwitcherItemDto> quickSwitcherSearch(const QString &query,
+                                                              int limit = 20) const {
+        Q_UNUSED(query);
+        Q_UNUSED(limit);
+        return {};
+    }
     virtual QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const = 0;
     virtual QVector<RoomMemberDto> cachedMembers(const QString &roomId) const = 0;
     virtual void refreshMembers(const QString & /*roomId*/) {}
+
+    virtual void createChatFolder(const QString & /*title*/,
+                                  const QString & /*iconEmoji*/,
+                                  const QStringList & /*roomIds*/,
+                                  std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(BackendError{ErrorKind::Internal, QStringLiteral("not implemented"), 0}));
+    }
+    virtual void updateChatFolder(const QString & /*folderId*/,
+                                  const QString & /*title*/,
+                                  const QString & /*iconEmoji*/,
+                                  bool /*showsUnreadCount*/,
+                                  std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void deleteChatFolder(const QString & /*folderId*/,
+                                  std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void setChatFolderMembership(const QString & /*folderId*/,
+                                         const QString & /*roomId*/,
+                                         bool /*isMember*/,
+                                         std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void markFolderRead(const QString & /*folderId*/,
+                                std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void editMessage(const QString & /*roomId*/,
+                             const QString & /*messageId*/,
+                             const QString & /*newBodyPlain*/,
+                             std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void saveDraft(const QString & /*roomId*/,
+                           const QString & /*bodyPlain*/,
+                           const QString & /*replyToId*/) {}
+    virtual void clearDraft(const QString & /*roomId*/) {}
 
     virtual void sendTextMessage(const QString &roomId,
                                  const QString &plainText,
@@ -72,6 +124,7 @@ public:
 signals:
     void syncStatusChanged(SyncStatusDto status);
     void roomsUpdated(const QVector<RoomSummaryDto> &rooms);
+    void chatFoldersChanged();
     void timelineUpdated(const QString &roomId);
     void membersUpdated(const QString &roomId);
     void sessionChanged(bool authenticated);

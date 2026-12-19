@@ -40,6 +40,7 @@ void MockAlkemioBackend::seedDemoData() {
             .isAiAssistant = false,
             .activeCallId = QString(),
             .activeCallParticipants = {},
+            .folderIds = {QStringLiteral("folder-launch")},
             .canEditInfo = false,
             .canInvite = false,
             .canKickBan = false,
@@ -69,6 +70,7 @@ void MockAlkemioBackend::seedDemoData() {
             .isAiAssistant = false,
             .activeCallId = QStringLiteral("call-core-1"),
             .activeCallParticipants = {QStringLiteral("Maya Lin"), QStringLiteral("Liam Patel")},
+            .folderIds = {QStringLiteral("folder-launch"), QStringLiteral("folder-clients")},
             .canEditInfo = true,
             .canInvite = true,
             .canKickBan = true,
@@ -98,6 +100,7 @@ void MockAlkemioBackend::seedDemoData() {
             .isAiAssistant = true,
             .activeCallId = QString(),
             .activeCallParticipants = {},
+            .folderIds = {QStringLiteral("folder-launch")},
             .canEditInfo = false,
             .canInvite = false,
             .canKickBan = false,
@@ -127,6 +130,7 @@ void MockAlkemioBackend::seedDemoData() {
             .isAiAssistant = false,
             .activeCallId = QString(),
             .activeCallParticipants = {},
+            .folderIds = {QStringLiteral("folder-launch")},
             .canEditInfo = false,
             .canInvite = false,
             .canKickBan = false,
@@ -266,6 +270,27 @@ void MockAlkemioBackend::seedDemoData() {
             RoomMemberDto{QStringLiteral("actor-liam"), QStringLiteral("Liam Patel"), QString(), QStringLiteral("LP"), 2, MemberRole::Member, PresenceState::Unavailable},
             RoomMemberDto{QStringLiteral("actor-noah"), QStringLiteral("Noah Kim"), QString(), QStringLiteral("NK"), 4, MemberRole::Member, PresenceState::Offline},
         });
+
+    m_customFolders = {
+        ChatFolderSummaryDto{
+            .id = QStringLiteral("folder-launch"),
+            .kind = ChatFolderKind::Custom,
+            .title = QStringLiteral("Launch"),
+            .iconEmoji = QStringLiteral("🚀"),
+            .position = 4,
+            .isHidden = false,
+            .showsUnreadCount = true,
+        },
+        ChatFolderSummaryDto{
+            .id = QStringLiteral("folder-clients"),
+            .kind = ChatFolderKind::Custom,
+            .title = QStringLiteral("Clients"),
+            .iconEmoji = QStringLiteral("🌍"),
+            .position = 5,
+            .isHidden = false,
+            .showsUnreadCount = true,
+        },
+    };
 }
 
 void MockAlkemioBackend::restoreSession(std::function<void(BackendResult<bool>)> cb) {
@@ -326,6 +351,248 @@ void MockAlkemioBackend::logout(std::function<void(BackendResult<Unit>)> cb) {
     emit sessionChanged(false);
     emit syncStatusChanged(SyncStatusDto{SyncStatusKind::Idle, 0});
     cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+QVector<RoomSummaryDto> MockAlkemioBackend::cachedConversationsInFolder(const QString &folderId,
+                                                                        bool includeArchived) const {
+    QVector<RoomSummaryDto> out;
+    for (const auto &r : m_rooms) {
+        if (!includeArchived && r.isArchived) continue;
+        if (folderId.isEmpty() || folderId == QLatin1String("all")) {
+            out.append(r);
+        } else if (folderId == QLatin1String("unread")) {
+            if (r.unreadCount > 0 || r.isMarkedUnread) out.append(r);
+        } else if (folderId == QLatin1String("people")) {
+            if (r.kind == RoomKind::Direct) out.append(r);
+        } else if (folderId == QLatin1String("groups")) {
+            if (r.kind == RoomKind::Group) out.append(r);
+        } else if (r.folderIds.contains(folderId)) {
+            out.append(r);
+        }
+    }
+    return out;
+}
+
+BadgeSummary MockAlkemioBackend::badgeSummary() const {
+    BadgeSummary b;
+    for (const auto &r : m_rooms) {
+        if (r.isArchived || r.isMuted) continue;
+        if (r.unreadCount > 0 || r.isMarkedUnread) {
+            b.unreadChats += 1;
+            b.unreadMessages += static_cast<int>(r.unreadCount > 0 ? r.unreadCount : 1);
+        }
+        b.mentions += static_cast<int>(r.highlightCount);
+    }
+    return b;
+}
+
+QVector<ChatFolderSummaryDto> MockAlkemioBackend::listChatFolders() const {
+    auto summarize = [this](ChatFolderSummaryDto f) {
+        const auto members = cachedConversationsInFolder(f.id, false);
+        f.chatCount = static_cast<int>(members.size());
+        f.unreadChatCount = 0;
+        f.mutedUnreadChatCount = 0;
+        f.mentionCount = 0;
+        for (const auto &r : members) {
+            const bool unread = (r.unreadCount > 0 || r.isMarkedUnread);
+            if (unread) {
+                if (r.isMuted) {
+                    f.mutedUnreadChatCount += 1;
+                } else {
+                    f.unreadChatCount += 1;
+                }
+            }
+            if (!r.isMuted) {
+                f.mentionCount += static_cast<int>(r.highlightCount);
+            }
+        }
+        return f;
+    };
+
+    QVector<ChatFolderSummaryDto> out;
+    out.append(summarize(ChatFolderSummaryDto{QStringLiteral("all"), ChatFolderKind::All, QStringLiteral("All"), {}, 0, false, false}));
+    out.append(summarize(ChatFolderSummaryDto{QStringLiteral("unread"), ChatFolderKind::Unread, QStringLiteral("Unread"), {}, 1, false, true}));
+    out.append(summarize(ChatFolderSummaryDto{QStringLiteral("people"), ChatFolderKind::People, QStringLiteral("People"), {}, 2, false, true}));
+    out.append(summarize(ChatFolderSummaryDto{QStringLiteral("groups"), ChatFolderKind::Groups, QStringLiteral("Groups"), {}, 3, false, true}));
+    for (const auto &custom : m_customFolders) {
+        out.append(summarize(custom));
+    }
+    return out;
+}
+
+QVector<QuickSwitcherItemDto> MockAlkemioBackend::quickSwitcherSearch(const QString &query,
+                                                                      int limit) const {
+    const QString q = query.trimmed();
+    QVector<QuickSwitcherItemDto> out;
+
+    // Matching custom & built-in folders
+    for (const auto &f : listChatFolders()) {
+        if (f.kind == ChatFolderKind::All && q.isEmpty()) continue;
+        if (!q.isEmpty() && !f.title.contains(q, Qt::CaseInsensitive)) continue;
+        if (q.isEmpty() && f.kind != ChatFolderKind::Custom) continue;
+        out.append(QuickSwitcherItemDto{
+            .kind = QuickSwitcherKind::Folder,
+            .id = f.id,
+            .title = f.title,
+            .subtitle = f.chatCount == 1
+                            ? QStringLiteral("1 chat")
+                            : QStringLiteral("%1 chats").arg(f.chatCount),
+            .iconEmoji = f.iconEmoji,
+            .unreadCount = f.unreadChatCount,
+            .isMuted = false,
+            .matchScore = 90,
+        });
+    }
+
+    // Matching chats
+    for (const auto &r : m_rooms) {
+        if (r.isArchived) continue;
+        if (!q.isEmpty() && !r.title.contains(q, Qt::CaseInsensitive) &&
+            !r.lastMessagePreview.contains(q, Qt::CaseInsensitive)) {
+            continue;
+        }
+        out.append(QuickSwitcherItemDto{
+            .kind = QuickSwitcherKind::Chat,
+            .id = r.id,
+            .title = r.title,
+            .subtitle = r.lastMessagePreview,
+            .avatarMxc = r.avatarMxc,
+            .avatarMonogram = r.avatarMonogram,
+            .avatarColorIndex = r.avatarColorIndex,
+            .unreadCount = static_cast<int>(r.unreadCount),
+            .isMuted = r.isMuted,
+            .matchScore = 100,
+        });
+    }
+
+    if (out.size() > limit) {
+        out.resize(limit);
+    }
+    return out;
+}
+
+void MockAlkemioBackend::createChatFolder(const QString &title,
+                                          const QString &iconEmoji,
+                                          const QStringList &roomIds,
+                                          std::function<void(BackendResult<QString>)> cb) {
+    const QString trimmed = title.trimmed();
+    if (trimmed.isEmpty()) {
+        cb(BackendResult<QString>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("empty folder title"), 0}));
+        return;
+    }
+    for (const auto &f : m_customFolders) {
+        if (f.title.compare(trimmed, Qt::CaseInsensitive) == 0) {
+            cb(BackendResult<QString>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("duplicate folder name"), 0}));
+            return;
+        }
+    }
+    const QString id = QStringLiteral("folder-custom-%1").arg(++m_nextMsgSeq);
+    m_customFolders.append(ChatFolderSummaryDto{
+        .id = id,
+        .kind = ChatFolderKind::Custom,
+        .title = trimmed,
+        .iconEmoji = iconEmoji.trimmed(),
+        .position = static_cast<std::uint32_t>(4 + m_customFolders.size()),
+        .isHidden = false,
+        .showsUnreadCount = true,
+    });
+    for (auto &r : m_rooms) {
+        if (roomIds.contains(r.id) && !r.folderIds.contains(id)) {
+            r.folderIds.append(id);
+        }
+    }
+    emit chatFoldersChanged();
+    emit roomsUpdated(m_rooms);
+    cb(BackendResult<QString>::ok(id));
+}
+
+void MockAlkemioBackend::updateChatFolder(const QString &folderId,
+                                          const QString &title,
+                                          const QString &iconEmoji,
+                                          bool showsUnreadCount,
+                                          std::function<void(BackendResult<Unit>)> cb) {
+    for (auto &f : m_customFolders) {
+        if (f.id == folderId) {
+            if (!title.trimmed().isEmpty()) f.title = title.trimmed();
+            f.iconEmoji = iconEmoji.trimmed();
+            f.showsUnreadCount = showsUnreadCount;
+            emit chatFoldersChanged();
+            cb(BackendResult<Unit>::ok(Unit{}));
+            return;
+        }
+    }
+    cb(BackendResult<Unit>::err(BackendError{ErrorKind::NotFound, QStringLiteral("folder not found"), 0}));
+}
+
+void MockAlkemioBackend::deleteChatFolder(const QString &folderId,
+                                          std::function<void(BackendResult<Unit>)> cb) {
+    for (int i = 0; i < m_customFolders.size(); ++i) {
+        if (m_customFolders.at(i).id == folderId) {
+            m_customFolders.removeAt(i);
+            for (auto &r : m_rooms) {
+                r.folderIds.removeAll(folderId);
+            }
+            emit chatFoldersChanged();
+            emit roomsUpdated(m_rooms);
+            cb(BackendResult<Unit>::ok(Unit{}));
+            return;
+        }
+    }
+    cb(BackendResult<Unit>::err(BackendError{ErrorKind::NotFound, QStringLiteral("folder not found"), 0}));
+}
+
+void MockAlkemioBackend::setChatFolderMembership(const QString &folderId,
+                                                 const QString &roomId,
+                                                 bool isMember,
+                                                 std::function<void(BackendResult<Unit>)> cb) {
+    for (auto &r : m_rooms) {
+        if (r.id == roomId) {
+            if (isMember) {
+                if (!r.folderIds.contains(folderId)) r.folderIds.append(folderId);
+            } else {
+                r.folderIds.removeAll(folderId);
+            }
+            emit chatFoldersChanged();
+            emit roomsUpdated(m_rooms);
+            cb(BackendResult<Unit>::ok(Unit{}));
+            return;
+        }
+    }
+    cb(BackendResult<Unit>::err(BackendError{ErrorKind::NotFound, QStringLiteral("room not found"), 0}));
+}
+
+void MockAlkemioBackend::markFolderRead(const QString &folderId,
+                                        std::function<void(BackendResult<Unit>)> cb) {
+    const auto members = cachedConversationsInFolder(folderId, false);
+    QSet<QString> ids;
+    for (const auto &m : members) ids.insert(m.id);
+    for (auto &r : m_rooms) {
+        if (ids.contains(r.id)) {
+            r.unreadCount = 0;
+            r.highlightCount = 0;
+            r.isMarkedUnread = false;
+        }
+    }
+    emit chatFoldersChanged();
+    emit roomsUpdated(m_rooms);
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::editMessage(const QString &roomId,
+                                     const QString &messageId,
+                                     const QString &newBodyPlain,
+                                     std::function<void(BackendResult<Unit>)> cb) {
+    auto &items = m_timelines[roomId];
+    for (auto &it : items) {
+        if (it.id == messageId) {
+            it.bodyPlain = newBodyPlain;
+            it.isEdited = true;
+            emit timelineUpdated(roomId);
+            cb(BackendResult<Unit>::ok(Unit{}));
+            return;
+        }
+    }
+    cb(BackendResult<Unit>::err(BackendError{ErrorKind::NotFound, QStringLiteral("message not found"), 0}));
 }
 
 QVector<TimelineItemDto> MockAlkemioBackend::cachedTimeline(const QString &roomId) const {

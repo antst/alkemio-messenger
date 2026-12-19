@@ -17,6 +17,42 @@ Item {
         property bool isCustomServer: false
         property int beginSignInCalls: 0
         property int cancelSignInCalls: 0
+        property string selectedFolderId: "all"
+        property string replyingToMessageId: ""
+        property string replyingToSender: ""
+        property string replyingToSnippet: ""
+        property string editingMessageId: ""
+        property string editingInitialText: ""
+        property string lastSubmittedText: ""
+        property int activatedSwitcherIndex: -1
+        property string lastSwitcherQuery: ""
+        signal composerActionChanged()
+
+        property var folders: [
+            { folderId: "all", kind: "all", title: "All", iconEmoji: "", isCustom: false, showsUnreadCount: true, unreadChatCount: 0, mutedUnreadChatCount: 0 },
+            { folderId: "unread", kind: "unread", title: "Unread", iconEmoji: "", isCustom: false, showsUnreadCount: true, unreadChatCount: 2, mutedUnreadChatCount: 0 },
+            { folderId: "folder-launch", kind: "custom", title: "Launch", iconEmoji: "🚀", isCustom: true, showsUnreadCount: true, unreadChatCount: 1, mutedUnreadChatCount: 0 }
+        ]
+        property var quickSwitcher: [
+            { kind: "folder", itemId: "folder-launch", title: "Launch", subtitle: "Folder", avatarMxc: "", avatarMonogram: "", avatarColorIndex: 0, iconEmoji: "🚀", unreadCount: 1, isMuted: false },
+            { kind: "chat", itemId: "room-maya", title: "Maya Lin", subtitle: "See you at 3", avatarMxc: "", avatarMonogram: "ML", avatarColorIndex: 1, iconEmoji: "", unreadCount: 2, isMuted: false }
+        ]
+
+        function selectFolder(fid) { selectedFolderId = fid }
+        function searchQuickSwitcher(q) { lastSwitcherQuery = q }
+        function activateQuickSwitcherIndex(idx) { activatedSwitcherIndex = idx }
+        function cancelComposerAction() {
+            replyingToMessageId = ""
+            replyingToSender = ""
+            replyingToSnippet = ""
+            editingMessageId = ""
+            editingInitialText = ""
+            composerActionChanged()
+        }
+        function submitComposerText(txt) {
+            lastSubmittedText = txt
+            cancelComposerAction()
+        }
 
         function beginSignIn() {
             beginSignInCalls += 1
@@ -98,6 +134,24 @@ Item {
         filename: "Q4-Design-Architecture.pdf"
         friendlyLabel: "PDF"
         sizeBytes: 1258291
+    }
+
+    FolderStrip {
+        id: folderStripProbe
+        width: 320
+        appController: mockApp
+    }
+
+    QuickSwitcherOverlay {
+        id: quickSwitcherProbe
+        appController: mockApp
+    }
+
+    ComposerBar {
+        id: composerProbe
+        width: 640
+        z: 10
+        appController: mockApp
     }
 
     TestCase {
@@ -253,6 +307,62 @@ Item {
             const sz = voiceCardProbe.computeReservedSize(1280, 720, 420, 320)
             compare(sz.width, 420)
             compare(sz.height, 236)
+        }
+
+        function test_folder_strip_and_quick_switcher_overlay() {
+            compare(folderStripProbe.selectedFolderId, "all")
+            mockApp.selectFolder("folder-launch")
+            compare(folderStripProbe.selectedFolderId, "folder-launch")
+
+            // Quick Switcher open, arrow wrap-around, accept, close
+            compare(quickSwitcherProbe.open, false)
+            quickSwitcherProbe.show("la")
+            compare(quickSwitcherProbe.open, true)
+            compare(mockApp.lastSwitcherQuery, "la")
+            compare(quickSwitcherProbe.selectedIndex, 0)
+
+            quickSwitcherProbe.moveSelection(1)
+            compare(quickSwitcherProbe.selectedIndex, 1)
+            quickSwitcherProbe.moveSelection(1)
+            compare(quickSwitcherProbe.selectedIndex, 0)
+
+            quickSwitcherProbe.moveSelection(1)
+            quickSwitcherProbe.acceptSelection()
+            compare(mockApp.activatedSwitcherIndex, 1)
+            compare(quickSwitcherProbe.open, false)
+        }
+
+        function test_composer_bar_reply_edit_and_send() {
+            const strip = findChild(composerProbe, "composerContextStrip")
+            const field = findChild(composerProbe, "composerTextArea")
+            const cancelBtn = findChild(composerProbe, "composerCancelActionBtn")
+
+            compare(strip.visible, false)
+
+            // Reply state shows strip and cancels via cancel button
+            mockApp.replyingToMessageId = "m1"
+            mockApp.replyingToSender = "Maya Lin"
+            mockApp.replyingToSnippet = "Hello there"
+            mockApp.composerActionChanged()
+            compare(strip.visible, true)
+            waitForRendering(composerProbe)
+
+            mouseClick(cancelBtn)
+            compare(strip.visible, false)
+            compare(mockApp.replyingToMessageId, "")
+
+            // Edit state populates text and submits cleanly
+            mockApp.editingMessageId = "m2"
+            mockApp.editingInitialText = "Original message"
+            mockApp.composerActionChanged()
+            compare(strip.visible, true)
+            compare(field.text, "Original message")
+
+            field.text = "Edited message"
+            composerProbe.sendCurrent()
+            compare(mockApp.lastSubmittedText, "Edited message")
+            compare(field.text, "")
+            compare(strip.visible, false)
         }
     }
 }

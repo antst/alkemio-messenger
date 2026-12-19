@@ -1,0 +1,350 @@
+import QtQuick 6.8
+import QtQuick.Controls
+import QtQuick.Layouts
+import Alkemio.Clarity
+
+// Unified Clarity ComposerBar (Clarity §3.8):
+// - Shared between main chat and thread inspector
+// - 44 px Reply / Edit strip with 3 px leading accent bar + Cancel (Esc)
+// - Attachment staging tray
+// - Caret-triggered `@` mention flyout with keyboard selection
+// - Symmetric 12 px insets, radius-14 raised field, 1.5 px accent focus ring, circular Send button
+Rectangle {
+    id: root
+
+    property var appController: null
+    property string placeholderText: ClarityStrings.composerPlaceholderChat
+    property var stagedAttachments: []
+
+    readonly property bool isReplying: appController && appController.replyingToMessageId.length > 0
+    readonly property bool isEditing: appController && appController.editingMessageId.length > 0
+    readonly property bool hasContextStrip: isReplying || isEditing
+
+    signal attachFileRequested()
+    signal attachMediaRequested()
+
+    function focusInput() {
+        composerField.forceActiveFocus()
+    }
+
+    function sendCurrent() {
+        const txt = composerField.text.trim()
+        if (txt.length === 0 || !appController) return
+        appController.submitComposerText(txt)
+        composerField.clear()
+        mentionFlyout.close()
+    }
+
+    Connections {
+        target: root.appController
+        function onComposerActionChanged() {
+            if (root.isEditing && root.appController.editingInitialText.length > 0) {
+                composerField.text = root.appController.editingInitialText
+                composerField.cursorPosition = composerField.text.length
+                composerField.forceActiveFocus()
+            } else if (root.isReplying) {
+                composerField.forceActiveFocus()
+            }
+        }
+    }
+
+    color: ClarityTokens.surfaceCanvas
+    implicitHeight: barCol.implicitHeight
+    height: implicitHeight
+
+    Rectangle {
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: Clarity.hairline(Screen.devicePixelRatio)
+        color: ClarityTokens.separator
+    }
+
+    ColumnLayout {
+        id: barCol
+        anchors.fill: parent
+        spacing: 0
+
+        // Reply / Edit context strip (44 px with 3 px leading accent bar, Clarity §3.8)
+        Item {
+            objectName: "composerContextStrip"
+            visible: root.hasContextStrip
+            Layout.fillWidth: true
+            Layout.preferredHeight: 44
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: ClarityTokens.space_s16
+                anchors.rightMargin: ClarityTokens.space_s12
+                spacing: ClarityTokens.space_s12
+
+                Rectangle {
+                    Layout.preferredWidth: 3
+                    Layout.preferredHeight: 28
+                    radius: 1.5
+                    color: ClarityTokens.accent
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+
+                    Text {
+                        objectName: "composerContextTitle"
+                        text: root.isEditing
+                              ? ClarityStrings.timelineEditMessage
+                              : ClarityStrings.format(ClarityStrings.timelineReplyTo, {
+                                    name: root.appController ? root.appController.replyingToSender : ""
+                                })
+                        color: ClarityTokens.accent
+                        font.pixelSize: ClarityTokens.fontSize_caption
+                        font.weight: Font.DemiBold
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: root.isEditing
+                              ? (root.appController ? root.appController.editingInitialText : "")
+                              : (root.appController ? root.appController.replyingToSnippet : "")
+                        color: ClarityTokens.textSecondary
+                        font.pixelSize: ClarityTokens.fontSize_secondary
+                        elide: Text.ElideRight
+                    }
+                }
+
+                ClarityButton {
+                    objectName: "composerCancelActionBtn"
+                    variant: "icon"
+                    implicitWidth: 28
+                    implicitHeight: 28
+                    iconSource: ClarityIcons.actionClose
+                    accessibleLabel: ClarityStrings.signinCancel
+                    onClicked: {
+                        if (root.appController) root.appController.cancelComposerAction()
+                    }
+                }
+            }
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: Clarity.hairline(Screen.devicePixelRatio)
+                color: ClarityTokens.separator
+            }
+        }
+
+        // Attachment staging tray (Clarity §3.8)
+        Flow {
+            visible: root.stagedAttachments && root.stagedAttachments.length > 0
+            Layout.fillWidth: true
+            Layout.margins: ClarityTokens.space_s12
+            Layout.bottomMargin: 0
+            spacing: ClarityTokens.space_s8
+
+            Repeater {
+                model: root.stagedAttachments
+
+                Rectangle {
+                    required property int index
+                    required property var modelData
+                    radius: ClarityTokens.radius_r10
+                    color: ClarityTokens.surfaceRaised
+                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                    border.color: ClarityTokens.separator
+                    implicitHeight: 32
+                    implicitWidth: attRow.implicitWidth + ClarityTokens.space_s16
+
+                    Row {
+                        id: attRow
+                        anchors.centerIn: parent
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            iconUrl: ClarityIcons.composerFile
+                            size: 14
+                            color: ClarityTokens.accent
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData.label || modelData.filename || ""
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_secondary
+                        }
+                    }
+                }
+            }
+        }
+
+        // Main input row (symmetric 12 px insets, radius-14 field, 32 px circular Send)
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.margins: ClarityTokens.space_s12
+            spacing: ClarityTokens.space_s8
+
+            ClarityButton {
+                id: attachBtn
+                variant: "icon"
+                iconSource: ClarityIcons.actionPlus
+                accessibleLabel: ClarityStrings.composerAttachFile
+                onClicked: attachMenu.openAnchoredTo(attachBtn)
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.minimumHeight: 36
+                Layout.preferredHeight: Math.min(180, Math.max(36, composerField.contentHeight + ClarityTokens.space_s16))
+                radius: ClarityTokens.radius_r14
+                color: ClarityTokens.surfaceRaised
+                border.width: composerField.activeFocus ? 1.5 : Clarity.hairline(Screen.devicePixelRatio)
+                border.color: composerField.activeFocus ? ClarityTokens.accent : ClarityTokens.separator
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: ClarityTokens.space_s12
+                    anchors.rightMargin: ClarityTokens.space_s8
+                    spacing: ClarityTokens.space_s4
+
+                    ScrollView {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+
+                        TextArea {
+                            id: composerField
+                            objectName: "composerTextArea"
+                            placeholderText: root.placeholderText
+                            color: ClarityTokens.textPrimary
+                            placeholderTextColor: ClarityTokens.textTertiary
+                            font.pixelSize: ClarityTokens.fontSize_body
+                            wrapMode: TextEdit.Wrap
+                            background: null
+                            topPadding: 8
+                            bottomPadding: 8
+                            leftPadding: 0
+                            rightPadding: 0
+
+                            onTextChanged: {
+                                // Lightweight `@` trigger for caret-anchored mention flyout
+                                const pos = cursorPosition
+                                const before = text.slice(0, pos)
+                                const match = before.match(/(?:^|\s)@([A-Za-z0-9._-]*)$/)
+                                if (match) {
+                                    mentionFlyout.query = match[1].toLowerCase()
+                                    if (!mentionFlyout.opened) mentionFlyout.openAnchoredTo(composerField)
+                                } else if (mentionFlyout.opened) {
+                                    mentionFlyout.close()
+                                }
+                            }
+
+                            Keys.onPressed: (event) => {
+                                if (event.key === Qt.Key_Escape) {
+                                    if (mentionFlyout.opened) {
+                                        mentionFlyout.close()
+                                        event.accepted = true
+                                    } else if (root.hasContextStrip && root.appController) {
+                                        root.appController.cancelComposerAction()
+                                        event.accepted = true
+                                    }
+                                } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) &&
+                                           !(event.modifiers & Qt.ShiftModifier)) {
+                                    root.sendCurrent()
+                                    event.accepted = true
+                                }
+                            }
+                        }
+                    }
+
+                    ClarityButton {
+                        variant: "icon"
+                        implicitWidth: 28
+                        implicitHeight: 28
+                        iconSource: ClarityIcons.composerEmoji
+                        accessibleLabel: ClarityStrings.timelineReactionsAdd
+                    }
+                }
+            }
+
+            ClarityButton {
+                id: sendBtn
+                objectName: "composerSendButton"
+                variant: "primary"
+                implicitWidth: 32
+                implicitHeight: 32
+                cornerRadius: 16
+                enabled: composerField.text.trim().length > 0
+                iconSource: ClarityIcons.composerSend
+                accessibleLabel: "Send"
+                onClicked: root.sendCurrent()
+            }
+        }
+    }
+
+    // Attach menu flyout
+    ClarityFlyout {
+        id: attachMenu
+        width: 190
+        preferredPlacement: 1
+
+        ColumnLayout {
+            width: parent.width
+            spacing: ClarityTokens.space_s4
+
+            ClarityButton {
+                Layout.fillWidth: true
+                variant: "ghost"
+                implicitHeight: 32
+                iconSource: ClarityIcons.composerImage
+                text: ClarityStrings.composerAttachPhotoVideo
+                onClicked: {
+                    attachMenu.close()
+                    root.attachMediaRequested()
+                }
+            }
+
+            ClarityButton {
+                Layout.fillWidth: true
+                variant: "ghost"
+                implicitHeight: 32
+                iconSource: ClarityIcons.composerFile
+                text: ClarityStrings.composerAttachFile
+                onClicked: {
+                    attachMenu.close()
+                    root.attachFileRequested()
+                }
+            }
+        }
+    }
+
+    // Caret-anchored `@` mention suggestion flyout (Clarity §3.8)
+    ClarityFlyout {
+        id: mentionFlyout
+        width: 280
+        preferredPlacement: 1
+
+        property string query: ""
+
+        ColumnLayout {
+            width: parent.width
+            spacing: ClarityTokens.space_s4
+
+            ClarityButton {
+                visible: mentionFlyout.query.length === 0 ||
+                         "everyone".indexOf(mentionFlyout.query) === 0 ||
+                         "all".indexOf(mentionFlyout.query) === 0
+                Layout.fillWidth: true
+                variant: "ghost"
+                implicitHeight: 34
+                iconSource: ClarityIcons.peopleUsers
+                text: "@everyone · " + ClarityStrings.composerEveryoneLabel
+                onClicked: {
+                    composerField.text = composerField.text.replace(/@[A-Za-z0-9._-]*$/, "@everyone ")
+                    composerField.cursorPosition = composerField.text.length
+                    mentionFlyout.close()
+                }
+            }
+        }
+    }
+}

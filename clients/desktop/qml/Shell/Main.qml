@@ -33,6 +33,59 @@ ApplicationWindow {
 
     // Cross-platform desktop shortcuts bound directly from generated `ClarityCommands`
     Shortcut {
+        sequence: ClarityCommands.chord_quickSwitcher
+        onActivated: {
+            if (!AlkemioApp || AlkemioApp.authState !== "ready") return
+            if (quickSwitcherOverlay.open) quickSwitcherOverlay.hide()
+            else quickSwitcherOverlay.show("")
+        }
+    }
+    Shortcut {
+        sequence: ClarityCommands.chord_nextFolder
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.stepFolder(1)
+    }
+    Shortcut {
+        sequence: ClarityCommands.chord_previousFolder
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.stepFolder(-1)
+    }
+    Shortcut {
+        sequence: "Ctrl+1"
+        enabled: !rootLightbox.open
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectFolderByIndex(0)
+    }
+    Shortcut {
+        sequence: "Ctrl+2"
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectFolderByIndex(1)
+    }
+    Shortcut {
+        sequence: "Ctrl+3"
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectFolderByIndex(2)
+    }
+    Shortcut {
+        sequence: "Ctrl+4"
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectFolderByIndex(3)
+    }
+    Shortcut {
+        sequence: "Ctrl+5"
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectFolderByIndex(4)
+    }
+    Shortcut {
+        sequence: "Ctrl+6"
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectFolderByIndex(5)
+    }
+    Shortcut {
+        sequence: "Ctrl+7"
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectFolderByIndex(6)
+    }
+    Shortcut {
+        sequence: "Ctrl+8"
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectFolderByIndex(7)
+    }
+    Shortcut {
+        sequence: "Ctrl+9"
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectFolderByIndex(8)
+    }
+    Shortcut {
         sequence: ClarityCommands.chord_nextChat
         onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectNextRoom(1)
     }
@@ -61,6 +114,14 @@ ApplicationWindow {
         visible: AlkemioApp && AlkemioApp.authState === "ready"
         appController: AlkemioApp
         onOpenLightboxRequested: (items, idx) => rootLightbox.openAt(items, idx)
+        onOpenQuickSwitcherRequested: quickSwitcherOverlay.show("")
+    }
+
+    // In-window 640 px Quick Switcher Palette (`Ctrl+K`, Clarity §3.9 & §6.9)
+    QuickSwitcherOverlay {
+        id: quickSwitcherOverlay
+        objectName: "quickSwitcherOverlay"
+        appController: AlkemioApp
     }
 
     // Full-window Media Lightbox overlay (opened interactively or via `--scene lightbox` visual QA)
@@ -98,6 +159,10 @@ ApplicationWindow {
             ], 0)
         } else if (AlkemioInitialScene === "reactor") {
             shellView.showVisualQaReactorAndHover()
+        } else if (AlkemioInitialScene === "quickswitcher") {
+            quickSwitcherOverlay.show("")
+        } else if (AlkemioInitialScene === "foldereditor") {
+            shellView.showVisualQaFolderEditor()
         }
     }
 

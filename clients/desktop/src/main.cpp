@@ -50,7 +50,9 @@ int main(int argc, char *argv[]) {
                            (scene == QLatin1String("shell") ||
                             scene == QLatin1String("lightbox") ||
                             scene == QLatin1String("media") ||
-                            scene == QLatin1String("reactor"));
+                            scene == QLatin1String("reactor") ||
+                            scene == QLatin1String("quickswitcher") ||
+                            scene == QLatin1String("foldereditor"));
 
     auto platform = alkemio::platform::createPlatformShim();
     std::unique_ptr<alkemio::bridge::AlkemioBackend> backend;

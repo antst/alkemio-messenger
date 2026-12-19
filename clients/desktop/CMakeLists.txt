@@ -60,6 +60,10 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/LiveAlkemioBackend.cpp
     src/bridge/RoomListModel.h
     src/bridge/RoomListModel.cpp
+    src/bridge/FolderListModel.h
+    src/bridge/FolderListModel.cpp
+    src/bridge/QuickSwitcherModel.h
+    src/bridge/QuickSwitcherModel.cpp
     src/bridge/TimelineModel.h
     src/bridge/TimelineModel.cpp
     src/bridge/MemberListModel.h
@@ -208,6 +212,10 @@ qt_add_qml_module(alkemio_app_qml
         qml/Auth/SignInView.qml
         qml/Shell/Main.qml
         qml/Shell/MessengerShell.qml
+        qml/Shell/QuickSwitcherOverlay.qml
+        qml/Sidebar/FolderStrip.qml
+        qml/Sidebar/FolderEditorDialog.qml
+        qml/Timeline/ComposerBar.qml
         qml/Timeline/HoverToolbar.qml
         qml/Timeline/ReactorFlyout.qml
         qml/Timeline/MediaLightboxOverlay.qml
@@ -298,6 +306,12 @@ if(ALKEMIO_DESKTOP_BUILD_TESTS)
             $<TARGET_FILE:alkemio-desktop> --demo --scene reactor --theme light --capture "${ALKEMIO_QA_OUT_DIR}/reactor-hover-light.png"
         COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
             $<TARGET_FILE:alkemio-desktop> --demo --scene reactor --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/reactor-hover-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene quickswitcher --theme light --capture "${ALKEMIO_QA_OUT_DIR}/quick-switcher-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene quickswitcher --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/quick-switcher-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene foldereditor --theme light --capture "${ALKEMIO_QA_OUT_DIR}/folder-editor-light.png"
         DEPENDS alkemio-desktop
         COMMENT "Rendering offscreen Alkemio Clarity Visual QA PNGs into ${ALKEMIO_QA_OUT_DIR}"
     )

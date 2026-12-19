@@ -305,6 +305,148 @@ private slots:
         QCOMPARE(ctrl.windowTitle(), AppBadgeShim::formatWindowTitle(ctrl.rooms()->totalUnreadMessages()));
     }
 
+    void chatFoldersCrudNavigationAndBadges() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *platformPtr = platform.get();
+
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+        QCOMPARE(ctrl.authState(), QStringLiteral("ready"));
+
+        // Built-ins (4) + 2 demo custom folders (Launch, Clients).
+        QCOMPARE(ctrl.folders()->rowCount(), 6);
+        QCOMPARE(ctrl.folders()->customCount(), 2);
+        const int baselineUnread = ctrl.rooms()->totalUnreadMessages();
+        QVERIFY(baselineUnread > 0);
+        QCOMPARE(platformPtr->badgeRaw->unreadCount(), baselineUnread);
+
+        // Create a custom folder with one room.
+        ctrl.createFolder(QStringLiteral("Design"), QStringLiteral("🎯"), {QStringLiteral("room-core-team")});
+        QCOMPARE(ctrl.folders()->rowCount(), 7);
+        QCOMPARE(ctrl.folders()->customCount(), 3);
+
+        const QString newFolderId = ctrl.folders()->folderIdAt(6);
+        QVERIFY(!newFolderId.isEmpty());
+        ctrl.selectFolder(newFolderId);
+        QCOMPARE(ctrl.selectedFolderId(), newFolderId);
+        QCOMPARE(ctrl.rooms()->rowCount(), 1);
+        QCOMPARE(ctrl.rooms()->roomIdAt(0), QStringLiteral("room-core-team"));
+        // Unified badge MUST stay invariant across folder switches.
+        QCOMPARE(ctrl.rooms()->totalUnreadMessages(), baselineUnread);
+        QCOMPARE(platformPtr->badgeRaw->unreadCount(), baselineUnread);
+
+        // Keyboard folder navigation (`Ctrl+1..9` & `Ctrl+Tab` / `Ctrl+Shift+Tab`).
+        ctrl.selectFolderByIndex(0);
+        QCOMPARE(ctrl.selectedFolderId(), QStringLiteral("all"));
+        ctrl.stepFolder(1);
+        QCOMPARE(ctrl.selectedFolderId(), QStringLiteral("unread"));
+        ctrl.stepFolder(-1);
+        QCOMPARE(ctrl.selectedFolderId(), QStringLiteral("all"));
+
+        // Update metadata & toggle membership.
+        ctrl.updateFolder(newFolderId, QStringLiteral("Design Ops"), QStringLiteral("✨"), false);
+        const QVariantMap info = ctrl.folders()->folderInfo(newFolderId);
+        QCOMPARE(info.value(QStringLiteral("title")).toString(), QStringLiteral("Design Ops"));
+        QCOMPARE(info.value(QStringLiteral("iconEmoji")).toString(), QStringLiteral("✨"));
+        QCOMPARE(info.value(QStringLiteral("showsUnreadCount")).toBool(), false);
+
+        ctrl.toggleRoomInFolder(newFolderId, QStringLiteral("room-maya"), true);
+        ctrl.selectFolder(newFolderId);
+        QCOMPARE(ctrl.rooms()->rowCount(), 2);
+
+        // Mark folder read clears unread counts for its rooms & updates authoritative badge.
+        ctrl.markFolderRead(newFolderId);
+        QVERIFY(ctrl.rooms()->totalUnreadMessages() < baselineUnread);
+        QCOMPARE(platformPtr->badgeRaw->unreadCount(), ctrl.rooms()->totalUnreadMessages());
+
+        // Deleting the active custom folder safely falls back to "all".
+        ctrl.deleteFolder(newFolderId);
+        QCOMPARE(ctrl.selectedFolderId(), QStringLiteral("all"));
+        QCOMPARE(ctrl.folders()->customCount(), 2);
+    }
+
+    void quickSwitcherSearchAndActivation() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+
+        // Search finds custom folder and activating it switches selectedFolderId.
+        ctrl.searchQuickSwitcher(QStringLiteral("launch"));
+        QVERIFY(ctrl.quickSwitcher()->rowCount() >= 1);
+        QCOMPARE(ctrl.quickSwitcher()->data(ctrl.quickSwitcher()->index(0), QuickSwitcherModel::KindRole).toString(),
+                 QStringLiteral("folder"));
+        ctrl.activateQuickSwitcherIndex(0);
+        QCOMPARE(ctrl.selectedFolderId(), QStringLiteral("folder-launch"));
+
+        // Search finds chat and activating it switches selectedRoomId.
+        ctrl.searchQuickSwitcher(QStringLiteral("maya"));
+        QVERIFY(ctrl.quickSwitcher()->rowCount() >= 1);
+        QCOMPARE(ctrl.quickSwitcher()->data(ctrl.quickSwitcher()->index(0), QuickSwitcherModel::KindRole).toString(),
+                 QStringLiteral("chat"));
+        ctrl.activateQuickSwitcherIndex(0);
+        QCOMPARE(ctrl.selectedRoomId(), QStringLiteral("room-maya"));
+    }
+
+    void composerReplyEditAndServerGrouping() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+
+        // Reply flow
+        ctrl.startReply(QStringLiteral("msg-maya-1"), QStringLiteral("Maya Lin"), QStringLiteral("Hello"));
+        QCOMPARE(ctrl.replyingToMessageId(), QStringLiteral("msg-maya-1"));
+        QCOMPARE(ctrl.editingMessageId(), QString());
+        ctrl.submitComposerText(QStringLiteral("Got it, thanks!"));
+        QCOMPARE(ctrl.replyingToMessageId(), QString());
+
+        // Edit flow & Escape cancel
+        ctrl.startEdit(QStringLiteral("msg-self-1"), QStringLiteral("Old body"));
+        QCOMPARE(ctrl.editingMessageId(), QStringLiteral("msg-self-1"));
+        QCOMPARE(ctrl.editingInitialText(), QStringLiteral("Old body"));
+        ctrl.cancelComposerAction();
+        QCOMPARE(ctrl.editingMessageId(), QString());
+
+        ctrl.startEdit(QStringLiteral("msg-self-1"), QStringLiteral("Old body"));
+        ctrl.submitComposerText(QStringLiteral("Updated body"));
+        QCOMPARE(ctrl.editingMessageId(), QString());
+
+        // Authoritative Rust Slice 3 grouping flags override heuristic window.
+        TimelineModel model;
+        TimelineItemDto a;
+        a.id = QStringLiteral("a");
+        a.senderId = QStringLiteral("u1");
+        a.timestampMs = 1700000000000LL;
+        a.hasServerGrouping = true;
+        a.isGroupedWithPrevious = false;
+        a.startsNewDayUtc = true;
+
+        TimelineItemDto b;
+        b.id = QStringLiteral("b");
+        b.senderId = QStringLiteral("u1");
+        b.timestampMs = 1700009999000LL; // Far apart, yet Rust says grouped!
+        b.hasServerGrouping = true;
+        b.isGroupedWithPrevious = true;
+        b.startsNewDayUtc = false;
+
+        TimelineItemDto c;
+        c.id = QStringLiteral("c");
+        c.senderId = QStringLiteral("u1");
+        c.timestampMs = 1700010000000LL;
+        c.hasServerGrouping = true;
+        c.isGroupedWithPrevious = false;
+        c.startsNewDayUtc = true;
+
+        model.setItems({a, b, c});
+        QCOMPARE(model.data(model.index(0), TimelineModel::IsGroupStartRole).toBool(), true);
+        QCOMPARE(model.data(model.index(1), TimelineModel::IsGroupStartRole).toBool(), false);
+        QCOMPARE(model.data(model.index(2), TimelineModel::ShowDateSeparatorRole).toBool(), true);
+        QCOMPARE(model.data(model.index(2), TimelineModel::IsGroupStartRole).toBool(), true);
+    }
+
 #ifdef Q_OS_LINUX
     void linuxSecureStoreFallbackAndAutostartRoundTrip() {
         QTemporaryDir tempDir;
@@ -370,6 +512,10 @@ private slots:
         // Unauthenticated reads return empty safely without crashing or leaking errors.
         QVERIFY(liveRaw->cachedConversations().isEmpty());
         QVERIFY(liveRaw->cachedTimeline(QStringLiteral("invalid-uuid")).isEmpty());
+        QVERIFY(liveRaw->listChatFolders().isEmpty() || liveRaw->listChatFolders().size() >= 4);
+        QVERIFY(liveRaw->quickSwitcherSearch(QStringLiteral("test")).isEmpty());
+        const BadgeSummary badge = liveRaw->badgeSummary();
+        QCOMPARE(badge.unreadMessages, 0);
 
         // cancelLogin + shutdownSync must complete cleanly with zero hangs.
         liveRaw->cancelLogin();

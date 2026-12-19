@@ -22,8 +22,36 @@ public:
     void logout(std::function<void(BackendResult<Unit>)> cb) override;
 
     QVector<RoomSummaryDto> cachedConversations() const override { return m_rooms; }
+    QVector<RoomSummaryDto> cachedConversationsInFolder(const QString &folderId,
+                                                        bool includeArchived = false) const override;
+    BadgeSummary badgeSummary() const override;
+    QVector<ChatFolderSummaryDto> listChatFolders() const override;
+    QVector<QuickSwitcherItemDto> quickSwitcherSearch(const QString &query,
+                                                      int limit = 20) const override;
     QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const override;
     QVector<RoomMemberDto> cachedMembers(const QString &roomId) const override;
+
+    void createChatFolder(const QString &title,
+                          const QString &iconEmoji,
+                          const QStringList &roomIds,
+                          std::function<void(BackendResult<QString>)> cb) override;
+    void updateChatFolder(const QString &folderId,
+                          const QString &title,
+                          const QString &iconEmoji,
+                          bool showsUnreadCount,
+                          std::function<void(BackendResult<Unit>)> cb) override;
+    void deleteChatFolder(const QString &folderId,
+                          std::function<void(BackendResult<Unit>)> cb) override;
+    void setChatFolderMembership(const QString &folderId,
+                                 const QString &roomId,
+                                 bool isMember,
+                                 std::function<void(BackendResult<Unit>)> cb) override;
+    void markFolderRead(const QString &folderId,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+    void editMessage(const QString &roomId,
+                     const QString &messageId,
+                     const QString &newBodyPlain,
+                     std::function<void(BackendResult<Unit>)> cb) override;
 
     void sendTextMessage(const QString &roomId,
                          const QString &plainText,
@@ -62,6 +90,7 @@ private:
     int m_nextMsgSeq = 100;
     std::optional<BackendError> m_nextError;
     QVector<RoomSummaryDto> m_rooms;
+    QVector<ChatFolderSummaryDto> m_customFolders;
     QHash<QString, QVector<TimelineItemDto>> m_timelines;
     QHash<QString, QVector<RoomMemberDto>> m_members;
     QHash<QString, QString> m_mediaPaths;

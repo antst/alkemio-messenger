@@ -68,6 +68,7 @@ public:
     int prependItems(const QVector<TimelineItemDto> &olderItems);
 
     Q_INVOKABLE int indexOfMessage(const QString &messageId) const;
+    Q_INVOKABLE QVariantMap messageInfo(const QString &messageId) const;
 
     /// Given a captured top anchor and the surviving anchor's new contentY (`newRowY`),
     /// returns the exact target `contentY` that restores `0.0px` visual drift.

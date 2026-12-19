@@ -37,10 +37,12 @@ public:
         IsMarkedUnreadRole,
         DraftTextRole,
         IsTypingRole,
+        TypingTextRole,
         IsOnlineRole,
         IsAiAssistantRole,
         HasActiveCallRole,
         ActiveCallParticipantsRole,
+        FolderIdsRole,
     };
 
     explicit RoomListModel(QObject *parent = nullptr);
@@ -50,9 +52,11 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     void setRooms(const QVector<RoomSummaryDto> &rooms);
+    void setAuthoritativeBadgeSummary(BadgeSummary summary);
     std::optional<RoomSummaryDto> roomById(const QString &roomId) const;
     Q_INVOKABLE QString roomIdAt(int row) const;
     Q_INVOKABLE int indexOfRoom(const QString &roomId) const;
+    Q_INVOKABLE QVariantList allRoomsForPicker() const;
 
     QString filter() const { return m_filter; }
     void setFilter(const QString &filter);
@@ -82,6 +86,7 @@ private:
     QVector<RoomSummaryDto> m_allRooms;
     QVector<RoomSummaryDto> m_visibleRooms;
     BadgeSummary m_badge;
+    bool m_hasAuthoritativeBadge = false;
 };
 
 } // namespace alkemio::bridge

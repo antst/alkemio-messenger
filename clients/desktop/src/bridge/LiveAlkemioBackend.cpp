@@ -180,6 +180,7 @@ RoomSummaryDto mapRoomSummary(const cb::CppRoomSummary &r) {
         out.lastMessageTsMs = r.last_message_ts_ms;
     }
     out.typingActorIds = toQStringList(r.typing_actor_ids);
+    out.typingNames = toQStringList(r.typing_names);
     out.isPinned = r.is_pinned;
     out.isMuted = r.is_muted;
     out.isArchived = r.is_archived;
@@ -190,6 +191,7 @@ RoomSummaryDto mapRoomSummary(const cb::CppRoomSummary &r) {
     out.isAiAssistant = r.is_virtual_contributor;
     out.activeCallId = toQString(r.active_call_id);
     out.activeCallParticipants = toQStringList(r.active_call_participants);
+    out.folderIds = toQStringList(r.folder_ids);
     out.canEditInfo = r.can_edit_info;
     out.canInvite = r.can_invite;
     out.canKickBan = r.can_kick_ban;
@@ -245,7 +247,53 @@ TimelineItemDto mapTimelineItem(const cb::CppTimelineItem &t) {
         });
     }
     out.sendState = mapSendState(t.send_state);
+    out.isGroupedWithPrevious = t.is_grouped_with_previous;
+    out.startsNewDayUtc = t.starts_new_day_utc;
+    out.hasServerGrouping = true;
     return out;
+}
+
+ChatFolderKind mapFolderKind(cb::CppChatFolderKind k) {
+    switch (k) {
+    case cb::CppChatFolderKind::All: return ChatFolderKind::All;
+    case cb::CppChatFolderKind::Unread: return ChatFolderKind::Unread;
+    case cb::CppChatFolderKind::People: return ChatFolderKind::People;
+    case cb::CppChatFolderKind::Groups: return ChatFolderKind::Groups;
+    case cb::CppChatFolderKind::Custom: return ChatFolderKind::Custom;
+    }
+    return ChatFolderKind::Custom;
+}
+
+ChatFolderSummaryDto mapFolderSummary(const cb::CppChatFolderSummary &s) {
+    return ChatFolderSummaryDto{
+        .id = toQString(s.folder.id),
+        .kind = mapFolderKind(s.folder.kind),
+        .title = toQString(s.folder.title),
+        .iconEmoji = toQString(s.folder.icon_emoji),
+        .position = s.folder.position,
+        .isHidden = s.folder.is_hidden,
+        .showsUnreadCount = s.folder.shows_unread_count,
+        .chatCount = static_cast<int>(s.chat_count),
+        .unreadChatCount = static_cast<int>(s.unread_chat_count),
+        .mutedUnreadChatCount = static_cast<int>(s.muted_unread_chat_count),
+        .mentionCount = static_cast<int>(s.mention_count),
+    };
+}
+
+QuickSwitcherItemDto mapQuickSwitcherItem(const cb::CppQuickSwitcherItem &it) {
+    return QuickSwitcherItemDto{
+        .kind = (it.kind == cb::CppQuickSwitcherKind::Folder) ? QuickSwitcherKind::Folder : QuickSwitcherKind::Chat,
+        .id = toQString(it.id),
+        .title = toQString(it.title),
+        .subtitle = toQString(it.subtitle),
+        .avatarMxc = toQString(it.avatar_mxc),
+        .avatarMonogram = toQString(it.avatar_monogram),
+        .avatarColorIndex = it.avatar_color_index,
+        .iconEmoji = toQString(it.icon_emoji),
+        .unreadCount = static_cast<int>(it.unread_count),
+        .isMuted = it.is_muted,
+        .matchScore = it.match_score,
+    };
 }
 
 QVector<TimelineItemDto> mapTimelineItems(const rust::Vec<cb::CppTimelineItem> &items) {
@@ -424,6 +472,9 @@ void LiveAlkemioBackend::dispatchCoreEvent(const cb::CppCoreEvent &ev) {
         break;
     case cb::CppCoreEventKind::RoomsUpdated:
         emit roomsUpdated(mapRooms(ev.rooms));
+        break;
+    case cb::CppCoreEventKind::ChatFoldersChanged:
+        emit chatFoldersChanged();
         break;
     case cb::CppCoreEventKind::TimelineUpdated:
     case cb::CppCoreEventKind::OutboxUpdated:
@@ -610,6 +661,297 @@ QVector<RoomSummaryDto> LiveAlkemioBackend::cachedConversations() const {
     }
     const auto res = inst->client->cached_conversations(cb::CppChatFilterKind::All, true);
     return res.error.has_error ? QVector<RoomSummaryDto>{} : mapRooms(res.rooms);
+}
+
+QVector<RoomSummaryDto> LiveAlkemioBackend::cachedConversationsInFolder(const QString &folderId,
+                                                                        bool includeArchived) const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        return {};
+    }
+    const std::string fid = folderId.isEmpty() ? std::string("all") : folderId.toStdString();
+    const auto res = inst->client->cached_conversations_in_folder(fid, includeArchived);
+    return res.error.has_error ? QVector<RoomSummaryDto>{} : mapRooms(res.rooms);
+}
+
+BadgeSummary LiveAlkemioBackend::badgeSummary() const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        return {};
+    }
+    const auto res = inst->client->badge_summary();
+    if (res.error.has_error) {
+        return {};
+    }
+    return BadgeSummary{
+        .unreadMessages = static_cast<int>(res.badge.unread_messages),
+        .unreadChats = static_cast<int>(res.badge.unread_chats),
+        .mentions = static_cast<int>(res.badge.mentions),
+    };
+}
+
+QVector<ChatFolderSummaryDto> LiveAlkemioBackend::listChatFolders() const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        return {};
+    }
+    const auto res = inst->client->list_chat_folders();
+    if (res.error.has_error) {
+        return {};
+    }
+    QVector<ChatFolderSummaryDto> out;
+    out.reserve(static_cast<qsizetype>(res.folders.size()));
+    for (const auto &f : res.folders) {
+        out.append(mapFolderSummary(f));
+    }
+    return out;
+}
+
+QVector<QuickSwitcherItemDto> LiveAlkemioBackend::quickSwitcherSearch(const QString &query,
+                                                                      int limit) const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        return {};
+    }
+    const auto res = inst->client->quick_switcher_search(query.toStdString(), static_cast<std::uint32_t>(qMax(1, limit)));
+    if (res.error.has_error) {
+        return {};
+    }
+    QVector<QuickSwitcherItemDto> out;
+    out.reserve(static_cast<qsizetype>(res.items.size()));
+    for (const auto &it : res.items) {
+        out.append(mapQuickSwitcherItem(it));
+    }
+    return out;
+}
+
+void LiveAlkemioBackend::createChatFolder(const QString &title,
+                                          const QString &iconEmoji,
+                                          const QStringList &roomIds,
+                                          std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, title, iconEmoji, roomIds, cbFn = std::move(cbFn)]() mutable {
+        rust::Vec<rust::String> ids;
+        for (const auto &rid : roomIds) {
+            ids.push_back(rid.toStdString());
+        }
+        const auto res = inst->client->create_chat_folder(
+            title.toStdString(), iconEmoji.toStdString(), rust::Slice<const rust::String>(ids.data(), ids.size()));
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString createdId = toQString(res.folder.id);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), createdId]() { cbFn(BackendResult<QString>::ok(createdId)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::updateChatFolder(const QString &folderId,
+                                          const QString &title,
+                                          const QString &iconEmoji,
+                                          bool showsUnreadCount,
+                                          std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, folderId, title, iconEmoji, showsUnreadCount, cbFn = std::move(cbFn)]() mutable {
+        cb::CppUpdateChatFolderPatch patch{};
+        patch.folder_id = folderId.toStdString();
+        patch.title = title.toStdString();
+        patch.update_title = !title.trimmed().isEmpty();
+        patch.icon_emoji = iconEmoji.toStdString();
+        patch.update_icon = true;
+        patch.shows_unread_count = showsUnreadCount;
+        patch.update_shows_unread = true;
+        const auto res = inst->client->update_chat_folder(patch);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::deleteChatFolder(const QString &folderId,
+                                          std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, folderId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->delete_chat_folder(folderId.toStdString());
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::setChatFolderMembership(const QString &folderId,
+                                                 const QString &roomId,
+                                                 bool isMember,
+                                                 std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, folderId, roomId, isMember, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->set_chat_folder_membership(
+            folderId.toStdString(), roomId.toStdString(), isMember);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::markFolderRead(const QString &folderId,
+                                        std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::ok(Unit{}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, folderId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->mark_folder_read(folderId.toStdString());
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::editMessage(const QString &roomId,
+                                     const QString &messageId,
+                                     const QString &newBodyPlain,
+                                     std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, roomId, messageId, newBodyPlain, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->edit_message(
+            roomId.toStdString(), messageId.toStdString(), newBodyPlain.toStdString());
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::saveDraft(const QString &roomId,
+                                   const QString &bodyPlain,
+                                   const QString &replyToId) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst || roomId.isEmpty()) return;
+    m_workerPool.start([inst, roomId, bodyPlain, replyToId]() {
+        (void)inst->client->save_draft(roomId.toStdString(), bodyPlain.toStdString(), replyToId.toStdString());
+    });
+}
+
+void LiveAlkemioBackend::clearDraft(const QString &roomId) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst || roomId.isEmpty()) return;
+    m_workerPool.start([inst, roomId]() {
+        (void)inst->client->clear_draft(roomId.toStdString());
+    });
 }
 
 QVector<TimelineItemDto> LiveAlkemioBackend::cachedTimeline(const QString &roomId) const {
