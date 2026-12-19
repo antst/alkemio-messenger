@@ -1211,23 +1211,27 @@ fn parse_inline_markdown_with_mentions(
     let mut out: Vec<InlineSpan> = Vec::new();
     let mut has_explicit = false;
     let mut mention_cursor = 0usize;
+    let mut in_single_quote = false;
 
-    for seg in primary_split {
+    for (seg_idx, seg) in primary_split.iter().enumerate() {
+        let next_is_opaque = seg_idx + 1 < primary_split.len();
         match seg {
             PrimarySegment::Code(c) => {
                 has_explicit = true;
-                out.push(InlineSpan::Code(c));
+                out.push(InlineSpan::Code(c.clone()));
             }
             PrimarySegment::Spoiler(s) => {
                 has_explicit = true;
-                out.push(InlineSpan::Spoiler(s));
+                out.push(InlineSpan::Spoiler(s.clone()));
             }
             PrimarySegment::Text { start, text: raw } => {
                 let (parsed, explicit) = parse_non_code_inline(
                     raw,
-                    start,
+                    *start,
                     mentions,
                     &mut mention_cursor,
+                    &mut in_single_quote,
+                    next_is_opaque,
                     prose_out.as_deref_mut(),
                 );
                 if explicit {
@@ -1592,10 +1596,10 @@ impl DelimiterIndex {
                     idx.matching_close_paren.push(None);
                     pending_bp_idx = Some(bp_idx);
                 }
-                '(' => {
+                '(' if !is_backslash_escaped(bytes, i) => {
                     paren_stack.push(pending_bp_idx.take());
                 }
-                ')' => {
+                ')' if !is_backslash_escaped(bytes, i) => {
                     pending_bp_idx = None;
                     if let Some(Some(bp_idx)) = paren_stack.pop() {
                         idx.matching_close_paren[bp_idx] = Some(i);
@@ -1677,11 +1681,14 @@ impl DelimiterIndex {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_non_code_inline(
     text: &str,
     base_offset: usize,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
+    in_single_quote: &mut bool,
+    followed_by_inline: bool,
     mut prose_out: Option<&mut ProseCollector>,
 ) -> (Vec<InlineSpan>, bool) {
     let bytes = text.as_bytes();
@@ -1710,6 +1717,8 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
+                            in_single_quote,
+                            true,
                             prose_out.as_deref_mut(),
                         );
                     }
@@ -1723,6 +1732,7 @@ fn parse_non_code_inline(
                         &mut index,
                         mentions,
                         mention_cursor,
+                        in_single_quote,
                         prose_out.as_deref_mut(),
                     );
                     has_explicit = true;
@@ -1753,6 +1763,8 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
+                            in_single_quote,
+                            true,
                             prose_out.as_deref_mut(),
                         );
                     }
@@ -1766,6 +1778,7 @@ fn parse_non_code_inline(
                         &mut index,
                         mentions,
                         mention_cursor,
+                        in_single_quote,
                         prose_out.as_deref_mut(),
                     );
                     has_explicit = true;
@@ -1794,6 +1807,8 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
+                            in_single_quote,
+                            true,
                             prose_out.as_deref_mut(),
                         );
                     }
@@ -1807,6 +1822,7 @@ fn parse_non_code_inline(
                         &mut index,
                         mentions,
                         mention_cursor,
+                        in_single_quote,
                         prose_out.as_deref_mut(),
                     );
                     has_explicit = true;
@@ -1844,6 +1860,8 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
+                            in_single_quote,
+                            true,
                             prose_out.as_deref_mut(),
                         );
                     }
@@ -1857,6 +1875,7 @@ fn parse_non_code_inline(
                         &mut index,
                         mentions,
                         mention_cursor,
+                        in_single_quote,
                         prose_out.as_deref_mut(),
                     );
                     has_explicit = true;
@@ -1882,6 +1901,8 @@ fn parse_non_code_inline(
                         mentions,
                         mention_cursor,
                         &mut has_explicit,
+                        in_single_quote,
+                        true,
                         prose_out.as_deref_mut(),
                     );
                 }
@@ -1914,6 +1935,8 @@ fn parse_non_code_inline(
             mentions,
             mention_cursor,
             &mut has_explicit,
+            in_single_quote,
+            followed_by_inline,
             prose_out,
         );
     }
@@ -1981,6 +2004,7 @@ fn push_styled_text_with_mentions(
     index: &mut DelimiterIndex,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
+    in_single_quote: &mut bool,
     mut prose_out: Option<&mut ProseCollector>,
 ) {
     let bytes = text.as_bytes();
@@ -1998,6 +2022,7 @@ fn push_styled_text_with_mentions(
                         style,
                         mentions,
                         mention_cursor,
+                        in_single_quote,
                         prose_out.as_deref_mut(),
                     );
                 }
@@ -2026,11 +2051,13 @@ fn push_styled_text_with_mentions(
             style,
             mentions,
             mention_cursor,
+            in_single_quote,
             prose_out,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_styled_plain_segment(
     spans: &mut Vec<InlineSpan>,
     inner: &str,
@@ -2038,11 +2065,13 @@ fn push_styled_plain_segment(
     style: HtmlStyle,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
+    in_single_quote: &mut bool,
     prose_out: Option<&mut ProseCollector>,
 ) {
     let url_tokens = if prose_out.is_some() || !mentions.is_empty() {
-        scan_url_tokens(inner)
+        scan_url_tokens_with_quote(inner, in_single_quote, false)
     } else {
+        advance_single_quote_state(in_single_quote, inner, false);
         Vec::new()
     };
     if let Some(out) = prose_out {
@@ -2113,7 +2142,18 @@ fn push_styled_plain_segment(
 fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
     let mut cursor = 0usize;
     let mut unused = false;
-    push_autolinked_text_with_mentions(spans, text, 0, &[], &mut cursor, &mut unused, None);
+    let mut in_single_quote = false;
+    push_autolinked_text_with_mentions(
+        spans,
+        text,
+        0,
+        &[],
+        &mut cursor,
+        &mut unused,
+        &mut in_single_quote,
+        false,
+        None,
+    );
 }
 
 /// Auto-links bare `https://...` and `http://...` URLs and emits exact composer-bound mention /
@@ -2125,6 +2165,7 @@ fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
 /// `push_styled_text_with_mentions` algebraically so preserved links with trailing punctuation
 /// or multi-word labels keep their original `href`, while substrings inside URLs and stale
 /// truncated prefixes on extended URLs (at the start or end of a label) are rejected.
+#[allow(clippy::too_many_arguments)]
 fn push_autolinked_text_with_mentions(
     spans: &mut Vec<InlineSpan>,
     text: &str,
@@ -2132,6 +2173,8 @@ fn push_autolinked_text_with_mentions(
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
     has_explicit: &mut bool,
+    in_single_quote: &mut bool,
+    followed_by_inline: bool,
     mut prose_out: Option<&mut ProseCollector>,
 ) {
     if text.is_empty() {
@@ -2142,7 +2185,7 @@ fn push_autolinked_text_with_mentions(
     }
 
     // Pass 1: find all sorted, disjoint `http://`, `https://`, and `mailto:` URL tokens in O(N).
-    let url_tokens = scan_url_tokens(text);
+    let url_tokens = scan_url_tokens_with_quote(text, in_single_quote, followed_by_inline);
     let mut bare_http_urls: Vec<(usize, usize)> = Vec::new();
     for &(u_s, u_t, is_autolink_http) in &url_tokens {
         if let Some(out) = prose_out.as_deref_mut() {
@@ -2251,17 +2294,81 @@ fn next_pos_at_or_after(positions: &[usize], offset: usize) -> Option<usize> {
     positions.get(idx).copied()
 }
 
+fn is_url_hard_delim(ch: char) -> bool {
+    ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | ')' | ']')
+}
+
+fn is_closing_punct_or_delim(rest: &str) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some(n) if is_url_hard_delim(n) => true,
+        Some('.' | ',' | ';' | ':' | '!' | '?') => {
+            let tail = &rest[1..];
+            let followed_by_hard_delim = tail.chars().next().is_none_or(is_url_hard_delim);
+            let sep_target = tail
+                .strip_prefix('\'')
+                .unwrap_or(tail)
+                .trim_start_matches(['(', '[']);
+            let sep_before_url = (sep_target.len() > 8
+                && sep_target.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+                || (sep_target.len() > 7
+                    && (sep_target.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+                        || sep_target.as_bytes()[..7].eq_ignore_ascii_case(b"mailto:")));
+            followed_by_hard_delim || sep_before_url
+        }
+        Some(_) => false,
+    }
+}
+
+fn is_closing_wrapper_boundary(after_close: &str) -> bool {
+    is_closing_punct_or_delim(after_close)
+        || (after_close.starts_with('\'') && is_closing_punct_or_delim(&after_close[1..]))
+}
+
+fn advance_single_quote_state(in_single_quote: &mut bool, slice: &str, followed_by_inline: bool) {
+    let bytes = slice.as_bytes();
+    for (k, &b) in bytes.iter().enumerate() {
+        if b == b'\n' || b == b'\r' {
+            *in_single_quote = false;
+        } else if b == b'\'' {
+            let next_ch = slice[k + 1..].chars().next();
+            if !*in_single_quote {
+                let prev_is_alnum = k > 0
+                    && slice[..k]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric());
+                // Ignore contractions/possessives (`don't`, `parents'`) and decade abbreviations
+                // (`'90s`, `'00s`) so they never falsely open a single-quoted URL context.
+                let valid_open_next = match next_ch {
+                    None => followed_by_inline,
+                    Some(c) => !c.is_whitespace() && !c.is_control() && !c.is_ascii_digit(),
+                };
+                if !prev_is_alnum && valid_open_next {
+                    *in_single_quote = true;
+                }
+            } else if !(next_ch.is_none() && followed_by_inline)
+                && is_closing_punct_or_delim(&slice[k + 1..])
+            {
+                *in_single_quote = false;
+            }
+        }
+    }
+}
+
 /// Scans `text` in strict O(N) for sorted, disjoint `(start, trimmed_end, is_autolink_http)` URL
 /// tokens matching `http://`, `https://`, or `mailto:` (case-insensitive for boundary protection;
 /// `is_autolink_http` is true only for lowercase `http://` / `https://` to preserve bare-URL
-/// auto-linking semantics).
-fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
+/// auto-linking semantics), while updating `in_single_quote` across inline prose segments.
+fn scan_url_tokens_with_quote(
+    text: &str,
+    in_single_quote: &mut bool,
+    followed_by_inline: bool,
+) -> Vec<(usize, usize, bool)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut scan = 0usize;
-    let is_hard_delim = |ch: char| {
-        ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | ')' | ']')
-    };
+    let mut q_cursor = 0usize;
     while scan < bytes.len() {
         let Some(rel_colon) = text[scan..].find(':') else {
             break;
@@ -2306,6 +2413,10 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             continue;
         }
 
+        if q_cursor < pos {
+            advance_single_quote_state(in_single_quote, &text[q_cursor..pos], true);
+        }
+
         let after = &text[pos..];
         let starts_after_paren = pos > 0 && bytes[pos - 1] == b'(';
         let starts_after_bracket = pos > 0 && bytes[pos - 1] == b'[';
@@ -2316,15 +2427,17 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             }
             k > 0 && bytes[k - 1] == b'\''
         };
-        // Allow internal apostrophes inside URLs & `mailto:` addresses (e.g.
+        let in_quote = *in_single_quote || starts_after_single_quote;
+        // Allow internal apostrophes and parens inside URLs & `mailto:` addresses (e.g.
         // `https://example.com/o'connor/next`, `https://example.com/?q=o';https://other.example/path`,
-        // `https://example.com/files/parents'`, `'https://example.com/o'/next'`,
-        // `mailto:o'connor@example.com?subject=Review`). Terminate cleanly at:
-        // - the matching unbalanced `)` / `]` when immediately preceded by `(` / `[`
-        //   (e.g. `'See **chapter** (https://example.com/docs)'`), or
-        // - a closing `'` when immediately opened by `'` (optionally before `(` / `[`),
-        //   followed by EOF, a hard delimiter, or sentence/list punctuation before a delimiter
-        //   or another URL.
+        // `https://example.com/files/parents'`, `See (https://example.com/a)b/next)`).
+        // Terminate cleanly at:
+        // - a matching `)` / `]` at depth 0 when preceded by `(` / `[` AND followed by a closing
+        //   wrapper boundary (never mid-path like `)b/next)`), or
+        // - a closing `'` when inside an opened single-quoted context (including across inline
+        //   styles like `'See **chapter** (https://example.com/docs)'` and quoted phrases like
+        //   `'See https://example.com/docs',https://other.example/path`), followed by a closing
+        //   delimiter/punctuation boundary.
         let mut raw_end = after.len();
         let mut paren_depth = 0usize;
         let mut bracket_depth = 0usize;
@@ -2338,10 +2451,13 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
                     paren_depth += 1;
                 } else if c == ')' {
                     if paren_depth == 0 {
-                        raw_end = idx;
-                        break;
+                        if is_closing_wrapper_boundary(&after[idx + 1..]) {
+                            raw_end = idx;
+                            break;
+                        }
+                    } else {
+                        paren_depth -= 1;
                     }
-                    paren_depth -= 1;
                 }
             }
             if starts_after_bracket {
@@ -2349,38 +2465,18 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
                     bracket_depth += 1;
                 } else if c == ']' {
                     if bracket_depth == 0 {
-                        raw_end = idx;
-                        break;
+                        if is_closing_wrapper_boundary(&after[idx + 1..]) {
+                            raw_end = idx;
+                            break;
+                        }
+                    } else {
+                        bracket_depth -= 1;
                     }
-                    bracket_depth -= 1;
                 }
             }
-            if starts_after_single_quote && c == '\'' {
-                let after_quote = &after[idx + 1..];
-                let is_closing_quote = match after_quote.chars().next() {
-                    None => true,
-                    Some(n) if is_hard_delim(n) => true,
-                    Some('.' | ',' | ';' | ':' | '!' | '?') => {
-                        let rest = &after_quote[1..];
-                        let followed_by_hard_delim = rest.chars().next().is_none_or(is_hard_delim);
-                        let sep_target = rest
-                            .strip_prefix('\'')
-                            .unwrap_or(rest)
-                            .trim_start_matches(['(', '[']);
-                        let sep_before_url = (sep_target.len() > 8
-                            && sep_target.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
-                            || (sep_target.len() > 7
-                                && (sep_target.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
-                                    || sep_target.as_bytes()[..7]
-                                        .eq_ignore_ascii_case(b"mailto:")));
-                        followed_by_hard_delim || sep_before_url
-                    }
-                    Some(_) => false,
-                };
-                if is_closing_quote {
-                    raw_end = idx;
-                    break;
-                }
+            if in_quote && c == '\'' && is_closing_punct_or_delim(&after[idx + 1..]) {
+                raw_end = idx;
+                break;
             }
         }
         let raw_url = &after[..raw_end];
@@ -2389,9 +2485,14 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             let trimmed_end = pos + trimmed_url.len();
             out.push((pos, trimmed_end, is_autolink_http));
             scan = trimmed_end;
+            q_cursor = trimmed_end;
         } else {
             scan = pos + raw_end;
+            q_cursor = scan;
         }
+    }
+    if q_cursor < bytes.len() {
+        advance_single_quote_state(in_single_quote, &text[q_cursor..], followed_by_inline);
     }
     out
 }
@@ -4675,6 +4776,18 @@ mod tests {
                     .into()
             )
         );
+        // Backslash-escaped `\(` inside a Markdown link destination MUST NOT unbalance the paren stack.
+        let escaped_paren_italic = "*[Docs](https://example.com/a\\(b)*";
+        let epi_s = escaped_paren_italic.find("[Docs]").unwrap();
+        let epi_e = epi_s + "[Docs](https://example.com/a\\(b)".len();
+        assert_eq!(
+            check_markdown_link_ranges(escaped_paren_italic, &[(epi_s, epi_e)]),
+            vec![true]
+        );
+        assert_eq!(
+            format_message_markdown_with_mention_ranges(escaped_paren_italic, &[]),
+            Some("<p><em><a href=\"https://example.com/a\\(b\">Docs</a></em></p>".into())
+        );
 
         // Closing an inner style (`<strong><em><strong>x</strong>y</em></strong>`) restores `em`
         // for `y` instead of leaving `strong` on top of the stack.
@@ -5237,6 +5350,64 @@ mod tests {
                 "<p>'See <strong>chapter</strong> (<a href=\"https://example.com/docs\">https://example.com/docs</a>)'</p>"
                     .into()
             )
+        );
+        // Quoted phrase before `,https://...` MUST split cleanly into two links.
+        let quoted_phrase_pair = "'See https://example.com/docs',https://other.example/path";
+        let qpp_1_s = quoted_phrase_pair.find("https://example.com/docs").unwrap();
+        let qpp_1_e = qpp_1_s + "https://example.com/docs".len();
+        let qpp_2_s = quoted_phrase_pair
+            .find("https://other.example/path")
+            .unwrap();
+        let qpp_2_e = qpp_2_s + "https://other.example/path".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                quoted_phrase_pair,
+                &[(qpp_1_s, qpp_1_e), (qpp_2_s, qpp_2_e)]
+            ),
+            vec![true, true]
+        );
+        assert_eq!(
+            parse_message_blocks_for_edit(quoted_phrase_pair, None),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("'See ".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/docs".into(),
+                        url: "https://example.com/docs".into(),
+                    },
+                    InlineSpan::Text("',".into()),
+                    InlineSpan::Link {
+                        label: "https://other.example/path".into(),
+                        url: "https://other.example/path".into(),
+                    },
+                ],
+            }]
+        );
+        // Interior `)` inside parenthesized URL (`See (https://example.com/a)b/next)`) MUST NOT
+        // truncate at the first `)` — only the closing wrapper `)` at boundary trims.
+        let interior_paren_url = "See (https://example.com/a)b/next)";
+        let ipu_s = interior_paren_url.find("https://").unwrap();
+        let ipu_stale_e = ipu_s + "https://example.com/a".len();
+        let ipu_full_e = ipu_s + "https://example.com/a)b/next".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                interior_paren_url,
+                &[(ipu_s, ipu_stale_e), (ipu_s, ipu_full_e)]
+            ),
+            vec![false, true]
+        );
+        assert_eq!(
+            parse_message_blocks_for_edit(interior_paren_url, None),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("See (".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/a)b/next".into(),
+                        url: "https://example.com/a)b/next".into(),
+                    },
+                    InlineSpan::Text(")".into()),
+                ],
+            }]
         );
         assert_eq!(
             parse_message_blocks_for_edit(
