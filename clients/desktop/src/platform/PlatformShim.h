@@ -112,4 +112,8 @@ struct PlatformShim {
 std::unique_ptr<PlatformShim> createPlatformShim(const QString &profileName = QStringLiteral("default"),
                                                  const QString &fallbackDir = QString());
 
+/// Thread-safe factory creating ONLY the OS credential store (zero Qt widgets/tray/D-Bus).
+std::unique_ptr<SecureStoreShim> createSecureStoreShim(const QString &profileName = QStringLiteral("default"),
+                                                       const QString &fallbackDir = QString());
+
 } // namespace alkemio::platform

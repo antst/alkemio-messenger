@@ -8,7 +8,7 @@ Item {
 
     property string targetMessageId: ""
     property real anchorRowY: 0
-    property var quickEmojis: ["👍", "❤️", "😂"]
+    property var quickEmojis: ["\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02"]
     property bool active: false
 
     signal reactionPicked(string messageId, string emoji)
@@ -125,6 +125,7 @@ Item {
                 ClarityButton {
                     required property string modelData
                     variant: "icon"
+                    isEmoji: true
                     implicitWidth: 28
                     implicitHeight: 28
                     cornerRadius: ClarityTokens.radius_r6

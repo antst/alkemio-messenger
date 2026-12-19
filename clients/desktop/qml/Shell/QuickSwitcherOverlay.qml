@@ -91,6 +91,7 @@ Item {
                     id: queryField
                     objectName: "quickSwitcherInput"
                     Layout.fillWidth: true
+                    leftPadding: 6
                     placeholderText: ClarityStrings.quickSwitcherPlaceholder
                     color: ClarityTokens.textPrimary
                     placeholderTextColor: ClarityTokens.textTertiary

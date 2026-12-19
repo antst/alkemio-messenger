@@ -10,6 +10,7 @@ AbstractButton {
     property string accessibleLabel: text
     property bool active: false
     property bool onDarkSurface: false
+    property bool isEmoji: false
     property int cornerRadius: variant === "icon" ? ClarityTokens.radius_r6 : ClarityTokens.radius_r10
 
     implicitHeight: variant === "primary" ? 44 : (variant === "icon" ? 32 : 34)
@@ -74,7 +75,8 @@ AbstractButton {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.text
                 color: root.labelColor
-                font.pixelSize: root.variant === "primary" ? ClarityTokens.fontSize_body : ClarityTokens.fontSize_bodySmall
+                font.family: root.isEmoji ? "Noto Color Emoji" : ""
+                font.pixelSize: root.isEmoji ? 16 : (root.variant === "primary" ? ClarityTokens.fontSize_body : ClarityTokens.fontSize_bodySmall)
                 font.weight: root.variant === "primary" ? Font.DemiBold : Font.Medium
             }
         }

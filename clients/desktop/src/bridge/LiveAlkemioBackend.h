@@ -114,16 +114,19 @@ private:
 
     std::shared_ptr<ClientInstance> ensureClientForServer(const QString &serverUrl,
                                                           BackendError *outError = nullptr);
-    void stopActiveClient();
-    void startEventPump(std::shared_ptr<ClientInstance> instance);
-    void dispatchCoreEvent(const alkemio::cpp_bridge::CppCoreEvent &ev);
+    void stopActiveClientLocked();
+    void startEventPumpLocked(std::shared_ptr<ClientInstance> instance);
+    void dispatchCoreEvent(const std::shared_ptr<ClientInstance> &source,
+                           const alkemio::cpp_bridge::CppCoreEvent &ev);
 
     QString m_dataRootDir;
     SecureStoreFactory m_secureStoreFactory;
     QString m_activeServerUrl;
 
+    mutable QMutex m_lifecycleMutex;
     mutable QMutex m_clientMutex;
     std::shared_ptr<ClientInstance> m_client;
+    std::atomic<bool> m_shuttingDown{false};
     std::atomic<bool> m_stopEventPump{false};
     std::unique_ptr<QThread> m_eventThread;
     QThreadPool m_workerPool;
@@ -132,6 +135,7 @@ private:
     QHash<QString, QString> m_nextBatchByRoom;
     QHash<QString, QVector<RoomMemberDto>> m_cachedMembersByRoom;
     std::atomic<std::uint64_t> m_loginGeneration{0};
+    std::atomic<bool> m_suppressAuthUntilNextAttempt{false};
 #endif
 };
 

@@ -447,6 +447,39 @@ private slots:
         QCOMPARE(model.data(model.index(2), TimelineModel::IsGroupStartRole).toBool(), true);
     }
 
+    void roomSwitchClearsReplyEditAndPersistsDrafts() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+
+        // Start in room-maya, stage a reply + unsent draft text.
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+        ctrl.startReply(QStringLiteral("msg-maya-1"), QStringLiteral("Maya Lin"), QStringLiteral("Morning!"));
+        ctrl.setComposerText(QStringLiteral("Draft for Maya"));
+        QCOMPARE(ctrl.replyingToMessageId(), QStringLiteral("msg-maya-1"));
+
+        // Switching to room-core-team MUST clear reply target, persist Maya's draft,
+        // and load room-core-team's existing draft.
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+        QCOMPARE(ctrl.replyingToMessageId(), QString());
+        QCOMPARE(ctrl.editingMessageId(), QString());
+        QCOMPARE(ctrl.composerText(), QStringLiteral("Looks great, let's ship it"));
+
+        // Start editing a message in room-core-team, then switch back to room-maya.
+        // Edit target MUST clear (never leak to room-maya), and Maya's draft MUST restore.
+        ctrl.startEdit(QStringLiteral("msg-core-4"), QStringLiteral("Edited core body"));
+        QCOMPARE(ctrl.editingMessageId(), QStringLiteral("msg-core-4"));
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+        QCOMPARE(ctrl.editingMessageId(), QString());
+        QCOMPARE(ctrl.replyingToMessageId(), QString());
+        QCOMPARE(ctrl.composerText(), QStringLiteral("Draft for Maya"));
+
+        // Returning to room-core-team must NOT have overwritten its draft with the abandoned edit body.
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+        QCOMPARE(ctrl.composerText(), QStringLiteral("Looks great, let's ship it"));
+    }
+
 #ifdef Q_OS_LINUX
     void linuxSecureStoreFallbackAndAutostartRoundTrip() {
         QTemporaryDir tempDir;
@@ -523,6 +556,42 @@ private slots:
         timer.start();
         liveRaw->shutdownSync();
         QVERIFY2(timer.elapsed() < 2000, "LiveAlkemioBackend::shutdownSync exceeded 2s");
+    }
+
+    void liveBeginLoginGenerationFenceAndSerializedServerSwitch() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        auto live = std::make_unique<LiveAlkemioBackend>(
+            tempDir.path(),
+            [root = tempDir.path()]() -> std::unique_ptr<SecureStoreShim> {
+                return createSecureStoreShim(QStringLiteral("live-fence-test"), root);
+            });
+
+        int callbackCount = 0;
+        QSignalSpy sessionSpy(live.get(), &AlkemioBackend::sessionChanged);
+
+        // Rapid beginLogin -> cancelLogin across two servers exercises both serialized
+        // ensureClientForServer() and login-generation fencing (no leaked callbacks or threads).
+        live->beginLogin(QStringLiteral("https://alkem.io"),
+                         [&callbackCount](BackendResult<LoginRequestDto>) { ++callbackCount; });
+        live->cancelLogin();
+        live->beginLogin(QStringLiteral("https://acc.alkem.io"),
+                         [&callbackCount](BackendResult<LoginRequestDto>) { ++callbackCount; });
+        live->cancelLogin();
+
+        QCoreApplication::processEvents();
+        QTest::qWait(150);
+
+        QCOMPARE(callbackCount, 0);
+        for (const auto &args : sessionSpy) {
+            QCOMPARE(args.first().toBool(), false);
+        }
+
+        QElapsedTimer timer;
+        timer.start();
+        live->shutdownSync();
+        QVERIFY2(timer.elapsed() < 2000, "LiveAlkemioBackend::shutdownSync exceeded 2s after rapid server switches");
     }
 #endif
 };

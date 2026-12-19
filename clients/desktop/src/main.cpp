@@ -64,8 +64,7 @@ int main(int argc, char *argv[]) {
         auto live = std::make_unique<alkemio::bridge::LiveAlkemioBackend>(
             dataRoot,
             []() {
-                auto p = alkemio::platform::createPlatformShim();
-                return std::move(p->secureStore);
+                return alkemio::platform::createSecureStoreShim();
             });
         liveBackendRaw = live.get();
         backend = std::move(live);

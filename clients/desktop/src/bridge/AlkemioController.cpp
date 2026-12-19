@@ -359,10 +359,33 @@ void AlkemioController::signOut() {
     });
 }
 
+void AlkemioController::setComposerText(const QString &text) {
+    if (text == m_composerText) {
+        return;
+    }
+    m_composerText = text;
+    emit composerTextChanged();
+}
+
 void AlkemioController::selectRoom(const QString &roomId) {
     if (roomId == m_selectedRoomId || roomId.isEmpty()) {
         return;
     }
+
+    // Persist draft for departing room (never persist an in-progress edit as a new-message draft)
+    // and clear any reply/edit target so room B can never reply to or edit a message from room A.
+    const QString prevRoomId = m_selectedRoomId;
+    if (!prevRoomId.isEmpty() && m_backend && m_editingMessageId.isEmpty()) {
+        if (!m_composerText.trimmed().isEmpty()) {
+            m_localDrafts.insert(prevRoomId, m_composerText);
+            m_backend->saveDraft(prevRoomId, m_composerText, m_replyingToMessageId);
+        } else {
+            m_localDrafts.remove(prevRoomId);
+            m_backend->clearDraft(prevRoomId);
+        }
+    }
+    cancelComposerAction();
+
     m_selectedRoomId = roomId;
     if (m_backend) {
         m_timeline.setItems(m_backend->cachedTimeline(roomId));
@@ -372,6 +395,14 @@ void AlkemioController::selectRoom(const QString &roomId) {
     if (m_platform && m_platform->notifier) {
         m_platform->notifier->clearChatNotifications(roomId);
     }
+
+    if (m_localDrafts.contains(roomId)) {
+        setComposerText(m_localDrafts.value(roomId));
+    } else {
+        const auto nextRoom = m_rooms.roomById(roomId);
+        setComposerText(nextRoom ? nextRoom->draftText : QString());
+    }
+
     emit selectedRoomChanged();
 }
 
@@ -524,16 +555,22 @@ void AlkemioController::startEdit(const QString &messageId, const QString &curre
     m_replyingToSnippet.clear();
     m_editingMessageId = messageId;
     m_editingInitialText = currentBody;
+    setComposerText(currentBody);
     emit composerActionChanged();
 }
 
 void AlkemioController::cancelComposerAction() {
     if (m_replyingToMessageId.isEmpty() && m_editingMessageId.isEmpty()) return;
+    const bool wasEditing = !m_editingMessageId.isEmpty();
     m_replyingToMessageId.clear();
     m_replyingToSender.clear();
     m_replyingToSnippet.clear();
     m_editingMessageId.clear();
     m_editingInitialText.clear();
+    if (wasEditing) {
+        const auto curRoom = m_rooms.roomById(m_selectedRoomId);
+        setComposerText(curRoom ? curRoom->draftText : QString());
+    }
     emit composerActionChanged();
 }
 
@@ -542,15 +579,23 @@ void AlkemioController::submitComposerText(const QString &text) {
     if (trimmed.isEmpty() || !m_backend || m_selectedRoomId.isEmpty()) return;
     if (!m_editingMessageId.isEmpty()) {
         const QString targetId = m_editingMessageId;
-        cancelComposerAction();
+        const QString targetRoom = m_selectedRoomId;
+        m_editingMessageId.clear();
+        m_editingInitialText.clear();
+        setComposerText(QString());
+        emit composerActionChanged();
         QPointer<AlkemioController> self(this);
-        m_backend->editMessage(m_selectedRoomId, targetId, trimmed, [self](BackendResult<Unit> res) {
+        m_backend->editMessage(targetRoom, targetId, trimmed, [self](BackendResult<Unit> res) {
             if (self && !res.isOk()) self->showErrorToast(*res.error);
         });
         return;
     }
     const QString replyId = m_replyingToMessageId;
+    const QString targetRoom = m_selectedRoomId;
     cancelComposerAction();
+    setComposerText(QString());
+    m_localDrafts.remove(targetRoom);
+    m_backend->clearDraft(targetRoom);
     sendMessage(trimmed, replyId);
 }
 

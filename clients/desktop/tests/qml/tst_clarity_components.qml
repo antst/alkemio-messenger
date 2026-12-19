@@ -18,6 +18,7 @@ Item {
         property int beginSignInCalls: 0
         property int cancelSignInCalls: 0
         property string selectedFolderId: "all"
+        property string composerText: ""
         property string replyingToMessageId: ""
         property string replyingToSender: ""
         property string replyingToSnippet: ""

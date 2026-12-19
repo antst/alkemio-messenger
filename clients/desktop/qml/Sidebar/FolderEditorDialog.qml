@@ -106,7 +106,7 @@ ClarityDialog {
 
         ListView {
             Layout.fillWidth: true
-            Layout.preferredHeight: 180
+            Layout.preferredHeight: 200
             clip: true
             model: root.candidateRooms
 

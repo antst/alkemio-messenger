@@ -37,7 +37,7 @@ Item {
                 id: folderRow
                 x: ClarityTokens.space_s12
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: ClarityTokens.space_s4
+                spacing: ClarityTokens.space_s2
 
                 Repeater {
                     model: root.appController ? root.appController.folders : null
@@ -56,10 +56,10 @@ Item {
                         text: title
                         emoji: iconEmoji
                         selected: root.selectedFolderId === folderId
-                        // "All" carries no badge (rail already shows total); custom respects showsUnreadCount.
-                        badgeCount: (kind === "all" || !showsUnreadCount)
-                                    ? 0
-                                    : (unreadChatCount > 0 ? unreadChatCount : mutedUnreadChatCount)
+                        // Show unread badge on Unread + custom folders (keeps All/People/Groups quiet so custom folders fit cleanly).
+                        badgeCount: ((kind === "unread" || isCustom) && showsUnreadCount)
+                                    ? (unreadChatCount > 0 ? unreadChatCount : mutedUnreadChatCount)
+                                    : 0
                         mutedBadge: unreadChatCount === 0 && mutedUnreadChatCount > 0
                         accessibleLabel: title + (badgeCount > 0 ? (" " + badgeCount) : "")
 

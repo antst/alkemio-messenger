@@ -8,6 +8,7 @@
 #include "bridge/TimelineModel.h"
 #include "platform/PlatformShim.h"
 
+#include <QHash>
 #include <QObject>
 #include <QTimer>
 #include <QUrl>
@@ -38,6 +39,7 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(MemberListModel *members READ members CONSTANT)
 
     Q_PROPERTY(QString selectedFolderId READ selectedFolderId NOTIFY selectedFolderChanged)
+    Q_PROPERTY(QString composerText READ composerText WRITE setComposerText NOTIFY composerTextChanged)
     Q_PROPERTY(QString replyingToMessageId READ replyingToMessageId NOTIFY composerActionChanged)
     Q_PROPERTY(QString replyingToSender READ replyingToSender NOTIFY composerActionChanged)
     Q_PROPERTY(QString replyingToSnippet READ replyingToSnippet NOTIFY composerActionChanged)
@@ -91,6 +93,8 @@ public:
     MemberListModel *members() { return &m_members; }
 
     QString selectedFolderId() const { return m_selectedFolderId; }
+    QString composerText() const { return m_composerText; }
+    void setComposerText(const QString &text);
     QString replyingToMessageId() const { return m_replyingToMessageId; }
     QString replyingToSender() const { return m_replyingToSender; }
     QString replyingToSnippet() const { return m_replyingToSnippet; }
@@ -157,6 +161,7 @@ signals:
     void appearanceChanged();
     void selectedRoomChanged();
     void selectedFolderChanged();
+    void composerTextChanged();
     void composerActionChanged();
     void inspectorModeChanged();
     void windowTitleChanged();
@@ -179,6 +184,8 @@ private:
     MemberListModel m_members;
 
     QString m_selectedFolderId = QStringLiteral("all");
+    QString m_composerText;
+    QHash<QString, QString> m_localDrafts;
     QString m_replyingToMessageId;
     QString m_replyingToSender;
     QString m_replyingToSnippet;

@@ -356,9 +356,9 @@ void LinuxAppBadgeShim::initTrayIfAvailable() {
         this);
     m_trayIcon->setToolTip(QStringLiteral("Alkemio"));
 
-    auto *menu = new QMenu();
-    QAction *openAction = menu->addAction(QStringLiteral("Open Alkemio"));
-    QAction *quitAction = menu->addAction(QStringLiteral("Quit"));
+    m_trayMenu = std::make_unique<QMenu>();
+    QAction *openAction = m_trayMenu->addAction(QStringLiteral("Open Alkemio"));
+    QAction *quitAction = m_trayMenu->addAction(QStringLiteral("Quit"));
     connect(openAction, &QAction::triggered, this, &AppBadgeShim::trayActivateRequested);
     connect(quitAction, &QAction::triggered, this, &AppBadgeShim::trayQuitRequested);
     connect(m_trayIcon.get(), &QSystemTrayIcon::activated, this,
@@ -367,7 +367,7 @@ void LinuxAppBadgeShim::initTrayIfAvailable() {
                     emit trayActivateRequested();
                 }
             });
-    m_trayIcon->setContextMenu(menu);
+    m_trayIcon->setContextMenu(m_trayMenu.get());
     m_trayIcon->show();
 }
 
@@ -490,6 +490,11 @@ public:
 std::unique_ptr<PlatformShim> createPlatformShim(const QString &profileName,
                                                  const QString &fallbackDir) {
     return std::make_unique<LinuxPlatformShim>(profileName, fallbackDir);
+}
+
+std::unique_ptr<SecureStoreShim> createSecureStoreShim(const QString &profileName,
+                                                       const QString &fallbackDir) {
+    return std::make_unique<LinuxSecureStore>(profileName, fallbackDir);
 }
 
 } // namespace alkemio::platform

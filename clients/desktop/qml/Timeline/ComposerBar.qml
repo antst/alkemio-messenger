@@ -46,6 +46,20 @@ Rectangle {
                 composerField.forceActiveFocus()
             }
         }
+        function onComposerTextChanged() {
+            if (!root.appController) return
+            const next = root.appController.composerText || ""
+            if (composerField.text !== next) {
+                composerField.text = next
+                composerField.cursorPosition = composerField.text.length
+            }
+        }
+    }
+
+    Component.onCompleted: {
+        if (root.appController && root.appController.composerText) {
+            composerField.text = root.appController.composerText
+        }
     }
 
     color: ClarityTokens.surfaceCanvas
@@ -227,6 +241,10 @@ Rectangle {
                             rightPadding: 0
 
                             onTextChanged: {
+                                if (root.appController && typeof root.appController.composerText !== "undefined" &&
+                                    root.appController.composerText !== text) {
+                                    root.appController.composerText = text
+                                }
                                 // Lightweight `@` trigger for caret-anchored mention flyout
                                 const pos = cursorPosition
                                 const before = text.slice(0, pos)

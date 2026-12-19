@@ -13,7 +13,7 @@ AbstractButton {
     property string accessibleLabel: text
 
     implicitHeight: ClarityTokens.layout_reactionPillHeight
-    implicitWidth: pillRow.implicitWidth + ClarityTokens.space_s16
+    implicitWidth: pillRow.implicitWidth + ClarityTokens.space_s12
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
 
@@ -50,6 +50,7 @@ AbstractButton {
                 visible: root.emoji.length > 0
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.emoji
+                font.family: "Noto Color Emoji"
                 font.pixelSize: 15
             }
 

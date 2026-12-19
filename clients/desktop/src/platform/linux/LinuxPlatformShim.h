@@ -3,6 +3,7 @@
 #include "platform/PlatformShim.h"
 
 #include <QHash>
+#include <QMenu>
 #include <QSystemTrayIcon>
 #include <QtDBus/QDBusVariant>
 #include <memory>
@@ -65,6 +66,7 @@ private:
     void emitUnityLauncherUpdate(int count);
 
     int m_unreadCount = 0;
+    std::unique_ptr<QMenu> m_trayMenu;
     std::unique_ptr<QSystemTrayIcon> m_trayIcon;
 };
 

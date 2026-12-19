@@ -77,6 +77,68 @@ void MockAlkemioBackend::seedDemoData() {
             .canManageRoles = true,
         },
         RoomSummaryDto{
+            .id = QStringLiteral("room-sofia"),
+            .kind = RoomKind::Direct,
+            .title = QStringLiteral("Sofia Morales"),
+            .topic = QStringLiteral("Community Operations"),
+            .avatarMxc = QString(),
+            .avatarMonogram = QStringLiteral("SM"),
+            .avatarColorIndex = 4,
+            .unreadCount = 0,
+            .highlightCount = 0,
+            .lastMessageId = QStringLiteral("msg-sofia-1"),
+            .lastMessagePreview = QStringLiteral("Sharing the Berlin workshop schedule now."),
+            .lastMessageTsMs = now - 22 * min,
+            .typingActorIds = {QStringLiteral("actor-sofia")},
+            .typingNames = {QStringLiteral("Sofia")},
+            .isPinned = true,
+            .isMuted = false,
+            .isArchived = false,
+            .isMarkedUnread = false,
+            .draftText = QString(),
+            .directPeerId = QStringLiteral("actor-sofia"),
+            .peerPresence = PresenceState::Online,
+            .isAiAssistant = false,
+            .activeCallId = QString(),
+            .activeCallParticipants = {},
+            .folderIds = {QStringLiteral("folder-clients")},
+            .canEditInfo = false,
+            .canInvite = false,
+            .canKickBan = false,
+            .canManageRoles = false,
+        },
+        RoomSummaryDto{
+            .id = QStringLiteral("room-climate"),
+            .kind = RoomKind::Group,
+            .title = QStringLiteral("Climate Lab Rollout"),
+            .topic = QStringLiteral("Launch readiness & partner onboarding"),
+            .avatarMxc = QString(),
+            .avatarMonogram = QStringLiteral("CL"),
+            .avatarColorIndex = 2,
+            .unreadCount = 0,
+            .highlightCount = 0,
+            .lastMessageId = QStringLiteral("msg-climate-1"),
+            .lastMessagePreview = QStringLiteral("Noah: Ready for final partner sign-off."),
+            .lastMessageTsMs = now - 42 * min,
+            .typingActorIds = {},
+            .typingNames = {},
+            .isPinned = false,
+            .isMuted = false,
+            .isArchived = false,
+            .isMarkedUnread = true,
+            .draftText = QStringLiteral("Let's finalize the rollout checklist"),
+            .directPeerId = QString(),
+            .peerPresence = PresenceState::Offline,
+            .isAiAssistant = false,
+            .activeCallId = QString(),
+            .activeCallParticipants = {},
+            .folderIds = {QStringLiteral("folder-launch")},
+            .canEditInfo = true,
+            .canInvite = true,
+            .canKickBan = false,
+            .canManageRoles = false,
+        },
+        RoomSummaryDto{
             .id = QStringLiteral("room-ai"),
             .kind = RoomKind::Direct,
             .title = QStringLiteral("Alkemio Assistant"),
@@ -251,13 +313,13 @@ void MockAlkemioBackend::seedDemoData() {
                 .senderAvatarColorIndex = 0,
                 .isSelf = true,
                 .timestampMs = now - 14 * min,
-                .bodyPlain = QStringLiteral("Checked the brand mark rendering at 125% and 150% fractional scaling."),
-                .mediaMimeType = QStringLiteral("image/png"),
-                .mediaFilename = QStringLiteral("alkemio-mark.png"),
+                .bodyPlain = QStringLiteral("Checked the Clarity layout card rendering at 125% and 150% fractional scaling."),
+                .mediaMimeType = QStringLiteral("image/svg+xml"),
+                .mediaFilename = QStringLiteral("clarity-preview-card.svg"),
                 .mediaKind = QStringLiteral("image"),
-                .mediaPreviewSource = QStringLiteral("qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"),
-                .mediaWidth = 512,
-                .mediaHeight = 512,
+                .mediaPreviewSource = QStringLiteral("qrc:/qt/qml/Alkemio/Clarity/resources/branding/clarity-preview-card.svg"),
+                .mediaWidth = 640,
+                .mediaHeight = 360,
                 .mediaSizeBytes = 42'100,
             },
         });
@@ -593,6 +655,30 @@ void MockAlkemioBackend::editMessage(const QString &roomId,
         }
     }
     cb(BackendResult<Unit>::err(BackendError{ErrorKind::NotFound, QStringLiteral("message not found"), 0}));
+}
+
+void MockAlkemioBackend::saveDraft(const QString &roomId,
+                                   const QString &bodyPlain,
+                                   const QString & /*replyToId*/) {
+    for (auto &r : m_rooms) {
+        if (r.id == roomId) {
+            r.draftText = bodyPlain;
+            emit roomsUpdated(m_rooms);
+            return;
+        }
+    }
+}
+
+void MockAlkemioBackend::clearDraft(const QString &roomId) {
+    for (auto &r : m_rooms) {
+        if (r.id == roomId) {
+            if (!r.draftText.isEmpty()) {
+                r.draftText.clear();
+                emit roomsUpdated(m_rooms);
+            }
+            return;
+        }
+    }
 }
 
 QVector<TimelineItemDto> MockAlkemioBackend::cachedTimeline(const QString &roomId) const {

@@ -25,6 +25,7 @@ Item {
     property int mediaHeight: 0
     property double sizeBytes: 0
     property double durationMs: 0
+    property color cornerBackgroundColor: ClarityTokens.surfaceCanvas
 
     signal openLightboxRequested()
     signal saveAsRequested()
@@ -58,31 +59,27 @@ Item {
 
     // -------------------------------------------------------------------------
     // 1. IMAGE CARD (Clarity §3.5: reserved aspect ratio, max 420x320, radius 10)
+    //    Anti-aliased rounded corner frame + 1px overlay border (works on all GPUs & llvmpipe).
     // -------------------------------------------------------------------------
-    Rectangle {
+    Item {
         visible: root.mediaKind === "image"
         anchors.fill: parent
-        radius: ClarityTokens.radius_r10
-        color: ClarityTokens.surfaceRaised
-        border.width: Clarity.hairline(Screen.devicePixelRatio)
-        border.color: ClarityTokens.separator
         clip: true
+
+        Rectangle {
+            anchors.fill: parent
+            color: ClarityTokens.surfaceRaised
+        }
 
         Image {
             id: cardImage
             anchors.fill: parent
             source: root.previewSource.length > 0 ? root.previewSource : root.mediaSource
-            fillMode: Image.PreserveAspectFit
+            sourceSize.width: Math.max(256, root.visualSize.width * 2)
+            sourceSize.height: Math.max(160, root.visualSize.height * 2)
+            fillMode: Image.PreserveAspectCrop
             smooth: true
-            asynchronous: true
-        }
-
-        HoverHandler { id: imgHover }
-
-        MouseArea {
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.openLightboxRequested()
+            asynchronous: false
         }
 
         // Faint expand badge on hover
@@ -95,6 +92,7 @@ Item {
             height: 28
             radius: ClarityTokens.radius_r6
             color: ClarityTokens.surfaceHud
+            z: 5
 
             ClarityIcon {
                 anchors.centerIn: parent
@@ -109,6 +107,7 @@ Item {
             visible: cardImage.status === Image.Error
             anchors.centerIn: parent
             spacing: ClarityTokens.space_s8
+            z: 5
 
             Text {
                 Layout.alignment: Qt.AlignHCenter
@@ -129,19 +128,70 @@ Item {
                 }
             }
         }
+
+        // True anti-aliased rounded-corner spandrel mask + 1px border on top of image pixels
+        Canvas {
+            anchors.fill: parent
+            z: 10
+            property color bgColor: root.cornerBackgroundColor
+            property color borderColor: ClarityTokens.separator
+            property real r: ClarityTokens.radius_r10
+            onBgColorChanged: requestPaint()
+            onBorderColorChanged: requestPaint()
+            onWidthChanged: requestPaint()
+            onHeightChanged: requestPaint()
+            onPaint: {
+                const ctx = getContext("2d")
+                const w = width, h = height
+                ctx.clearRect(0, 0, w, h)
+                ctx.fillStyle = bgColor
+                ctx.beginPath()
+                // Outer rect (clockwise)
+                ctx.moveTo(0, 0)
+                ctx.lineTo(w, 0)
+                ctx.lineTo(w, h)
+                ctx.lineTo(0, h)
+                ctx.closePath()
+                // Inner rounded rect (counter-clockwise -> punches exact rounded viewport)
+                ctx.moveTo(r, 0)
+                ctx.arcTo(0, 0, 0, h, r)
+                ctx.arcTo(0, h, w, h, r)
+                ctx.arcTo(w, h, w, 0, r)
+                ctx.arcTo(w, 0, 0, 0, r)
+                ctx.closePath()
+                ctx.fill()
+
+                // Crisp 1px rounded border on top
+                ctx.strokeStyle = borderColor
+                ctx.lineWidth = 1
+                ctx.beginPath()
+                ctx.moveTo(r, 0.5)
+                ctx.arcTo(w - 0.5, 0.5, w - 0.5, h - 0.5, r)
+                ctx.arcTo(w - 0.5, h - 0.5, 0.5, h - 0.5, r)
+                ctx.arcTo(0.5, h - 0.5, 0.5, 0.5, r)
+                ctx.arcTo(0.5, 0.5, w - 0.5, 0.5, r)
+                ctx.closePath()
+                ctx.stroke()
+            }
+        }
+
+        HoverHandler { id: imgHover }
+
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.openLightboxRequested()
+        }
     }
 
     // -------------------------------------------------------------------------
     // 2. VIDEO CARD (Clarity §3.5: poster + play badge + duration chip, stable frame)
+    //    Anti-aliased rounded corner frame + 1px overlay border on top of poster/VideoOutput.
     // -------------------------------------------------------------------------
-    Rectangle {
+    Item {
         id: videoCard
         visible: root.mediaKind === "video"
         anchors.fill: parent
-        radius: ClarityTokens.radius_r10
-        color: ClarityTokens.surfaceStage
-        border.width: Clarity.hairline(Screen.devicePixelRatio)
-        border.color: ClarityTokens.separator
         clip: true
 
         property bool playing: false
@@ -170,6 +220,11 @@ Item {
             }
         }
 
+        Rectangle {
+            anchors.fill: parent
+            color: ClarityTokens.surfaceStage
+        }
+
         Image {
             anchors.fill: parent
             visible: !videoCard.playing
@@ -186,24 +241,6 @@ Item {
             fillMode: VideoOutput.PreserveAspectFit
         }
 
-        MouseArea {
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-                if (inlineVideoPlayer.source.toString().length === 0) {
-                    root.openLightboxRequested()
-                    return
-                }
-                if (videoCard.playing) {
-                    inlineVideoPlayer.pause()
-                } else {
-                    MediaPlaybackController.claimPlayback(root.mediaId)
-                    inlineVideoPlayer.play()
-                }
-            }
-            onDoubleClicked: root.openLightboxRequested()
-        }
-
         // Centered Play badge when paused
         Rectangle {
             visible: !videoCard.playing
@@ -212,6 +249,7 @@ Item {
             height: 48
             radius: 24
             color: ClarityTokens.surfaceHud
+            z: 5
 
             ClarityIcon {
                 anchors.centerIn: parent
@@ -230,6 +268,7 @@ Item {
             height: 28
             radius: ClarityTokens.radius_r6
             color: ClarityTokens.surfaceHud
+            z: 5
 
             ClarityIcon {
                 anchors.centerIn: parent
@@ -255,6 +294,7 @@ Item {
             color: ClarityTokens.surfaceHud
             implicitHeight: 22
             implicitWidth: videoDurTxt.implicitWidth + ClarityTokens.space_s12
+            z: 5
 
             Text {
                 id: videoDurTxt
@@ -266,6 +306,67 @@ Item {
                 font.pixelSize: ClarityTokens.fontSize_caption
                 font.weight: Font.Medium
             }
+        }
+
+        // True anti-aliased rounded-corner spandrel mask + 1px border on top of video pixels
+        Canvas {
+            anchors.fill: parent
+            z: 10
+            property color bgColor: root.cornerBackgroundColor
+            property color borderColor: ClarityTokens.separator
+            property real r: ClarityTokens.radius_r10
+            onBgColorChanged: requestPaint()
+            onBorderColorChanged: requestPaint()
+            onWidthChanged: requestPaint()
+            onHeightChanged: requestPaint()
+            onPaint: {
+                const ctx = getContext("2d")
+                const w = width, h = height
+                ctx.clearRect(0, 0, w, h)
+                ctx.fillStyle = bgColor
+                ctx.beginPath()
+                ctx.moveTo(0, 0)
+                ctx.lineTo(w, 0)
+                ctx.lineTo(w, h)
+                ctx.lineTo(0, h)
+                ctx.closePath()
+                ctx.moveTo(r, 0)
+                ctx.arcTo(0, 0, 0, h, r)
+                ctx.arcTo(0, h, w, h, r)
+                ctx.arcTo(w, h, w, 0, r)
+                ctx.arcTo(w, 0, 0, 0, r)
+                ctx.closePath()
+                ctx.fill()
+
+                ctx.strokeStyle = borderColor
+                ctx.lineWidth = 1
+                ctx.beginPath()
+                ctx.moveTo(r, 0.5)
+                ctx.arcTo(w - 0.5, 0.5, w - 0.5, h - 0.5, r)
+                ctx.arcTo(w - 0.5, h - 0.5, 0.5, h - 0.5, r)
+                ctx.arcTo(0.5, h - 0.5, 0.5, 0.5, r)
+                ctx.arcTo(0.5, 0.5, w - 0.5, 0.5, r)
+                ctx.closePath()
+                ctx.stroke()
+            }
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+                if (inlineVideoPlayer.source.toString().length === 0) {
+                    root.openLightboxRequested()
+                    return
+                }
+                if (videoCard.playing) {
+                    inlineVideoPlayer.pause()
+                } else {
+                    MediaPlaybackController.claimPlayback(root.mediaId)
+                    inlineVideoPlayer.play()
+                }
+            }
+            onDoubleClicked: root.openLightboxRequested()
         }
     }
 

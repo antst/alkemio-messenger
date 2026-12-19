@@ -156,5 +156,9 @@ std::unique_ptr<PlatformShim> createPlatformShim(const QString &profileName, con
     return std::make_unique<WindowsPlatformShim>(profileName);
 }
 
+std::unique_ptr<SecureStoreShim> createSecureStoreShim(const QString &profileName, const QString &) {
+    return std::make_unique<WindowsSecureStore>(profileName);
+}
+
 } // namespace alkemio::platform
 #endif

@@ -346,12 +346,20 @@ LiveAlkemioBackend::~LiveAlkemioBackend() {
 }
 
 void LiveAlkemioBackend::shutdownSync() {
+    m_shuttingDown.store(true, std::memory_order_release);
     m_loginGeneration.fetch_add(1, std::memory_order_acq_rel);
-    stopActiveClient();
+    {
+        QMutexLocker lifecycleLock(&m_lifecycleMutex);
+        stopActiveClientLocked();
+    }
     m_workerPool.waitForDone();
+    {
+        QMutexLocker lifecycleLock(&m_lifecycleMutex);
+        stopActiveClientLocked();
+    }
 }
 
-void LiveAlkemioBackend::stopActiveClient() {
+void LiveAlkemioBackend::stopActiveClientLocked() {
     std::shared_ptr<ClientInstance> oldClient;
     std::unique_ptr<QThread> oldThread;
     {
@@ -374,6 +382,15 @@ void LiveAlkemioBackend::stopActiveClient() {
 std::shared_ptr<LiveAlkemioBackend::ClientInstance> LiveAlkemioBackend::ensureClientForServer(
     const QString &serverUrl,
     BackendError *outError) {
+    QMutexLocker lifecycleLock(&m_lifecycleMutex);
+
+    if (m_shuttingDown.load(std::memory_order_acquire)) {
+        if (outError) {
+            *outError = BackendError{ErrorKind::Unavailable, QStringLiteral("backend shutting down"), 0};
+        }
+        return nullptr;
+    }
+
     QString normalized = serverUrl.trimmed();
     while (normalized.endsWith(QLatin1Char('/'))) {
         normalized.chop(1);
@@ -386,7 +403,14 @@ std::shared_ptr<LiveAlkemioBackend::ClientInstance> LiveAlkemioBackend::ensureCl
         }
     }
 
-    stopActiveClient();
+    stopActiveClientLocked();
+
+    if (m_shuttingDown.load(std::memory_order_acquire)) {
+        if (outError) {
+            *outError = BackendError{ErrorKind::Unavailable, QStringLiteral("backend shutting down"), 0};
+        }
+        return nullptr;
+    }
 
     const QUrl parsed(normalized);
     if (!parsed.isValid() || parsed.host().isEmpty()) {
@@ -423,7 +447,7 @@ std::shared_ptr<LiveAlkemioBackend::ClientInstance> LiveAlkemioBackend::ensureCl
             m_client = instance;
             m_stopEventPump.store(false, std::memory_order_release);
         }
-        startEventPump(instance);
+        startEventPumpLocked(instance);
         return instance;
     } catch (const std::exception &ex) {
         if (outError) {
@@ -433,21 +457,23 @@ std::shared_ptr<LiveAlkemioBackend::ClientInstance> LiveAlkemioBackend::ensureCl
     }
 }
 
-void LiveAlkemioBackend::startEventPump(std::shared_ptr<ClientInstance> instance) {
+void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> instance) {
     QPointer<LiveAlkemioBackend> self(this);
     auto *thread = QThread::create([this, self, instance = std::move(instance)]() {
-        while (!m_stopEventPump.load(std::memory_order_acquire)) {
+        while (!m_stopEventPump.load(std::memory_order_acquire) &&
+               !m_shuttingDown.load(std::memory_order_acquire)) {
             const auto events = instance->client->wait_next_events(500);
-            if (m_stopEventPump.load(std::memory_order_acquire) || !self) {
+            if (m_stopEventPump.load(std::memory_order_acquire) ||
+                m_shuttingDown.load(std::memory_order_acquire) || !self) {
                 break;
             }
             for (const auto &ev : events) {
                 const cb::CppCoreEvent copy = ev;
                 QMetaObject::invokeMethod(
                     self,
-                    [self, copy]() {
+                    [self, instance, copy]() {
                         if (self) {
-                            self->dispatchCoreEvent(copy);
+                            self->dispatchCoreEvent(instance, copy);
                         }
                     },
                     Qt::QueuedConnection);
@@ -462,9 +488,19 @@ void LiveAlkemioBackend::startEventPump(std::shared_ptr<ClientInstance> instance
     thread->start();
 }
 
-void LiveAlkemioBackend::dispatchCoreEvent(const cb::CppCoreEvent &ev) {
+void LiveAlkemioBackend::dispatchCoreEvent(const std::shared_ptr<ClientInstance> &source,
+                                           const cb::CppCoreEvent &ev) {
+    {
+        QMutexLocker locker(&m_clientMutex);
+        if (m_client != source) {
+            return;
+        }
+    }
     switch (ev.kind) {
     case cb::CppCoreEventKind::SessionChanged:
+        if (ev.authenticated && m_suppressAuthUntilNextAttempt.load(std::memory_order_acquire)) {
+            return;
+        }
         emit sessionChanged(ev.authenticated);
         break;
     case cb::CppCoreEventKind::SyncStatusChanged:
@@ -487,6 +523,7 @@ void LiveAlkemioBackend::dispatchCoreEvent(const cb::CppCoreEvent &ev) {
 }
 
 void LiveAlkemioBackend::restoreSession(std::function<void(BackendResult<bool>)> cbFn) {
+    m_suppressAuthUntilNextAttempt.store(false, std::memory_order_release);
     const QString serverUrl = m_activeServerUrl;
     QPointer<LiveAlkemioBackend> self(this);
     m_workerPool.start([this, self, serverUrl, cbFn = std::move(cbFn)]() mutable {
@@ -518,25 +555,49 @@ void LiveAlkemioBackend::restoreSession(std::function<void(BackendResult<bool>)>
 
 void LiveAlkemioBackend::beginLogin(const QString &serverUrl,
                                     std::function<void(BackendResult<LoginRequestDto>)> cbFn) {
+    m_suppressAuthUntilNextAttempt.store(false, std::memory_order_release);
     const auto gen = m_loginGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     QPointer<LiveAlkemioBackend> self(this);
     m_workerPool.start([this, self, serverUrl, gen, cbFn = std::move(cbFn)]() mutable {
+        auto isStale = [this, gen]() {
+            return m_shuttingDown.load(std::memory_order_acquire) ||
+                   m_loginGeneration.load(std::memory_order_acquire) != gen;
+        };
+
+        if (isStale()) {
+            return;
+        }
+
         BackendError initErr;
         auto inst = ensureClientForServer(serverUrl, &initErr);
+        if (isStale()) {
+            if (inst) inst->client->cancel_login();
+            return;
+        }
         if (!inst) {
             QMetaObject::invokeMethod(
                 self,
-                [cbFn = std::move(cbFn), initErr]() { cbFn(BackendResult<LoginRequestDto>::err(initErr)); },
+                [this, self, gen, cbFn = std::move(cbFn), initErr]() {
+                    if (!self || m_loginGeneration.load(std::memory_order_acquire) != gen) return;
+                    cbFn(BackendResult<LoginRequestDto>::err(initErr));
+                },
                 Qt::QueuedConnection);
             return;
         }
 
         const auto res = inst->client->begin_loopback_login();
+        if (isStale()) {
+            inst->client->cancel_login();
+            return;
+        }
         if (res.error.has_error) {
             const auto err = mapError(res.error);
             QMetaObject::invokeMethod(
                 self,
-                [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<LoginRequestDto>::err(err)); },
+                [this, self, gen, cbFn = std::move(cbFn), err]() {
+                    if (!self || m_loginGeneration.load(std::memory_order_acquire) != gen) return;
+                    cbFn(BackendResult<LoginRequestDto>::err(err));
+                },
                 Qt::QueuedConnection);
             return;
         }
@@ -548,13 +609,31 @@ void LiveAlkemioBackend::beginLogin(const QString &serverUrl,
         };
         QMetaObject::invokeMethod(
             self,
-            [cbFn = std::move(cbFn), req = std::move(req)]() { cbFn(BackendResult<LoginRequestDto>::ok(req)); },
+            [this, self, inst, gen, cbFn = std::move(cbFn), req = std::move(req)]() {
+                if (!self || m_shuttingDown.load(std::memory_order_acquire) ||
+                    m_loginGeneration.load(std::memory_order_acquire) != gen) {
+                    inst->client->cancel_login();
+                    return;
+                }
+                cbFn(BackendResult<LoginRequestDto>::ok(req));
+            },
             Qt::QueuedConnection);
+
+        if (isStale()) {
+            inst->client->cancel_login();
+            return;
+        }
 
         // Background wait for the browser loopback callback; cancelled instantly by `cancelLogin()`.
         m_workerPool.start([this, self, inst, gen]() {
+            if (m_shuttingDown.load(std::memory_order_acquire) ||
+                m_loginGeneration.load(std::memory_order_acquire) != gen) {
+                inst->client->cancel_login();
+                return;
+            }
             const auto done = inst->client->wait_and_complete_loopback_login(300'000);
-            if (!self || m_loginGeneration.load(std::memory_order_acquire) != gen) {
+            if (!self || m_shuttingDown.load(std::memory_order_acquire) ||
+                m_loginGeneration.load(std::memory_order_acquire) != gen) {
                 return;
             }
             if (!done.error.has_error) {
@@ -563,8 +642,11 @@ void LiveAlkemioBackend::beginLogin(const QString &serverUrl,
                 QVector<RoomSummaryDto> mapped = rooms.error.has_error ? QVector<RoomSummaryDto>{} : mapRooms(rooms.rooms);
                 QMetaObject::invokeMethod(
                     self,
-                    [self, mapped = std::move(mapped)]() {
-                        if (!self) return;
+                    [this, self, gen, mapped = std::move(mapped)]() {
+                        if (!self || m_shuttingDown.load(std::memory_order_acquire) ||
+                            m_loginGeneration.load(std::memory_order_acquire) != gen) {
+                            return;
+                        }
                         emit self->sessionChanged(true);
                         emit self->roomsUpdated(mapped);
                     },
@@ -573,8 +655,11 @@ void LiveAlkemioBackend::beginLogin(const QString &serverUrl,
                 const auto err = mapError(done.error);
                 QMetaObject::invokeMethod(
                     self,
-                    [self, err]() {
-                        if (!self) return;
+                    [this, self, gen, err]() {
+                        if (!self || m_shuttingDown.load(std::memory_order_acquire) ||
+                            m_loginGeneration.load(std::memory_order_acquire) != gen) {
+                            return;
+                        }
                         emit self->loginFailed(err);
                     },
                     Qt::QueuedConnection);
@@ -584,6 +669,7 @@ void LiveAlkemioBackend::beginLogin(const QString &serverUrl,
 }
 
 void LiveAlkemioBackend::cancelLogin() {
+    m_suppressAuthUntilNextAttempt.store(true, std::memory_order_release);
     m_loginGeneration.fetch_add(1, std::memory_order_acq_rel);
     std::shared_ptr<ClientInstance> inst;
     {
@@ -598,6 +684,8 @@ void LiveAlkemioBackend::cancelLogin() {
 void LiveAlkemioBackend::completeLogin(const QString &code,
                                        const QString &state,
                                        std::function<void(BackendResult<Unit>)> cbFn) {
+    m_suppressAuthUntilNextAttempt.store(false, std::memory_order_release);
+    const auto gen = m_loginGeneration.load(std::memory_order_acquire);
     std::shared_ptr<ClientInstance> inst;
     {
         QMutexLocker locker(&m_clientMutex);
@@ -608,8 +696,16 @@ void LiveAlkemioBackend::completeLogin(const QString &code,
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, code, state, cbFn = std::move(cbFn)]() mutable {
+    m_workerPool.start([this, self, inst, gen, code, state, cbFn = std::move(cbFn)]() mutable {
+        if (m_shuttingDown.load(std::memory_order_acquire) ||
+            m_loginGeneration.load(std::memory_order_acquire) != gen) {
+            return;
+        }
         const auto res = inst->client->complete_login(code.toStdString(), state.toStdString());
+        if (m_shuttingDown.load(std::memory_order_acquire) ||
+            m_loginGeneration.load(std::memory_order_acquire) != gen) {
+            return;
+        }
         if (res.error.has_error) {
             const auto err = mapError(res.error);
             QMetaObject::invokeMethod(

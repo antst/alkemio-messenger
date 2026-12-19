@@ -52,6 +52,10 @@ public:
                      const QString &messageId,
                      const QString &newBodyPlain,
                      std::function<void(BackendResult<Unit>)> cb) override;
+    void saveDraft(const QString &roomId,
+                   const QString &bodyPlain,
+                   const QString &replyToId) override;
+    void clearDraft(const QString &roomId) override;
 
     void sendTextMessage(const QString &roomId,
                          const QString &plainText,

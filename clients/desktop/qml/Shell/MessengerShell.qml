@@ -22,11 +22,16 @@ Item {
 
     Timer {
         id: qaShowcaseTimer
-        interval: 60
+        interval: 90
         repeat: false
         onTriggered: {
+            timelineListView.updateBottomAnchor()
+            timelineListView.scrollToBottom()
+            const firstItem = timelineListView.itemAtIndex(0)
+            const midItem = timelineListView.itemAtIndex(1)
+            const hoverY = midItem ? midItem.mapToItem(timelineListView, 0, 12).y : 560
             timelineHoverToolbar.targetMessageId = "msg-maya-2"
-            timelineHoverToolbar.anchorRowY = 124
+            timelineHoverToolbar.anchorRowY = hoverY
             timelineHoverToolbar.active = true
             reactorFlyout.openForPill(timelineListView, [
                 { emoji: "🎉", displayName: "Maya Lin", isSelf: false, monogram: "ML", colorIndex: 1 },
@@ -34,9 +39,10 @@ Item {
                 { emoji: "🎉", displayName: "Noah Kim", isSelf: false, monogram: "NK", colorIndex: 4 },
                 { emoji: "🔥", displayName: "You", isSelf: true, monogram: "AM", colorIndex: 0 }
             ], "all")
-            // Position cleanly 8 px below the 3rd message's reaction pills for Visual QA inspection
-            reactorFlyout.x = 420
-            reactorFlyout.y = 326
+            // Position cleanly above the bottom-anchored message group with zero overlap
+            const firstY = firstItem ? firstItem.mapToItem(Overlay.overlay, 0, 0).y : 420
+            reactorFlyout.x = 452
+            reactorFlyout.y = Math.max(72, firstY - reactorFlyout.height - 16)
         }
     }
 
@@ -147,10 +153,10 @@ Item {
                 color: ClarityTokens.separator
             }
 
-            // 2. Contextual Sidebar (280-360 px, default 300 px)
+            // 2. Contextual Sidebar (280-360 px, default 348 px so built-ins + custom folder chip fit cleanly)
             Rectangle {
                 SplitView.minimumWidth: ClarityTokens.layout_sidebarMinWidth
-                SplitView.preferredWidth: ClarityTokens.layout_sidebarDefaultWidth
+                SplitView.preferredWidth: 348
                 SplitView.maximumWidth: ClarityTokens.layout_sidebarMaxWidth
                 SplitView.fillHeight: true
                 color: ClarityTokens.surfaceSidebar
@@ -617,6 +623,34 @@ Item {
                             model: root.appController ? root.appController.timeline : null
                             onContentYChanged: timelineHoverToolbar.hideImmediately()
 
+                            function updateBottomAnchor() {
+                                // Bottom-anchor short timelines naturally above the composer without
+                                // creating a QML binding loop on topMargin/contentHeight.
+                                const desired = Math.max(ClarityTokens.space_s12, height - contentHeight - bottomMargin)
+                                if (Math.abs(topMargin - desired) > 0.5) {
+                                    topMargin = desired
+                                }
+                            }
+
+                            function scrollToBottom() {
+                                updateBottomAnchor()
+                                if (count > 0) {
+                                    positionViewAtEnd()
+                                }
+                            }
+
+                            onCountChanged: Qt.callLater(scrollToBottom)
+                            onHeightChanged: Qt.callLater(updateBottomAnchor)
+                            onContentHeightChanged: Qt.callLater(scrollToBottom)
+                            Component.onCompleted: Qt.callLater(scrollToBottom)
+
+                            Connections {
+                                target: root.appController
+                                function onSelectedRoomChanged() {
+                                    Qt.callLater(timelineListView.scrollToBottom)
+                                }
+                            }
+
                             delegate: Item {
                                 id: msgDelegate
                                 required property string messageId
@@ -813,6 +847,7 @@ Item {
                                                     visible: msgDelegate.mediaKind.length > 0
                                                     mediaId: msgDelegate.messageId
                                                     mediaKind: msgDelegate.mediaKind
+                                                    cornerBackgroundColor: msgHover.hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceCanvas
                                                     mediaSource: msgDelegate.mediaMxcUri.length > 0
                                                                  ? ("image://alkemio-media/" + encodeURIComponent(msgDelegate.mediaMxcUri))
                                                                  : msgDelegate.mediaPreviewSource
