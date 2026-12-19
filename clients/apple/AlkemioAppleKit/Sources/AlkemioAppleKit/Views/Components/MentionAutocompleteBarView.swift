@@ -354,12 +354,105 @@ public enum MentionParser {
         if sel.token.hasPrefix("@") {
             return isValidOccurrence(token: sel.token, at: location, in: chars)
         }
-        return isValidWordBoundedOccurrence(
+        guard isValidWordBoundedOccurrence(
             token: sel.token,
             at: location,
             in: chars,
             caseInsensitive: false
-        )
+        ) else {
+            return false
+        }
+        // For URL-shaped `.preservedLink` tokens (`http://`, `https://`, `mailto:`), reject URL
+        // continuation characters right after `end` (e.g. extending `https://example.com/docs` to
+        // `https://example.com/docs/next` or `.html`) while still allowing trailing punctuation.
+        if case .preservedLink = sel.target, isSafeLinkURL(sel.token) {
+            let end = location + sel.token.count
+            if end < chars.count {
+                let next = chars[end]
+                if !next.isWhitespace {
+                    let allowedTerminators: Set<Character> = [")", "]", ">", "\"", "'", ",", ";", ".", "!", "?"]
+                    guard allowedTerminators.contains(next) else { return false }
+                    if next == ".",
+                       end + 1 < chars.count,
+                       chars[end + 1].isLetter || chars[end + 1].isNumber
+                    {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    /// Strict O(N) scan for Markdown `[label](url)` syntax ranges (non-empty `label` with no
+    /// newline or nested `[`, followed by `](` + safe `http://`/`https://`/`mailto:` destination
+    /// with no whitespace/control characters + `)`). Used to prevent hand-typed `@Name` fallback
+    /// from firing inside literal `[label](url)` syntax (e.g. `**[@Alex](https://other.com)**`).
+    private static func markdownLinkRanges(in chars: [Character]) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        let n = chars.count
+        var i = 0
+        while i < n {
+            guard chars[i] == "[" else {
+                i += 1
+                continue
+            }
+            var j = i + 1
+            var labelClosedAt: Int?
+            while j < n {
+                let c = chars[j]
+                if c == "[" || c == "\n" || c == "\r" || c == "\r\n" {
+                    break
+                }
+                if c == "]" {
+                    if j > i + 1 {
+                        labelClosedAt = j
+                    }
+                    break
+                }
+                j += 1
+            }
+            guard let closeBracket = labelClosedAt else {
+                // Jump `i` directly past the failed prefix (or onto the nested `[`) for strict O(N).
+                i = (j < n && chars[j] == "[") ? j : (j + 1)
+                continue
+            }
+            guard closeBracket + 1 < n, chars[closeBracket + 1] == "(" else {
+                i = closeBracket + 1
+                continue
+            }
+            let urlStart = closeBracket + 2
+            var k = urlStart
+            var urlClosedAt: Int?
+            while k < n {
+                let c = chars[k]
+                if c == ")" {
+                    if k > urlStart {
+                        urlClosedAt = k
+                    }
+                    break
+                }
+                if c.isWhitespace || c == "[" || c == "(" {
+                    break
+                }
+                if c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                    break
+                }
+                k += 1
+            }
+            guard let closeParen = urlClosedAt else {
+                i = (k < n && chars[k] == "[") ? k : (k + 1)
+                continue
+            }
+            let destination = String(chars[urlStart..<closeParen])
+            if isSafeLinkURL(destination) {
+                ranges.append(i..<(closeParen + 1))
+                i = closeParen + 1
+            } else {
+                i = closeParen + 1
+            }
+        }
+        return ranges
     }
 
     private static func isValidWordBoundedOccurrence(
@@ -596,6 +689,9 @@ public enum MentionParser {
         }
 
         // Gather all candidate hand-typed spans once and batch-check prose eligibility via Rust.
+        // Skip any candidate overlapping literal Markdown `[label](url)` syntax (even when wrapped
+        // in bold like `**[@Alex](https://other.com)**`) so hand-typed fallback never fires inside it.
+        let mdSyntaxRanges = Self.markdownLinkRanges(in: chars)
         var candidateSpansByLabel: [String: [Range<Int>]] = [:]
         var uniqueCandidateSpans: [Range<Int>] = []
         var uniqueCandidateSet = Set<Range<Int>>()
@@ -613,7 +709,7 @@ public enum MentionParser {
             while idx + tokenLen <= chars.count {
                 if isValidOccurrence(token: token, at: idx, in: chars) {
                     let span = idx..<(idx + tokenLen)
-                    if !isClaimed(span) {
+                    if !isClaimed(span), !mdSyntaxRanges.contains(where: { $0.overlaps(span) }) {
                         spans.append(span)
                         if uniqueCandidateSet.insert(span).inserted {
                             uniqueCandidateSpans.append(span)
@@ -920,14 +1016,14 @@ public enum MentionParser {
                     } != nil
                     if !firstIsMarkdownLink {
                         // Tentatively gather consecutive same-URL spans with differing styles, and
-                        // ONLY commit coalescing if the combined label actually matches in
-                        // `bodyPlain` (at a location `<=` any standalone match of `firstTrimmed`,
-                        // or when `firstTrimmed` alone has no match like `"down"` in `"download"`).
-                        // This prevents two adjacent distinct anchors `<a href="u">Read </a><strong><a href="u">this</a></strong>`
-                        // from collapsing into non-matching `"Readthis"`.
+                        // test coalesced prefixes LONGEST-FIRST so e.g. `"download again"`
+                        // (`Link("down") + StyledLink("load") + Link("again")`) skips non-matching
+                        // `"downloadagain"` and commits `"download"` (leaving `"again"` separate),
+                        // while `"Read"` + bold `"this"` in `"Read this"` stays separate.
                         var candidateLabel = firstInfo.label
                         var candidateEndIdx = spanIdx
                         var lastStyle = firstInfo.style
+                        var prefixCandidates: [(label: String, endIdx: Int)] = []
                         while candidateEndIdx < spans.count,
                               let nextInfo = linkSpanInfo(spans[candidateEndIdx]),
                               nextInfo.url == urlString,
@@ -936,9 +1032,10 @@ public enum MentionParser {
                             candidateLabel += nextInfo.label
                             lastStyle = nextInfo.style
                             candidateEndIdx += 1
+                            prefixCandidates.append((candidateLabel, candidateEndIdx))
                         }
-                        if candidateEndIdx > spanIdx {
-                            let candidateTrimmed = candidateLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                        for candidate in prefixCandidates.reversed() {
+                            let candidateTrimmed = candidate.label.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !candidateTrimmed.isEmpty,
                                let combinedRange = findLinkOccurrence(
                                    token: candidateTrimmed,
@@ -947,8 +1044,9 @@ public enum MentionParser {
                                ),
                                firstStandaloneRange == nil || combinedRange.lowerBound <= firstStandaloneRange!.lowerBound
                             {
-                                label = candidateLabel
-                                spanIdx = candidateEndIdx
+                                label = candidate.label
+                                spanIdx = candidate.endIdx
+                                break
                             }
                         }
                     }
@@ -1025,24 +1123,24 @@ public enum MentionParser {
                         )
                     }
 
-                    // Strip Rust's anti-spoof `" (\(url))"` suffix if `trimmed` failed to match
-                    // directly in `bodyPlain` (e.g. `<a href="https://example.com/docs?lang=en">https://example.com/docs</a>`
-                    // renders as `"https://example.com/docs (https://example.com/docs?lang=en)"`).
-                    if matchedRange == nil {
-                        let antiSpoofSuffix = " (\(trimmedUrl))"
-                        if trimmed.hasSuffix(antiSpoofSuffix) {
-                            let rawLabel = String(trimmed.dropLast(antiSpoofSuffix.count))
-                                .trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !rawLabel.isEmpty,
-                               let rawRange = findLinkOccurrence(
-                                   token: rawLabel,
-                                   from: searchCursor,
-                                   caseInsensitive: false
-                               )
-                            {
-                                matchedRange = rawRange
-                                effectiveTrimmed = rawLabel
-                            }
+                    // Check Rust's anti-spoof `" (\(url))"` suffix: compute BOTH the expanded
+                    // match and the raw-label match, and pick the raw label whenever it starts
+                    // strictly EARLIER in `bodyPlain` (or when `matchedRange == nil`), so a later
+                    // literal `"label (url)"` can never steal an earlier real link.
+                    let antiSpoofSuffix = " (\(trimmedUrl))"
+                    if trimmed.hasSuffix(antiSpoofSuffix) {
+                        let rawLabel = String(trimmed.dropLast(antiSpoofSuffix.count))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !rawLabel.isEmpty,
+                           let rawRange = findLinkOccurrence(
+                               token: rawLabel,
+                               from: searchCursor,
+                               caseInsensitive: false
+                           ),
+                           matchedRange == nil || rawRange.lowerBound < matchedRange!.lowerBound
+                        {
+                            matchedRange = rawRange
+                            effectiveTrimmed = rawLabel
                         }
                     }
 

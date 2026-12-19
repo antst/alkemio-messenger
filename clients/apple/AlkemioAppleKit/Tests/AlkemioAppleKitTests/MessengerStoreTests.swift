@@ -11873,6 +11873,136 @@ final class MessengerStoreTests: XCTestCase {
             "Anti-spoof-expanded URL label must preserve full destination (?lang=en) across edits"
         )
 
+        // Round 14 #1: Editing `**[@Alex](https://matrix.to/#/@alex:server)**` ->
+        // `**[@Alex](https://example.com)**` (or typing it fresh) with unique member `Alex` must
+        // NEVER trigger hand-typed fallback inside `[label](url)` syntax.
+        let editedBoldMdDest = MentionParser.extractMentions(
+            in: "See **[@Alex](https://example.com)**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            editedBoldMdDest.userIds.isEmpty && editedBoldMdDest.mentionSpans.isEmpty,
+            "Hand-typed fallback must not fire inside **[@Alex](https://example.com)**"
+        )
+
+        // Round 14 #2: `"download again"` with `[Link("down", u), StyledLink("load", u, bold), Link("again", u)]`
+        // tries coalesced prefixes longest-first: skips `"downloadagain"`, commits `"download"`,
+        // then matches `"again"` separately — preserving BOTH links.
+        let downloadAgainItem = FfiTimelineItem(
+            id: "evt-edit-download-again",
+            matrixEventId: "$evt-edit-download-again",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_703,
+            bodyPlain: "download again",
+            bodyHtml: "<a href=\"https://example.com\">down<strong>load</strong></a> <a href=\"https://example.com\">again</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .link(label: "down", url: "https://example.com"),
+                    .styledLink(label: "load", url: "https://example.com", bold: true, italic: false, underline: false, strikethrough: false),
+                    .link(label: "again", url: "https://example.com"),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let downloadAgainSels = MentionParser.reconstructSelections(from: downloadAgainItem)
+        let downloadAgainExtract = MentionParser.extractMentions(
+            in: "download again!",
+            members: [],
+            selections: MentionParser.reconcileSelections(
+                downloadAgainSels,
+                from: "download again",
+                to: "download again!",
+                edit: TextEditRange(replacedRange: 14..<14, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            downloadAgainExtract.preservedLinks,
+            [
+                FfiLinkSpan(startUtf8: 0, endUtf8: 8, url: "https://example.com"),
+                FfiLinkSpan(startUtf8: 9, endUtf8: 14, url: "https://example.com"),
+            ],
+            "Longest-first prefix coalescing must preserve both 'download' and 'again'"
+        )
+
+        // Round 14 #3: Earlier raw URL link + later literal `"https://example.com/docs (https://example.com/docs?lang=en)"`
+        // must bind the EARLIER raw URL at offset 6, not jump ahead to the later literal.
+        let earlierVsLiteralPlain = "Check https://example.com/docs and literal https://example.com/docs (\(antiSpoofUrl))"
+        let earlierVsLiteralItem = FfiTimelineItem(
+            id: "evt-edit-antispoof-earlier",
+            matrixEventId: "$evt-edit-antispoof-earlier",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_704,
+            bodyPlain: earlierVsLiteralPlain,
+            bodyHtml: "Check <a href=\"\(antiSpoofUrl)\">https://example.com/docs</a> and literal https://example.com/docs (\(antiSpoofUrl))",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Check "),
+                    .link(label: "https://example.com/docs (\(antiSpoofUrl))", url: antiSpoofUrl),
+                    .text(text: " and literal https://example.com/docs (\(antiSpoofUrl))"),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let earlierVsLiteralSels = MentionParser.reconstructSelections(from: earlierVsLiteralItem)
+        XCTAssertEqual(
+            earlierVsLiteralSels,
+            [SelectedMention(target: .preservedLink(url: antiSpoofUrl), token: "https://example.com/docs", location: 6)],
+            "Anti-spoof matcher must pick the earlier raw URL at offset 6 over a later literal expanded label"
+        )
+
+        // Round 14 #4: Extending a preserved URL-shaped link (`https://example.com/docs` ->
+        // `https://example.com/docs/next`) must invalidate the stale binding in BOTH
+        // `reconcileSelections` AND `extractMentions`.
+        let extendedUrlReconciled = MentionParser.reconcileSelections(
+            antiSpoofSels,
+            from: "Check https://example.com/docs today",
+            to: "Check https://example.com/docs/next today",
+            edit: TextEditRange(replacedRange: 30..<30, replacementLength: 5)
+        )
+        XCTAssertTrue(
+            extendedUrlReconciled.isEmpty,
+            "Extending a preserved URL with '/next' must invalidate the stale binding in reconcileSelections"
+        )
+        let extendedUrlExtracted = MentionParser.extractMentions(
+            in: "Check https://example.com/docs/next today",
+            members: [],
+            selections: antiSpoofSels,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            extendedUrlExtracted.preservedLinks.isEmpty,
+            "Extending a preserved URL with '/next' must also be rejected in extractMentions"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
