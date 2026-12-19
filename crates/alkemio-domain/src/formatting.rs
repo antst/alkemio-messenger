@@ -1522,21 +1522,19 @@ struct DelimiterIndex {
     double_tilde: Vec<usize>,
     close_u: Vec<usize>,
     close_bracket_open_paren: Vec<usize>,
-    close_paren: Vec<usize>,
+    /// Balanced matching `)` byte offset for each `close_bracket_open_paren` opener (with zero
+    /// whitespace/control chars in between), precomputed in O(N) via a paren stack.
+    matching_close_paren: Vec<Option<usize>>,
     newlines: Vec<usize>,
     open_brackets: Vec<usize>,
-    /// Byte offsets of whitespace and control characters for amortized O(1) URL destination validation.
-    invalid_url_chars: Vec<usize>,
     c_double_star: usize,
     c_single_star: usize,
     c_double_tilde: usize,
     c_close_u: usize,
     c_bracket_paren: usize,
-    c_close_paren: usize,
     c_newlines_italic: usize,
     c_newlines_link: usize,
     c_open_brackets: usize,
-    c_invalid_url_chars: usize,
 }
 
 fn is_backslash_escaped(bytes: &[u8], pos: usize) -> bool {
@@ -1558,39 +1556,54 @@ impl DelimiterIndex {
             double_tilde: Vec::new(),
             close_u: Vec::new(),
             close_bracket_open_paren: Vec::new(),
-            close_paren: Vec::new(),
+            matching_close_paren: Vec::new(),
             newlines: Vec::new(),
             open_brackets: Vec::new(),
-            invalid_url_chars: Vec::new(),
             c_double_star: 0,
             c_single_star: 0,
             c_double_tilde: 0,
             c_close_u: 0,
             c_bracket_paren: 0,
-            c_close_paren: 0,
             c_newlines_italic: 0,
             c_newlines_link: 0,
             c_open_brackets: 0,
-            c_invalid_url_chars: 0,
         };
-        for (pos, ch) in text.char_indices() {
+        // Pass 1: index link-relevant tokens (ignoring backslash-escaped `[` and `]`) and
+        // precompute balanced matching `)` for every `](` opener within whitespace-free runs.
+        let mut paren_stack: Vec<Option<usize>> = Vec::new();
+        let mut pending_bp_idx: Option<usize> = None;
+        for (i, ch) in text.char_indices() {
             if ch.is_whitespace() || ch.is_control() {
-                idx.invalid_url_chars.push(pos);
+                paren_stack.clear();
+                pending_bp_idx = None;
+                if ch == '\n' {
+                    idx.newlines.push(i);
+                }
+                continue;
             }
-        }
-        // Pass 1: index link-relevant tokens (ignoring backslash-escaped `[` and `]`).
-        for (i, &b) in bytes.iter().enumerate() {
-            match b {
-                b'\n' => idx.newlines.push(i),
-                b'[' if !is_backslash_escaped(bytes, i) => idx.open_brackets.push(i),
-                b']' if i + 1 < bytes.len()
+            match ch {
+                '[' if !is_backslash_escaped(bytes, i) => idx.open_brackets.push(i),
+                ']' if i + 1 < bytes.len()
                     && bytes[i + 1] == b'('
                     && !is_backslash_escaped(bytes, i) =>
                 {
+                    let bp_idx = idx.close_bracket_open_paren.len();
                     idx.close_bracket_open_paren.push(i);
+                    idx.matching_close_paren.push(None);
+                    pending_bp_idx = Some(bp_idx);
                 }
-                b')' => idx.close_paren.push(i),
-                _ => {}
+                '(' => {
+                    paren_stack.push(pending_bp_idx.take());
+                }
+                ')' => {
+                    pending_bp_idx = None;
+                    if let Some(Some(bp_idx)) = paren_stack.pop() {
+                        idx.matching_close_paren[bp_idx] = Some(i);
+                    }
+                }
+                _ => {
+                    pending_bp_idx = None;
+                }
             }
         }
         // Pass 2: precompute disjoint valid Markdown link spans in O(N) so inline style
@@ -1610,10 +1623,8 @@ impl DelimiterIndex {
             lp += 1;
         }
         idx.c_bracket_paren = 0;
-        idx.c_close_paren = 0;
         idx.c_newlines_link = 0;
         idx.c_open_brackets = 0;
-        idx.c_invalid_url_chars = 0;
 
         // Pass 3: index style delimiters outside valid Markdown link spans.
         let mut ls = 0usize;
@@ -1944,18 +1955,8 @@ fn try_parse_markdown_link_at<'a>(
         return None;
     }
     let url_start = bracket_pos + 2;
-    let paren_pos =
-        DelimiterIndex::next_pos(&index.close_paren, &mut index.c_close_paren, url_start)?;
+    let paren_pos = index.matching_close_paren[index.c_bracket_paren]?;
     if paren_pos >= limit {
-        return None;
-    }
-    let has_invalid = DelimiterIndex::any_in_range(
-        &index.invalid_url_chars,
-        &mut index.c_invalid_url_chars,
-        url_start,
-        paren_pos,
-    );
-    if has_invalid {
         return None;
     }
     let url = &text[url_start..paren_pos];
@@ -2258,8 +2259,6 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut scan = 0usize;
-    let mut q_cursor = 0usize;
-    let mut in_single_quote = false;
     let is_hard_delim = |ch: char| {
         ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | ')' | ']')
     };
@@ -2308,31 +2307,8 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
         }
 
         let after = &text[pos..];
-        while q_cursor < pos {
-            let b = bytes[q_cursor];
-            if b == b'\n' || b == b'\r' {
-                in_single_quote = false;
-            } else if b == b'\'' {
-                if !in_single_quote {
-                    let prev_is_alnum = q_cursor > 0
-                        && text[..q_cursor]
-                            .chars()
-                            .next_back()
-                            .is_some_and(|c| c.is_alphanumeric());
-                    if !prev_is_alnum {
-                        in_single_quote = true;
-                    }
-                } else {
-                    let next_ch = text[q_cursor + 1..].chars().next();
-                    if next_ch.is_none_or(|c| {
-                        is_hard_delim(c) || matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
-                    }) {
-                        in_single_quote = false;
-                    }
-                }
-            }
-            q_cursor += 1;
-        }
+        let starts_after_paren = pos > 0 && bytes[pos - 1] == b'(';
+        let starts_after_bracket = pos > 0 && bytes[pos - 1] == b'[';
         let starts_after_single_quote = {
             let mut k = pos;
             while k > 0 && matches!(bytes[k - 1], b'(' | b'[') {
@@ -2340,20 +2316,46 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             }
             k > 0 && bytes[k - 1] == b'\''
         };
-        let in_quote = in_single_quote || starts_after_single_quote;
         // Allow internal apostrophes inside URLs & `mailto:` addresses (e.g.
         // `https://example.com/o'connor/next`, `https://example.com/?q=o';https://other.example/path`,
         // `https://example.com/files/parents'`, `'https://example.com/o'/next'`,
-        // `mailto:o'connor@example.com?subject=Review`). Only terminate at a closing single quote
-        // when inside an opened single-quoted context, followed by EOF, a hard delimiter, or
-        // sentence/list punctuation before a delimiter or another URL.
+        // `mailto:o'connor@example.com?subject=Review`). Terminate cleanly at:
+        // - the matching unbalanced `)` / `]` when immediately preceded by `(` / `[`
+        //   (e.g. `'See **chapter** (https://example.com/docs)'`), or
+        // - a closing `'` when immediately opened by `'` (optionally before `(` / `[`),
+        //   followed by EOF, a hard delimiter, or sentence/list punctuation before a delimiter
+        //   or another URL.
         let mut raw_end = after.len();
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
         for (idx, c) in after.char_indices() {
             if c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"') {
                 raw_end = idx;
                 break;
             }
-            if in_quote && c == '\'' {
+            if starts_after_paren {
+                if c == '(' {
+                    paren_depth += 1;
+                } else if c == ')' {
+                    if paren_depth == 0 {
+                        raw_end = idx;
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+            }
+            if starts_after_bracket {
+                if c == '[' {
+                    bracket_depth += 1;
+                } else if c == ']' {
+                    if bracket_depth == 0 {
+                        raw_end = idx;
+                        break;
+                    }
+                    bracket_depth -= 1;
+                }
+            }
+            if starts_after_single_quote && c == '\'' {
                 let after_quote = &after[idx + 1..];
                 let is_closing_quote = match after_quote.chars().next() {
                     None => true,
@@ -2387,10 +2389,8 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             let trimmed_end = pos + trimmed_url.len();
             out.push((pos, trimmed_end, is_autolink_http));
             scan = trimmed_end;
-            q_cursor = trimmed_end;
         } else {
             scan = pos + raw_end;
-            q_cursor = scan;
         }
     }
     out
@@ -4659,6 +4659,22 @@ mod tests {
                     .into()
             )
         );
+        // Balanced parentheses inside a Markdown link destination MUST preserve link precedence
+        // over enclosing style delimiters (`*[Docs](https://example.com/wiki/Name_(topic)/*)*`).
+        let balanced_paren_italic = "*[Docs](https://example.com/wiki/Name_(topic)/*)*";
+        let bpi_s = balanced_paren_italic.find("[Docs]").unwrap();
+        let bpi_e = bpi_s + "[Docs](https://example.com/wiki/Name_(topic)/*)".len();
+        assert_eq!(
+            check_markdown_link_ranges(balanced_paren_italic, &[(bpi_s, bpi_e)]),
+            vec![true]
+        );
+        assert_eq!(
+            format_message_markdown_with_mention_ranges(balanced_paren_italic, &[]),
+            Some(
+                "<p><em><a href=\"https://example.com/wiki/Name_(topic)/*\">Docs</a></em></p>"
+                    .into()
+            )
+        );
 
         // Closing an inner style (`<strong><em><strong>x</strong>y</em></strong>`) restores `em`
         // for `y` instead of leaving `strong` on top of the stack.
@@ -5173,7 +5189,10 @@ mod tests {
                 ],
             }]
         );
-        // Unquoted URLs ending in an apostrophe MUST preserve the trailing `'` (not strip it).
+        // Unquoted URLs ending in an apostrophe MUST preserve the trailing `'` (even after
+        // prose contractions/elisions like `'90s`), while parenthesized URLs inside quoted
+        // inline-formatted text (`'See **chapter** (https://example.com/docs)'`) terminate
+        // cleanly at the matching `)`.
         assert_eq!(
             parse_message_blocks_for_edit("https://example.com/files/parents'", None),
             vec![RichBlock::Paragraph {
@@ -5182,6 +5201,42 @@ mod tests {
                     url: "https://example.com/files/parents'".into(),
                 }],
             }]
+        );
+        let nineties = "The '90s forecast: https://example.com/files/parents'";
+        let n_url_s = nineties.find("https://").unwrap();
+        let n_stale_e = n_url_s + "https://example.com/files/parents".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                nineties,
+                &[(n_url_s, n_stale_e), (n_url_s, nineties.len())]
+            ),
+            vec![false, true]
+        );
+        assert_eq!(
+            parse_message_blocks_for_edit(nineties, None),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("The '90s forecast: ".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/files/parents'".into(),
+                        url: "https://example.com/files/parents'".into(),
+                    },
+                ],
+            }]
+        );
+        let bold_quoted_paren = "'See **chapter** (https://example.com/docs)'";
+        let bqp_s = bold_quoted_paren.find("https://").unwrap();
+        let bqp_e = bqp_s + "https://example.com/docs".len();
+        assert_eq!(
+            check_markdown_prose_ranges(bold_quoted_paren, &[(bqp_s, bqp_e)]),
+            vec![true]
+        );
+        assert_eq!(
+            format_message_markdown_with_mention_ranges(bold_quoted_paren, &[]),
+            Some(
+                "<p>'See <strong>chapter</strong> (<a href=\"https://example.com/docs\">https://example.com/docs</a>)'</p>"
+                    .into()
+            )
         );
         assert_eq!(
             parse_message_blocks_for_edit(
