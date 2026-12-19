@@ -419,14 +419,39 @@ impl From<ReactionSender> for FfiReactionSender {
 
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiInlineSpan {
-    Text { text: String },
-    Bold { text: String },
-    Italic { text: String },
-    Underline { text: String },
-    Strikethrough { text: String },
-    Code { code: String },
-    Spoiler { text: String },
-    Link { label: String, url: String },
+    Text {
+        text: String,
+    },
+    Bold {
+        text: String,
+    },
+    Italic {
+        text: String,
+    },
+    Underline {
+        text: String,
+    },
+    Strikethrough {
+        text: String,
+    },
+    Code {
+        code: String,
+    },
+    Spoiler {
+        text: String,
+    },
+    Link {
+        label: String,
+        url: String,
+    },
+    StyledLink {
+        label: String,
+        url: String,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        strikethrough: bool,
+    },
 }
 
 impl From<InlineSpan> for FfiInlineSpan {
@@ -440,6 +465,21 @@ impl From<InlineSpan> for FfiInlineSpan {
             InlineSpan::Code(code) => Self::Code { code },
             InlineSpan::Spoiler(text) => Self::Spoiler { text },
             InlineSpan::Link { label, url } => Self::Link { label, url },
+            InlineSpan::StyledLink {
+                label,
+                url,
+                bold,
+                italic,
+                underline,
+                strikethrough,
+            } => Self::StyledLink {
+                label,
+                url,
+                bold,
+                italic,
+                underline,
+                strikethrough,
+            },
         }
     }
 }

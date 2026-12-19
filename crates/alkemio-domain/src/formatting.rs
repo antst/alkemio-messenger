@@ -36,7 +36,18 @@ pub enum InlineSpan {
     Strikethrough(String),
     Code(String),
     Spoiler(String),
-    Link { label: String, url: String },
+    Link {
+        label: String,
+        url: String,
+    },
+    StyledLink {
+        label: String,
+        url: String,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        strikethrough: bool,
+    },
 }
 
 /// Descriptor for injecting a standard Matrix HTML mention pill
@@ -83,26 +94,26 @@ pub fn format_message_markdown_with_mention_ranges(
     let mut html = String::new();
     for block in parsed.blocks {
         match block {
-            HtmlBlock::Paragraph { spans } => {
+            RichBlock::Paragraph { spans } => {
                 html.push_str("<p>");
-                render_html_inlines(&mut html, &spans);
+                render_spans_html(&mut html, &spans);
                 html.push_str("</p>");
             }
-            HtmlBlock::Quote { spans } => {
+            RichBlock::Quote { spans } => {
                 html.push_str("<blockquote><p>");
-                render_html_inlines(&mut html, &spans);
+                render_spans_html(&mut html, &spans);
                 html.push_str("</p></blockquote>");
             }
-            HtmlBlock::BulletList { items } => {
+            RichBlock::BulletList { items } => {
                 html.push_str("<ul>");
                 for item in items {
                     html.push_str("<li>");
-                    render_html_inlines(&mut html, &item);
+                    render_spans_html(&mut html, &item);
                     html.push_str("</li>");
                 }
                 html.push_str("</ul>");
             }
-            HtmlBlock::OrderedList { start, items } => {
+            RichBlock::OrderedList { start, items } => {
                 if start == 1 {
                     html.push_str("<ol>");
                 } else {
@@ -110,12 +121,12 @@ pub fn format_message_markdown_with_mention_ranges(
                 }
                 for item in items {
                     html.push_str("<li>");
-                    render_html_inlines(&mut html, &item);
+                    render_spans_html(&mut html, &item);
                     html.push_str("</li>");
                 }
                 html.push_str("</ol>");
             }
-            HtmlBlock::CodeBlock { language, code } => {
+            RichBlock::CodeBlock { language, code } => {
                 html.push_str("<pre><code");
                 if let Some(lang) = language.as_deref().and_then(sanitize_language_tag) {
                     html.push_str(" class=\"language-");
@@ -134,7 +145,9 @@ pub fn format_message_markdown_with_mention_ranges(
 /// Checks each UTF-8 byte range `[start_byte..end_byte)` in `plain` against the authoritative
 /// Markdown parser and returns `true` iff the range lies strictly inside visible prose (outside
 /// fenced code blocks, inline backtick code spans, `||spoiler||` spans, Markdown `[label](url)`
-/// links, and bare `http://`/`https://` URLs).
+/// links, and substrings of bare `http://`/`https://` URLs; explicit ranges starting exactly at
+/// a bare URL scheme inside plain text are allowed so preserved HTTP(S) links with trailing
+/// punctuation survive edits).
 ///
 /// Bold/italic/underline/strikethrough inner text counts as visible prose; invalid, empty,
 /// out-of-bounds, non-char-boundary, or multiline ranges return `false`.
@@ -143,8 +156,8 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
         return Vec::new();
     }
     let (normalized, orig_to_norm) = normalize_newlines_with_offset_map(plain);
-    let mut prose_intervals: Vec<(usize, usize)> = Vec::new();
-    let _ = parse_markdown_document_normalized(&normalized, &[], Some(&mut prose_intervals));
+    let mut prose_collector = ProseCollector::default();
+    let _ = parse_markdown_document_normalized(&normalized, &[], Some(&mut prose_collector));
 
     ranges
         .iter()
@@ -159,26 +172,27 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
             }
             let ns = orig_to_norm[start_byte];
             let ne = orig_to_norm[end_byte];
-            let idx = prose_intervals.partition_point(|&(s, _)| s <= ns);
-            idx > 0 && prose_intervals[idx - 1].0 <= ns && ne <= prose_intervals[idx - 1].1
+            let idx = prose_collector.intervals.partition_point(|&(s, _)| s <= ns);
+            if idx > 0
+                && prose_collector.intervals[idx - 1].0 <= ns
+                && ne <= prose_collector.intervals[idx - 1].1
+            {
+                return true;
+            }
+            let url_idx = prose_collector
+                .bare_url_segments
+                .partition_point(|&(s, _)| s < ns);
+            prose_collector
+                .bare_url_segments
+                .get(url_idx)
+                .is_some_and(|&(s, e)| s == ns && ne <= e)
         })
         .collect()
 }
 
-fn render_html_inlines(out: &mut String, spans: &[HtmlInline]) {
+fn render_spans_html(out: &mut String, spans: &[InlineSpan]) {
     for span in spans {
-        match span {
-            HtmlInline::Plain(inner) => render_span_html(out, inner),
-            HtmlInline::StyledLink { style, label, url } => {
-                out.push_str(style.open_tag());
-                out.push_str("<a href=\"");
-                push_escaped_html(out, url);
-                out.push_str("\">");
-                push_escaped_html(out, label);
-                out.push_str("</a>");
-                out.push_str(style.close_tag());
-            }
-        }
+        render_span_html(out, span);
     }
 }
 
@@ -221,6 +235,44 @@ fn render_span_html(out: &mut String, span: &InlineSpan) {
             out.push_str("\">");
             push_escaped_html(out, label);
             out.push_str("</a>");
+        }
+        InlineSpan::StyledLink {
+            label,
+            url,
+            bold,
+            italic,
+            underline,
+            strikethrough,
+        } => {
+            if *bold {
+                out.push_str("<strong>");
+            }
+            if *italic {
+                out.push_str("<em>");
+            }
+            if *underline {
+                out.push_str("<u>");
+            }
+            if *strikethrough {
+                out.push_str("<del>");
+            }
+            out.push_str("<a href=\"");
+            push_escaped_html(out, url);
+            out.push_str("\">");
+            push_escaped_html(out, label);
+            out.push_str("</a>");
+            if *strikethrough {
+                out.push_str("</del>");
+            }
+            if *underline {
+                out.push_str("</u>");
+            }
+            if *italic {
+                out.push_str("</em>");
+            }
+            if *bold {
+                out.push_str("</strong>");
+            }
         }
     }
 }
@@ -278,7 +330,9 @@ fn append_preview_spans(out: &mut String, spans: &[InlineSpan]) {
             | InlineSpan::Strikethrough(t)
             | InlineSpan::Code(t) => out.push_str(t),
             InlineSpan::Spoiler(_) => out.push_str("████"),
-            InlineSpan::Link { label, .. } => out.push_str(label),
+            InlineSpan::Link { label, .. } | InlineSpan::StyledLink { label, .. } => {
+                out.push_str(label)
+            }
         }
     }
 }
@@ -298,11 +352,7 @@ pub fn parse_message_blocks(body: &MessageBody) -> Vec<RichBlock> {
     {
         return blocks;
     }
-    parse_markdown_document(&body.plain)
-        .blocks
-        .into_iter()
-        .map(HtmlBlock::into_rich_block)
-        .collect()
+    parse_markdown_document(&body.plain).blocks
 }
 
 fn has_rich_markup(blocks: &[RichBlock]) -> bool {
@@ -370,24 +420,6 @@ enum HtmlStyle {
 }
 
 impl HtmlStyle {
-    fn open_tag(self) -> &'static str {
-        match self {
-            Self::Bold => "<strong>",
-            Self::Italic => "<em>",
-            Self::Underline => "<u>",
-            Self::Strikethrough => "<del>",
-        }
-    }
-
-    fn close_tag(self) -> &'static str {
-        match self {
-            Self::Bold => "</strong>",
-            Self::Italic => "</em>",
-            Self::Underline => "</u>",
-            Self::Strikethrough => "</del>",
-        }
-    }
-
     fn into_span(self, text: String) -> InlineSpan {
         match self {
             Self::Bold => InlineSpan::Bold(text),
@@ -396,81 +428,32 @@ impl HtmlStyle {
             Self::Strikethrough => InlineSpan::Strikethrough(text),
         }
     }
-}
 
-enum HtmlInline {
-    Plain(InlineSpan),
-    StyledLink {
-        style: HtmlStyle,
-        label: String,
-        url: String,
-    },
-}
-
-impl HtmlInline {
-    fn into_inline_span(self) -> InlineSpan {
-        match self {
-            Self::Plain(span) => span,
-            Self::StyledLink { label, url, .. } => InlineSpan::Link { label, url },
+    fn into_styled_link(self, label: String, url: String) -> InlineSpan {
+        InlineSpan::StyledLink {
+            label,
+            url,
+            bold: matches!(self, Self::Bold),
+            italic: matches!(self, Self::Italic),
+            underline: matches!(self, Self::Underline),
+            strikethrough: matches!(self, Self::Strikethrough),
         }
     }
 }
 
-enum HtmlBlock {
-    Paragraph {
-        spans: Vec<HtmlInline>,
-    },
-    Quote {
-        spans: Vec<HtmlInline>,
-    },
-    BulletList {
-        items: Vec<Vec<HtmlInline>>,
-    },
-    OrderedList {
-        start: u32,
-        items: Vec<Vec<HtmlInline>>,
-    },
-    CodeBlock {
-        language: Option<String>,
-        code: String,
-    },
-}
-
-impl HtmlBlock {
-    fn into_rich_block(self) -> RichBlock {
-        match self {
-            Self::Paragraph { spans } => RichBlock::Paragraph {
-                spans: spans
-                    .into_iter()
-                    .map(HtmlInline::into_inline_span)
-                    .collect(),
-            },
-            Self::Quote { spans } => RichBlock::Quote {
-                spans: spans
-                    .into_iter()
-                    .map(HtmlInline::into_inline_span)
-                    .collect(),
-            },
-            Self::BulletList { items } => RichBlock::BulletList {
-                items: items
-                    .into_iter()
-                    .map(|it| it.into_iter().map(HtmlInline::into_inline_span).collect())
-                    .collect(),
-            },
-            Self::OrderedList { start, items } => RichBlock::OrderedList {
-                start,
-                items: items
-                    .into_iter()
-                    .map(|it| it.into_iter().map(HtmlInline::into_inline_span).collect())
-                    .collect(),
-            },
-            Self::CodeBlock { language, code } => RichBlock::CodeBlock { language, code },
-        }
-    }
+#[derive(Default)]
+struct ProseCollector {
+    /// Sorted, disjoint normalized byte intervals of visible prose (outside code, spoilers,
+    /// Markdown links, and bare URLs).
+    intervals: Vec<(usize, usize)>,
+    /// Sorted normalized `(url_start, same_line_segment_end)` pairs for bare `http://`/`https://`
+    /// URLs inside plain text, allowing exact preserved HTTP(S) links starting at `url_start`
+    /// (e.g. `https://example.com/story!`) while still rejecting mentions inside URLs.
+    bare_url_segments: Vec<(usize, usize)>,
 }
 
 struct ParsedMarkdown {
-    blocks: Vec<HtmlBlock>,
+    blocks: Vec<RichBlock>,
     has_explicit_markup: bool,
 }
 
@@ -685,7 +668,7 @@ fn parse_markdown_document_with_mentions(
 fn parse_markdown_document_normalized(
     normalized: &str,
     norm_mentions: &[(usize, usize, &str)],
-    mut prose_out: Option<&mut Vec<(usize, usize)>>,
+    mut prose_out: Option<&mut ProseCollector>,
 ) -> ParsedMarkdown {
     let lines = split_lines_with_offsets(normalized);
 
@@ -747,7 +730,7 @@ fn parse_markdown_document_normalized(
                         .map(|&(_, l)| l)
                         .collect::<Vec<_>>()
                         .join("\n");
-                    blocks.push(HtmlBlock::CodeBlock {
+                    blocks.push(RichBlock::CodeBlock {
                         language: lang,
                         code,
                     });
@@ -779,14 +762,19 @@ fn parse_markdown_document_normalized(
             }
             let (joined, quote_mentions) =
                 project_lines_mentions(&quote_lines, norm_mentions, &mut norm_mention_cursor);
-            let mut quote_prose = prose_out.as_ref().map(|_| Vec::new());
+            let mut quote_prose = prose_out.as_ref().map(|_| ProseCollector::default());
             let (spans, _) =
                 parse_inline_markdown_with_mentions(&joined, &quote_mentions, quote_prose.as_mut());
-            if let (Some(out), Some(qp)) = (prose_out.as_deref_mut(), quote_prose.as_deref()) {
-                append_joined_prose_intervals(&quote_lines, qp, out);
+            if let (Some(out), Some(qp)) = (prose_out.as_deref_mut(), quote_prose.as_ref()) {
+                append_joined_prose_intervals(&quote_lines, &qp.intervals, &mut out.intervals);
+                append_joined_prose_intervals(
+                    &quote_lines,
+                    &qp.bare_url_segments,
+                    &mut out.bare_url_segments,
+                );
             }
             if !spans.is_empty() {
-                blocks.push(HtmlBlock::Quote { spans });
+                blocks.push(RichBlock::Quote { spans });
                 has_explicit_markup = true;
             }
             continue;
@@ -812,15 +800,20 @@ fn parse_markdown_document_normalized(
                         norm_mentions,
                         &mut norm_mention_cursor,
                     );
-                    let mut item_prose = prose_out.as_ref().map(|_| Vec::new());
+                    let mut item_prose = prose_out.as_ref().map(|_| ProseCollector::default());
                     let (spans, _) = parse_inline_markdown_with_mentions(
                         item_text,
                         &item_mentions,
                         item_prose.as_mut(),
                     );
                     if let (Some(out), Some(ip)) = (prose_out.as_deref_mut(), item_prose) {
-                        for (s, e) in ip {
-                            out.push((norm_item_start + s, norm_item_start + e));
+                        for (s, e) in ip.intervals {
+                            out.intervals
+                                .push((norm_item_start + s, norm_item_start + e));
+                        }
+                        for (s, e) in ip.bare_url_segments {
+                            out.bare_url_segments
+                                .push((norm_item_start + s, norm_item_start + e));
                         }
                     }
                     if !spans.is_empty() {
@@ -832,7 +825,7 @@ fn parse_markdown_document_normalized(
                 }
             }
             if !items.is_empty() {
-                blocks.push(HtmlBlock::BulletList { items });
+                blocks.push(RichBlock::BulletList { items });
                 has_explicit_markup = true;
             }
             continue;
@@ -858,15 +851,20 @@ fn parse_markdown_document_normalized(
                         norm_mentions,
                         &mut norm_mention_cursor,
                     );
-                    let mut item_prose = prose_out.as_ref().map(|_| Vec::new());
+                    let mut item_prose = prose_out.as_ref().map(|_| ProseCollector::default());
                     let (spans, _) = parse_inline_markdown_with_mentions(
                         item_text,
                         &item_mentions,
                         item_prose.as_mut(),
                     );
                     if let (Some(out), Some(ip)) = (prose_out.as_deref_mut(), item_prose) {
-                        for (s, e) in ip {
-                            out.push((norm_item_start + s, norm_item_start + e));
+                        for (s, e) in ip.intervals {
+                            out.intervals
+                                .push((norm_item_start + s, norm_item_start + e));
+                        }
+                        for (s, e) in ip.bare_url_segments {
+                            out.bare_url_segments
+                                .push((norm_item_start + s, norm_item_start + e));
                         }
                     }
                     if !spans.is_empty() {
@@ -878,7 +876,7 @@ fn parse_markdown_document_normalized(
                 }
             }
             if !items.is_empty() {
-                blocks.push(HtmlBlock::OrderedList {
+                blocks.push(RichBlock::OrderedList {
                     start: start_num,
                     items,
                 });
@@ -1010,12 +1008,12 @@ fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
 }
 
 fn flush_prose_lines(
-    blocks: &mut Vec<HtmlBlock>,
+    blocks: &mut Vec<RichBlock>,
     prose_lines: &mut Vec<(usize, &str)>,
     norm_mentions: &[(usize, usize, &str)],
     norm_mention_cursor: &mut usize,
     has_explicit_markup: &mut bool,
-    prose_out: Option<&mut Vec<(usize, usize)>>,
+    prose_out: Option<&mut ProseCollector>,
 ) {
     if prose_lines.is_empty() {
         return;
@@ -1032,18 +1030,23 @@ fn flush_prose_lines(
     let active_lines = &prose_lines[first..=last];
     let (joined, prose_mentions) =
         project_lines_mentions(active_lines, norm_mentions, norm_mention_cursor);
-    let mut joined_prose = prose_out.as_ref().map(|_| Vec::new());
+    let mut joined_prose = prose_out.as_ref().map(|_| ProseCollector::default());
     let (spans, explicit) =
         parse_inline_markdown_with_mentions(&joined, &prose_mentions, joined_prose.as_mut());
-    if let (Some(out), Some(jp)) = (prose_out, joined_prose.as_deref()) {
-        append_joined_prose_intervals(active_lines, jp, out);
+    if let (Some(out), Some(jp)) = (prose_out, joined_prose.as_ref()) {
+        append_joined_prose_intervals(active_lines, &jp.intervals, &mut out.intervals);
+        append_joined_prose_intervals(
+            active_lines,
+            &jp.bare_url_segments,
+            &mut out.bare_url_segments,
+        );
     }
     prose_lines.clear();
     if explicit {
         *has_explicit_markup = true;
     }
     if !spans.is_empty() {
-        blocks.push(HtmlBlock::Paragraph { spans });
+        blocks.push(RichBlock::Paragraph { spans });
     }
 }
 
@@ -1060,11 +1063,11 @@ fn flush_prose_lines(
 fn parse_inline_markdown_with_mentions(
     text: &str,
     mentions: &[(usize, usize, &str)],
-    mut prose_out: Option<&mut Vec<(usize, usize)>>,
-) -> (Vec<HtmlInline>, bool) {
+    mut prose_out: Option<&mut ProseCollector>,
+) -> (Vec<InlineSpan>, bool) {
     let tokens = split_inline_code(text);
     let primary_split = pair_spoilers_across_tokens(&tokens);
-    let mut out: Vec<HtmlInline> = Vec::new();
+    let mut out: Vec<InlineSpan> = Vec::new();
     let mut has_explicit = false;
     let mut mention_cursor = 0usize;
 
@@ -1072,11 +1075,11 @@ fn parse_inline_markdown_with_mentions(
         match seg {
             PrimarySegment::Code(c) => {
                 has_explicit = true;
-                out.push(HtmlInline::Plain(InlineSpan::Code(c)));
+                out.push(InlineSpan::Code(c));
             }
             PrimarySegment::Spoiler(s) => {
                 has_explicit = true;
-                out.push(HtmlInline::Plain(InlineSpan::Spoiler(s)));
+                out.push(InlineSpan::Spoiler(s));
             }
             PrimarySegment::Text { start, text: raw } => {
                 let (parsed, explicit) = parse_non_code_inline(
@@ -1091,7 +1094,7 @@ fn parse_inline_markdown_with_mentions(
                 }
                 for span in parsed {
                     match span {
-                        HtmlInline::Plain(InlineSpan::Text(t)) => push_html_text_span(&mut out, t),
+                        InlineSpan::Text(t) => push_text_span(&mut out, t),
                         other => out.push(other),
                     }
                 }
@@ -1099,17 +1102,6 @@ fn parse_inline_markdown_with_mentions(
         }
     }
     (out, has_explicit)
-}
-
-fn push_html_text_span(spans: &mut Vec<HtmlInline>, text: String) {
-    if text.is_empty() {
-        return;
-    }
-    if let Some(HtmlInline::Plain(InlineSpan::Text(last))) = spans.last_mut() {
-        last.push_str(&text);
-    } else {
-        spans.push(HtmlInline::Plain(InlineSpan::Text(text)));
-    }
 }
 
 enum InlineToken<'a> {
@@ -1494,11 +1486,11 @@ fn parse_non_code_inline(
     base_offset: usize,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
-    mut prose_out: Option<&mut Vec<(usize, usize)>>,
-) -> (Vec<HtmlInline>, bool) {
+    mut prose_out: Option<&mut ProseCollector>,
+) -> (Vec<InlineSpan>, bool) {
     let bytes = text.as_bytes();
     let mut index = DelimiterIndex::build(text);
-    let mut spans: Vec<HtmlInline> = Vec::new();
+    let mut spans: Vec<InlineSpan> = Vec::new();
     let mut plain_start = 0usize;
     let mut has_explicit = false;
     let mut i = 0;
@@ -1526,7 +1518,8 @@ fn parse_non_code_inline(
                         );
                     }
                     if let Some(out) = prose_out.as_deref_mut() {
-                        out.push((base_offset + content_start, base_offset + close));
+                        out.intervals
+                            .push((base_offset + content_start, base_offset + close));
                     }
                     push_styled_text_with_mentions(
                         &mut spans,
@@ -1568,7 +1561,8 @@ fn parse_non_code_inline(
                         );
                     }
                     if let Some(out) = prose_out.as_deref_mut() {
-                        out.push((base_offset + content_start, base_offset + close));
+                        out.intervals
+                            .push((base_offset + content_start, base_offset + close));
                     }
                     push_styled_text_with_mentions(
                         &mut spans,
@@ -1608,7 +1602,8 @@ fn parse_non_code_inline(
                         );
                     }
                     if let Some(out) = prose_out.as_deref_mut() {
-                        out.push((base_offset + content_start, base_offset + close));
+                        out.intervals
+                            .push((base_offset + content_start, base_offset + close));
                     }
                     push_styled_text_with_mentions(
                         &mut spans,
@@ -1657,7 +1652,8 @@ fn parse_non_code_inline(
                         );
                     }
                     if let Some(out) = prose_out.as_deref_mut() {
-                        out.push((base_offset + content_start, base_offset + close));
+                        out.intervals
+                            .push((base_offset + content_start, base_offset + close));
                     }
                     push_styled_text_with_mentions(
                         &mut spans,
@@ -1732,10 +1728,10 @@ fn parse_non_code_inline(
                                         prose_out.as_deref_mut(),
                                     );
                                 }
-                                spans.push(HtmlInline::Plain(InlineSpan::Link {
+                                spans.push(InlineSpan::Link {
                                     label: format_anti_spoof_label(label, url),
                                     url: url.to_string(),
-                                }));
+                                });
                                 has_explicit = true;
                                 i = paren_pos + 1;
                                 plain_start = i;
@@ -1768,7 +1764,7 @@ fn parse_non_code_inline(
 }
 
 fn push_styled_text_with_mentions(
-    spans: &mut Vec<HtmlInline>,
+    spans: &mut Vec<InlineSpan>,
     inner: &str,
     inner_start: usize,
     style: HtmlStyle,
@@ -1776,7 +1772,7 @@ fn push_styled_text_with_mentions(
     mention_cursor: &mut usize,
 ) {
     if mentions.is_empty() {
-        spans.push(HtmlInline::Plain(style.into_span(inner.to_string())));
+        spans.push(style.into_span(inner.to_string()));
         return;
     }
     let inner_end = inner_start + inner.len();
@@ -1790,15 +1786,9 @@ fn push_styled_text_with_mentions(
             let rel_s = ms - inner_start;
             let rel_e = me - inner_start;
             if rel_s > local_cursor {
-                spans.push(HtmlInline::Plain(
-                    style.into_span(inner[local_cursor..rel_s].to_string()),
-                ));
+                spans.push(style.into_span(inner[local_cursor..rel_s].to_string()));
             }
-            spans.push(HtmlInline::StyledLink {
-                style,
-                label: inner[rel_s..rel_e].to_string(),
-                url: url.to_string(),
-            });
+            spans.push(style.into_styled_link(inner[rel_s..rel_e].to_string(), url.to_string()));
             local_cursor = rel_e;
             *mention_cursor += 1;
         } else if me <= inner_end {
@@ -1808,43 +1798,26 @@ fn push_styled_text_with_mentions(
         }
     }
     if local_cursor < inner.len() {
-        spans.push(HtmlInline::Plain(
-            style.into_span(inner[local_cursor..].to_string()),
-        ));
+        spans.push(style.into_span(inner[local_cursor..].to_string()));
     }
 }
 
 fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
-    let mut html_spans = Vec::new();
     let mut cursor = 0usize;
     let mut unused = false;
-    push_autolinked_text_with_mentions(
-        &mut html_spans,
-        text,
-        0,
-        &[],
-        &mut cursor,
-        &mut unused,
-        None,
-    );
-    for span in html_spans {
-        match span.into_inline_span() {
-            InlineSpan::Text(t) => push_text_span(spans, t),
-            other => spans.push(other),
-        }
-    }
+    push_autolinked_text_with_mentions(spans, text, 0, &[], &mut cursor, &mut unused, None);
 }
 
 /// Auto-links bare `https://...` and `http://...` URLs and emits exact composer-bound mention
 /// pills strictly inside surviving plain-text spans in strict O(N).
 fn push_autolinked_text_with_mentions(
-    spans: &mut Vec<HtmlInline>,
+    spans: &mut Vec<InlineSpan>,
     text: &str,
     base_offset: usize,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
     has_explicit: &mut bool,
-    mut prose_out: Option<&mut Vec<(usize, usize)>>,
+    mut prose_out: Option<&mut ProseCollector>,
 ) {
     let mut scan = 0usize;
     let mut plain_start = 0usize;
@@ -1879,6 +1852,39 @@ fn push_autolinked_text_with_mentions(
             continue;
         }
 
+        let abs_pos = base_offset + pos;
+        let line_end_rel = text[pos..].find('\n').map_or(text.len(), |nl| pos + nl);
+        let mut peek_idx = *mention_cursor;
+        while peek_idx < mentions.len() && mentions[peek_idx].1 <= abs_pos {
+            peek_idx += 1;
+        }
+        if let Some(&(ms, me, explicit_url)) = mentions.get(peek_idx)
+            && ms == abs_pos
+            && me <= base_offset + line_end_rel
+        {
+            if pos > plain_start {
+                push_plain_text_with_mentions(
+                    spans,
+                    &text[plain_start..pos],
+                    base_offset + plain_start,
+                    mentions,
+                    mention_cursor,
+                    has_explicit,
+                    prose_out.as_deref_mut(),
+                );
+            }
+            let rel_end = me - base_offset;
+            spans.push(InlineSpan::Link {
+                label: text[pos..rel_end].to_string(),
+                url: explicit_url.to_string(),
+            });
+            *has_explicit = true;
+            *mention_cursor = peek_idx + 1;
+            scan = rel_end;
+            plain_start = rel_end;
+            continue;
+        }
+
         let after = &text[pos..];
         let raw_end = after
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
@@ -1898,10 +1904,14 @@ fn push_autolinked_text_with_mentions(
                     prose_out.as_deref_mut(),
                 );
             }
-            spans.push(HtmlInline::Plain(InlineSpan::Link {
+            if let Some(out) = prose_out.as_deref_mut() {
+                out.bare_url_segments
+                    .push((base_offset + pos, base_offset + line_end_rel));
+            }
+            spans.push(InlineSpan::Link {
                 label: trimmed_url.to_string(),
                 url: trimmed_url.to_string(),
-            }));
+            });
             scan = pos + trimmed_url.len();
             plain_start = scan;
         } else {
@@ -1923,21 +1933,21 @@ fn push_autolinked_text_with_mentions(
 }
 
 fn push_plain_text_with_mentions(
-    spans: &mut Vec<HtmlInline>,
+    spans: &mut Vec<InlineSpan>,
     piece: &str,
     piece_start: usize,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
     has_explicit: &mut bool,
-    prose_out: Option<&mut Vec<(usize, usize)>>,
+    prose_out: Option<&mut ProseCollector>,
 ) {
     if !piece.is_empty()
         && let Some(out) = prose_out
     {
-        out.push((piece_start, piece_start + piece.len()));
+        out.intervals.push((piece_start, piece_start + piece.len()));
     }
     if mentions.is_empty() {
-        push_html_text_span(spans, piece.to_string());
+        push_text_span(spans, piece.to_string());
         return;
     }
     let piece_end = piece_start + piece.len();
@@ -1951,12 +1961,12 @@ fn push_plain_text_with_mentions(
             let rel_s = ms - piece_start;
             let rel_e = me - piece_start;
             if rel_s > local_cursor {
-                push_html_text_span(spans, piece[local_cursor..rel_s].to_string());
+                push_text_span(spans, piece[local_cursor..rel_s].to_string());
             }
-            spans.push(HtmlInline::Plain(InlineSpan::Link {
+            spans.push(InlineSpan::Link {
                 label: piece[rel_s..rel_e].to_string(),
                 url: url.to_string(),
-            }));
+            });
             *has_explicit = true;
             local_cursor = rel_e;
             *mention_cursor += 1;
@@ -1969,7 +1979,7 @@ fn push_plain_text_with_mentions(
         }
     }
     if local_cursor < piece.len() {
-        push_html_text_span(spans, piece[local_cursor..].to_string());
+        push_text_span(spans, piece[local_cursor..].to_string());
     }
 }
 
@@ -2047,6 +2057,60 @@ enum ActiveStyle {
     Strikethrough,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct LinkStyles {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+}
+
+impl LinkStyles {
+    fn from_stack(stack: &[ActiveStyle]) -> Self {
+        let mut s = Self::default();
+        for &st in stack {
+            s.add(st);
+        }
+        s
+    }
+
+    fn add(&mut self, style: ActiveStyle) {
+        match style {
+            ActiveStyle::Bold => self.bold = true,
+            ActiveStyle::Italic => self.italic = true,
+            ActiveStyle::Underline => self.underline = true,
+            ActiveStyle::Strikethrough => self.strikethrough = true,
+        }
+    }
+
+    fn any(self) -> bool {
+        self.bold || self.italic || self.underline || self.strikethrough
+    }
+
+    fn into_span(self, label: String, url: String) -> InlineSpan {
+        if self.any() {
+            InlineSpan::StyledLink {
+                label,
+                url,
+                bold: self.bold,
+                italic: self.italic,
+                underline: self.underline,
+                strikethrough: self.strikethrough,
+            }
+        } else {
+            InlineSpan::Link { label, url }
+        }
+    }
+}
+
+struct ActiveLink {
+    href: String,
+    label: String,
+    emitted_url: bool,
+    had_spoiler: bool,
+    styles: LinkStyles,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveListKind {
     Bullet,
@@ -2061,6 +2125,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
     let mut in_blockquote = false;
     let mut active_list: Option<(ActiveListKind, Vec<Vec<InlineSpan>>)> = None;
     let mut in_list_item = false;
+    let mut style_stack: Vec<ActiveStyle> = Vec::new();
     let mut active_style: Option<(ActiveStyle, String)> = None;
     // Track `<span data-mx-spoiler>` depth independently of `active_style` so nested
     // formatting (`<strong>`, `<em>`, `<code>`, `<a>`, nested `<span>`) never exposes
@@ -2072,8 +2137,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
     let mut pre_buf = String::new();
     let mut inline_code_buf = String::new();
     let mut skip_tag_depth: usize = 0;
-    // Active `<a href="...">`: `(safe_href, collected_visible_label, emitted_url_once, had_spoiler)`
-    let mut active_link: Option<(String, String, bool, bool)> = None;
+    let mut active_link: Option<ActiveLink> = None;
 
     let flush_current = |blocks: &mut Vec<RichBlock>,
                          cur_spans: &mut Vec<InlineSpan>,
@@ -2147,12 +2211,12 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 } else if in_pre {
                     pre_buf.push_str(&decoded);
                 } else if in_inline_code {
-                    if let Some((_, ref mut label, _, _)) = active_link {
-                        label.push_str(&decoded);
+                    if let Some(ref mut link) = active_link {
+                        link.label.push_str(&decoded);
                     }
                     inline_code_buf.push_str(&decoded);
-                } else if let Some((_, ref mut label, _, _)) = active_link {
-                    label.push_str(&decoded);
+                } else if let Some(ref mut link) = active_link {
+                    link.label.push_str(&decoded);
                 } else if let Some((_, ref mut buf)) = active_style {
                     buf.push_str(&decoded);
                 } else {
@@ -2212,6 +2276,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 "pre" if spoiler_depth == 0 => {
                     if !is_closing {
                         flush_style(&mut cur_spans, &mut active_style);
+                        style_stack.clear();
                         flush_current(
                             &mut blocks,
                             &mut cur_spans,
@@ -2261,55 +2326,31 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         in_inline_code = false;
                     }
                 }
-                "strong" | "b"
-                    if !in_pre
-                        && spoiler_depth == 0
-                        && !in_inline_code
-                        && active_link.is_none() =>
+                "strong" | "b" | "em" | "i" | "u" | "del" | "s" | "strike"
+                    if !in_pre && spoiler_depth == 0 && !in_inline_code =>
                 {
-                    if !is_closing {
+                    let style = match tag_name.as_str() {
+                        "strong" | "b" => ActiveStyle::Bold,
+                        "em" | "i" => ActiveStyle::Italic,
+                        "u" => ActiveStyle::Underline,
+                        _ => ActiveStyle::Strikethrough,
+                    };
+                    if let Some(ref mut link) = active_link {
+                        if !is_closing {
+                            link.styles.add(style);
+                        }
+                    } else if !is_closing {
                         flush_style(&mut cur_spans, &mut active_style);
-                        active_style = Some((ActiveStyle::Bold, String::new()));
-                    } else if matches!(active_style, Some((ActiveStyle::Bold, _))) {
+                        style_stack.push(style);
+                        active_style = Some((style, String::new()));
+                    } else {
                         flush_style(&mut cur_spans, &mut active_style);
-                    }
-                }
-                "em" | "i"
-                    if !in_pre
-                        && spoiler_depth == 0
-                        && !in_inline_code
-                        && active_link.is_none() =>
-                {
-                    if !is_closing {
-                        flush_style(&mut cur_spans, &mut active_style);
-                        active_style = Some((ActiveStyle::Italic, String::new()));
-                    } else if matches!(active_style, Some((ActiveStyle::Italic, _))) {
-                        flush_style(&mut cur_spans, &mut active_style);
-                    }
-                }
-                "u" if !in_pre
-                    && spoiler_depth == 0
-                    && !in_inline_code
-                    && active_link.is_none() =>
-                {
-                    if !is_closing {
-                        flush_style(&mut cur_spans, &mut active_style);
-                        active_style = Some((ActiveStyle::Underline, String::new()));
-                    } else if matches!(active_style, Some((ActiveStyle::Underline, _))) {
-                        flush_style(&mut cur_spans, &mut active_style);
-                    }
-                }
-                "del" | "s" | "strike"
-                    if !in_pre
-                        && spoiler_depth == 0
-                        && !in_inline_code
-                        && active_link.is_none() =>
-                {
-                    if !is_closing {
-                        flush_style(&mut cur_spans, &mut active_style);
-                        active_style = Some((ActiveStyle::Strikethrough, String::new()));
-                    } else if matches!(active_style, Some((ActiveStyle::Strikethrough, _))) {
-                        flush_style(&mut cur_spans, &mut active_style);
+                        if let Some(pos) = style_stack.iter().rposition(|&s| s == style) {
+                            style_stack.remove(pos);
+                        }
+                        if let Some(&top) = style_stack.last() {
+                            active_style = Some((top, String::new()));
+                        }
                     }
                 }
                 "span" => {
@@ -2340,22 +2381,16 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                                             inline_code_buf.clear();
                                         }
                                     }
-                                    if let Some((
-                                        ref href,
-                                        ref mut label,
-                                        ref mut emitted_url,
-                                        ref mut had_spoiler,
-                                    )) = active_link
-                                    {
-                                        *had_spoiler = true;
-                                        if !label.is_empty() {
-                                            let pre = std::mem::take(label);
-                                            if !*emitted_url {
-                                                cur_spans.push(InlineSpan::Link {
-                                                    label: format_anti_spoof_label(&pre, href),
-                                                    url: href.clone(),
-                                                });
-                                                *emitted_url = true;
+                                    if let Some(ref mut link) = active_link {
+                                        link.had_spoiler = true;
+                                        if !link.label.is_empty() {
+                                            let pre = std::mem::take(&mut link.label);
+                                            if !link.emitted_url {
+                                                cur_spans.push(link.styles.into_span(
+                                                    format_anti_spoof_label(&pre, &link.href),
+                                                    link.href.clone(),
+                                                ));
+                                                link.emitted_url = true;
                                             } else {
                                                 push_text_span(&mut cur_spans, pre);
                                             }
@@ -2401,20 +2436,27 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                         if !is_closing {
                             flush_style(&mut cur_spans, &mut active_style);
                             if let Some(href) = parse_anchor_href(tag_body) {
-                                active_link = Some((href, String::new(), false, false));
+                                active_link = Some(ActiveLink {
+                                    href,
+                                    label: String::new(),
+                                    emitted_url: false,
+                                    had_spoiler: false,
+                                    styles: LinkStyles::from_stack(&style_stack),
+                                });
                             }
-                        } else if let Some((href, label, emitted_url, had_spoiler)) =
-                            active_link.take()
-                        {
-                            if !emitted_url {
-                                if !label.trim().is_empty() || !had_spoiler {
-                                    cur_spans.push(InlineSpan::Link {
-                                        label: format_anti_spoof_label(&label, &href),
-                                        url: href,
-                                    });
+                        } else if let Some(link) = active_link.take() {
+                            if !link.emitted_url {
+                                if !link.label.trim().is_empty() || !link.had_spoiler {
+                                    cur_spans.push(link.styles.into_span(
+                                        format_anti_spoof_label(&link.label, &link.href),
+                                        link.href,
+                                    ));
                                 }
-                            } else if !label.is_empty() {
-                                push_text_span(&mut cur_spans, label);
+                            } else if !link.label.is_empty() {
+                                push_text_span(&mut cur_spans, link.label);
+                            }
+                            if let Some(&top) = style_stack.last() {
+                                active_style = Some((top, String::new()));
                             }
                         }
                     }
@@ -2422,6 +2464,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 "blockquote" if !in_pre => {
                     flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                     flush_style(&mut cur_spans, &mut active_style);
+                    style_stack.clear();
                     flush_current(
                         &mut blocks,
                         &mut cur_spans,
@@ -2434,6 +2477,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 "ul" if !in_pre => {
                     flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                     flush_style(&mut cur_spans, &mut active_style);
+                    style_stack.clear();
                     flush_current(
                         &mut blocks,
                         &mut cur_spans,
@@ -2452,6 +2496,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 "ol" if !in_pre => {
                     flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                     flush_style(&mut cur_spans, &mut active_style);
+                    style_stack.clear();
                     flush_current(
                         &mut blocks,
                         &mut cur_spans,
@@ -2471,6 +2516,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                 "li" if !in_pre => {
                     flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                     flush_style(&mut cur_spans, &mut active_style);
+                    style_stack.clear();
                     if !is_closing {
                         if in_list_item {
                             flush_current(
@@ -2500,6 +2546,7 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     if !in_pre && active_link.is_none() {
                         flush_spoiler(&mut cur_spans, &mut spoiler_buf);
                         flush_style(&mut cur_spans, &mut active_style);
+                        style_stack.clear();
                         flush_current(
                             &mut blocks,
                             &mut cur_spans,
@@ -2520,8 +2567,8 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
                     pre_buf.push_str(&decoded);
                 } else if in_inline_code {
                     inline_code_buf.push_str(&decoded);
-                } else if let Some((_, ref mut label, _, _)) = active_link {
-                    label.push_str(&decoded);
+                } else if let Some(ref mut link) = active_link {
+                    link.label.push_str(&decoded);
                 } else if let Some((_, ref mut buf)) = active_style {
                     buf.push_str(&decoded);
                 } else {
@@ -2534,16 +2581,16 @@ fn parse_matrix_html_blocks(html: &str) -> Option<Vec<RichBlock>> {
 
     flush_spoiler(&mut cur_spans, &mut spoiler_buf);
     flush_style(&mut cur_spans, &mut active_style);
-    if let Some((href, label, emitted_url, had_spoiler)) = active_link.take() {
-        if !emitted_url {
-            if !label.trim().is_empty() || !had_spoiler {
-                cur_spans.push(InlineSpan::Link {
-                    label: format_anti_spoof_label(&label, &href),
-                    url: href,
-                });
+    if let Some(link) = active_link.take() {
+        if !link.emitted_url {
+            if !link.label.trim().is_empty() || !link.had_spoiler {
+                cur_spans.push(
+                    link.styles
+                        .into_span(format_anti_spoof_label(&link.label, &link.href), link.href),
+                );
             }
-        } else if !label.is_empty() {
-            push_text_span(&mut cur_spans, label);
+        } else if !link.label.is_empty() {
+            push_text_span(&mut cur_spans, link.label);
         }
     }
     if in_inline_code && !inline_code_buf.is_empty() {
@@ -2575,7 +2622,9 @@ fn spans_non_whitespace(spans: &[InlineSpan]) -> bool {
         | InlineSpan::Strikethrough(t)
         | InlineSpan::Spoiler(t) => !t.trim().is_empty(),
         InlineSpan::Code(c) => !c.is_empty(),
-        InlineSpan::Link { label, url } => !label.trim().is_empty() || !url.is_empty(),
+        InlineSpan::Link { label, url } | InlineSpan::StyledLink { label, url, .. } => {
+            !label.trim().is_empty() || !url.is_empty()
+        }
     })
 }
 
@@ -3787,7 +3836,8 @@ mod tests {
             )
         );
 
-        // Round-trips back into RichBlock Link spans without dropping bold surrounding text.
+        // Round-trips back into RichBlock StyledLink spans preserving bold/italic/underline/strike
+        // on EVERY styled link as well as surrounding bold text.
         let blocks = parse_message_blocks(&MessageBody {
             plain: plain.into(),
             html: Some(html),
@@ -3799,33 +3849,84 @@ mod tests {
                 spans: vec![
                     InlineSpan::Text("See ".into()),
                     InlineSpan::Bold("Hello ".into()),
-                    InlineSpan::Link {
+                    InlineSpan::StyledLink {
                         label: "Alex".into(),
                         url: alex_url.into(),
+                        bold: true,
+                        italic: false,
+                        underline: false,
+                        strikethrough: false,
                     },
                     InlineSpan::Bold("!".into()),
                     InlineSpan::Text(", ".into()),
-                    InlineSpan::Link {
+                    InlineSpan::StyledLink {
                         label: "@Alex".into(),
                         url: alex_url.into(),
+                        bold: false,
+                        italic: true,
+                        underline: false,
+                        strikethrough: false,
                     },
                     InlineSpan::Text(", ".into()),
-                    InlineSpan::Link {
+                    InlineSpan::StyledLink {
                         label: "Alex".into(),
                         url: alex_url.into(),
+                        bold: false,
+                        italic: false,
+                        underline: true,
+                        strikethrough: false,
                     },
                     InlineSpan::Text(", ".into()),
-                    InlineSpan::Link {
+                    InlineSpan::StyledLink {
                         label: "Alex".into(),
                         url: alex_url.into(),
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        strikethrough: true,
                     },
                     InlineSpan::Text(", and ".into()),
-                    InlineSpan::Link {
+                    InlineSpan::StyledLink {
                         label: mail_url.into(),
                         url: mail_url.into(),
+                        bold: true,
+                        italic: false,
+                        underline: false,
+                        strikethrough: false,
                     },
                 ],
             }]
+        );
+
+        // Explicit preserved HTTP(S) link with trailing punctuation (`https://example.com/story!`)
+        // keeps its exact destination instead of being truncated by bare-URL punctuation trimming,
+        // while `@room` inside a bare URL stays excluded from prose checks.
+        let punct_plain = "Read https://example.com/story! and https://example.com/@room";
+        let story_start = punct_plain.find("https://example.com/story!").unwrap();
+        let story_end = story_start + "https://example.com/story!".len();
+        let room_in_url = punct_plain.find("@room").unwrap();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                punct_plain,
+                &[
+                    (story_start, story_end),
+                    (room_in_url, room_in_url + "@room".len()),
+                ]
+            ),
+            vec![true, false]
+        );
+        let punct_html = format_message_markdown_with_mention_ranges(
+            punct_plain,
+            &[MentionRangeTarget {
+                start_byte: story_start,
+                end_byte: story_end,
+                matrix_to_url: "https://example.com/story!".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            punct_html,
+            "<p>Read <a href=\"https://example.com/story!\">https://example.com/story!</a> and <a href=\"https://example.com/@room\">https://example.com/@room</a></p>"
         );
     }
 }
